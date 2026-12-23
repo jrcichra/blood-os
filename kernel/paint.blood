@@ -62,6 +62,9 @@ pub struct Paint {
     /// Set when a save reached the file system; the desktop consumes it to
     /// mark the tree changed.
     saved: bool = false,
+    /// The free heap the last check saw, 0 for "not measured": snapshots are
+    /// taken whatever the cost then.
+    room: u64 = 0,
 }
 
 /// A fresh paint: a white canvas, nothing under way.
@@ -73,8 +76,15 @@ pub fn Paint.new() -> Paint {
     Paint { px: px, base: base }
 }
 
+/// Tells Paint how much heap is free: undo and redo snapshots are skipped,
+/// with a message, when the machine cannot hold them.
+pub fn set_room(mut p: Paint, free: u64) { p.room = free }
+
 /// The window title.
 pub fn title(_p: Paint) -> str { "Paint" }
+
+/// The message on the window, if anything went wrong or stopped recording.
+pub fn msg(p: Paint) -> str { p.msg.clone() }
 
 /// True when a save succeeded and the tree should be marked changed.
 pub fn take_saved(mut p: Paint) -> bool {
@@ -461,6 +471,12 @@ priv fn fill_at(mut p: Paint, x: u64, y: u64) {
 /// The canvas as it is, as the newest undo entry; the oldest is dropped when
 /// the limit is reached.
 priv fn push_undo(mut p: Paint) {
+    // A snapshot is the whole canvas: when the heap cannot hold it, undo
+    // stops recording and says so, rather than trapping on the clone.
+    if p.room != 0 && p.px.len() * 4 + (64 << 10) > p.room {
+        p.msg = "out of memory; undo stopped recording"
+        return
+    }
     p.undo.push(p.px.clone())
     if p.undo.len() > MAX_UNDO { p.undo = p.undo.slice(1, p.undo.len()) }
 }
@@ -468,9 +484,13 @@ priv fn push_undo(mut p: Paint) {
 /// One undo step: the canvas goes back, and forward again is possible.
 priv fn undo_once(mut p: Paint) {
     if p.undo.len() == 0 { return }
-    let now = p.px.clone()
-    p.redo.push(now)
-    if p.redo.len() > MAX_UNDO { p.redo = p.redo.slice(1, p.redo.len()) }
+    if p.room == 0 || p.px.len() * 4 + (64 << 10) <= p.room {
+        let now = p.px.clone()
+        p.redo.push(now)
+        if p.redo.len() > MAX_UNDO { p.redo = p.redo.slice(1, p.redo.len()) }
+    } else {
+        p.msg = "out of memory; redo stopped recording"
+    }
     let empty: Vec<u32> = Vec.new()
     let last = p.undo.pop() ?? empty
     if last.len() == CW * CH { p.px = last }
@@ -479,9 +499,13 @@ priv fn undo_once(mut p: Paint) {
 /// One redo step.
 priv fn redo_once(mut p: Paint) {
     if p.redo.len() == 0 { return }
-    let now = p.px.clone()
-    p.undo.push(now)
-    if p.undo.len() > MAX_UNDO { p.undo = p.undo.slice(1, p.undo.len()) }
+    if p.room == 0 || p.px.len() * 4 + (64 << 10) <= p.room {
+        let now = p.px.clone()
+        p.undo.push(now)
+        if p.undo.len() > MAX_UNDO { p.undo = p.undo.slice(1, p.undo.len()) }
+    } else {
+        p.msg = "out of memory; undo stopped recording"
+    }
     let empty: Vec<u32> = Vec.new()
     let last = p.redo.pop() ?? empty
     if last.len() == CW * CH { p.px = last }

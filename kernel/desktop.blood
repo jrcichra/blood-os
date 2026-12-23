@@ -529,8 +529,27 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         if loading == 0 && picture_report(mut slots) { event = true }
         // The Pictures windows step their decode jobs a bite at a time, so a
         // large picture never freezes the desktop for longer than one bite.
+        // The room each window may spend is the heap as it stands this pass.
+        let free = bloodos.hw.Hw.heap_free()
         for s in mut slots {
-            if s.kind == .Pictures && bloodos.viewer.step(mut s.viewer, 131072) { event = true }
+            if s.kind == .Pictures {
+                bloodos.viewer.set_room(mut s.viewer, free)
+                if bloodos.viewer.step(mut s.viewer, 131072) { event = true }
+            }
+            if s.kind == .Paint { bloodos.paint.set_room(mut s.paint, free) }
+            if s.kind == .Browser { bloodos.browser.set_room(mut s.browser, free) }
+        }
+        // A sliced BASIC run takes one slice per pass, so an endless program
+        // keeps the desktop moving; Escape in the window stops it, and the
+        // windows can be moved and closed meanwhile.
+        for s in mut slots {
+            if s.kind == .Terminal && s.term.basic && bloodos.basic.Basic.is_running(s.term.prog) {
+                let out = s.term.prog.slice()
+                if out.len() > 0 {
+                    push_text(mut s.term, out, term_cols(wm, s.id))
+                    event = true
+                }
+            }
         }
         // Browser pages re-lay out when their window was resized.
         for s in mut slots {
@@ -667,16 +686,19 @@ priv fn put_answer(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.
     }
 }
 
-/// True when Escape belongs to the focused browser: a page of its own is on its
-/// way in and the address bar is not being edited.
+/// True when Escape belongs to the focused window rather than the menu: a page
+/// of a browser is on its way in and its address bar is not being edited, or a
+/// sliced BASIC run is under way and Escape stops it.
 priv fn escape_stops_page(slots: Vec<Slot>, wm: bloodos.wm.WM) -> bool {
     let fid = bloodos.wm.WM.focused_id(wm)
     if fid is .None { return false }
     let id = fid.unwrap_or(0)
     for s in slots {
-        if s.id == id && s.kind == .Browser {
+        if s.id != id { continue }
+        if s.kind == .Browser {
             return bloodos.browser.is_loading(s.browser) && !bloodos.browser.is_editing(s.browser)
         }
+        if s.kind == .Terminal && s.term.basic && bloodos.basic.Basic.is_running(s.term.prog) { return true }
     }
     false
 }
@@ -1038,6 +1060,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         calc: bloodos.calc.Calc.new(),
         browser: {
             let nb = bloodos.browser.Browser.new()
+            bloodos.browser.set_room(mut nb, bloodos.hw.Hw.heap_free())
             if name == "Browser" {
                 if bloodos.wm.WM.window(wm, id) is .Some(win) {
                     bloodos.browser.open(mut nb, sys.files, "about:home", win.rect)
@@ -1049,13 +1072,18 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             // A picture window opened from the menu shows the demo folder;
             // one opened from a file shows that file.
             let v = bloodos.viewer.Viewer.new()
+            bloodos.viewer.set_room(mut v, bloodos.hw.Hw.heap_free())
             if name == "Pictures" {
                 let (vd, vn) = if path.len() > 0 { (parent_of(path), base_of(path)) } else { ("/demo", "") }
                 bloodos.viewer.load(mut v, sys.files, vd, vn)
             }
             v
         },
-        paint: bloodos.paint.Paint.new(),
+        paint: {
+            let pt = bloodos.paint.Paint.new()
+            bloodos.paint.set_room(mut pt, bloodos.hw.Hw.heap_free())
+            pt
+        },
         // The Settings window starts from the machine's settings; the monitor
         // with its first sample.
         set: if name == "Settings" { sys.settings } else { bloodos.settings.Settings.default() },
@@ -1171,7 +1199,7 @@ priv fn parent_of(dir: str) -> str {
 
 /// Sends one key to the focused window's app. Returns an app to open when the key
 /// asked for one (Files opening a file).
-priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, mut clip: bloodos.clip.Clip, k: bloodos.keyboard.Key) -> Option<(str, str)> needs { bloodos.hw.Hw } {
+priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, mut clip: bloodos.clip.Clip, k: bloodos.keyboard.Key) -> Option<(str, str)> needs { bloodos.hw.Hw, std.Unsafe } {
     let fid = bloodos.wm.WM.focused_id(wm)
     if fid is .None { return .None }
     let id = fid.unwrap_or(0)
@@ -1189,14 +1217,23 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                             // Ctrl-C stops the program: BASIC goes back to the shell.
                             // With a selection under way it copies instead.
                             if term_has_sel(s.term) { bloodos.clip.copy(mut clip, term_sel_text(s.term)) }
-                            else { s.term.basic = false; push_text(mut s.term, "interrupted", cols) }
+                            else { s.term.basic = false; s.term.prog.stop(); push_text(mut s.term, "interrupted", cols) }
+                        }
+                        .Escape => {
+                            // Escape stops a sliced RUN where it stands; the
+                            // desktop keeps moving and the window stays.
+                            if bloodos.basic.Basic.is_running(s.term.prog) {
+                                s.term.prog.stop()
+                                push_text(mut s.term, "stopped", cols)
+                            }
                         }
                         .Enter => {
                             let line = s.term.input.trim().clone()
                             if line == "bye" || line == "BYE" {
                                 s.term.basic = false
+                                s.term.prog.stop()
                                 push_text(mut s.term, "left BASIC", cols)
-                            } else {
+                            } else if !bloodos.basic.Basic.is_running(s.term.prog) {
                                 let out = s.term.prog.enter(s.term.input.clone())
                                 push_text(mut s.term, out, cols)
                             }
@@ -1386,7 +1423,7 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
 }
 
 /// One terminal command line, run against the file system.
-priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i64) -> () needs { bloodos.hw.Hw } {
+priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     if line.trim().len() == 0 { return }
     if t.hist.len() == 0 || t.hist[t.hist.len() - 1] != line { t.hist.push(line.clone()) }
     if t.hist.len() > 50 { t.hist = t.hist.slice(1, t.hist.len()) }
@@ -1428,7 +1465,7 @@ priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i6
         "basic" => {
             if rest.len() == 0 {
                 t.basic = true
-                t.prog = bloodos.basic.Basic.new()
+                t.prog = bloodos.basic.Basic.new_sliced()
                 push_text(mut t, "BASIC. BYE to leave.", cols)
             } else {
                 try { push_text(mut t, bloodos.shell.run_basic(sys.files.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
@@ -1440,13 +1477,23 @@ priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i6
             push_text(mut t, "up ${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}", cols)
         }
         "mem" => {
+            let total = bloodos.hw.Hw.heap_total()
             let free = bloodos.hw.Hw.heap_free()
-            push_text(mut t, "${free / 1024} KiB free of ${sys.heap / 1024} KiB", cols)
+            let line = "mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks"
+            push_text(mut t, line, cols)
+            term_serial_line(line)
         }
         "cpu" => push_text(mut t, bloodos.shell.cpu_name(), cols),
         "clear" => t.lines.clear(),
         _ => push_text(mut t, "unknown command: $cmd", cols),
     }
+}
+
+/// The mem line, mirrored to the serial console for the soak driver, as the
+/// picture report is.
+priv fn term_serial_line(line: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let scr = bloodos.screen.Screen { serial: true }
+    scr.println(line)
 }
 
 /// Pushes text as wrapped lines into the terminal, capped at 400 lines.

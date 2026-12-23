@@ -639,6 +639,28 @@ pub struct Browser {
     /// The window rect of the last layout, for the re-layout the faces ask
     /// for when they arrive.
     last_rect: bloodos.gfx.Rect = bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 },
+    /// The free heap the last check saw, 0 for "not measured": pages are laid
+    /// out whatever the cost then.
+    room: u64 = 0,
+}
+
+/// Tells the window how much heap is free: a page the heap cannot lay out
+/// says so instead of trapping mid parse.
+pub fn set_room(mut b: Browser, free: u64) { b.room = free }
+
+/// Puts an error page on screen for a visit that could not be carried out:
+/// the visit still enters the history, so Back recovers from it.
+priv fn fail_page(mut b: Browser, url: str, msg: str, r: bloodos.gfx.Rect) {
+    b.url = url.clone()
+    b.address = url.clone()
+    b.caret = 0
+    b.sel = false
+    b.html = error_page(url, msg)
+    b.hist.visit(url)
+    new_page(mut b, r)
+    b.scroll = start_scroll(b, url)
+    b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
+    b.status = "error: $msg"
 }
 
 /// Loads the TrueType faces into the window, once, and lays the page out with
@@ -694,6 +716,12 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
 priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
     match fetch(url, fs) {
         .Ok(html) => {
+            // Layout holds several times the page: when the heap cannot, the
+            // window says so instead of trapping mid parse.
+            if b.room != 0 && html.len() * 3 + (1 << 20) > b.room {
+                fail_page(mut b, url, "out of memory; close a window first", r)
+                return
+            }
             b.url = url.clone()
             b.address = url.clone()
             b.caret = 0
@@ -706,19 +734,7 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
             b.status = if b.page.title.len() > 0 { b.page.title.clone() } else { url.clone() }
             b.page_status = b.status.clone()
         }
-        .Err(msg) => {
-            b.url = url.clone()
-            b.address = url.clone()
-            b.caret = 0
-            b.sel = false
-            b.html = error_page(url, msg)
-            // The failed visit still enters the history: Back recovers from it.
-            b.hist.visit(url)
-            new_page(mut b, r)
-            b.scroll = start_scroll(b, url)
-            b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
-            b.status = "error: $msg"
-        }
+        .Err(msg) => fail_page(mut b, url, msg, r)
     }
 }
 

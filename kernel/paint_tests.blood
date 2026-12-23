@@ -288,3 +288,22 @@ test "a nearly blank drawing saves small" {
     // The stored text, not the picture: under 10 KiB for a blank canvas.
     assert got.unwrap_or("").len() < 10240
 }
+
+test "undo stops recording with a message when the heap is too small" {
+    let p = Paint.new()
+    let b = wb()
+    set_room(mut p, 1024)
+    assert click(mut p, b, cv(b).x + 10, cv(b).y + 10)
+    assert move_to(mut p, b, cv(b).x + 40, cv(b).y + 10)
+    assert up(mut p)
+    // The snapshot could not be taken: the stroke painted, undo did not record.
+    assert p.undo.len() == 0
+    assert msg(p).starts_with("out of memory")
+    // With room, the same stroke records.
+    let q = Paint.new()
+    set_room(mut q, 1 << 40)
+    assert click(mut q, b, cv(b).x + 10, cv(b).y + 10)
+    assert move_to(mut q, b, cv(b).x + 40, cv(b).y + 10)
+    assert up(mut q)
+    assert q.undo.len() == 1
+}

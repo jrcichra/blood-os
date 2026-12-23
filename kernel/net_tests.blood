@@ -1739,3 +1739,30 @@ test "random frames never trap the stack" {
         let _ = n2.pong()
     }
 }
+
+test "a session carries on across the end of the sequence range" {
+    // Our sequence numbers are put right under 2^32: data sent over the end
+    // wraps to 0, the peer's acknowledgements follow it, and the session goes on.
+    let n = Net.new(T_MAC, 42)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, _isn) = t_handshake(mut n, 0x2345, 0)
+    let idx: u64 = 0 // the one connection of this test
+    n.conns[idx].seq_next = 0xFFFF_FFFB
+    n.send(id, t_bytes("hello").view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let f = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert f.2 == 0xFFFF_FFFB // the data starts at the last bytes of the range
+    assert n.conns[idx].seq_next == 0 // the next byte counted past the end to 0
+    // the peer acknowledges what wrapped: the session stays open
+    let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 0x2345, 0, 0x10, [])
+    n.receive(ack.view_of(), 0)
+    assert n.state(id) == .Open
+    // data coming back from near the end wraps our expectation too
+    n.conns[idx].next_expect = 0xFFFF_FFFE
+    let back = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 0xFFFF_FFFE, 0, 0x18, t_bytes("xy").view_of())
+    n.receive(back.view_of(), 0)
+    assert n.state(id) == .Open
+    assert n.conns[idx].next_expect == 0
+}

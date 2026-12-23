@@ -8,6 +8,10 @@ const MAX_DEPTH: u64 = 100
 const MAX_IF_NEST: u64 = 50
 const MAX_OUT: u64 = 20000
 const MAX_STMTS: u64 = 1000000
+/// Statements one slice of a sliced RUN may run before the desktop takes over.
+pub const SLICE_STMTS: u64 = 200
+/// Output bytes one slice of a sliced RUN may produce before it takes over.
+pub const SLICE_OUT: u64 = 2048
 const MAX64: i64 = 9223372036854775807
 const MIN64: i64 = -9223372036854775808
 
@@ -39,6 +43,14 @@ pub struct Basic {
     stmts: u64 = 0
     halt: bool = false
     ifnest: u64 = 0
+    /// This machine runs RUNs in slices; the desktop terminal sets it.
+    sliced: bool = false
+    /// A sliced RUN is under way and `slice` continues it.
+    running: bool = false
+    /// Statements run in the slice under way.
+    slice_stmts: u64 = 0
+    /// The length of `out` where the slice under way began.
+    slice_out: u64 = 0
 }
 
 pub fn Basic.new() -> Basic {
@@ -55,10 +67,48 @@ pub fn Basic.new() -> Basic {
     b
 }
 
+/// A Basic whose RUNs run in slices: the desktop terminal uses it so an
+/// endless program does not freeze the desktop. Each `slice` continues the
+/// run once per desktop pass, `stop` ends it. The shell and the tests use
+/// `Basic.new`, whose `enter` runs the whole program in one go.
+pub fn Basic.new_sliced() -> Basic {
+    let b = Basic.new()
+    b.sliced = true
+    b
+}
+
+/// True while a sliced RUN is under way and `slice` continues it.
+pub fn Basic.is_running(b: Basic) -> bool { b.running }
+
+/// Stops a sliced RUN where it stands (the Escape key); RUN starts over.
+pub fn Basic.stop(mut b: Basic) -> () {
+    b.running = false
+    b.halt = true
+}
+
+/// Continues a sliced RUN by one slice and returns the text it produced;
+/// "" when no run is under way. When the run ends with this slice,
+/// `is_running` becomes false and the ending text comes back with it.
+pub fn Basic.slice(mut b: Basic) -> str {
+    if !b.running { return "" }
+    let start = b.out.len()
+    b.slice_stmts = 0
+    b.slice_out = start
+    b.exec_body()
+    let e = std.bytes.Bytes.new()
+    let v = b.out.view_of()
+    let i = start
+    while i < v.len() { e.push_byte(v[i]); i = i + 1 }
+    e.to_str() ?? ""
+}
+
 /// Takes one typed line. A line starting with a number is stored, replaced or
 /// (when nothing follows) deleted; anything else runs at once. Returns the text
 /// to show; a printed line ends in `\n` unless its last `;` suppressed it.
 pub fn Basic.enter(mut b: Basic, line: str) -> str {
+    // A sliced RUN under way is continued by `slice`; typed lines do not
+    // disturb it.
+    if b.running { return "" }
     b.out.clear()
     b.begin()
     let t = line.trim()
@@ -144,6 +194,7 @@ fn Basic.run(mut b: Basic) -> () {
     b.reset_vars()
     b.pc = 0
     if b.nums.len() == 0 { return }
+    if b.sliced { b.running = true; b.slice_stmts = 0; b.slice_out = b.out.len() }
     b.exec_body()
 }
 
@@ -240,7 +291,11 @@ fn line_num(txt: str) -> Option<u64> {
 
 fn Basic.exec_body(mut b: Basic) -> () {
     while !b.halt && b.pc < b.nums.len() {
+        // A sliced RUN pauses at its budget, keeping its loops and its program
+        // counter, so the desktop moves between slices.
+        if b.running && (b.slice_stmts >= SLICE_STMTS || b.out.len() >= b.slice_out + SLICE_OUT) { return }
         b.stmts = b.stmts + 1
+        b.slice_stmts = b.slice_stmts + 1
         if b.stmts > MAX_STMTS { b.too_long(); break }
         let ln = b.nums[b.pc]
         let text = b.lines.get(ln) ?? ""
@@ -250,6 +305,7 @@ fn Basic.exec_body(mut b: Basic) -> () {
     }
     b.fors.clear()
     b.gosubs.clear()
+    b.running = false
 }
 
 fn Basic.exec_stmt(mut b: Basic, text: str, ln: u64) -> () {
@@ -436,7 +492,12 @@ fn Basic.do_goto(mut b: Basic, txt: str, ln: u64, direct: bool) -> () {
 
 fn Basic.exec_target(mut b: Basic, n: u64, ln: u64, direct: bool) -> () {
     if b.find_target(n) {
-        if direct { b.exec_body() }
+        if direct {
+            // A GOTO typed at the prompt runs the program; in slice mode that
+            // run is sliced too.
+            if b.sliced { b.running = true; b.slice_stmts = 0; b.slice_out = b.out.len() }
+            b.exec_body()
+        }
     } else {
         b.err("UNDEFINED LINE", ln)
     }

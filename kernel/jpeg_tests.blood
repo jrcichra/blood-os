@@ -758,3 +758,70 @@ test "the pausable job matches decode, one byte of budget at a time" {
         }
     }
 }
+
+/// A hand-built baseline JPEG: one 1024x1024 component and `nscans` empty
+/// scans. Every scan would decode 16384 blocks, so the scan budget of 2000000
+/// refuses the file once the scans together pass it: at 123 scans. The scans
+/// are empty, so a file under the budget shows grey and nothing else.
+fn budget_jpeg(nscans: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for b in [0xFFu8, 0xD8] { v.push(b) }
+    // SOF0: 8 bit, 1024 by 1024, one component, sampling 1 by 1, table 0.
+    for b in [0xFFu8, 0xC0, 0x00, 0x0B, 0x08, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x11, 0x00] { v.push(b) }
+    for _ in 0..nscans {
+        // SOS: one component, tables 0 and 0, the whole band, no point
+        // transform; the scan data is empty, the next marker follows at once.
+        for b in [0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00] { v.push(b) }
+    }
+    for b in [0xFFu8, 0xD9] { v.push(b) }
+    v
+}
+
+test "the scan budget refuses a picture with too many scans" {
+    // 200 scans of 16384 blocks are 3276800, over the budget of 2000000.
+    match decode(budget_jpeg(200).view_of()) {
+        .Ok(im) => assert im.width == 0,
+        .Err(e) => assert e == "picture has more than 2000000 block decodes across its scans",
+    }
+    // 122 scans stay under the budget: the file is accepted and shows grey.
+    match decode(budget_jpeg(122).view_of()) {
+        .Ok(im) => {
+            assert im.width == 1024 && im.height == 1024
+            assert im.pixels.len() == 1024 * 1024
+            for i in 0..im.pixels.len() { assert im.pixels[i] == 0xFF808080u32 }
+        },
+        .Err(e) => assert e == "",
+    }
+}
+
+test "the scan budget refuses in steps as well as in one call" {
+    let j = job_begin(budget_jpeg(200))
+    let steps: u64 = 0
+    let err = ""
+    match j {
+        .Ok(j2) => {
+            loop {
+                match job_step(mut j2, 131072) {
+                    .Ok(d) => { steps = steps + 1; if d { break } },
+                    .Err(e) => { err = e; break },
+                }
+                if steps > 1000 { break }
+            }
+        },
+        .Err(e) => err = e,
+    }
+    // The refusal comes at the 123rd scan of the 200, long before the end,
+    // and the message is the same however the file is driven.
+    assert err == "picture has more than 2000000 block decodes across its scans"
+    assert steps >= 100 && steps <= 300
+}
+
+test "need_of counts the decode's memory from the header" {
+    // The 8x8 grey picture above: its pixels twice over (the vector grows by
+    // doubling), its sample plane, and the room the decode keeps back.
+    let d = hx(GRAY8)
+    assert need_of(d.view_of()) > 1000000
+    // Nothing to count from: the job's own errors will speak of it.
+    assert need_of([0xFFu8, 0xD8, 0xFF]) == 0
+    assert need_of(Vec.new<u8>().view_of()) == 0
+}

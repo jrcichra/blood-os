@@ -14,6 +14,13 @@ pub const MAX_PIXELS: u64 = 4000000
 /// file could otherwise run for ever.
 const MAX_SCANS: u64 = 200
 
+/// The scan budget: the blocks all the scans together may decode. Counted when
+/// each scan starts, before its work, so a file over the budget is refused with
+/// a clear error however it is driven -- in one call or in steps -- and never
+/// gets to spend the time: at the decode's own pace the budget keeps every
+/// accepted picture well inside two seconds.
+pub const SCAN_WORK_MAX: u64 = 2000000
+
 /// What a pixel no scan reached shows: mid grey.
 const GREY: u32 = 0xFF808080
 
@@ -971,6 +978,65 @@ priv fn setup_grids(mut comps: Vec<Comp>, width: u64, height: u64, progressive: 
     }
 }
 
+/// The bytes a decode of this picture will hold, counted from its header
+/// before anything is allocated: the sample planes, the coefficient grids a
+/// progressive picture keeps across its scans, and the pixels (twice, because
+/// the pixel vector grows by doubling). 0 when the header cannot be read, so
+/// the job's own errors say what is wrong with it.
+pub fn need_of(data: [u8]) -> u64 {
+    // Walk the markers to the first frame header, as the job does.
+    let at: u64 = 2
+    while at + 4 <= data.len() {
+        if data[at] != 0xFF { return 0 }
+        let m = data[at + 1].to_u64()
+        if m == 0x01 || (m >= 0xD0 && m <= 0xD7) || m == 0xD8 {
+            at = at + 2
+            continue
+        }
+        let len = (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+        if len < 2 { return 0 }
+        if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            if at + 2 + len > data.len() || len < 8 { return 0 }
+            let pay = at + 4
+            let height = (data[pay + 1].to_u64() << 8) | data[pay + 2].to_u64()
+            let width = (data[pay + 3].to_u64() << 8) | data[pay + 4].to_u64()
+            let nc = data[pay + 5].to_u64()
+            if width == 0 || height == 0 || nc < 1 || nc > 4 { return 0 }
+            if width > MAX_PIXELS / height || width * height > MAX_PIXELS { return 0 }
+            // The grids, laid out exactly as setup_grids lays them.
+            let max_h: u64 = 1
+            let max_v: u64 = 1
+            for i in 0..nc {
+                let hv = data[pay + 7 + i * 3]
+                let h = (hv >> 4).to_u64()
+                let v = (hv & 15).to_u64()
+                if h < 1 || h > 4 || v < 1 || v > 4 { return 0 }
+                if h > max_h { max_h = h }
+                if v > max_v { max_v = v }
+            }
+            let mcus_x = (width + max_h * 8 - 1) / (max_h * 8)
+            let mcus_y = (height + max_v * 8 - 1) / (max_v * 8)
+            let need: u64 = width * height * 4 * 2
+            for i in 0..nc {
+                let hv = data[pay + 7 + i * 3]
+                let h = (hv >> 4).to_u64()
+                let v = (hv & 15).to_u64()
+                let cw = (width * h + max_h - 1) / max_h
+                let ch = (height * v + max_v - 1) / max_v
+                let g0 = (cw + 7) / 8
+                let g1 = (ch + 7) / 8
+                let bc = if mcus_x * h > g0 { mcus_x * h } else { g0 }
+                let br = if mcus_y * v > g1 { mcus_y * v } else { g1 }
+                need = need + bc * 8 * br * 8
+                if m == 0xC2 { need = need + bc * br * 64 * 4 }
+            }
+            return need + (1 << 20)
+        }
+        at = at + 2 + len
+    }
+    0
+}
+
 /// YCbCr to RGB, with the constants scaled by 4096.
 priv fn ycc_to_rgb(y: i64, cb: i64, cr: i64) -> (i64, i64, i64) {
     let cb1 = cb - 128
@@ -1041,6 +1107,8 @@ priv struct JSt {
     adobe: i64,
     ri: u64,
     nscans: u64,
+    /// Block decodes the scans so far have promised; see SCAN_WORK_MAX.
+    work: u64,
     comps: Vec<Comp>,
     qt: Vec<u64>,
     tabs: Vec<Huff>,
@@ -1111,6 +1179,7 @@ pub fn job_begin(move data: Vec<u8>) -> Result<Job, str> {
             adobe: -1,
             ri: 0,
             nscans: 0,
+            work: 0,
             comps: Vec.new(),
             qt: qt,
             tabs: tabs,
@@ -1141,6 +1210,7 @@ priv fn st_empty() -> JSt {
         adobe: -1,
         ri: 0,
         nscans: 0,
+        work: 0,
         comps: Vec.new(),
         qt: Vec.new(),
         tabs: Vec.new(),
@@ -1320,6 +1390,23 @@ priv fn seg_step(mut j: Job, budget: u64) -> Result<(), str> {
                 data, payend, mut j.st.comps, move scan_comps, j.st.ri,
                 if j.st.progressive { 1 } else { 0 }, ss, se, ah, al, j.st.width, j.st.height,
             )
+            // The scan budget: the blocks this scan will decode, added to the
+            // scans before it. Counted here, before the work, so a picture over
+            // the budget is refused whatever drives it and never spends the time.
+            let bpm: u64 = if j.st.scan.single {
+                1
+            } else {
+                let n: u64 = 0
+                for ci in 0..j.st.scan.scan_comps.len() {
+                    let c = j.st.scan.scan_comps[ci]
+                    n = n + j.st.comps[c].h * j.st.comps[c].v
+                }
+                n
+            }
+            j.st.work = j.st.work + j.st.scan.total * bpm
+            if j.st.work > SCAN_WORK_MAX {
+                return .Err("picture has more than 2000000 block decodes across its scans")
+            }
             j.st.phase = 1
             done = true
         } else {

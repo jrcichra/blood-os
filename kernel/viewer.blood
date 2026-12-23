@@ -38,10 +38,17 @@ pub struct Viewer {
     off_x: i64 = 0,
     off_y: i64 = 0,
     msg: str = "",
+    /// The free heap the last check saw, 0 for "not measured" (a test, or a
+    /// window before the desktop has set it): a decode is not refused then.
+    room: u64 = 0,
 }
 
 /// A fresh viewer.
 pub fn Viewer.new() -> Viewer { Viewer {} }
+
+/// Tells the viewer how much heap is free, so a picture the machine cannot
+/// hold is refused with a message instead of trapping inside the decode.
+pub fn set_room(mut v: Viewer, free: u64) { v.room = free }
 
 /// The name being shown, or "".
 pub fn name(v: Viewer) -> str {
@@ -122,6 +129,23 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
     }
     if !is_picture(data.view_of()) {
         v.msg = "$path is not a picture"
+        return
+    }
+    // The decode's memory, asked of the picture's header before a single
+    // byte is allocated: a picture the machine cannot hold says so here.
+    let need = if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        bloodos.jpeg.need_of(data.view_of())
+    } else {
+        bloodos.image.need_of(data.view_of())
+    }
+    // The decode's memory, asked of the picture's header before a single
+    // byte is allocated. The heap's free total overstates what one allocation
+    // can get: the runtime takes memory in chunks and a grown vector needs a
+    // run of it, so the need is held to half the room again before a picture
+    // is started. A picture the machine cannot hold says so here instead of
+    // trapping deep inside the decode.
+    if v.room != 0 && need * 3 > v.room * 2 {
+        v.msg = "cannot show ${name(v)}: the picture needs more memory than is free"
         return
     }
     if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {

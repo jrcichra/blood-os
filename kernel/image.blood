@@ -801,6 +801,25 @@ priv fn Dec.run_pass(mut d: Dec, p: u64) -> Result<(), str> {
     .Ok(())
 }
 
+/// The bytes a PNG decode will hold, counted from its header before anything
+/// is allocated: the inflated scanlines, the pixels (twice, because the pixel
+/// vector grows by doubling) and the IDAT payload the job copies. 0 when the
+/// header cannot be read, so the job's own errors say what is wrong with it.
+pub fn need_of(png: [u8]) -> u64 {
+    if png.len() < 26 { return 0 }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8 { if png[i] != sig[i] { return 0 } }
+    let w = (png[16].to_u64() << 24) | (png[17].to_u64() << 16) | (png[18].to_u64() << 8) | png[19].to_u64()
+    let h = (png[20].to_u64() << 24) | (png[21].to_u64() << 16) | (png[22].to_u64() << 8) | png[23].to_u64()
+    let depth = png[24].to_u64()
+    let ct = png[25].to_u64()
+    if w == 0 || h == 0 || w > MAX_PIXELS / h { return 0 }
+    let bits = png_bpp(ct, depth)
+    if bits == 0 { return 0 }
+    // Interlaced pictures inflate to the same total as plain ones.
+    plain_raw_size(w, h, bits) + w * h * 4 * 2 + png.len() + (1 << 20)
+}
+
 /// Decodes a PNG image. Every chunk CRC is checked, the colour type, bit depth,
 /// compression, filter and interlace methods are validated, PLTE and tRNS are
 /// applied, and more than 4 million pixels is refused before anything is

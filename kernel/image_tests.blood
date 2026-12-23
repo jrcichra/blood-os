@@ -1446,3 +1446,15 @@ test "the pausable job refuses a bad file like decode does" {
     for _ in 0..8 { sig.push(0) }
     assert job_begin(sig).is_err()
 }
+
+test "need_of counts the decode's memory from the header" {
+    // A minimal PNG header: signature, IHDR length and type, 4x3 at 8 bits,
+    // colour type 2. need_of reads the header and nothing else.
+    let p: Vec<u8> = Vec.new()
+    for b in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { p.push(b) }
+    for b in [0x00u8, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52] { p.push(b) }
+    for b in [0x00u8, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02] { p.push(b) }
+    assert need_of(p.view_of()) > 1000000
+    assert need_of([0x89u8, 0x50]) == 0
+    assert need_of(Vec.new<u8>().view_of()) == 0
+}

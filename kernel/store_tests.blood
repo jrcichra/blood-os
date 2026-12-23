@@ -210,3 +210,19 @@ test "the big geometry holds a tree of eight 1 MiB files" {
     assert h.slot == BIG_SLOT_SECTORS
     assert unpack(head.view_of(), payload.view_of())?.list("/")?.len() == 8
 }
+
+test "the header sequence survives near the end of its range" {
+    let payload = encode(sample())?
+    // The largest sequence a header may claim, and the ones just below it:
+    // they round-trip, and save()'s seq + 1 on the largest cannot trap.
+    let top: u64 = 0x7FFF_FFFF_FFFF_FFFF
+    for seq in [top, top - 1, top - 2] {
+        let h = head_pack(seq, payload.len(), crc32(payload), SLOT_SECTORS)
+        let parsed = head_parse(h.view_of())
+        match parsed { .Some(v) => assert v.seq == seq, .None => assert false }
+    }
+    // A header claiming above the bound is refused, so the arithmetic on it
+    // never runs: that is what keeps save() from trapping after long years.
+    let bad = head_pack(top + 1, payload.len(), crc32(payload), SLOT_SECTORS)
+    match head_parse(bad.view_of()) { .Some(_) => assert false, .None => {} }
+}

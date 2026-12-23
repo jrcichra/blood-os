@@ -414,3 +414,51 @@ test "every statement at the prompt never traps" {
     }
     assert n == 48
 }
+test "a sliced run pauses at its budget and resumes" {
+    let b = Basic.new_sliced()
+    let _ = b.enter("10 PRINT 1")
+    let _ = b.enter("20 GOTO 10")
+    // One slice is at most 200 statements: 100 loops of PRINT, 200 bytes.
+    let first = b.enter("RUN")
+    assert b.is_running()
+    assert first.len() == 200
+    let more = b.slice()
+    assert more.len() == 200
+    assert b.is_running()
+    // The output budget stops a slice within one statement of 2 KiB.
+    let c = Basic.new_sliced()
+    let _ = c.enter("10 PRINT \"012345678901234567890123456789012\"")
+    let _ = c.enter("20 GOTO 10")
+    let out = c.enter("RUN")
+    assert c.is_running()
+    // 34 bytes a line: the budget is crossed between 60 and 61 lines.
+    assert out.len() >= 2048 && out.len() < 2048 + 34
+    let _ = c.stop()
+    assert !c.is_running()
+}
+
+test "stop ends a sliced run and RUN starts over" {
+    let b = Basic.new_sliced()
+    let _ = b.enter("10 GOTO 10")
+    let _ = b.enter("RUN")
+    assert b.is_running()
+    b.stop()
+    assert !b.is_running()
+    assert b.slice() == ""
+    // Typed lines do not disturb a run under way; after a stop, RUN begins again.
+    let _ = b.enter("RUN")
+    assert b.is_running()
+    assert b.enter("PRINT 5") == ""
+    assert b.is_running()
+    b.stop()
+    // A finite program run in slices ends by itself.
+    let d = Basic.new_sliced()
+    let _ = d.enter("10 A=0")
+    let _ = d.enter("20 A=A+1")
+    let _ = d.enter("30 IF A<3 THEN 20")
+    let _ = d.enter("40 PRINT A")
+    let out = d.enter("RUN")
+    assert !d.is_running()
+    assert out == "3\n"
+    assert d.slice() == ""
+}

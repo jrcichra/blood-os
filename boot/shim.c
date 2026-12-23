@@ -48,15 +48,45 @@ static void die(const char *why) {
   put('\n'); halt();
 }
 
+// ---- out-of-memory note: the runtime traps on a failed allocation, and the
+// message says why before it does. Put on the screen and the serial line, never fatal.
+static void putn(size_t v) {
+  char t[24]; int i = 0;
+  do t[i++] = (char)('0' + v % 10); while (v /= 10);
+  while (i) put(t[--i]);
+}
+static void putx(size_t v) {
+  char t[20]; int i = 0;
+  if (!v) { put('0'); return; }
+  while (v) { int d = v & 15; t[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; }
+  while (i) put(t[--i]);
+}
+static void oom_note(size_t n, void *ra) {
+  static int notes;
+  if (notes >= 8) return;
+  notes++;
+  for (const char *p = "\nout of memory: wanted "; *p; p++) put(*p);
+  putn(n);
+  for (const char *p = " bytes at "; *p; p++) put(*p);
+  putx((size_t)(uintptr_t)ra);
+  put('\n');
+}
+
 // ---- allocator: one address-ordered free list with coalescing --------------------
 // First fit, O(free blocks). Fine at this scale.
 typedef struct block { size_t size; struct block *next; } block; // size includes header
 static block *freelist;
 static size_t heap_total, heap_free;
+// What the `mem` command reports: the most bytes ever in use and the blocks
+// handed out right now.
+static size_t heap_peak, heap_live;
 uint64_t hw_heap_free(void) { return heap_free; }
+uint64_t hw_heap_total(void) { return heap_total; }
+uint64_t hw_heap_peak(void) { return heap_peak; }
+uint64_t hw_heap_live(void) { return heap_live; }
 
 static void *take(size_t n, size_t align) {
-  if (n > heap_total) return 0;
+  if (n > heap_total) { oom_note(n, __builtin_return_address(0)); return 0; }
   size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;
   for (block **pp = &freelist; *pp; pp = &(*pp)->next) {
     block *b = *pp;
@@ -74,14 +104,19 @@ static void *take(size_t n, size_t align) {
       b->size = need; *pp = rest;
     } else *pp = b->next;
     heap_free -= b->size;
+    size_t used = heap_total - heap_free;
+    if (used > heap_peak) heap_peak = used;
+    heap_live++;
     return (char *)b + 16;
   }
+  oom_note(n, __builtin_return_address(0));
   return 0;
 }
 void free(void *p) {
   if (!p) return;
   block *b = (block *)((char *)p - 16), *prev = 0, *n = freelist;
   heap_free += b->size;
+  heap_live--;
   while (n && n < b) { prev = n; n = n->next; }
   if (n && (char *)b + b->size == (char *)n) { b->size += n->size; n = n->next; }
   b->next = n;
