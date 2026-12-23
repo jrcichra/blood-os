@@ -184,7 +184,7 @@ irq_ignore:
     iretq
 
 // ---- the hardware primitives Blood calls (extern service Hw) -----------------
-.global hw_outb, hw_inb, hw_outw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy
+.global hw_outb, hw_inb, hw_outw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy, hw_load, hw_store
 hw_outb:  mov %edi, %edx; mov %esi, %eax; outb %al, %dx; ret
 hw_inb:   mov %edi, %edx; xor %eax, %eax; inb %dx, %al; ret
 hw_outw:  mov %edi, %edx; mov %esi, %eax; outw %ax, %dx; ret
@@ -217,6 +217,8 @@ hw_copy:                               // (to address, from, count of u32): copy
     mov %rdx, %rcx
     rep movsl
     ret
+hw_load:  mov (%rdi), %eax; ret          // device registers: never cached or merged
+hw_store: mov %esi, (%rdi); ret
 hw_cpuid:                              // (leaf, reg 0..3 = eax ebx ecx edx)
     push %rbx
     mov %edi, %eax

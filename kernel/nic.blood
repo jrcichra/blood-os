@@ -1,0 +1,91 @@
+/// The Intel e1000 network card, QEMU's default. Polled, no interrupts.
+namespace bloodos.nic
+
+/// The card's PCI ID: device 100E, vendor 8086.
+const CARD: u32 = 0x100E8086
+
+// Rings and buffers sit in low memory that nothing else uses after boot.
+const RX_RING: u64 = 0x20000
+const TX_RING: u64 = 0x21000
+const RX_BUF: u64 = 0x30000
+const TX_BUF: u64 = 0x50000
+/// Descriptors per ring, 16 bytes each. Every buffer is 2048 bytes.
+const COUNT: u64 = 32
+const MAX_FRAME: u64 = 1514
+
+pub struct Nic {
+    /// Address of the card's registers.
+    base: u64
+    mac: Vec<u8>
+    rx: u64 = 0
+    tx: u64 = 0
+}
+
+priv fn zero(from: u64, bytes: u64) -> () needs { bloodos.hw.Hw } {
+    for i in 0..bytes / 4 { bloodos.hw.Hw.store(from + i * 4, 0) }
+}
+
+/// Finds and starts the card, or answers `.None` when there isn't one.
+pub fn open() -> Option<Nic> needs { bloodos.hw.Hw } {
+    let .Some(slot) = bloodos.hw.pci_find(CARD) else { return .None }
+    // Let it answer at its address and read and write memory by itself.
+    bloodos.hw.pci_write(slot, 4, bloodos.hw.pci_read(slot, 4) | 6)
+    let base = (bloodos.hw.pci_read(slot, 0x10) & 0xFFFFFFF0).to_u64()
+    bloodos.hw.Hw.store(base, 0x04000000) // reset
+    bloodos.hw.sleep(20)
+    bloodos.hw.Hw.store(base + 0xD8, 0xFFFFFFFF) // no interrupts
+    bloodos.hw.Hw.store(base, 0x40) // link up
+    for i in 0..128u64 { bloodos.hw.Hw.store(base + 0x5200 + i * 4, 0) } // no multicast
+
+    let low = bloodos.hw.Hw.load(base + 0x5400)
+    let high = bloodos.hw.Hw.load(base + 0x5404)
+    let mac: Vec<u8> = []
+    for i in 0..4u32 { mac.push((low >> (i * 8)).to_u8()) }
+    for i in 0..2u32 { mac.push((high >> (i * 8)).to_u8()) }
+
+    zero(RX_RING, COUNT * 16)
+    zero(TX_RING, COUNT * 16)
+    for i in 0..COUNT { bloodos.hw.Hw.store(RX_RING + i * 16, (RX_BUF + i * 2048).to_u32()) }
+    for (reg, value) in [
+        (0x2800u64, RX_RING), (0x2804, 0), (0x2808, COUNT * 16), (0x2810, 0), (0x2818, COUNT - 1),
+        (0x0100, 0x04008002), // receive on, accept broadcast, 2048-byte buffers, strip the checksum
+        (0x3800, TX_RING), (0x3804, 0), (0x3808, COUNT * 16), (0x3810, 0), (0x3818, 0),
+        (0x0410, 0x0060200A), (0x0400, 0x010400FA), // transmit on, pad short frames
+    ] { bloodos.hw.Hw.store(base + reg, value.to_u32()) }
+    .Some(Nic { base, mac })
+}
+
+/// Queues one frame. False when it is too long or the ring is full.
+pub fn Nic.send(mut n: Nic, frame: [u8]) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    if frame.len() == 0 || frame.len() > MAX_FRAME { return false }
+    let at = TX_RING + n.tx * 16
+    let next = (n.tx + 1) % COUNT
+    if next == bloodos.hw.Hw.load(n.base + 0x3810).to_u64() { return false }
+    let buf = std.ffi.MutPtr.from_raw<u8>(TX_BUF + n.tx * 2048)
+    for i in 0..frame.len() { buf.write_at(i, frame[i]) }
+    bloodos.hw.Hw.store(at, (TX_BUF + n.tx * 2048).to_u32())
+    bloodos.hw.Hw.store(at + 12, 0)
+    bloodos.hw.Hw.store(at + 8, frame.len().to_u32() | 0x0B000000) // end of packet, add checksum, report
+    n.tx = next
+    bloodos.hw.Hw.store(n.base + 0x3818, next.to_u32())
+    true
+}
+
+/// The next frame that arrived, if any.
+pub fn Nic.receive(mut n: Nic) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+    let at = RX_RING + n.rx * 16
+    let status = bloodos.hw.Hw.load(at + 12)
+    if status & 1 == 0 { return .None }
+    let len = (bloodos.hw.Hw.load(at + 8) & 0xFFFF).to_u64()
+    let out: Vec<u8> = []
+    // Skip frames with errors or split over several buffers.
+    if status & 0xFF02 == 2 && len <= 2048 {
+        let buf = std.ffi.Ptr.from_raw<u8>(RX_BUF + n.rx * 2048)
+        out.reserve(len)
+        for i in 0..len { out.push(buf.read_at(i)) }
+    }
+    bloodos.hw.Hw.store(at + 12, 0)
+    bloodos.hw.Hw.store(n.base + 0x2818, n.rx.to_u32())
+    n.rx = (n.rx + 1) % COUNT
+    .Some(out)
+}
