@@ -16,7 +16,11 @@ pub fn is_picture(data: [u8]) -> bool {
         for i in 0..8 { if data[i] != sig[i] { ok = false } }
         if ok { return true }
     }
-    data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return true
+    }
+    if bloodos.webp.is_webp(data) { return true }
+    bloodos.gif.is_gif(data)
 }
 
 /// A viewer with nothing shown yet.
@@ -30,6 +34,10 @@ pub struct Viewer {
     job: bloodos.image.Job = bloodos.image.job_empty(),
     jjob_on: bool = false,
     jjob: bloodos.jpeg.Job = bloodos.jpeg.job_empty(),
+    wjob_on: bool = false,
+    wjob: bloodos.webp.Job = bloodos.webp.job_empty(),
+    gjob_on: bool = false,
+    gjob: bloodos.gif.Job = bloodos.gif.job_empty(),
     pic: bloodos.image.Image = bloodos.image.image_empty(),
     /// The zoom as screen pixels per image pixel, a fraction z_num/z_den;
     /// z_den == 0 means "fit the window".
@@ -111,6 +119,10 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
     v.job = bloodos.image.job_empty()
     v.jjob_on = false
     v.jjob = bloodos.jpeg.job_empty()
+    v.wjob_on = false
+    v.wjob = bloodos.webp.job_empty()
+    v.gjob_on = false
+    v.gjob = bloodos.gif.job_empty()
     v.pic = bloodos.image.image_empty()
     v.z_num = 0
     v.z_den = 0
@@ -135,6 +147,10 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
     // byte is allocated: a picture the machine cannot hold says so here.
     let need = if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
         bloodos.jpeg.need_of(data.view_of())
+    } else if bloodos.webp.is_webp(data.view_of()) {
+        bloodos.webp.need_of(data.view_of())
+    } else if bloodos.gif.is_gif(data.view_of()) {
+        bloodos.gif.need_of(data.view_of())
     } else {
         bloodos.image.need_of(data.view_of())
     }
@@ -152,6 +168,16 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
         // JPEG: the decode job, a bite at a time like the PNG one.
         match bloodos.jpeg.job_begin(data) {
             .Ok(j) => { v.jjob = j; v.jjob_on = true }
+            .Err(e) => v.msg = "cannot show ${name(v)}: $e"
+        }
+    } else if bloodos.webp.is_webp(data.view_of()) {
+        match bloodos.webp.job_begin(data) {
+            .Ok(j) => { v.wjob = j; v.wjob_on = true }
+            .Err(e) => v.msg = "cannot show ${name(v)}: $e"
+        }
+    } else if bloodos.gif.is_gif(data.view_of()) {
+        match bloodos.gif.job_begin(data) {
+            .Ok(j) => { v.gjob = j; v.gjob_on = true }
             .Err(e) => v.msg = "cannot show ${name(v)}: $e"
         }
     } else {
@@ -198,6 +224,42 @@ pub fn step(mut v: Viewer, budget: u64) -> bool {
             .Err(e) => {
                 v.jjob = bloodos.jpeg.job_empty()
                 v.jjob_on = false
+                v.msg = "cannot show ${name(v)}: $e"
+                changed = true
+            }
+        }
+    }
+    if v.wjob_on {
+        match bloodos.webp.job_step(mut v.wjob, budget) {
+            .Ok(true) => {
+                let im = bloodos.webp.job_image(move v.wjob)
+                v.wjob = bloodos.webp.job_empty()
+                v.pic = im
+                v.wjob_on = false
+                changed = true
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                v.wjob = bloodos.webp.job_empty()
+                v.wjob_on = false
+                v.msg = "cannot show ${name(v)}: $e"
+                changed = true
+            }
+        }
+    }
+    if v.gjob_on {
+        match bloodos.gif.job_step(mut v.gjob, budget) {
+            .Ok(true) => {
+                let im = bloodos.gif.job_image(move v.gjob)
+                v.gjob = bloodos.gif.job_empty()
+                v.pic = im
+                v.gjob_on = false
+                changed = true
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                v.gjob = bloodos.gif.job_empty()
+                v.gjob_on = false
                 v.msg = "cannot show ${name(v)}: $e"
                 changed = true
             }

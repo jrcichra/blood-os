@@ -1,0 +1,337 @@
+/// A GIF87a / GIF89a decoder: the logical screen, the global and local colour
+/// tables, the LZW image data with interlacing and transparency, and the first
+/// frame composed on its canvas. Bytes come from hostile files, so nothing may
+/// trap: every length, code and index is checked before it is used, and the
+/// canvas is bounded before any memory is taken.
+namespace bloodos.gif
+
+priv const MAX_DIM: u64 = 4096
+
+/// A little-endian 16-bit read, 0 past the end.
+priv fn le16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() { return 0 }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+/// True when `data` begins with a GIF87a or GIF89a signature.
+pub fn is_gif(data: [u8]) -> bool {
+    data.len() >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
+        && data[3] == '8' && (data[4] == '7' || data[4] == '9') && data[5] == 'a'
+}
+
+// ------------------------------------------------------------------ the LZW
+
+/// Decodes GIF LZW data. `data` is the concatenated sub-block payload and
+/// `min_code` the minimum code size from the image descriptor. The result is the
+/// stream of palette indices, capped at `limit` so a bomb cannot exhaust memory.
+priv fn lzw_decode(data: [u8], min_code: u64, limit: u64) -> Result<Vec<u8>, str> {
+    if min_code < 2 || min_code > 8 { return .Err("bad LZW code size") }
+    let clear: u64 = 1u64 << min_code
+    let eoi: u64 = clear + 1
+    let pref: Vec<i64> = Vec<i64>.new()
+    let char: Vec<u8> = Vec<u8>.new()
+    for i in 0..clear { pref.push(-1); char.push(i.to_u8()) }
+    // the clear code and EOI are reserved, so two placeholders keep the table
+    // indexed by code value
+    pref.push(-1); char.push(0)
+    pref.push(-1); char.push(0)
+    let mut_next: u64 = eoi + 1
+    let out: Vec<u8> = Vec<u8>.new()
+    let at: u64 = 0
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let code_size: u64 = min_code + 1
+    let old: u64 = 0
+    let has_old = false
+    let scratch: Vec<u8> = Vec<u8>.new()
+    let guard: u64 = 0
+    while guard < 200000000 {
+        guard += 1
+        while nbits < code_size {
+            if at >= data.len() { return .Ok(out) }
+            acc |= data[at].to_u64() << nbits
+            nbits += 8
+            at += 1
+        }
+        if code_size > 12 { code_size = 12 }
+        let code: u64 = acc & ((1u64 << code_size) - 1)
+        acc >>= code_size
+        nbits -= code_size
+        if code == eoi { return .Ok(out) }
+        if code > mut_next { return .Err("LZW code out of range") }
+        if code == clear {
+            code_size = min_code + 1
+            pref.clear()
+            char.clear()
+            for i in 0..clear { pref.push(-1); char.push(i.to_u8()) }
+            pref.push(-1); char.push(0)
+            pref.push(-1); char.push(0)
+            mut_next = eoi + 1
+            has_old = false
+            continue
+        }
+        if !has_old {
+            if code >= clear { return .Err("bad LZW code after clear") }
+            if out.len() >= limit { return .Err("LZW output too large") }
+            out.push(char[code])
+            old = code
+            has_old = true
+            continue
+        }
+        // the string for `code` (or for `old` in the KwKwK case), reversed into scratch
+        let node: u64 = old
+        if code < mut_next { node = code }
+        scratch.clear()
+        loop {
+            scratch.push(char[node])
+            let p = pref[node]
+            if p < 0 { break }
+            node = p.to_u64()
+        }
+        let sl = scratch.len()
+        let kwkwk = code >= mut_next
+        let extra: u64 = if kwkwk { 1 } else { 0 }
+        if out.len() + sl + extra > limit { return .Err("LZW output too large") }
+        let k = sl
+        while k > 0 { k -= 1; out.push(scratch[k]) }
+        let first = scratch[sl - 1]
+        if kwkwk { out.push(first) }
+        if mut_next < 4096 { pref.push(old.to_i64()); char.push(first); mut_next += 1 }
+        old = code
+        has_old = true
+        if mut_next >= (1u64 << code_size) && code_size < 12 { code_size += 1 }
+    }
+    .Err("LZW did not terminate")
+}
+
+// ------------------------------------------------------------------- parsing
+
+/// Gathers the sub-blocks that follow, returning their payload and the position
+/// after the terminating zero block.
+priv fn read_subblocks(data: [u8], mut at: u64, limit: u64) -> Result<(Vec<u8>, u64), str> {
+    let buf: Vec<u8> = Vec<u8>.new()
+    let guard: u64 = 0
+    while at < data.len() {
+        guard += 1
+        if guard > 4000000 { return .Err("too many sub-blocks") }
+        let n = data[at].to_u64()
+        at += 1
+        if n == 0 { return .Ok((buf, at)) }
+        if at + n > data.len() { return .Err("truncated sub-block") }
+        if buf.len() + n > limit { return .Err("image data too large") }
+        for k in 0..n { buf.push(data[at + k]) }
+        at += n
+    }
+    .Err("unterminated sub-blocks")
+}
+
+/// The row order the LZW stream fills: plain top to bottom, or the four
+/// interlace passes. `order[r]` is the canvas row that stream row r lands on.
+priv fn row_order(ih: u64, interlace: bool) -> Vec<u64> {
+    let order: Vec<u64> = Vec<u64>.new()
+    if interlace {
+        // GIF interlacing: pass 1 rows 0,8,16..; pass 2 rows 4,12,20..;
+        // pass 3 rows 2,6,10..; pass 4 rows 1,3,5..
+        let r: u64 = 0
+        while r < ih { order.push(r); r += 8 }
+        r = 4
+        while r < ih { order.push(r); r += 8 }
+        r = 2
+        while r < ih { order.push(r); r += 4 }
+        r = 1
+        while r < ih { order.push(r); r += 2 }
+    } else {
+        let r: u64 = 0
+        while r < ih { order.push(r); r += 1 }
+    }
+    order
+}
+
+/// Decodes the first image frame of `data` and composes it on the canvas. The
+/// canvas is the logical screen; the background is the global colour table's
+/// background index, or white when there is no table.
+priv fn decode_gif(data: [u8]) -> Result<bloodos.image.Image, str> {
+    if !is_gif(data) { return .Err("not a GIF") }
+    if data.len() < 13 { return .Err("too short for a GIF") }
+    let cw = le16(data, 6)
+    let ch = le16(data, 8)
+    if cw == 0 || ch == 0 || cw > MAX_DIM || ch > MAX_DIM || cw * ch > (1 << 24) {
+        return .Err("GIF canvas out of range")
+    }
+    let packed = data[10].to_u64()
+    let has_gct = (packed & 0x80) != 0
+    let gct_exp = (packed & 0x07) + 1
+    let bg_index = data[11].to_u64()
+    let at: u64 = 13
+    let gct: Vec<u8> = Vec<u8>.new()
+    if has_gct {
+        let n = 3u64 << gct_exp
+        if at + n > data.len() { return .Err("truncated global colour table") }
+        for k in 0..n { gct.push(data[at + k]) }
+        at += n
+    }
+    let bg: u32 = 0xFFFFFFFF
+    if bg_index * 3 + 2 < gct.len() {
+        let r = gct[bg_index * 3].to_u64()
+        let g = gct[bg_index * 3 + 1].to_u64()
+        let b = gct[bg_index * 3 + 2].to_u64()
+        bg = (0xFF000000 | (r << 16) | (g << 8) | b).to_u32()
+    }
+    let canvas: Vec<u32> = Vec<u32>.new()
+    for _ in 0..cw * ch { canvas.push(bg) }
+    // walk the blocks to the first image descriptor
+    let found = false
+    let left: u64 = 0
+    let top: u64 = 0
+    let iw: u64 = 0
+    let ih: u64 = 0
+    let interlace = false
+    let palette: Vec<u8> = Vec<u8>.new()
+    let min_code: u64 = 0
+    let payload: Vec<u8> = Vec<u8>.new()
+    let transparent = false
+    let tidx: i64 = -1
+    let guard: u64 = 0
+    while at < data.len() && !found {
+        guard += 1
+        if guard > 1000000 { return .Err("too many GIF blocks") }
+        let b = data[at]
+        at += 1
+        if b == 0x3B { break }
+        if b == 0x21 {
+            if at >= data.len() { return .Err("truncated extension") }
+            let label = data[at]
+            at += 1
+            if label == 0xF9 && at + 4 < data.len() {
+                let gp = data[at + 1].to_u64()
+                transparent = (gp & 0x01) != 0
+                tidx = data[at + 4].to_i64()
+            }
+            let r = read_subblocks(data, mut at, 1 << 20)?
+            at = r.1
+            continue
+        }
+        if b == 0x2C {
+            if at + 9 > data.len() { return .Err("truncated image descriptor") }
+            left = le16(data, at)
+            top = le16(data, at + 2)
+            iw = le16(data, at + 4)
+            ih = le16(data, at + 6)
+            let ip = data[at + 8].to_u64()
+            at += 9
+            if iw == 0 || ih == 0 || iw > MAX_DIM || ih > MAX_DIM || iw * ih > (1 << 24) {
+                return .Err("GIF frame out of range")
+            }
+            interlace = (ip & 0x40) != 0
+            if (ip & 0x80) != 0 {
+                let n = 3u64 << ((ip & 0x07) + 1)
+                if at + n > data.len() { return .Err("truncated local colour table") }
+                palette.clear()
+                for k in 0..n { palette.push(data[at + k]) }
+                at += n
+            } else {
+                palette.clear()
+                for k in 0..gct.len() { palette.push(gct[k]) }
+            }
+            if at >= data.len() { return .Err("truncated LZW data") }
+            min_code = data[at].to_u64()
+            at += 1
+            let r = read_subblocks(data, mut at, data.len())?
+            payload = r.0
+            at = r.1
+            found = true
+            continue
+        }
+        return .Err("unknown GIF block")
+    }
+    if !found { return .Err("no image frame in the GIF") }
+    // With transparency the canvas starts empty: ImageMagick shows the pixels
+    // the frame does not cover as fully transparent.
+    if transparent {
+        for k in 0..cw * ch { canvas[k] = 0 }
+    }
+    let indices = lzw_decode(payload.view_of(), min_code, iw * ih)?
+    let order = row_order(ih, interlace)
+    let np = indices.len()
+    let p: u64 = 0
+    while p < np {
+        let srow = p / iw
+        if srow >= order.len() { break }
+        let scol = p % iw
+        let crow = order[srow]
+        let idx = indices[p]
+        p += 1
+        if transparent && idx.to_i64() == tidx {
+            let x = left + scol
+            let y = top + crow
+            if x < cw && y < ch { canvas[y * cw + x] = 0 }
+            continue
+        }
+        let x = left + scol
+        let y = top + crow
+        if x < cw && y < ch {
+            let pi = idx.to_u64() * 3
+            if pi + 2 < palette.len() {
+                let r = palette[pi].to_u64()
+                let g = palette[pi + 1].to_u64()
+                let bb = palette[pi + 2].to_u64()
+                canvas[y * cw + x] = (0xFF000000 | (r << 16) | (g << 8) | bb).to_u32()
+            }
+        }
+    }
+    .Ok(bloodos.image.Image { width: cw, height: ch, pixels: canvas })
+}
+
+/// The bytes a GIF decode will hold, counted from its header before anything is
+/// allocated. 0 when the header cannot be read or the canvas is too big.
+pub fn need_of(data: [u8]) -> u64 {
+    if !is_gif(data) { return 0 }
+    if data.len() < 13 { return 0 }
+    let w = le16(data, 6)
+    let h = le16(data, 8)
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM { return 0 }
+    w * h * 4 * 2 + data.len() + (1 << 20)
+}
+
+/// Decodes the first frame of a GIF, composed on its canvas.
+pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
+    decode_gif(data)
+}
+
+// ------------------------------------------------------------------- the job
+
+/// A GIF decode that can be stepped: `job_begin` checks the signature, `job_step`
+/// decodes the first frame, and `job_image` hands it over.
+pub struct Job {
+    data: Vec<u8>,
+    pic: bloodos.image.Image,
+    done: bool,
+}
+
+/// An empty job that is already finished, for a field default.
+pub fn job_empty() -> Job {
+    Job { data: Vec<u8>.new(), pic: bloodos.image.image_empty(), done: true }
+}
+
+/// Starts a job over `data`, checking the GIF signature.
+pub fn job_begin(move data: Vec<u8>) -> Result<Job, str> {
+    if !is_gif(data.view_of()) { return .Err("not a GIF") }
+    if data.len() < 13 { return .Err("too short for a GIF") }
+    .Ok(Job { data, pic: bloodos.image.image_empty(), done: false })
+}
+
+/// One bite of work: decodes the first frame. True when the picture is complete.
+pub fn job_step(mut j: Job, budget: u64) -> Result<bool, str> {
+    if j.done { return .Ok(true) }
+    let d = std.mem.replace<Vec<u8>>(mut j.data, Vec<u8>.new())
+    let img = decode_gif(d.view_of())?
+    j.pic = img
+    j.done = true
+    .Ok(true)
+}
+
+/// The picture a finished job decoded; an empty one when it has not got there.
+pub fn job_image(move j: Job) -> bloodos.image.Image {
+    if !j.done { return bloodos.image.image_empty() }
+    j.pic
+}

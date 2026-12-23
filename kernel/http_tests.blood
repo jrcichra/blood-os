@@ -100,7 +100,7 @@ test "parse_url refuses malformed URLs" {
 }
 
 test "the GET request matches the wire format" {
-    let req = get_request("example.com", 80, "/index.html", "", "")
+    let req = get_request("example.com", 80, "/index.html", "", "", "")
     let b = std.bytes.Bytes.new()
     for l in ["GET /index.html HTTP/1.1", "Host: example.com", "User-Agent: BloodOS", "Connection: keep-alive", "Accept-Encoding: gzip", ""] {
         b.push_str(l)
@@ -108,7 +108,7 @@ test "the GET request matches the wire format" {
     }
     assert t_eq_bytes(req, b.into_vec())
     // the port joins the Host header when it is not the default
-    let req2 = get_request("10.0.2.2", 8080, "/", "", "")
+    let req2 = get_request("10.0.2.2", 8080, "/", "", "", "")
     let text = std.text.from_utf8_slice(req2.view_of()) ?? ""
     assert text.starts_with("GET / HTTP/1.1")
     assert text.contains("Host: 10.0.2.2:8080")
@@ -450,7 +450,7 @@ test "random URLs never trap parsing or resolution" {
             // the pieces it parsed out are usable by the resolver too
             let loc = resolve_location((p.0, p.1.clone(), p.2, p.3.clone()), url)
             if loc is .Some(l) { let _ = parse_url(l) }
-            let _ = get_request(p.1.clone(), p.2, p.3.clone(), "", "")
+            let _ = get_request(p.1.clone(), p.2, p.3.clone(), "", "", "")
         }
         // and as a Location header of a page at a random place
         let (h, s4) = fz_next(s, parts.len() - 1)
@@ -513,7 +513,7 @@ test "a POST request carries the body and its length" {
     assert t2.contains("Host: a.example:443\r\n")
     assert t2.contains("Content-Length: 0\r\n")
     // and a GET request never carries one
-    let g = std.text.from_utf8_slice(get_request("a.example", 80, "/s", "", "").view_of()) ?? ""
+    let g = std.text.from_utf8_slice(get_request("a.example", 80, "/s", "", "", "").view_of()) ?? ""
     assert !g.contains("Content-Length")
 }
 

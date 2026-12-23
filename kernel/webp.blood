@@ -1,0 +1,1207 @@
+/// A pure WebP decoder: the RIFF container (RFC 9649 section 2), the lossless
+/// VP8L bitstream (RFC 9649 section 3) with all four transforms, the color
+/// cache, the meta prefix codes and the LZ77 backward references with the
+/// distance map, and the lossy VP8 key frames (RFC 6386) with the ALPH chunk.
+/// No hardware, no services: the bytes come from hostile files, so nothing may
+/// trap. Every length, code and distance is checked before it is used, more
+/// than four million pixels is refused before anything is allocated, and a
+/// damaged file is refused with what was wrong.
+namespace bloodos.webp
+
+/// The most pixels one picture may hold. Checked before any allocation.
+pub const MAX_PIXELS: u64 = 4000000
+
+// FourCCs, little endian.
+priv const RIFF: u64 = 0x46464952
+priv const WEBP: u64 = 0x50424557
+priv const VP8C: u64 = 0x20385056
+priv const VP8L: u64 = 0x4c385056
+priv const VP8X: u64 = 0x58385056
+priv const ALPH: u64 = 0x48504c41
+priv const ANIM: u64 = 0x4d494e41
+priv const ANMF: u64 = 0x464d4e41
+
+// ---------------------------------------------------------------- bit reader
+
+/// Bit reader state over the whole file's bytes: `at` is the next unread byte,
+/// `acc` holds `nbits` pending bits, least significant bit first, the order the
+/// container and the bitstream read them in.
+priv struct Br {
+    data: Vec<u8>,
+    at: u64,
+    acc: u64,
+    nbits: u64,
+}
+
+/// A reader over `data`, starting at byte `from`, with no bits pending.
+priv fn br_new(move data: Vec<u8>, from: u64) -> Br {
+    Br { data: data, at: from, acc: 0, nbits: 0 }
+}
+
+/// Pulls whole bytes into `acc` until at least `want` bits are pending. True
+/// when enough bits are available, false when the stream ran dry.
+priv fn br_more(mut br: Br, want: u64) -> bool {
+    let w = if want > 32 { 32 } else { want }
+    while br.nbits < w && br.at < br.data.len() {
+        br.acc = br.acc | (br.data[br.at].to_u64() << br.nbits)
+        br.nbits += 8
+        br.at += 1
+    }
+    br.nbits >= w
+}
+
+/// Takes `n` bits (1..=32, already pending) off the front of the stream.
+priv fn br_take(mut br: Br, n: u64) -> u64 {
+    let v = br.acc & ((1u64 << n) - 1)
+    br.acc = br.acc >> n
+    br.nbits -= n
+    v
+}
+
+/// Reads `n` bits (1..=32), pulling bytes as needed. None when the stream runs
+/// dry mid-read.
+priv fn br_read(mut br: Br, n: u64) -> Option<u64> {
+    if br.nbits < n && !br_more(mut br, n) { return .None }
+    .Some(br_take(mut br, n))
+}
+
+/// Reads `n` bits, refusing a stream that runs dry with the given message.
+priv fn br_bits(mut br: Br, n: u64) -> Result<u64, str> {
+    match br_read(mut br, n) {
+        .Some(v) => .Ok(v),
+        .None => .Err("truncated bitstream"),
+    }
+}
+
+// ---------------------------------------------------------------- Huffman
+
+/// A canonical prefix code as a binary tree: `sym[i] >= 0` marks a leaf holding
+/// that symbol, an internal node has its two children in `left` and `right`
+/// (child indices, never negative). `max_len` is the longest code. A code with
+/// a single symbol takes the fast path and reads no bits at all, as the format
+/// allows for it.
+priv struct Huff {
+    sym: Vec<i64>,
+    left: Vec<i64>,
+    right: Vec<i64>,
+    max_len: u64,
+    single: bool,
+    single_sym: i64,
+}
+
+/// A code that is one symbol and reads nothing.
+priv fn huff_single(sym: i64) -> Huff {
+    Huff { sym: Vec.new(), left: Vec.new(), right: Vec.new(), max_len: 0, single: true, single_sym: sym }
+}
+
+/// A code that never decodes anything, for a field default.
+priv fn empty_huff() -> Huff { huff_single(0) }
+
+/// Builds the tree for one code from its symbol code lengths. `lengths` holds
+/// `nsym` lengths (0..=15). None when a length is above 15 or the code is
+/// over-subscribed.
+priv fn huff_build(lengths: [u64], nsym: u64) -> Option<Huff> {
+    let counts: Vec<u64> = Vec.new()
+    for _ in 0..16 { counts.push(0) }
+    let maxlen: u64 = 0
+    let nonzero: u64 = 0
+    for i in 0..nsym {
+        let l = lengths[i]
+        if l > 15 { return .None }
+        if l > 0 { counts[l] += 1; nonzero += 1 }
+        if l > maxlen { maxlen = l }
+    }
+    if nonzero == 0 { return .None }
+    if nonzero == 1 {
+        let s: i64 = -1
+        for i in 0..nsym { if lengths[i] > 0 { s = i.to_i64() } }
+        return .Some(huff_single(s))
+    }
+    let next: Vec<u64> = Vec.new()
+    for _ in 0..17 { next.push(0) }
+    for l in 2..=15 { next[l] = (next[l - 1] + counts[l - 1]) << 1 }
+    let sym: Vec<i64> = Vec.new()
+    let left: Vec<i64> = Vec.new()
+    let right: Vec<i64> = Vec.new()
+    sym.push(-1); left.push(-1); right.push(-1)
+    for i in 0..nsym {
+        let l = lengths[i]
+        if l == 0 { continue }
+        let code = next[l]
+        next[l] += 1
+        let node: u64 = 0
+        for step in 0..l {
+            let bit = (code >> (l - 1 - step)) & 1
+            if bit == 0 {
+                let lc = left[node]
+                let child = if lc < 0 {
+                    sym.push(-1); left.push(-1); right.push(-1)
+                    let ni = (sym.len() - 1).to_i64()
+                    left[node] = ni
+                    ni
+                } else { lc }
+                node = child.to_u64()
+            } else {
+                let rc = right[node]
+                let child = if rc < 0 {
+                    sym.push(-1); left.push(-1); right.push(-1)
+                    let ni = (sym.len() - 1).to_i64()
+                    right[node] = ni
+                    ni
+                } else { rc }
+                node = child.to_u64()
+            }
+        }
+        if sym[node] >= 0 { return .None }
+        sym[node] = i.to_i64()
+    }
+    .Some(Huff { sym, left, right, max_len: maxlen, single: false, single_sym: -1 })
+}
+
+/// Reads one symbol from the stream with code `h`. None when the stream runs
+/// dry, the code is over-long, or the tree has a hole where the bits lead.
+priv fn huff_read(mut br: Br, h: Huff) -> Option<u64> {
+    if h.single { return .Some(h.single_sym.to_u64()) }
+    let node: u64 = 0
+    let steps: u64 = 0
+    while steps < h.max_len {
+        let b = br_read(mut br, 1)?
+        let child = if b == 0 { h.left[node] } else { h.right[node] }
+        if child < 0 { return .None }
+        node = child.to_u64()
+        let s = h.sym[node]
+        if s >= 0 { return .Some(s.to_u64()) }
+        steps += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- constants
+
+/// The 120 neighbouring-pixel offsets a small distance code names, as
+/// (xi, yi) with xi columns to the left and yi rows above, in the order RFC
+/// 9649 figure 20 lists them.
+priv const DIST_MAP: [(i64, i64); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
+    (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
+    (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
+    (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
+    (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
+    (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
+    (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
+    (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
+    (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
+    (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
+    (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
+    (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
+    (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+]
+
+/// The order the 19 code-length code lengths are read in.
+priv const CLORDER: [u64; 19] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+/// DIV_ROUND_UP.
+priv fn div_round_up(n: u64, d: u64) -> u64 { (n + d - 1) / d }
+
+/// The LZ77 value of a length or distance prefix code. None when the stream
+/// runs dry or the code is out of range.
+priv fn lz77_value(mut br: Br, code: u64) -> Option<u64> {
+    if code < 4 { return .Some(code + 1) }
+    if code > 39 { return .None }
+    let extra = (code - 2) >> 1
+    let offset = (2 + (code & 1)) << extra
+    let bits = br_read(mut br, extra)?
+    .Some(offset + bits + 1)
+}
+
+/// The per-channel average of two ARGB pixels, each channel halved.
+priv fn avg2(a: u32, b: u32) -> u32 {
+    let aa = (((a >> 24) & 0xFF) + ((b >> 24) & 0xFF)) / 2
+    let rr = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)) / 2
+    let gg = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)) / 2
+    let bb = ((a & 0xFF) + (b & 0xFF)) / 2
+    ((aa << 24) | (rr << 16) | (gg << 8) | bb)
+}
+
+/// Clamps a channel estimate into 0..255.
+priv fn clamp255(v: i64) -> u64 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u64() } }
+
+/// The signed color transform delta: (t * c) >> 5 with t and c read as signed
+/// bytes. Blood's `>>` on i64 is arithmetic, matching the format.
+priv fn color_delta(t: u64, c: u64) -> i64 {
+    let ts = if t >= 128 { t.to_i64() - 256 } else { t.to_i64() }
+    let cs = if c >= 128 { c.to_i64() - 256 } else { c.to_i64() }
+    (ts * cs) >> 5
+}
+
+// ---------------------------------------------------------------- transforms
+
+/// One transform the image data went through, kept so the inverse transforms
+/// can be applied in the reverse of the order they were read.
+priv struct Txf {
+    /// 0 predictor, 1 color, 2 subtract green, 3 color indexing.
+    kind: u64,
+    /// predictor and color: the block size in bits.
+    size_bits: u64,
+    /// predictor: the mode per block; color: the element per block, packed as
+    /// (green_to_red << 16) | (green_to_blue << 8) | red_to_blue.
+    blocks: Vec<u64>,
+    /// color indexing: the palette size, the bundling width and the palette.
+    table_size: u64,
+    width_bits: u64,
+    palette: Vec<u32>,
+    /// color indexing: the image width before the bundling subsampled it.
+    orig_width: u64,
+}
+
+/// A transform with nothing in it, for a field default.
+priv fn txf_empty() -> Txf {
+    Txf { kind: 0, size_bits: 0, blocks: Vec.new(), table_size: 0, width_bits: 0, palette: Vec.new(), orig_width: 0 }
+}
+
+/// Everything the lossless decode carries, so it can pause between bites.
+priv struct Lost {
+    br: Br,
+    width: u64,
+    height: u64,
+    txfs: Vec<Txf>,
+    /// The width after any color indexing subsampled it: the data image's width.
+    run_width: u64,
+    /// The color cache: 0 bits means no cache, else the cache size in bits.
+    cache_bits: u64,
+    cache: Vec<u32>,
+    /// True when the image uses a single meta prefix code everywhere.
+    meta_single: bool,
+    /// The meta prefix code of each block, when the image uses more than one.
+    meta: Vec<u64>,
+    prefix_bits: u64,
+    meta_w: u64,
+    /// The prefix code groups: 5 codes each, in bitstream order.
+    groups: Vec<Huff>,
+    num_groups: u64,
+    /// The data image being decoded, row major, 0xAARRGGBB.
+    px: Vec<u32>,
+    /// Pixels decoded so far (the resume point of the data image).
+    done: u64,
+    /// 0 metadata, 1 pixels, 2 inverse transforms, 3 done.
+    phase: u64,
+    /// The inverse-transform state: which transform (-2 not started, -1 done),
+    /// the row within it, the current width, and the transform under way.
+    inv_ti: i64,
+    inv_y: u64,
+    inv_oy: u64,
+    inv_w: u64,
+    inv_buf: Vec<u32>,
+    inv_cur: Txf,
+    finished: bool,
+}
+
+/// A lossless state with nothing in it, for a field default.
+priv fn lost_empty() -> Lost {
+    Lost {
+        br: br_new(Vec.new(), 0),
+        width: 0, height: 0, txfs: Vec.new(), run_width: 0,
+        cache_bits: 0, cache: Vec.new(), meta_single: true, meta: Vec.new(),
+        prefix_bits: 0, meta_w: 0, groups: Vec.new(), num_groups: 0,
+        px: Vec.new(), done: 0, phase: 3,
+        inv_ti: -1, inv_y: 0, inv_oy: 0, inv_w: 0, inv_buf: Vec.new(), inv_cur: txf_empty(),
+        finished: true,
+    }
+}
+
+// ---------------------------------------------------------------- sub-images
+
+/// Reads the color cache info: a bit, and when set the cache size in bits.
+priv fn lost_cache_info(mut s: Lost) -> Result<(), str> {
+    let use_it = br_bits(mut s.br, 1)?
+    if use_it == 0 {
+        s.cache_bits = 0
+        s.cache = Vec.new()
+    } else {
+        let bits = br_bits(mut s.br, 4)?
+        if bits < 1 || bits > 11 { return .Err("color cache size out of range") }
+        s.cache_bits = bits
+        let size = 1u64 << bits
+        s.cache.clear()
+        for _ in 0..size { s.cache.push(0) }
+    }
+    .Ok(())
+}
+
+/// Inserts `color` into the color cache (a no-op when there is none).
+priv fn lost_cache_put(mut s: Lost, color: u32) {
+    if s.cache_bits == 0 { return }
+    let h = ((0x1e35a7bdu64 * color.to_u64()) & 0xFFFFFFFF) >> (32 - s.cache_bits)
+    if h < s.cache.len() { s.cache[h] = color }
+}
+
+/// Reads one prefix code (simple or normal) for an alphabet of `alphabet`
+/// symbols and returns its tree.
+priv fn lost_read_code(mut s: Lost, alphabet: u64) -> Result<Huff, str> {
+    let simple = br_bits(mut s.br, 1)?
+    if simple == 1 {
+        let lengths: Vec<u64> = Vec.new()
+        for _ in 0..alphabet { lengths.push(0) }
+        let num = br_bits(mut s.br, 1)? + 1
+        let first8 = br_bits(mut s.br, 1)?
+        let sym0 = br_bits(mut s.br, 1 + 7 * first8)?
+        if sym0 >= alphabet { return .Err("simple code symbol out of range") }
+        lengths[sym0] = 1
+        if num == 2 {
+            let sym1 = br_bits(mut s.br, 8)?
+            if sym1 >= alphabet { return .Err("simple code symbol out of range") }
+            lengths[sym1] = 1
+        }
+        return match huff_build(lengths.view_of(), alphabet) {
+            .Some(h) => .Ok(h),
+            .None => .Err("bad simple code"),
+        }
+    }
+    let num_cl = br_bits(mut s.br, 4)? + 4
+    let cl_lens: Vec<u64> = Vec.new()
+    for _ in 0..19 { cl_lens.push(0) }
+    for i in 0..num_cl {
+        let v = br_bits(mut s.br, 3)?
+        cl_lens[CLORDER[i]] = v
+    }
+    let cl = match huff_build(cl_lens.view_of(), 19) {
+        .Some(h) => h,
+        .None => return .Err("bad code-length code"),
+    }
+    let max_symbol: u64 = 0
+    let use_alpha = br_bits(mut s.br, 1)?
+    if use_alpha == 0 {
+        max_symbol = alphabet
+    } else {
+        let length_nbits = 2 + 2 * br_bits(mut s.br, 3)?
+        max_symbol = 2 + br_bits(mut s.br, length_nbits)?
+    }
+    if max_symbol > alphabet { return .Err("code has more symbols than the alphabet") }
+    let lengths: Vec<u64> = Vec.new()
+    for _ in 0..alphabet { lengths.push(0) }
+    let i: u64 = 0
+    let prev: u64 = 8
+    let iter = max_symbol
+    while i < alphabet {
+        if iter == 0 { break }
+        iter -= 1
+        let sym = huff_read(mut s.br, cl)
+        if sym.is_none() { return .Err("truncated code lengths") }
+        let c = sym.unwrap_or(0)
+        if c < 16 {
+            lengths[i] = c
+            i += 1
+            if c > 0 { prev = c }
+        } else if c == 16 {
+            let n = 3 + br_bits(mut s.br, 2)?
+            if i + n > alphabet { return .Err("code16 repeat runs past the alphabet") }
+            for _ in 0..n { lengths[i] = prev; i += 1 }
+        } else if c == 17 {
+            let n = 3 + br_bits(mut s.br, 3)?
+            if i + n > alphabet { return .Err("code17 zero run runs past the alphabet") }
+            for _ in 0..n { lengths[i] = 0; i += 1 }
+        } else {
+            let n = 11 + br_bits(mut s.br, 7)?
+            if i + n > alphabet { return .Err("code18 zero run runs past the alphabet") }
+            for _ in 0..n { lengths[i] = 0; i += 1 }
+        }
+    }
+    match huff_build(lengths.view_of(), alphabet) {
+        .Some(h) => .Ok(h),
+        .None => .Err("bad prefix code"),
+    }
+}
+
+/// The alphabet sizes of the five codes of a prefix code group.
+priv fn group_alphabets(cache_bits: u64) -> [u64; 5] {
+    let cache_size = if cache_bits == 0 { 0 } else { 1u64 << cache_bits }
+    [256 + 24 + cache_size, 256, 256, 256, 40]
+}
+
+/// Decodes one symbol of an image at scan index `at` (width `w`, `total`
+/// pixels) with prefix code group `gi`, pushing every pixel it produces onto
+/// `s.px` and returning how many. The pixels are the raw decoded values, before
+/// any inverse transform.
+priv fn lost_pixel(mut s: Lost, gi: u64, w: u64, total: u64, at: u64) -> Result<u64, str> {
+    let base = gi * 5
+    if base + 4 >= s.groups.len() { return .Err("bad prefix code group") }
+    let sym = huff_read(mut s.br, s.groups[base])
+    if sym.is_none() { return .Err("truncated image data") }
+    let s0 = sym.unwrap_or(0)
+    if s0 < 256 {
+        let green = s0
+        let rs = huff_read(mut s.br, s.groups[base + 1])
+        let bs = huff_read(mut s.br, s.groups[base + 2])
+        let as_ = huff_read(mut s.br, s.groups[base + 3])
+        if rs.is_none() || bs.is_none() || as_.is_none() { return .Err("truncated image data") }
+        let r = rs.unwrap_or(0)
+        let b = bs.unwrap_or(0)
+        let a = as_.unwrap_or(0)
+        let p = ((a << 24) | (r << 16) | (green << 8) | b).to_u32()
+        s.px.push(p)
+        lost_cache_put(mut s, p)
+        return .Ok(1)
+    }
+    if s0 < 280 {
+        let len_code = s0 - 256
+        let lsv = lz77_value(mut s.br, len_code)
+        if lsv.is_none() { return .Err("truncated image data") }
+        let length = lsv.unwrap_or(0)
+        let ds = huff_read(mut s.br, s.groups[base + 4])
+        if ds.is_none() { return .Err("truncated image data") }
+        let dist_code = ds.unwrap_or(0)
+        let dv = lz77_value(mut s.br, dist_code)
+        if dv.is_none() { return .Err("truncated image data") }
+        let dist_val = dv.unwrap_or(0)
+        let dist: u64 = 0
+        if dist_val <= 120 {
+            let pair = DIST_MAP[dist_val - 1]
+            let scan = pair.0 + pair.1 * w.to_i64()
+            dist = if scan < 1 { 1 } else { scan.to_u64() }
+        } else {
+            dist = dist_val - 120
+        }
+        if dist < 1 { return .Err("bad backward reference distance") }
+        if dist > at { return .Err("backward reference before the start of the image") }
+        if at + length > total { return .Err("backward reference past the end of the image") }
+        let k: u64 = 0
+        while k < length {
+            let src = at - dist + k
+            let p = s.px[src]
+            s.px.push(p)
+            lost_cache_put(mut s, p)
+            k += 1
+        }
+        return .Ok(length)
+    }
+    let idx = s0 - 280
+    if idx >= s.cache.len() { return .Err("color cache index out of range") }
+    let p = s.cache[idx]
+    s.px.push(p)
+    lost_cache_put(mut s, p)
+    return .Ok(1)
+}
+
+/// Decodes a subresolution image (predictor, color, entropy or color table):
+/// its own color cache info, one prefix code group, and `w * h` pixels. The
+/// pixels land in a fresh vector; `s.px` is left empty.
+priv fn lost_sub_image(mut s: Lost, w: u64, h: u64) -> Result<Vec<u32>, str> {
+    if w == 0 || h == 0 || w > MAX_PIXELS || h > MAX_PIXELS || w > MAX_PIXELS / h {
+        return .Err("sub-image has more than 4 million pixels")
+    }
+    lost_cache_info(mut s)?
+    let alphabets = group_alphabets(s.cache_bits)
+    s.groups.clear()
+    for k in 0..5 {
+        let huff = lost_read_code(mut s, alphabets[k])?
+        s.groups.push(huff)
+    }
+    let total = w * h
+    s.px.clear()
+    let at: u64 = 0
+    while at < total {
+        let made = lost_pixel(mut s, 0, w, total, at)?
+        if made == 0 { return .Err("backward reference produced nothing") }
+        at += made
+    }
+    let out = std.mem.replace<Vec<u32>>(mut s.px, Vec.new())
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------- the decoder
+
+/// Reads the header: the signature, the width and height, and the version.
+/// `s.br` must sit at the first byte of the VP8L bitstream.
+priv fn lost_header(mut s: Lost) -> Result<(), str> {
+    let sig = br_bits(mut s.br, 8)?
+    if sig != 0x2F { return .Err("bad VP8L signature") }
+    let w = br_bits(mut s.br, 14)? + 1
+    let h = br_bits(mut s.br, 14)? + 1
+    let _alpha = br_bits(mut s.br, 1)?
+    let version = br_bits(mut s.br, 3)?
+    if version != 0 { return .Err("bad VP8L version") }
+    if w > MAX_PIXELS || h > MAX_PIXELS || w > MAX_PIXELS / h {
+        return .Err("image has more than 4 million pixels")
+    }
+    s.width = w
+    s.height = h
+    s.run_width = w
+    .Ok(())
+}
+
+/// Reads the transforms and their sub-images, in the order they appear.
+priv fn lost_transforms(mut s: Lost) -> Result<(), str> {
+    loop {
+        let has = br_bits(mut s.br, 1)?
+        if has == 0 { break }
+        let kind = br_bits(mut s.br, 2)?
+        if kind == 0 {
+            let size_bits = br_bits(mut s.br, 3)? + 2
+            let bs = 1u64 << size_bits
+            let tw = div_round_up(s.run_width, bs)
+            let th = div_round_up(s.height, bs)
+            let img = lost_sub_image(mut s, tw, th)?
+            let blocks: Vec<u64> = Vec.new()
+            for p in img { blocks.push(((p >> 8) & 0xFF).to_u64()) }
+            s.txfs.push(Txf { kind: 0, size_bits, blocks, table_size: 0, width_bits: 0, palette: Vec.new(), orig_width: 0 })
+        } else if kind == 1 {
+            let size_bits = br_bits(mut s.br, 3)? + 2
+            let bs = 1u64 << size_bits
+            let tw = div_round_up(s.run_width, bs)
+            let th = div_round_up(s.height, bs)
+            let img = lost_sub_image(mut s, tw, th)?
+            let blocks: Vec<u64> = Vec.new()
+            for p in img {
+                let r2b = (p >> 16) & 0xFF
+                let g2b = (p >> 8) & 0xFF
+                let g2r = p & 0xFF
+                blocks.push((((g2r << 16) | (g2b << 8) | r2b)).to_u64())
+            }
+            s.txfs.push(Txf { kind: 1, size_bits, blocks, table_size: 0, width_bits: 0, palette: Vec.new(), orig_width: 0 })
+        } else if kind == 2 {
+            s.txfs.push(Txf { kind: 2, size_bits: 0, blocks: Vec.new(), table_size: 0, width_bits: 0, palette: Vec.new(), orig_width: 0 })
+        } else {
+            let table_size = br_bits(mut s.br, 8)? + 1
+            let width_bits = if table_size <= 2 { 3 } else if table_size <= 4 { 2 } else if table_size <= 16 { 1 } else { 0 }
+            let img = lost_sub_image(mut s, table_size, 1)?
+            // The palette is delta coded: each entry adds the previous one.
+            let palette: Vec<u32> = Vec.new()
+            let prev: u32 = 0
+            for p in img {
+                let a = (((prev >> 24) & 0xFF) + ((p >> 24) & 0xFF)) & 0xFF
+                let r = (((prev >> 16) & 0xFF) + ((p >> 16) & 0xFF)) & 0xFF
+                let g = (((prev >> 8) & 0xFF) + ((p >> 8) & 0xFF)) & 0xFF
+                let b = ((prev & 0xFF) + (p & 0xFF)) & 0xFF
+                let fin = (a << 24) | (r << 16) | (g << 8) | b
+                palette.push(fin)
+                prev = fin
+            }
+            let orig_w = s.run_width
+            let bundle = 1u64 << width_bits
+            s.run_width = div_round_up(s.run_width, bundle)
+            s.txfs.push(Txf { kind: 3, size_bits: 0, blocks: Vec.new(), table_size, width_bits, palette, orig_width: orig_w })
+        }
+    }
+    .Ok(())
+}
+
+/// Reads the meta prefix codes. When the image uses more than one, the entropy
+/// image is decoded (with the main color cache saved and restored around it).
+priv fn lost_meta(mut s: Lost) -> Result<(), str> {
+    let multi = br_bits(mut s.br, 1)?
+    if multi == 0 {
+        s.meta_single = true
+        s.num_groups = 1
+        return .Ok(())
+    }
+    s.meta_single = false
+    s.prefix_bits = br_bits(mut s.br, 3)? + 2
+    let bs = 1u64 << s.prefix_bits
+    s.meta_w = div_round_up(s.run_width, bs)
+    let meta_h = div_round_up(s.height, bs)
+    let saved_bits = s.cache_bits
+    let saved_cache = std.mem.replace<Vec<u32>>(mut s.cache, Vec.new())
+    let img = lost_sub_image(mut s, s.meta_w, meta_h)?
+    let _discard = std.mem.replace<Vec<u32>>(mut s.cache, Vec.new())
+    s.cache = saved_cache
+    s.cache_bits = saved_bits
+    s.meta.clear()
+    let max_code: u64 = 0
+    for p in img {
+        let code = ((p >> 8) & 0xFFFF).to_u64()
+        if code > max_code { max_code = code }
+        s.meta.push(code)
+    }
+    s.num_groups = max_code + 1
+    .Ok(())
+}
+
+/// Reads the prefix code groups: five codes per group, `num_groups` groups.
+priv fn lost_codes(mut s: Lost) -> Result<(), str> {
+    let alphabets = group_alphabets(s.cache_bits)
+    s.groups.clear()
+    let i: u64 = 0
+    while i < s.num_groups * 5 {
+        let k = i % 5
+        let huff = lost_read_code(mut s, alphabets[k])?
+        s.groups.push(huff)
+        i += 1
+    }
+    .Ok(())
+}
+
+/// One bite of the main image data: whole pixels from where it stopped, at most
+/// `budget` of them. True when the data image is complete.
+priv fn lost_pixels_step(mut s: Lost, budget: u64) -> Result<bool, str> {
+    let total = s.run_width * s.height
+    let work: u64 = 0
+    let b = if budget < 1 { 1 } else { budget }
+    while s.done < total {
+        if work >= b { return .Ok(false) }
+        let at = s.done
+        let gi: u64 = 0
+        if !s.meta_single {
+            let x = at % s.run_width
+            let y = at / s.run_width
+            let pos = (y >> s.prefix_bits) * s.meta_w + (x >> s.prefix_bits)
+            gi = if pos < s.meta.len() { s.meta[pos] } else { 0 }
+        }
+        let made = lost_pixel(mut s, gi, s.run_width, total, at)?
+        if made == 0 { return .Err("backward reference produced nothing") }
+        s.done += made
+        work += made
+    }
+    .Ok(true)
+}
+
+/// The per-channel prediction of predictor mode `m` from the neighbours.
+priv fn predict_mode(m: u64, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+    if m == 0 { return 0xff000000 }
+    if m == 1 { return l }
+    if m == 2 { return t }
+    if m == 3 { return tr }
+    if m == 4 { return tl }
+    if m == 5 { return avg2(avg2(l, tr), t) }
+    if m == 6 { return avg2(l, tl) }
+    if m == 7 { return avg2(l, t) }
+    if m == 8 { return avg2(tl, t) }
+    if m == 9 { return avg2(t, tr) }
+    if m == 10 { return avg2(avg2(l, tl), avg2(t, tr)) }
+    if m == 11 {
+        // Select: per channel |L - TL| - |T - TL|; the top pixel wins when the
+        // summed difference is not positive, the left one otherwise.
+        let la = ((l >> 24) & 0xFF).to_i64()
+        let ta = ((t >> 24) & 0xFF).to_i64()
+        let cla = ((tl >> 24) & 0xFF).to_i64()
+        let lr = ((l >> 16) & 0xFF).to_i64()
+        let trr = ((t >> 16) & 0xFF).to_i64()
+        let clr = ((tl >> 16) & 0xFF).to_i64()
+        let lg = ((l >> 8) & 0xFF).to_i64()
+        let tgg = ((t >> 8) & 0xFF).to_i64()
+        let clg = ((tl >> 8) & 0xFF).to_i64()
+        let lb = (l & 0xFF).to_i64()
+        let tb = (t & 0xFF).to_i64()
+        let clb = (tl & 0xFF).to_i64()
+        let d = (lr - clr).abs() - (trr - clr).abs()
+            + (lg - clg).abs() - (tgg - clg).abs()
+            + (lb - clb).abs() - (tb - clb).abs()
+            + (la - cla).abs() - (ta - cla).abs()
+        if d <= 0 { return t }
+        return l
+    }
+    if m == 12 {
+        let a = clamp255((((l >> 24) & 0xFF).to_i64()) + ((t >> 24 & 0xFF).to_i64()) - ((tl >> 24 & 0xFF).to_i64()))
+        let r = clamp255((((l >> 16) & 0xFF).to_i64()) + ((t >> 16 & 0xFF).to_i64()) - ((tl >> 16 & 0xFF).to_i64()))
+        let g = clamp255((((l >> 8) & 0xFF).to_i64()) + ((t >> 8 & 0xFF).to_i64()) - ((tl >> 8 & 0xFF).to_i64()))
+        let b = clamp255((l & 0xFF).to_i64() + (t & 0xFF).to_i64() - (tl & 0xFF).to_i64())
+        return ((a << 24) | (r << 16) | (g << 8) | b).to_u32()
+    }
+    if m == 13 {
+        let a = avg2(l, t)
+        let aa = clamp255((a >> 24 & 0xFF).to_i64() + ((a >> 24 & 0xFF).to_i64() - (tl >> 24 & 0xFF).to_i64()) / 2)
+        let rr = clamp255((a >> 16 & 0xFF).to_i64() + ((a >> 16 & 0xFF).to_i64() - (tl >> 16 & 0xFF).to_i64()) / 2)
+        let gg = clamp255((a >> 8 & 0xFF).to_i64() + ((a >> 8 & 0xFF).to_i64() - (tl >> 8 & 0xFF).to_i64()) / 2)
+        let bb = clamp255((a & 0xFF).to_i64() + ((a & 0xFF).to_i64() - (tl & 0xFF).to_i64()) / 2)
+        return ((aa << 24) | (rr << 16) | (gg << 8) | bb).to_u32()
+    }
+    0xff000000
+}
+
+/// Loads the inverse-transform state for transform `s.inv_ti` into `inv_cur`.
+priv fn inv_load(mut s: Lost) {
+    if s.inv_ti >= 0 && s.inv_ti.to_u64() < s.txfs.len() {
+        s.inv_cur = std.mem.replace<Txf>(mut s.txfs[s.inv_ti.to_u64()], txf_empty())
+    } else {
+        s.inv_cur = txf_empty()
+    }
+    s.inv_y = 0
+    s.inv_oy = 0
+    s.inv_buf = Vec.new()
+}
+
+/// One bite of the inverse transforms: rows at a time, in the reverse of the
+/// order they were read. True when the picture is complete.
+priv fn lost_inverses_step(mut s: Lost, budget: u64) -> Result<bool, str> {
+    let b = if budget < 1 { 1 } else { budget }
+    let work: u64 = 0
+    let h = s.height
+    if s.inv_ti == -2 {
+        if s.txfs.len() == 0 { return .Ok(true) }
+        s.inv_ti = s.txfs.len().to_i64() - 1
+        s.inv_w = s.run_width
+        inv_load(mut s)
+    }
+    while s.inv_ti >= 0 {
+        let kind = s.inv_cur.kind
+        if kind == 3 {
+            // color indexing: expand the bundled pixels row by row.
+            let wb = s.inv_cur.width_bits
+            let bundle = 1u64 << wb
+            let bits_per = 8 >> wb
+            let mask = (1u64 << bits_per) - 1
+            let out_w = s.inv_cur.orig_width
+            let in_w = s.inv_w
+            let table_size = s.inv_cur.table_size
+            while s.inv_oy < h && work < b {
+                let oy = s.inv_oy
+                for ox in 0..out_w {
+                    let bi = ox >> wb
+                    let slot = ox & (bundle - 1)
+                    let at = oy * in_w + bi
+                    let p = if at < s.px.len() { s.px[at] } else { 0 }
+                    let g = ((p >> 8) & 0xFF).to_u64()
+                    let idx = (g >> (slot * bits_per)) & mask
+                    let col = if idx < table_size { s.inv_cur.palette[idx] } else { 0 }
+                    s.inv_buf.push(col)
+                }
+                s.inv_oy += 1
+                work += out_w
+            }
+            if s.inv_oy >= h {
+                s.px = std.mem.replace<Vec<u32>>(mut s.inv_buf, Vec.new())
+                s.inv_w = out_w
+                s.inv_ti -= 1
+                inv_load(mut s)
+            }
+            if work >= b { return .Ok(false) }
+            continue
+        }
+        // predictor, color and subtract green, row by row in place.
+        let w = s.inv_w
+        let tw = if kind == 0 || kind == 1 { div_round_up(w, 1u64 << s.inv_cur.size_bits) } else { 0 }
+        while s.inv_y < h && work < b {
+            let y = s.inv_y
+            for x in 0..w {
+                let at = y * w + x
+                if at >= s.px.len() { break }
+                let p = s.px[at]
+                let a = (p >> 24) & 0xFF
+                let r = (p >> 16) & 0xFF
+                let g = (p >> 8) & 0xFF
+                let bch = p & 0xFF
+                if kind == 2 {
+                    let nr = (r + g) & 0xFF
+                    let nb = (bch + g) & 0xFF
+                    s.px[at] = (a << 24) | (nr << 16) | (g << 8) | nb
+                } else if kind == 0 {
+                    let bidx = (y >> s.inv_cur.size_bits) * tw + (x >> s.inv_cur.size_bits)
+                    let mode = if bidx < s.inv_cur.blocks.len() { s.inv_cur.blocks[bidx] } else { 0 }
+                    let pred = if x == 0 && y == 0 {
+                        0xff000000u32
+                    } else if y == 0 {
+                        if at >= 1 { s.px[at - 1] } else { 0xff000000 }
+                    } else if x == 0 {
+                        if at >= w { s.px[at - w] } else { 0xff000000 }
+                    } else {
+                        let l = s.px[at - 1]
+                        let tp = s.px[at - w]
+                        let tl = s.px[at - w - 1]
+                        let tr = if x + 1 >= w { s.px[y * w] } else { s.px[at - w + 1] }
+                        predict_mode(mode, l, tp, tr, tl)
+                    }
+                    let nr = (r + ((pred >> 16) & 0xFF)) & 0xFF
+                    let ng = (g + ((pred >> 8) & 0xFF)) & 0xFF
+                    let nb = (bch + (pred & 0xFF)) & 0xFF
+                    let na = (a + ((pred >> 24) & 0xFF)) & 0xFF
+                    s.px[at] = (na << 24) | (nr << 16) | (ng << 8) | nb
+                } else {
+                    let bidx = (y >> s.inv_cur.size_bits) * tw + (x >> s.inv_cur.size_bits)
+                    let elem = if bidx < s.inv_cur.blocks.len() { s.inv_cur.blocks[bidx] } else { 0 }
+                    let g2r = (elem >> 16) & 0xFF
+                    let g2b = (elem >> 8) & 0xFF
+                    let r2b = elem & 0xFF
+                    let d1 = color_delta(g2r, g.to_u64())
+                    let d2 = color_delta(g2b, g.to_u64())
+                    let tmp_red = (r.to_i64() + d1) & 0xFF
+                    let d3 = color_delta(r2b, tmp_red.to_u64())
+                    let tmp_blue = (bch.to_i64() + d2 + d3) & 0xFF
+                    s.px[at] = ((a.to_u64() << 24) | (tmp_red.to_u64() << 16) | (g.to_u64() << 8) | tmp_blue.to_u64()).to_u32()
+                }
+            }
+            s.inv_y += 1
+            work += w
+        }
+        if s.inv_y >= h {
+            s.inv_ti -= 1
+            inv_load(mut s)
+        }
+        if work >= b { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+/// Runs the metadata (header, transforms, color cache, meta and codes), then
+/// leaves the state at phase 1 ready for the pixels.
+priv fn lost_setup(mut s: Lost) -> Result<(), str> {
+    lost_header(mut s)?
+    lost_transforms(mut s)?
+    lost_cache_info(mut s)?
+    lost_meta(mut s)?
+    lost_codes(mut s)?
+    s.phase = 1
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- container
+
+/// Reads a little-endian u32 at `at`, or 0 when too short.
+priv fn le32(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() { return 0 }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+/// True when `data` begins with a RIFF/WEBP header.
+pub fn is_webp(data: [u8]) -> bool {
+    data.len() >= 12 && le32(data, 0) == RIFF && le32(data, 8) == WEBP
+}
+
+/// What the container holds, found by walking the chunks.
+priv struct Found {
+    /// 0 none, 1 VP8 (lossy), 2 VP8L (lossless).
+    kind: u64,
+    bit_at: u64,
+    bit_len: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    has_vp8x: bool,
+    anim: bool,
+    /// The first ANMF's payload, for an animation's first frame.
+    anmf_at: u64,
+    anmf_len: u64,
+    /// The ALPH chunk: payload offset, size and the filter its byte 0 selects.
+    alph_at: u64,
+    alph_len: u64,
+    alph_filter: u64,
+}
+
+/// Walks the chunks and reports the bitstream, the canvas and the animation.
+/// `end` caps the walk at the RIFF file size.
+priv fn webp_scan(data: [u8], end: u64) -> Found {
+    let f = Found { kind: 0, bit_at: 0, bit_len: 0, canvas_w: 0, canvas_h: 0, has_vp8x: false, anim: false, anmf_at: 0, anmf_len: 0, alph_at: 0, alph_len: 0, alph_filter: 0 }
+    let at: u64 = 12
+    while at + 8 <= end {
+        let id = le32(data, at)
+        let size = le32(data, at + 4)
+        let pay = at + 8
+        if pay + size > end { break }
+        if id == VP8X {
+            f.has_vp8x = true
+            if size >= 10 {
+                f.canvas_w = (le32(data, pay + 4) & 0xFFFFFF) + 1
+                f.canvas_h = (le32(data, pay + 7) & 0xFFFFFF) + 1
+            }
+        } else if id == ANIM {
+            f.anim = true
+        } else if id == ANMF {
+            if f.anmf_at == 0 { f.anmf_at = pay; f.anmf_len = size }
+        } else if id == VP8C {
+            f.kind = 1
+            f.bit_at = pay
+            f.bit_len = size
+        } else if id == VP8L {
+            f.kind = 2
+            f.bit_at = pay
+            f.bit_len = size
+        } else if id == ALPH {
+            if size >= 1 {
+                f.alph_at = pay
+                f.alph_len = size
+                f.alph_filter = (data[pay].to_u64() >> 2) & 3
+            }
+        }
+        at = pay + size + (size & 1)
+    }
+    f
+}
+
+/// The bytes a WebP decode will hold, counted from its header before anything
+/// is allocated. 0 when the header cannot be read.
+pub fn need_of(data: [u8]) -> u64 {
+    if !is_webp(data) { return 0 }
+    let file_size = le32(data, 4)
+    let end = data.len()
+    if file_size >= 8 && file_size + 8 <= data.len() { end = file_size + 8 }
+    let f = webp_scan(data, end)
+    let (w, h) = if f.has_vp8x && f.canvas_w > 0 {
+        (f.canvas_w, f.canvas_h)
+    } else if f.kind == 2 {
+        // the VP8L header holds the dimensions: width-1 and height-1 as
+        // 14-bit least-significant-bit-first fields starting at bit 8
+        if f.bit_at + 5 > data.len() { return 0 }
+        let b1 = data[f.bit_at + 1].to_u64()
+        let b2 = data[f.bit_at + 2].to_u64()
+        let b3 = data[f.bit_at + 3].to_u64()
+        let b4 = data[f.bit_at + 4].to_u64()
+        let bw = (b1 | (b2 << 8) | (b3 << 16)) & 0x3FFF
+        let bh = (b2 >> 6) | (b3 << 2) | ((b4 & 0x0F) << 10)
+        (bw + 1, bh + 1)
+    } else {
+        return 0
+    }
+    if w == 0 || h == 0 || w > MAX_PIXELS || h > MAX_PIXELS || w > MAX_PIXELS / h { return 0 }
+    // the pixels (twice, for the vector's growth), the sub-images and the rest
+    w * h * 4 * 2 + w * h / 4 + f.bit_len + (1 << 20)
+}
+
+// ---------------------------------------------------------------- the job
+
+/// A WebP decode that can be paused between bites of work: `job_begin` checks
+/// the container and starts the lossless job, `job_step` does at most `budget`
+/// bytes of work per call and says when the picture is complete, and
+/// `job_image` hands it over. Lossy VP8 pictures are refused until the VP8
+/// decoder joins in.
+pub struct Job {
+    lost: Lost,
+    finished: bool,
+    /// the decoded picture for a lossy VP8 file, done in `job_begin`
+    img: bloodos.image.Image,
+    lossy: bool,
+}
+
+/// An empty job that is already finished, for a field default.
+pub fn job_empty() -> Job {
+    Job { lost: lost_empty(), finished: true,
+          img: bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() },
+          lossy: false }
+}
+
+/// The gradient predictor of the alpha filter: a + b - c clipped to a byte.
+priv fn grad_pred(a: u64, b: u64, c: u64) -> u64 {
+    let g = a.to_i64() + b.to_i64() - c.to_i64()
+    if g < 0 { 0 } else if g > 255 { 255 } else { g.to_u64() }
+}
+
+/// Decodes the alpha plane of an ALPH chunk. It is a VP8L image stream with no
+/// frame header (the dimensions are the canvas), whose green channel is the
+/// alpha sample, and whose rows may carry a filter that has to be undone.
+priv fn decode_alpha_plane(data: [u8], at: u64, len: u64, w: u64, h: u64,
+                           filter: u64) -> Result<Vec<u8>, str> {
+    if w > MAX_PIXELS || h > MAX_PIXELS || w > MAX_PIXELS / h {
+        return .Err("alpha image too large")
+    }
+    let dv: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len { dv.push(data[at + i]); i += 1 }
+    let s = lost_empty()
+    s.br = br_new(dv, 0)
+    s.width = w
+    s.height = h
+    s.run_width = w
+    s.inv_ti = -2
+    lost_transforms(mut s)?
+    lost_cache_info(mut s)?
+    lost_meta(mut s)?
+    lost_codes(mut s)?
+    s.phase = 1
+    let pdone = false
+    while !pdone {
+        match lost_pixels_step(mut s, 1 << 40) {
+            .Ok(true) => { pdone = true; s.phase = 2; s.inv_ti = -2 }
+            .Ok(false) => {}
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    let idone = false
+    while !idone {
+        match lost_inverses_step(mut s, 1 << 40) {
+            .Ok(true) => { idone = true; s.phase = 3 }
+            .Ok(false) => {}
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    // the green channel of each decoded pixel is the alpha sample
+    let raw: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < w * h { raw.push(((s.px[i] >> 8) & 0xFF).to_u8()); i += 1 }
+    // undo the row filter into `res`
+    let res: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < w * h { res.push(0); i += 1 }
+    let y: u64 = 0
+    while y < h {
+        let base = y * w
+        let x: u64 = 0
+        if filter == 0 {
+            while x < w { res[base + x] = raw[base + x]; x += 1 }
+        } else if filter == 1 {
+            let pred: u64 = 0
+            if y > 0 { pred = res[base - w].to_u64() }
+            while x < w {
+                let p = (pred + raw[base + x].to_u64()) & 0xFF
+                res[base + x] = p.to_u8()
+                pred = p
+                x += 1
+            }
+        } else if filter == 2 && y > 0 {
+            while x < w {
+                let p = (res[base - w + x].to_u64() + raw[base + x].to_u64()) & 0xFF
+                res[base + x] = p.to_u8()
+                x += 1
+            }
+        } else if filter == 3 && y > 0 {
+            let top = res[base - w].to_u64()
+            let top_left = top
+            let left = top
+            while x < w {
+                let t = res[base - w + x].to_u64()
+                let pred = grad_pred(left, t, top_left)
+                left = (raw[base + x].to_u64() + pred) & 0xFF
+                res[base + x] = left.to_u8()
+                top_left = t
+                x += 1
+            }
+        } else {
+            // first row of a vertical / gradient filter: the horizontal
+            // unfilter seeded with zero
+            let pred: u64 = 0
+            while x < w {
+                let p = (pred + raw[base + x].to_u64()) & 0xFF
+                res[base + x] = p.to_u8()
+                pred = p
+                x += 1
+            }
+        }
+        y += 1
+    }
+    .Ok(res)
+}
+
+/// Decodes a lossy VP8 file in one go: the frame, placed at the origin of the
+/// VP8X canvas when the canvas is larger than the frame.
+priv fn lossy_job(data: [u8], f: Found) -> Result<Job, str> {
+    let img = bloodos.vp8.decode_bitstream(data, f.bit_at, f.bit_len)?
+    if f.has_vp8x && (f.canvas_w > img.width || f.canvas_h > img.height) {
+        // the VP8X canvas is larger than the frame; the frame sits at origin
+        let cw = f.canvas_w
+        let ch = f.canvas_h
+        if cw > MAX_PIXELS || ch > MAX_PIXELS || cw > MAX_PIXELS / ch {
+            return .Err("canvas too large")
+        }
+        let out = bloodos.image.Image { width: cw, height: ch, pixels: Vec.new() }
+        let i: u64 = 0
+        while i < cw * ch { out.pixels.push(0); i += 1 }
+        let y: u64 = 0
+        while y < img.height {
+            let x: u64 = 0
+            while x < img.width {
+                out.pixels[y * cw + x] = img.pixels[y * img.width + x]
+                x += 1
+            }
+            y += 1
+        }
+        img = out
+    }
+    if f.alph_len > 1 {
+        // the ALPH chunk carries the alpha plane; it replaces the opaque one
+        let alpha = decode_alpha_plane(data, f.alph_at + 1, f.alph_len - 1,
+                                       img.width, img.height, f.alph_filter)?
+        let i: u64 = 0
+        while i < img.width * img.height {
+            let rgb = img.pixels[i].to_u64() & 0xFFFFFF
+            img.pixels[i] = ((alpha[i].to_u64() << 24) | rgb).to_u32()
+            i += 1
+        }
+    }
+    .Ok(Job { lost: lost_empty(), finished: true, img: img, lossy: true })
+}
+
+/// Starts a job over `data`. The container is checked and, for a lossless
+/// picture, the bitstream located; the decode itself is stepped later.
+pub fn job_begin(move data: Vec<u8>) -> Result<Job, str> {
+    if data.len() < 12 { return .Err("too short for a WebP") }
+    if le32(data, 0) != RIFF || le32(data, 8) != WEBP { return .Err("not a WebP file") }
+    let file_size = le32(data, 4)
+    let end = data.len()
+    if file_size >= 8 && file_size + 8 <= data.len() { end = file_size + 8 }
+    let f = webp_scan(data, end)
+    if f.kind == 1 {
+        return lossy_job(data, f)
+    }
+    if f.kind != 2 { return .Err("no VP8L bitstream in the file") }
+    // An animation shows its first frame: the bitstream sits inside the first
+    // ANMF, after its 16-byte header and any ALPH chunk.
+    let bit_at = f.bit_at
+    let bit_len = f.bit_len
+    if f.anim && f.anmf_len >= 16 {
+        // walk the ANMF payload: a 16-byte header, then chunks
+        let p = f.anmf_at + 16
+        let anmf_end = f.anmf_at + f.anmf_len
+        while p + 8 <= anmf_end {
+            let id = le32(data, p)
+            let size = le32(data, p + 4)
+            let pay = p + 8
+            if pay + size > anmf_end { break }
+            if id == VP8L { bit_at = pay; bit_len = size }
+            p = pay + size + (size & 1)
+        }
+        if bit_len == 0 { return .Err("no VP8L bitstream in the first frame") }
+    }
+    if bit_at + 5 > data.len() { return .Err("truncated VP8L bitstream") }
+    let s = lost_empty()
+    s.br = br_new(data, bit_at)
+    s.phase = 0
+    s.inv_ti = -2
+    s.finished = false
+    .Ok(Job { lost: s, finished: false,
+              img: bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() },
+              lossy: false })
+}
+
+/// One bite of work, at most `budget` bytes of it. True when the picture is
+/// complete; the errors are the ones `decode` reports.
+pub fn job_step(mut j: Job, budget: u64) -> Result<bool, str> {
+    if j.finished { return .Ok(true) }
+    let s = std.mem.replace<Lost>(mut j.lost, lost_empty())
+    let phase = s.phase
+    let r: Result<(), str> = if phase == 0 {
+        lost_setup(mut s)
+    } else if phase == 1 {
+        match lost_pixels_step(mut s, budget) {
+            .Ok(true) => { s.phase = 2; s.inv_ti = -2; .Ok(()) }
+            .Ok(false) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    } else if phase == 2 {
+        match lost_inverses_step(mut s, budget) {
+            .Ok(true) => { s.phase = 3; .Ok(()) }
+            .Ok(false) => .Ok(()),
+            .Err(e) => .Err(e.clone()),
+        }
+    } else {
+        .Ok(())
+    }
+    j.lost = s
+    match r {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e.clone()),
+    }
+    if j.lost.phase >= 3 { j.finished = true }
+    .Ok(j.finished)
+}
+
+
+/// The picture a finished job decoded; an empty one when it has not got there.
+pub fn job_image(move j: Job) -> bloodos.image.Image {
+    if j.lossy {
+        return j.img
+    }
+    if !j.finished || j.lost.phase < 3 {
+        return bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() }
+    }
+    bloodos.image.Image { width: j.lost.width, height: j.lost.height, pixels: j.lost.px }
+}
+
+/// Decodes a WebP picture. This is the job pipeline run to the end in one call.
+pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
+    if !is_webp(data) { return .Err("not a WebP file") }
+    let v: Vec<u8> = Vec.new()
+    for b in data { v.push(b) }
+    let j = job_begin(v)?
+    let done = false
+    while !done { done = job_step(mut j, 1 << 40)? }
+    .Ok(job_image(move j))
+}

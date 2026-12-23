@@ -52,6 +52,7 @@ test: all
 	sh test/boot.sh quick
 	sh test/getnet.sh
 	sh test/bootiso.sh
+	BLOOD=$(BLOOD) sh test/webpcheck.sh
 	sh test/persist.sh
 
 # ---- boot images: our own loader on a CD or a USB stick -------------------------

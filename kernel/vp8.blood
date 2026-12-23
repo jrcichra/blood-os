@@ -1,0 +1,2112 @@
+namespace bloodos.vp8
+
+// The VP8 keyframe decoder (RFC 6386): the boolean decoder, the frame header,
+// the macroblock plane, the residual tokens, the transforms, the prediction,
+// both loop filters and the fancy YUV420 to RGB upsampling. Lossy WebP files
+// are decoded here; `bloodos.webp` hands its lossy pictures over.
+//
+// Nothing may trap on a hostile file: every read is bounded and the picture
+// size is checked before any memory is taken.
+
+// ---------------------------------------------------------------- bit reader
+
+/// The VP8 boolean decoder over a byte range: `value` holds the pending bits
+/// (most significant first), `range` the current arithmetic range and `bits`
+/// how many of them are valid. A negative `bits` means bytes must be loaded.
+/// The bytes themselves are copied in, so a partition outlives its file.
+priv struct Br {
+    data: Vec<u8>,
+    at: u64,
+    end: u64,
+    value: u64,
+    range: u64,
+    bits: i64,
+    eof: bool,
+}
+
+/// A reader over nothing, for a field default.
+priv fn br_null() -> Br {
+    Br { data: Vec.new(), at: 0, end: 0, value: 0, range: 254, bits: 0, eof: true }
+}
+
+/// The reader over `data[from .. from + len]`, primed with its first bytes.
+priv fn br_init(data: [u8], from: u64, len: u64) -> Br {
+    let from = if from > data.len() { data.len() } else { from }
+    let end = if from + len > data.len() { data.len() } else { from + len }
+    let v: Vec<u8> = Vec.with_capacity(end - from)
+    let i = from
+    while i < end { v.push(data[i]); i += 1 }
+    let b = Br { data: v, at: 0, end: end - from, value: 0, range: 254, bits: -8, eof: false }
+    load_new(mut b)
+    b
+}
+
+/// The floor of the base-2 logarithm of `x` (1..=255).
+priv fn log2floor(x: u64) -> u64 {
+    let k: u64 = 0
+    let p: u64 = 1
+    while p * 2 <= x { p = p * 2; k += 1 }
+    k
+}
+
+/// Pulls bytes into the value window: three at a time while four or more remain,
+/// one at a time near the end, and zeros past it — exactly as libwebp does.
+priv fn load_new(mut br: Br) {
+    if br.at + 4 <= br.end {
+        let b0 = br.data[br.at].to_u64()
+        let b1 = br.data[br.at + 1].to_u64()
+        let b2 = br.data[br.at + 2].to_u64()
+        // the first byte of the run lands in the top bits of the window
+        let chunk = b2 | (b1 << 8) | (b0 << 16)
+        br.value = ((br.value << 24) | chunk) & 0xFFFFFFFF
+        br.bits += 24
+        br.at += 3
+    } else if br.at < br.end {
+        let b = br.data[br.at].to_u64()
+        br.value = ((br.value << 8) | b) & 0xFFFFFFFF
+        br.bits += 8
+        br.at += 1
+    } else if !br.eof {
+        br.value = (br.value << 8) & 0xFFFFFFFF
+        br.bits += 8
+        br.eof = true
+    } else {
+        br.bits = 0
+    }
+}
+
+/// Reads one bit with the probability `prob` (0..=255).
+priv fn get_bit(mut br: Br, prob: u64) -> Result<u64, str> {
+    if br.bits < 0 { load_new(mut br) }
+    let pos = br.bits
+    let range = br.range
+    let split = (range * prob) >> 8
+    let value = br.value >> pos.to_u64()
+    let bit = value > split
+    if bit {
+        br.range = range - split
+        br.value = br.value - ((split + 1) << pos.to_u64())
+    } else {
+        br.range = split + 1
+    }
+    let shift = 7u64 ^ log2floor(br.range)
+    br.range = (br.range << shift) - 1
+    br.bits -= shift.to_i64()
+    if bit { .Ok(1) } else { .Ok(0) }
+}
+
+/// Reads `n` bits, most significant first, each with the even probability.
+priv fn get_value(mut br: Br, n: u64) -> Result<u64, str> {
+    let v: u64 = 0
+    let k: u64 = n
+    while k > 0 {
+        k -= 1
+        let b = get_bit(mut br, 128)?
+        v = v | (b << k)
+    }
+    .Ok(v)
+}
+
+/// Reads `n` bits and a sign bit; the sign bit comes after the value.
+priv fn get_signed_value(mut br: Br, n: u64) -> Result<i64, str> {
+    let v = get_value(mut br, n)?
+    let s = get_bit(mut br, 128)?
+    if s == 1 { .Ok(-v.to_i64()) } else { .Ok(v.to_i64()) }
+}
+
+/// Applies a sign bit read just before it to `v`.
+priv fn get_signed(mut br: Br, v: i64) -> Result<i64, str> {
+    let s = get_bit(mut br, 128)?
+    if s == 1 { .Ok(-v) } else { .Ok(v) }
+}
+
+// ---------------------------------------------------------------- clamps
+
+/// Clamps `v` into 0..=255.
+priv fn clip8(v: i64) -> u64 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u64() }
+}
+
+/// Clamps `v` into `lo..=hi`.
+priv fn clip_to(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The average of three samples.
+priv fn avg3(a: u64, b: u64, c: u64) -> u64 {
+    ((a + 2 * b + c + 2) >> 2) & 0xFF
+}
+
+/// The average of two samples.
+priv fn avg2(a: u64, b: u64) -> u64 {
+    ((a + b + 1) >> 1) & 0xFF
+}
+
+// ---------------------------------------------------------------- the state
+
+/// The most pixels a lossy picture may hold, checked before any allocation.
+priv const MAX_PIXELS: u64 = 4000000
+
+/// Everything one keyframe decode carries, so it can pause between bites.
+priv struct Dec {
+    /// the header and mode partition
+    br: Br,
+    /// the token partitions, one per row modulo the partition count
+    parts: Vec<Br>,
+    num_parts_minus_one: u64,
+    // the frame
+    width: u64,
+    height: u64,
+    mb_w: u64,
+    mb_h: u64,
+    // the segment header
+    use_segment: bool,
+    update_map: bool,
+    absolute_delta: bool,
+    quantizer: [i64; 4],
+    filter_strength: [i64; 4],
+    // the filter header
+    f_simple: bool,
+    f_level: u64,
+    f_sharpness: u64,
+    use_lf_delta: bool,
+    ref_lf_delta: [i64; 4],
+    mode_lf_delta: [i64; 4],
+    /// 0 none, 1 simple, 2 complex
+    filter_type: u64,
+    // the quantisers, per segment
+    dq_y1: [[i64; 2]; 4],
+    dq_y2: [[i64; 2]; 4],
+    dq_uv: [[i64; 2]; 4],
+    // the probabilities
+    proba: [u64; 1056],
+    segments_p: [u64; 3],
+    use_skip_proba: bool,
+    skip_p: u64,
+    // the per-row syntax state
+    mb_x: u64,
+    mb_y: u64,
+    /// the top mode of each 4-column group of the row above
+    intra_t: Vec<u64>,
+    /// the mode of the block column to the left, per 4x4 row
+    intra_l: [u64; 4],
+    /// the non-zero flags of the macroblock column above
+    col_nz: Vec<u64>,
+    col_nz_dc: Vec<u64>,
+    /// the non-zero flags of the macroblock to the left (a shift register)
+    left_nz: u64,
+    left_nz_dc: u64,
+    // the row being parsed and reconstructed
+    seg: Vec<u64>,
+    skip: Vec<u64>,
+    is_i4x4: Vec<u64>,
+    imodes: Vec<u64>,
+    uvmode: Vec<u64>,
+    coeffs: Vec<i64>,
+    non_zero_y: Vec<u64>,
+    non_zero_uv: Vec<u64>,
+    f_inner: Vec<u64>,
+    // the filter strengths per segment and block size
+    fst_ilevel: [[u64; 2]; 4],
+    fst_limit: [[u64; 2]; 4],
+    fst_hev: [[u64; 2]; 4],
+    // the planes, offset by one pixel so the borders live at -1
+    y_stride: u64,
+    uv_stride: u64,
+    y_plane: Vec<u8>,
+    u_plane: Vec<u8>,
+    v_plane: Vec<u8>,
+    /// the unfiltered bottom row of the row above, per macroblock column
+    top_y: Vec<u8>,
+    top_u: Vec<u8>,
+    top_v: Vec<u8>,
+    /// the filtered bottom row of the row above, restored for output and the
+    /// vertical loop filter once prediction has consumed the unfiltered copy
+    filt_y: Vec<u8>,
+    filt_u: Vec<u8>,
+    filt_v: Vec<u8>,
+    /// 0 nothing, 1 rows pending, 2 done
+    phase: u64,
+    finished: bool,
+}
+
+/// A state with nothing in it, for a field default.
+priv fn dec_empty() -> Dec {
+    Dec {
+        br: br_null(), parts: Vec.new(), num_parts_minus_one: 0,
+        width: 0, height: 0, mb_w: 0, mb_h: 0,
+        use_segment: false, update_map: false, absolute_delta: true,
+        quantizer: [0, 0, 0, 0], filter_strength: [0, 0, 0, 0],
+        f_simple: false, f_level: 0, f_sharpness: 0, use_lf_delta: false,
+        ref_lf_delta: [0, 0, 0, 0], mode_lf_delta: [0, 0, 0, 0], filter_type: 0,
+        dq_y1: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        dq_y2: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        dq_uv: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        proba: [0; 1056], segments_p: [0, 0, 0],
+        use_skip_proba: false, skip_p: 0,
+        mb_x: 0, mb_y: 0,
+        intra_t: Vec.new(), intra_l: [0, 0, 0, 0],
+        col_nz: Vec.new(), col_nz_dc: Vec.new(), left_nz: 0, left_nz_dc: 0,
+        seg: Vec.new(), skip: Vec.new(), is_i4x4: Vec.new(), imodes: Vec.new(),
+        uvmode: Vec.new(), coeffs: Vec.new(),
+        non_zero_y: Vec.new(), non_zero_uv: Vec.new(), f_inner: Vec.new(),
+        fst_ilevel: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        fst_limit: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        fst_hev: [[0, 0], [0, 0], [0, 0], [0, 0]],
+        y_stride: 0, uv_stride: 0,
+        y_plane: Vec.new(), u_plane: Vec.new(), v_plane: Vec.new(),
+        top_y: Vec.new(), top_u: Vec.new(), top_v: Vec.new(),
+        filt_y: Vec.new(), filt_u: Vec.new(), filt_v: Vec.new(),
+        phase: 2, finished: true,
+    }
+}
+
+// ---------------------------------------------------------------- header
+
+/// Reads a little-endian u24.
+priv fn le24(data: [u8], at: u64) -> u64 {
+    if at + 3 > data.len() { return 0 }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+}
+
+/// The signature every keyframe starts with (Paragraph 9.2).
+priv fn check_signature(data: [u8], at: u64) -> bool {
+    at + 3 <= data.len()
+        && data[at] == 0x9D && data[at + 1] == 0x01 && data[at + 2] == 0x2A
+}
+
+/// Parses the frame tag, the picture header, the segment and filter headers,
+/// the partitions, the quantisers and the probabilities. `data[at .. at + len]`
+/// is the VP8 bitstream.
+priv fn parse_header(mut d: Dec, data: [u8], at: u64, len: u64) -> Result<(), str> {
+    let limit = at + len
+    if limit > data.len() { return .Err("truncated VP8 bitstream") }
+    if at + 4 > limit { return .Err("truncated VP8 frame tag") }
+    let bits = data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+    let key_frame = (bits & 1) == 0
+    let profile = (bits >> 1) & 7
+    let show = (bits >> 4) & 1
+    let partition_length = bits >> 5
+    if profile > 3 { return .Err("incorrect keyframe parameters") }
+    if show == 0 { return .Err("frame not displayable") }
+    if !key_frame { return .Err("not a key frame") }
+    let at2 = at + 3
+    if at2 + 7 > limit { return .Err("truncated VP8 picture header") }
+    if !check_signature(data, at2) { return .Err("bad code word") }
+    let width = ((data[at2 + 4].to_u64() << 8) | data[at2 + 3].to_u64()) & 0x3FFF
+    let height = ((data[at2 + 6].to_u64() << 8) | data[at2 + 5].to_u64()) & 0x3FFF
+    at2 += 7
+    if width == 0 || height == 0 { return .Err("zero-sized VP8 frame") }
+    if width > 4096 || height > 4096 || width * height > MAX_PIXELS {
+        return .Err("VP8 frame too large")
+    }
+    d.width = width
+    d.height = height
+    d.mb_w = (width + 15) >> 4
+    d.mb_h = (height + 15) >> 4
+    if partition_length > limit - at2 { return .Err("bad partition length") }
+    d.br = br_init(data, at2, partition_length)
+    let rest = limit - at2 - partition_length
+    // the colour space and the clamping type, ignored for decoding
+    let _cs = get_bit(mut d.br, 128)?
+    let _clamp = get_bit(mut d.br, 128)?
+    // Paragraph 9.3: the segment header
+    d.use_segment = get_bit(mut d.br, 128)? == 1
+    if d.use_segment {
+        d.update_map = get_bit(mut d.br, 128)? == 1
+        if get_bit(mut d.br, 128)? == 1 {
+            d.absolute_delta = get_bit(mut d.br, 128)? == 1
+            let s: u64 = 0
+            while s < 4 {
+                d.quantizer[s] = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 7)? } else { 0 }
+                s += 1
+            }
+            let s: u64 = 0
+            while s < 4 {
+                d.filter_strength[s] = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 6)? } else { 0 }
+                s += 1
+            }
+        }
+        if d.update_map {
+            let s: u64 = 0
+            while s < 3 {
+                d.segments_p[s] = if get_bit(mut d.br, 128)? == 1 { get_value(mut d.br, 8)? } else { 255 }
+                s += 1
+            }
+        }
+    } else {
+        d.update_map = false
+    }
+    // Paragraph 9.4: the filter header
+    d.f_simple = get_bit(mut d.br, 128)? == 1
+    d.f_level = get_value(mut d.br, 6)?
+    d.f_sharpness = get_value(mut d.br, 3)?
+    d.use_lf_delta = get_bit(mut d.br, 128)? == 1
+    if d.use_lf_delta {
+        if get_bit(mut d.br, 128)? == 1 {
+            let i: u64 = 0
+            while i < 4 {
+                d.ref_lf_delta[i] = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 6)? } else { 0 }
+                i += 1
+            }
+            let i: u64 = 0
+            while i < 4 {
+                d.mode_lf_delta[i] = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 6)? } else { 0 }
+                i += 1
+            }
+        }
+    }
+    d.filter_type = if d.f_level == 0 { 0 } else if d.f_simple { 1 } else { 2 }
+    // Paragraph 9.5: the partitions
+    let np = get_value(mut d.br, 2)?
+    d.num_parts_minus_one = (1 << np) - 1
+    let last_part = d.num_parts_minus_one
+    if last_part * 3 > rest { return .Err("truncated partition sizes") }
+    let sizes_at = at2 + partition_length
+    let pstart = sizes_at + last_part * 3
+    let size_left = rest - last_part * 3
+    let p: u64 = 0
+    d.parts.clear()
+    while p < last_part {
+        let psize = le24(data, sizes_at + p * 3)
+        let psize = if psize > size_left { size_left } else { psize }
+        d.parts.push(br_init(data, pstart, psize))
+        pstart += psize
+        size_left -= psize
+        p += 1
+    }
+    d.parts.push(br_init(data, pstart, size_left))
+    if pstart >= limit { return .Err("empty last partition") }
+    // Paragraph 9.6: the quantisers
+    quant_parse(mut d)?
+    // Paragraph 9.9: the coefficient probabilities
+    let _update_proba = get_bit(mut d.br, 128)?
+    proba_parse(mut d)?
+    // the per-row state
+    let n = d.mb_w * 4
+    d.intra_t = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n { d.intra_t.push(0); i += 1 }
+    let n = d.mb_w
+    d.col_nz = Vec.with_capacity(n)
+    d.col_nz_dc = Vec.with_capacity(n)
+    d.seg = Vec.with_capacity(n)
+    d.skip = Vec.with_capacity(n)
+    d.is_i4x4 = Vec.with_capacity(n)
+    d.uvmode = Vec.with_capacity(n)
+    d.non_zero_y = Vec.with_capacity(n)
+    d.non_zero_uv = Vec.with_capacity(n)
+    d.f_inner = Vec.with_capacity(n)
+    i = 0
+    while i < n {
+        d.col_nz.push(0); d.col_nz_dc.push(0)
+        d.seg.push(0); d.skip.push(0); d.is_i4x4.push(0); d.uvmode.push(0)
+        d.non_zero_y.push(0); d.non_zero_uv.push(0); d.f_inner.push(0)
+        i += 1
+    }
+    let n = d.mb_w * 16
+    d.imodes = Vec.with_capacity(n)
+    i = 0
+    while i < n { d.imodes.push(0); i += 1 }
+    let n = d.mb_w * 384
+    d.coeffs = Vec.with_capacity(n)
+    i = 0
+    while i < n { d.coeffs.push(0); i += 1 }
+    filter_strengths(mut d)
+    d.phase = 1
+    .Ok(())
+}
+
+/// Paragraph 9.6: the dequantisers, from the quantiser and the segment header.
+priv fn quant_parse(mut d: Dec) -> Result<(), str> {
+    let base_q0 = get_value(mut d.br, 7)?
+    let dqy1_dc = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 4)? } else { 0 }
+    let dqy2_dc = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 4)? } else { 0 }
+    let dqy2_ac = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 4)? } else { 0 }
+    let dquv_dc = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 4)? } else { 0 }
+    let dquv_ac = if get_bit(mut d.br, 128)? == 1 { get_signed_value(mut d.br, 4)? } else { 0 }
+    let i: u64 = 0
+    while i < 4 {
+        if !d.use_segment && i > 0 {
+            d.dq_y1[i] = d.dq_y1[0]
+            d.dq_y2[i] = d.dq_y2[0]
+            d.dq_uv[i] = d.dq_uv[0]
+        } else {
+            let q = if d.use_segment {
+                let q0 = d.quantizer[i]
+                if d.absolute_delta { q0 } else { q0 + base_q0.to_i64() }
+            } else {
+                base_q0.to_i64()
+            }
+            let c1 = clip_to(q + dqy1_dc, 0, 127).to_u64()
+            let c2 = clip_to(q, 0, 127).to_u64()
+            let c3 = clip_to(q + dqy2_dc, 0, 127).to_u64()
+            let c4 = clip_to(q + dqy2_ac, 0, 127).to_u64()
+            let c5 = clip_to(q + dquv_dc, 0, 117).to_u64()
+            let c6 = clip_to(q + dquv_ac, 0, 127).to_u64()
+            d.dq_y1[i] = [K_DC_TABLE[c1].to_i64(), K_AC_TABLE[c2].to_i64()]
+            let y2ac = (K_AC_TABLE[c4].to_i64() * 101581) >> 16
+            d.dq_y2[i] = [K_DC_TABLE[c3].to_i64() * 2, if y2ac < 8 { 8 } else { y2ac }]
+            d.dq_uv[i] = [K_DC_TABLE[c5].to_i64(), K_AC_TABLE[c6].to_i64()]
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+/// Paragraph 9.9: the coefficient probabilities of this frame.
+priv fn proba_parse(mut d: Dec) -> Result<(), str> {
+    let t: u64 = 0
+    while t < 4 {
+        let b: u64 = 0
+        while b < 8 {
+            let c: u64 = 0
+            while c < 3 {
+                let p: u64 = 0
+                while p < 11 {
+                    let idx = ((t * 8 + b) * 3 + c) * 11 + p
+                    let v = if get_bit(mut d.br, COEFFS_UPDATE_PROBA[idx])? == 1 {
+                        get_value(mut d.br, 8)?
+                    } else {
+                        COEFFS_PROBA0[idx]
+                    }
+                    d.proba[idx] = v
+                    p += 1
+                }
+                c += 1
+            }
+            b += 1
+        }
+        t += 1
+    }
+    d.use_skip_proba = get_bit(mut d.br, 128)? == 1
+    if d.use_skip_proba {
+        d.skip_p = get_value(mut d.br, 8)?
+    }
+    .Ok(())
+}
+
+/// The filter strength of every segment and block size (section 15).
+priv fn filter_strengths(mut d: Dec) {
+    let s: u64 = 0
+    while s < 4 {
+        let i4: u64 = 0
+        while i4 < 2 {
+            d.fst_ilevel[s][i4] = 0
+            d.fst_limit[s][i4] = 0
+            d.fst_hev[s][i4] = 0
+            i4 += 1
+        }
+        s += 1
+    }
+    if d.filter_type == 0 { return }
+    let s: u64 = 0
+    while s < 4 {
+        let base_level = if d.use_segment {
+            let l = d.filter_strength[s]
+            if d.absolute_delta { l } else { l + d.f_level.to_i64() }
+        } else {
+            d.f_level.to_i64()
+        }
+        let i4: u64 = 0
+        while i4 < 2 {
+            let level = base_level
+            if d.use_lf_delta {
+                level = level + d.ref_lf_delta[0]
+                if i4 == 1 { level = level + d.mode_lf_delta[0] }
+            }
+            level = clip_to(level, 0, 63)
+            if level > 0 {
+                let ilevel = level
+                if d.f_sharpness > 0 {
+                    if d.f_sharpness > 4 { ilevel = ilevel >> 2 } else { ilevel = ilevel >> 1 }
+                    let cap = (9 - d.f_sharpness).to_i64()
+                    if ilevel > cap { ilevel = cap }
+                }
+                if ilevel < 1 { ilevel = 1 }
+                d.fst_ilevel[s][i4] = ilevel.to_u64()
+                d.fst_limit[s][i4] = (2 * level + ilevel).to_u64()
+                d.fst_hev[s][i4] = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+            }
+            i4 += 1
+        }
+        s += 1
+    }
+}
+
+// ---------------------------------------------------------------- modes
+
+/// Parses the mode information of one macroblock from the header partition
+/// (section 11): the segment, the skip flag, the block size, the luma modes
+/// and the chroma mode.
+priv fn parse_intra_mode(mut d: Dec) -> Result<(), str> {
+    let mb_x = d.mb_x
+    let segment = if d.update_map {
+        if get_bit(mut d.br, d.segments_p[0])? == 0 {
+            get_bit(mut d.br, d.segments_p[1])?
+        } else {
+            get_bit(mut d.br, d.segments_p[2])? + 2
+        }
+    } else {
+        0
+    }
+    d.seg[mb_x] = segment
+    let skip = if d.use_skip_proba { get_bit(mut d.br, d.skip_p)? } else { 0 }
+    d.skip[mb_x] = skip
+    let is_i4x4 = if get_bit(mut d.br, 145)? == 0 { 1 } else { 0 }
+    d.is_i4x4[mb_x] = is_i4x4
+    if is_i4x4 == 0 {
+        // the 16x16 mode decision tree
+        let ymode = if get_bit(mut d.br, 156)? == 1 {
+            if get_bit(mut d.br, 128)? == 1 { 1 } else { 3 }
+        } else {
+            if get_bit(mut d.br, 163)? == 1 { 2 } else { 0 }
+        }
+        d.imodes[mb_x * 16] = ymode
+        let x: u64 = 0
+        while x < 4 { d.intra_t[mb_x * 4 + x] = ymode; x += 1 }
+        let y: u64 = 0
+        while y < 4 { d.intra_l[y] = ymode; y += 1 }
+    } else {
+        // the 4x4 mode tree, by the top and left modes
+        let y: u64 = 0
+        while y < 4 {
+            let ymode: u64 = d.intra_l[y]
+            let x: u64 = 0
+            while x < 4 {
+                let pbase = (d.intra_t[mb_x * 4 + x] * 10 + ymode) * 9
+                let i: i64 = K_Y_MODES_INTRA4[get_bit(mut d.br, K_B_MODES_PROBA[pbase])?]
+                let j = i
+                while j > 0 {
+                    let pi = K_B_MODES_PROBA[pbase + j.to_u64()]
+                    j = K_Y_MODES_INTRA4[(2 * j).to_u64() + get_bit(mut d.br, pi)?]
+                }
+                let new_m = (-j).to_u64()
+                d.intra_t[mb_x * 4 + x] = new_m
+                d.imodes[mb_x * 16 + y * 4 + x] = new_m
+                ymode = new_m
+                x += 1
+            }
+            d.intra_l[y] = ymode
+            y += 1
+        }
+    }
+    // the chroma mode tree
+    d.uvmode[mb_x] = if get_bit(mut d.br, 142)? == 0 {
+        0
+    } else if get_bit(mut d.br, 114)? == 0 {
+        2
+    } else if get_bit(mut d.br, 183)? == 1 {
+        1
+    } else {
+        3
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- residuals
+
+/// The large coefficient values of section 13.2, from the probabilities at
+/// `pidx + 3 .. pidx + 10`.
+priv fn get_large_value(mut d: Dec, k: u64, pidx: u64) -> Result<u64, str> {
+    let p3 = d.proba[pidx + 3]
+    if get_bit(mut d.parts[k], p3)? == 0 {
+        let p4 = d.proba[pidx + 4]
+        if get_bit(mut d.parts[k], p4)? == 0 {
+            return .Ok(2)
+        }
+        let p5 = d.proba[pidx + 5]
+        return .Ok(3 + get_bit(mut d.parts[k], p5)?)
+    }
+    let p6 = d.proba[pidx + 6]
+    if get_bit(mut d.parts[k], p6)? == 0 {
+        let p7 = d.proba[pidx + 7]
+        if get_bit(mut d.parts[k], p7)? == 0 {
+            return .Ok(5 + get_bit(mut d.parts[k], 159)?)
+        }
+        let v = 7 + 2 * get_bit(mut d.parts[k], 165)?
+        return .Ok(v + get_bit(mut d.parts[k], 145)?)
+    }
+    let p8 = d.proba[pidx + 8]
+    let bit1 = get_bit(mut d.parts[k], p8)?
+    let p9 = d.proba[pidx + 9 + bit1]
+    let bit0 = get_bit(mut d.parts[k], p9)?
+    let cat = 2 * bit1 + bit0
+    let acc: u64 = 0
+    if cat == 0 {
+        let i: u64 = 0
+        while i < 3 { acc = acc + acc + get_bit(mut d.parts[k], K_CAT3[i])?; i += 1 }
+    } else if cat == 1 {
+        let i: u64 = 0
+        while i < 4 { acc = acc + acc + get_bit(mut d.parts[k], K_CAT4[i])?; i += 1 }
+    } else if cat == 2 {
+        let i: u64 = 0
+        while i < 5 { acc = acc + acc + get_bit(mut d.parts[k], K_CAT5[i])?; i += 1 }
+    } else {
+        let i: u64 = 0
+        while i < 11 { acc = acc + acc + get_bit(mut d.parts[k], K_CAT6[i])?; i += 1 }
+    }
+    .Ok(acc + 3 + (8 << cat))
+}
+/// Decodes the coefficients of one 4x4 block starting at position `n0` into
+/// `d.coeffs[dst_at .. dst_at + 16]`; returns how many positions were read.
+priv fn get_coeffs(mut d: Dec, k: u64, t: u64, ctx: u64,
+                   dq0: i64, dq1: i64, n0: u64, dst_at: u64) -> Result<u64, str> {
+    let n: u64 = n0
+    let pidx: u64 = ((t * 8 + K_BANDS[n]) * 3 + ctx) * 11
+    while n < 16 {
+        let p0 = d.proba[pidx]
+        if get_bit(mut d.parts[k], p0)? == 0 {
+            return .Ok(n)
+        }
+        let p1 = d.proba[pidx + 1]
+        while get_bit(mut d.parts[k], p1)? == 0 {
+            n += 1
+            if n == 16 { return .Ok(16) }
+            pidx = ((t * 8 + K_BANDS[n]) * 3) * 11
+            p1 = d.proba[pidx + 1]
+        }
+        // a non-zero coefficient
+        let pctx = ((t * 8 + K_BANDS[n + 1]) * 3) * 11
+        let p2 = d.proba[pidx + 2]
+        let big = get_bit(mut d.parts[k], p2)?
+        let v = if big == 0 { 1 } else { get_large_value(mut d, k, pidx)? }
+        let pnext = if big == 0 { pctx + 11 } else { pctx + 22 }
+        let s = get_signed(mut d.parts[k], v.to_i64())?
+        let dq = if n > 0 { dq1 } else { dq0 }
+        d.coeffs[dst_at + K_ZIGZAG[n]] = s * dq
+        pidx = pnext
+        n += 1
+    }
+    .Ok(16)
+}
+
+/// The two-bit code of one 4x4 block for the non-zero context.
+priv fn nz_code_bits(nz_coeffs: u64, nz: u64, dc_nz: u64) -> u64 {
+    let c = if nz > 3 { 3 } else if nz > 1 { 2 } else { dc_nz }
+    (nz_coeffs << 2) | c
+}
+
+/// The 4x4 Walsh-Hadamard transform of the sixteen DC coefficients at `dst0`,
+/// written back as the DC coefficient of each 4x4 block.
+priv fn wht4(mut d: Dec, dst0: u64, dc: [i64; 16]) {
+    let tmp: [i64; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 4 {
+        let i0 = dc[i]
+        let i4 = dc[4 + i]
+        let i8 = dc[8 + i]
+        let i12 = dc[12 + i]
+        let a0 = i0 + i12
+        let a1 = i4 + i8
+        let a2 = i4 - i8
+        let a3 = i0 - i12
+        tmp[i] = a0 + a1
+        tmp[8 + i] = a0 - a1
+        tmp[4 + i] = a3 + a2
+        tmp[12 + i] = a3 - a2
+        i += 1
+    }
+    let i: u64 = 0
+    while i < 4 {
+        let dcx = tmp[i * 4] + 3
+        let a0 = dcx + tmp[i * 4 + 3]
+        let a1 = tmp[i * 4 + 1] + tmp[i * 4 + 2]
+        let a2 = tmp[i * 4 + 1] - tmp[i * 4 + 2]
+        let a3 = dcx - tmp[i * 4 + 3]
+        d.coeffs[dst0 + i * 64] = (a0 + a1) >> 3
+        d.coeffs[dst0 + i * 64 + 16] = (a3 + a2) >> 3
+        d.coeffs[dst0 + i * 64 + 32] = (a0 - a1) >> 3
+        d.coeffs[dst0 + i * 64 + 48] = (a3 - a2) >> 3
+        i += 1
+    }
+}
+
+/// Decodes the residual tokens of one macroblock (section 13); returns 1
+/// when no coefficient at all was non-zero.
+priv fn parse_residuals(mut d: Dec, k: u64) -> Result<u64, str> {
+    let mb_x = d.mb_x
+    let dst0 = mb_x * 384
+    let i: u64 = 0
+    while i < 384 { d.coeffs[dst0 + i] = 0; i += 1 }
+    let is_i4x4 = d.is_i4x4[mb_x]
+    let seg = d.seg[mb_x]
+    let dq_y1 = d.dq_y1[seg]
+    let dq_y2 = d.dq_y2[seg]
+    let dq_uv = d.dq_uv[seg]
+    let ac_t: u64 = 0
+    let first: u64 = 1
+    if is_i4x4 == 0 {
+        // the DC block of the 16x16 macroblock
+        let ctx = d.col_nz_dc[mb_x] + d.left_nz_dc
+        let nz = get_coeffs(mut d, k, 1, ctx, dq_y2[0], dq_y2[1], 0, dst0)?
+        let nz_dc_now = if nz > 0 { 1 } else { 0 }
+        d.col_nz_dc[mb_x] = nz_dc_now
+        d.left_nz_dc = nz_dc_now
+        // The 16 DC samples landed in dst0..dst0+15, but only the stride-16
+        // DC slot of each 4x4 sub-block may keep a value here; move them to a
+        // local and zero the run so the AC loop starts from clean zeros.
+        let dc: [i64; 16] = [0; 16]
+        let i: u64 = 0
+        while i < 16 {
+            dc[i] = d.coeffs[dst0 + i]
+            d.coeffs[dst0 + i] = 0
+            i += 1
+        }
+        if nz > 1 {
+            wht4(mut d, dst0, dc)
+        } else {
+            let dc0 = (dc[0] + 3) >> 3
+            let n: u64 = 0
+            while n < 16 { d.coeffs[dst0 + n * 16] = dc0; n += 1 }
+        }
+    } else {
+        ac_t = 3
+        first = 0
+    }
+    // the luma 4x4 blocks, four rows of four
+    let tnz: u64 = d.col_nz[mb_x] & 0x0F
+    let lnz: u64 = d.left_nz & 0x0F
+    let non_zero_y: u64 = 0
+    let non_zero_uv: u64 = 0
+    let y: u64 = 0
+    while y < 4 {
+        let l: u64 = lnz & 1
+        let nz_coeffs: u64 = 0
+        let dsta: u64 = dst0 + y * 64
+        let x: u64 = 0
+        while x < 4 {
+            let ctx = l + (tnz & 1)
+            let nz = get_coeffs(mut d, k, ac_t, ctx, dq_y1[0], dq_y1[1], first, dsta + x * 16)?
+            l = if nz > first { 1 } else { 0 }
+            tnz = (tnz >> 1) | (l << 7)
+            let dc_nz = if d.coeffs[dsta + x * 16] != 0 { 1 } else { 0 }
+            nz_coeffs = nz_code_bits(nz_coeffs, nz, dc_nz)
+            x += 1
+        }
+        tnz = tnz >> 4
+        lnz = (lnz >> 1) | (l << 7)
+        non_zero_y = (non_zero_y << 8) | nz_coeffs
+        y += 1
+    }
+    // the chroma blocks: two channels of two rows of two
+    let out_t_nz: u64 = tnz
+    let out_l_nz: u64 = lnz >> 4
+    let ch: u64 = 0
+    while ch < 4 {
+        let nz_coeffs: u64 = 0
+        let tnz2: u64 = d.col_nz[mb_x] >> (4 + ch)
+        let lnz2: u64 = d.left_nz >> (4 + ch)
+        let dsta: u64 = dst0 + 256 + ch * 32
+        let y2: u64 = 0
+        while y2 < 2 {
+            let l: u64 = lnz2 & 1
+            let x: u64 = 0
+            while x < 2 {
+                let ctx = l + (tnz2 & 1)
+                let nz = get_coeffs(mut d, k, 2, ctx, dq_uv[0], dq_uv[1], 0, dsta + (y2 * 2 + x) * 16)?
+                l = if nz > 0 { 1 } else { 0 }
+                tnz2 = (tnz2 >> 1) | (l << 3)
+                let dc_nz = if d.coeffs[dsta + (y2 * 2 + x) * 16] != 0 { 1 } else { 0 }
+                nz_coeffs = nz_code_bits(nz_coeffs, nz, dc_nz)
+                x += 1
+            }
+            tnz2 = tnz2 >> 2
+            lnz2 = (lnz2 >> 1) | (l << 5)
+            y2 += 1
+        }
+        non_zero_uv = non_zero_uv | (nz_coeffs << (4 * ch))
+        out_t_nz = out_t_nz | ((tnz2 << 4) << ch)
+        out_l_nz = out_l_nz | ((lnz2 & 0xF0) << ch)
+        ch += 2
+    }
+    d.col_nz[mb_x] = out_t_nz
+    d.left_nz = out_l_nz
+    d.non_zero_y[mb_x] = non_zero_y
+    d.non_zero_uv[mb_x] = non_zero_uv
+    .Ok(if (non_zero_y | non_zero_uv) == 0 { 1 } else { 0 })
+}
+
+/// One macroblock: its residuals, or the zeroing of a skipped one.
+priv fn decode_mb(mut d: Dec, k: u64) -> Result<bool, str> {
+    let mb_x = d.mb_x
+    let skip0 = if d.use_skip_proba { d.skip[mb_x] } else { 0 }
+    let skip: u64 = skip0
+    if skip0 == 0 {
+        skip = parse_residuals(mut d, k)?
+    } else {
+        d.left_nz = 0
+        d.col_nz[mb_x] = 0
+        if d.is_i4x4[mb_x] == 0 {
+            d.left_nz_dc = 0
+            d.col_nz_dc[mb_x] = 0
+        }
+        d.non_zero_y[mb_x] = 0
+        d.non_zero_uv[mb_x] = 0
+    }
+    if d.filter_type > 0 {
+        // inner filtering happens for 4x4 macroblocks and for any macroblock
+        // that carries residuals
+        d.f_inner[mb_x] = d.is_i4x4[mb_x] | (if skip == 0 { 1 } else { 0 })
+    }
+    .Ok(!d.parts[k].eof)
+}
+
+/// Parses, reconstructs and filters one macroblock row.
+priv fn process_row(mut d: Dec) -> Result<(), str> {
+    // the mode information of the whole row, from the header partition
+    let x: u64 = 0
+    while x < d.mb_w {
+        d.mb_x = x
+        parse_intra_mode(mut d)?
+        x += 1
+    }
+    // the residuals, from this row's token partition
+    let k = d.mb_y & d.num_parts_minus_one
+    d.mb_x = 0
+    while d.mb_x < d.mb_w {
+        let more = decode_mb(mut d, k)?
+        if !more { return .Err("premature end of the token partition") }
+        d.mb_x += 1
+    }
+    // the syntax state for the next row
+    d.left_nz = 0
+    d.left_nz_dc = 0
+    d.intra_l = [0, 0, 0, 0]
+    d.mb_x = 0
+    reconstruct_row(mut d)
+    filter_row(mut d)
+    d.mb_y += 1
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- planes
+
+/// The plane selector: 0 luma, 1 U, 2 V.
+/// Reads a sample; coordinates may be -1, which lands in the border.
+priv fn get_p(p: [u8], stride: u64, x: i64, y: i64) -> u64 {
+    let i = ((y + 1) * stride.to_i64() + x + 1).to_u64()
+    p[i].to_u64()
+}
+
+/// Writes a sample; coordinates may be -1, which lands in the border.
+priv fn set_p(mut p: Vec<u8>, stride: u64, x: i64, y: i64, v: u64) {
+    let i = ((y + 1) * stride.to_i64() + x + 1).to_u64()
+    p[i] = v.to_u8()
+}
+
+/// Reads a sample from the plane `which`.
+priv fn get_plane(d: Dec, which: u64, x: i64, y: i64) -> u64 {
+    if which == 0 {
+        get_p(d.y_plane, d.y_stride, x, y)
+    } else if which == 1 {
+        get_p(d.u_plane, d.uv_stride, x, y)
+    } else {
+        get_p(d.v_plane, d.uv_stride, x, y)
+    }
+}
+
+/// Writes a sample into the plane `which`.
+priv fn set_plane(mut d: Dec, which: u64, x: i64, y: i64, v: u64) {
+    if which == 0 {
+        set_p(mut d.y_plane, d.y_stride, x, y, v)
+    } else if which == 1 {
+        set_p(mut d.u_plane, d.uv_stride, x, y, v)
+    } else {
+        set_p(mut d.v_plane, d.uv_stride, x, y, v)
+    }
+}
+
+/// Fills a size x size block of the plane `which` with `v`.
+priv fn fill_plane(mut d: Dec, which: u64, x: i64, y: i64, size: u64, v: u64) {
+    let j: u64 = 0
+    while j < size {
+        let i: u64 = 0
+        while i < size {
+            set_plane(mut d, which, x + i.to_i64(), y + j.to_i64(), v)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------- transforms
+
+/// The AC3 constants: C1 = 20091 and C2 = 35468 (section 16.2).
+priv fn ac3_mul1(a: i64) -> i64 {
+    ((a * 20091) >> 16) + a
+}
+
+priv fn ac3_mul2(a: i64) -> i64 {
+    (a * 35468) >> 16
+}
+
+/// Adds a transform output to the plane `which`, clipping it.
+priv fn store_px(mut d: Dec, which: u64, x: i64, y: i64, v: i64) {
+    let cur = get_plane(d, which, x, y).to_i64()
+    set_plane(mut d, which, x, y, clip8(cur + (v >> 3)))
+}
+
+/// One 4x4 block of coefficients at `src0`, added at the plane pixel `x, y`.
+priv fn transform_one(mut d: Dec, which: u64, src0: u64, x: i64, y: i64) {
+    let c: [i64; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 4 {
+        let i0 = d.coeffs[src0 + i]
+        let i8 = d.coeffs[src0 + 8 + i]
+        let i4 = d.coeffs[src0 + 4 + i]
+        let i12 = d.coeffs[src0 + 12 + i]
+        let a = i0 + i8
+        let b = i0 - i8
+        let cc = ac3_mul2(i4) - ac3_mul1(i12)
+        let dd = ac3_mul1(i4) + ac3_mul2(i12)
+        c[i * 4] = a + dd
+        c[i * 4 + 1] = b + cc
+        c[i * 4 + 2] = b - cc
+        c[i * 4 + 3] = a - dd
+        i += 1
+    }
+    let i: u64 = 0
+    while i < 4 {
+        let dc = c[i] + 4
+        let a = dc + c[i + 8]
+        let b = dc - c[i + 8]
+        let cc = ac3_mul2(c[i + 4]) - ac3_mul1(c[i + 12])
+        let dd = ac3_mul1(c[i + 4]) + ac3_mul2(c[i + 12])
+        store_px(mut d, which, x, y + i.to_i64(), a + dd)
+        store_px(mut d, which, x + 1, y + i.to_i64(), b + cc)
+        store_px(mut d, which, x + 2, y + i.to_i64(), b - cc)
+        store_px(mut d, which, x + 3, y + i.to_i64(), a - dd)
+        i += 1
+    }
+}
+
+/// The special transform with only in[0], in[1] and in[4] non-zero.
+priv fn transform_ac3(mut d: Dec, which: u64, src0: u64, x: i64, y: i64) {
+    let a = d.coeffs[src0] + 4
+    let c4 = ac3_mul2(d.coeffs[src0 + 4])
+    let d4 = ac3_mul1(d.coeffs[src0 + 4])
+    let c1 = ac3_mul2(d.coeffs[src0 + 1])
+    let d1 = ac3_mul1(d.coeffs[src0 + 1])
+    let row: u64 = 0
+    while row < 4 {
+        let dc = if row == 0 { a + d4 } else if row == 1 { a + c4 } else if row == 2 { a - c4 } else { a - d4 }
+        store_px(mut d, which, x, y + row.to_i64(), dc + d1)
+        store_px(mut d, which, x + 1, y + row.to_i64(), dc + c1)
+        store_px(mut d, which, x + 2, y + row.to_i64(), dc - c1)
+        store_px(mut d, which, x + 3, y + row.to_i64(), dc - d1)
+        row += 1
+    }
+}
+
+/// The DC-only transform: every sample becomes in[0] + 4.
+priv fn transform_dc(mut d: Dec, which: u64, src0: u64, x: i64, y: i64, size: u64) {
+    let add = (d.coeffs[src0] + 4) >> 3
+    let j: u64 = 0
+    while j < size {
+        let i: u64 = 0
+        while i < size {
+            let cur = get_plane(d, which, x + i.to_i64(), y + j.to_i64()).to_i64()
+            set_plane(mut d, which, x + i.to_i64(), y + j.to_i64(), clip8(cur + add))
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Two 4x4 blocks side by side; `do_two` says whether the right one runs too.
+priv fn transform_two(mut d: Dec, which: u64, src0: u64, x: i64, y: i64, do_two: bool) {
+    transform_one(mut d, which, src0, x, y)
+    if do_two { transform_one(mut d, which, src0 + 16, x + 4, y) }
+}
+
+/// The two 8x4 chroma blocks at `src0`.
+priv fn transform_uv(mut d: Dec, which: u64, src0: u64, x: i64, y: i64) {
+    transform_two(mut d, which, src0, x, y, true)
+    transform_two(mut d, which, src0 + 32, x, y + 4, true)
+}
+
+/// The DC-only chroma transform, per non-zero block.
+priv fn transform_dcuv(mut d: Dec, which: u64, src0: u64, x: i64, y: i64) {
+    if d.coeffs[src0] != 0 { transform_dc(mut d, which, src0, x, y, 4) }
+    if d.coeffs[src0 + 16] != 0 { transform_dc(mut d, which, src0 + 16, x + 4, y, 4) }
+    if d.coeffs[src0 + 32] != 0 { transform_dc(mut d, which, src0 + 32, x, y + 4, 4) }
+    if d.coeffs[src0 + 48] != 0 { transform_dc(mut d, which, src0 + 48, x + 4, y + 4, 4) }
+}
+
+/// One luma block: the transform chosen by the top two bits of `bits`.
+priv fn do_transform(mut d: Dec, src0: u64, x: i64, y: i64, bits: u64) {
+    let which = (bits >> 30) & 3
+    if which == 3 {
+        transform_two(mut d, 0, src0, x, y, false)
+    } else if which == 2 {
+        transform_ac3(mut d, 0, src0, x, y)
+    } else if which == 1 {
+        transform_dc(mut d, 0, src0, x, y, 4)
+    }
+}
+
+/// One chroma block pair: the transform chosen by the low bits of `bits`.
+/// `which` is 1 for U and 2 for V; the bits decide the transform kind.
+priv fn do_uv_transform(mut d: Dec, src0: u64, x: i64, y: i64, bits: u64, which: u64) {
+    if bits & 0xFF != 0 {
+        if bits & 0xAA != 0 {
+            transform_uv(mut d, which, src0, x, y)
+        } else {
+            transform_dcuv(mut d, which, src0, x, y)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- prediction
+
+/// TrueMotion: every sample is `top + left - top_left`, clamped (16.4).
+priv fn pred_tm(mut p: Vec<u8>, stride: u64, x: i64, y: i64, size: u64) {
+    let topm1 = get_p(p, stride, x - 1, y - 1).to_i64()
+    let j: i64 = 0
+    while j < size.to_i64() {
+        let left = get_p(p, stride, x - 1, y + j).to_i64()
+        let i: i64 = 0
+        while i < size.to_i64() {
+            let top = get_p(p, stride, x + i, y - 1).to_i64()
+            set_p(mut p, stride, x + i, y + j, clip_to(top + left - topm1, 0, 255).to_u64())
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// The DC predictor: the average of the top and left samples, or half of it
+/// when one side is missing, or 0x80 when both are.
+priv fn dc_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64, size: u64,
+                has_top: bool, has_left: bool) {
+    if !has_top && !has_left {
+        fill_pred_p(mut p, stride, x, y, size, 128)
+        return
+    }
+    let base = if has_top && has_left { size.to_i64() } else { size.to_i64() / 2 }
+    let sum: i64 = base
+    let i: i64 = 0
+    while i < size.to_i64() {
+        if has_top { sum += get_p(p, stride, x + i, y - 1).to_i64() }
+        if has_left { sum += get_p(p, stride, x - 1, y + i).to_i64() }
+        i += 1
+    }
+    let sh = if has_top && has_left { log2floor(size * 2) } else { log2floor(size) }
+    let v = (sum >> sh.to_i64()).to_u64()
+    fill_pred_p(mut p, stride, x, y, size, v)
+}
+
+/// Fills a block of a prediction plane.
+priv fn fill_pred_p(mut p: Vec<u8>, stride: u64, x: i64, y: i64, size: u64, v: u64) {
+    let j: i64 = 0
+    while j < size.to_i64() {
+        let i: i64 = 0
+        while i < size.to_i64() {
+            set_p(mut p, stride, x + i, y + j, v)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Vertical: the top row repeated.
+priv fn ve_copy(mut p: Vec<u8>, stride: u64, x: i64, y: i64, size: u64) {
+    let j: i64 = 0
+    while j < size.to_i64() {
+        let i: i64 = 0
+        while i < size.to_i64() {
+            set_p(mut p, stride, x + i, y + j, get_p(p, stride, x + i, y - 1))
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Horizontal: the left sample of each row, repeated across that row.
+priv fn he_copy(mut p: Vec<u8>, stride: u64, x: i64, y: i64, size: u64) {
+    let j: i64 = 0
+    while j < size.to_i64() {
+        let left = get_p(p, stride, x - 1, y + j).to_i64()
+        let i: i64 = 0
+        while i < size.to_i64() {
+            set_p(mut p, stride, x + i, y + j, left.to_u64())
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Vertical, 4x4: the top row smoothed by the average of three.
+priv fn ve4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let v0 = avg3(get_p(p, stride, x - 1, y - 1), get_p(p, stride, x, y - 1), get_p(p, stride, x + 1, y - 1))
+    let v1 = avg3(get_p(p, stride, x, y - 1), get_p(p, stride, x + 1, y - 1), get_p(p, stride, x + 2, y - 1))
+    let v2 = avg3(get_p(p, stride, x + 1, y - 1), get_p(p, stride, x + 2, y - 1), get_p(p, stride, x + 3, y - 1))
+    let v3 = avg3(get_p(p, stride, x + 2, y - 1), get_p(p, stride, x + 3, y - 1), get_p(p, stride, x + 4, y - 1))
+    let j: i64 = 0
+    while j < 4 {
+        set_p(mut p, stride, x, y + j, v0)
+        set_p(mut p, stride, x + 1, y + j, v1)
+        set_p(mut p, stride, x + 2, y + j, v2)
+        set_p(mut p, stride, x + 3, y + j, v3)
+        j += 1
+    }
+}
+
+/// Horizontal, 4x4: the left column smoothed by the average of three.
+priv fn he4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let a = get_p(p, stride, x - 1, y - 1)
+    let b = get_p(p, stride, x - 1, y)
+    let c = get_p(p, stride, x - 1, y + 1)
+    let dd = get_p(p, stride, x - 1, y + 2)
+    let e = get_p(p, stride, x - 1, y + 3)
+    let r0 = avg3(a, b, c)
+    let r1 = avg3(b, c, dd)
+    let r2 = avg3(c, dd, e)
+    let r3 = avg3(dd, e, e)
+    let j: i64 = 0
+    while j < 4 {
+        let v = if j == 0 { r0 } else if j == 1 { r1 } else if j == 2 { r2 } else { r3 }
+        let i: i64 = 0
+        while i < 4 {
+            set_p(mut p, stride, x + i, y + j, v)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Right-down diagonal.
+priv fn rd4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let ii = get_p(p, stride, x - 1, y)
+    let jj = get_p(p, stride, x - 1, y + 1)
+    let kk = get_p(p, stride, x - 1, y + 2)
+    let ll = get_p(p, stride, x - 1, y + 3)
+    let xp = get_p(p, stride, x - 1, y - 1)
+    let a = get_p(p, stride, x, y - 1)
+    let b = get_p(p, stride, x + 1, y - 1)
+    let c = get_p(p, stride, x + 2, y - 1)
+    let dd = get_p(p, stride, x + 3, y - 1)
+    set_p(mut p, stride, x, y + 3, avg3(jj, kk, ll))
+    let v1 = avg3(ii, jj, kk)
+    set_p(mut p, stride, x + 1, y + 3, v1)
+    set_p(mut p, stride, x, y + 2, v1)
+    let v2 = avg3(xp, ii, jj)
+    set_p(mut p, stride, x + 2, y + 3, v2)
+    set_p(mut p, stride, x + 1, y + 2, v2)
+    set_p(mut p, stride, x, y + 1, v2)
+    let v3 = avg3(a, xp, ii)
+    set_p(mut p, stride, x + 3, y + 3, v3)
+    set_p(mut p, stride, x + 2, y + 2, v3)
+    set_p(mut p, stride, x + 1, y + 1, v3)
+    set_p(mut p, stride, x, y, v3)
+    let v4 = avg3(b, a, xp)
+    set_p(mut p, stride, x + 3, y + 2, v4)
+    set_p(mut p, stride, x + 2, y + 1, v4)
+    set_p(mut p, stride, x + 1, y, v4)
+    let v5 = avg3(c, b, a)
+    set_p(mut p, stride, x + 3, y + 1, v5)
+    set_p(mut p, stride, x + 2, y, v5)
+    set_p(mut p, stride, x + 3, y, avg3(dd, c, b))
+}
+
+/// Left-down diagonal.
+priv fn ld4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let a = get_p(p, stride, x, y - 1)
+    let b = get_p(p, stride, x + 1, y - 1)
+    let c = get_p(p, stride, x + 2, y - 1)
+    let dd = get_p(p, stride, x + 3, y - 1)
+    let e = get_p(p, stride, x + 4, y - 1)
+    let f = get_p(p, stride, x + 5, y - 1)
+    let g = get_p(p, stride, x + 6, y - 1)
+    let h = get_p(p, stride, x + 7, y - 1)
+    set_p(mut p, stride, x, y, avg3(a, b, c))
+    let v1 = avg3(b, c, dd)
+    set_p(mut p, stride, x + 1, y, v1)
+    set_p(mut p, stride, x, y + 1, v1)
+    let v2 = avg3(c, dd, e)
+    set_p(mut p, stride, x + 2, y, v2)
+    set_p(mut p, stride, x + 1, y + 1, v2)
+    set_p(mut p, stride, x, y + 2, v2)
+    let v3 = avg3(dd, e, f)
+    set_p(mut p, stride, x + 3, y, v3)
+    set_p(mut p, stride, x + 2, y + 1, v3)
+    set_p(mut p, stride, x + 1, y + 2, v3)
+    set_p(mut p, stride, x, y + 3, v3)
+    let v4 = avg3(e, f, g)
+    set_p(mut p, stride, x + 3, y + 1, v4)
+    set_p(mut p, stride, x + 2, y + 2, v4)
+    set_p(mut p, stride, x + 1, y + 3, v4)
+    let v5 = avg3(f, g, h)
+    set_p(mut p, stride, x + 3, y + 2, v5)
+    set_p(mut p, stride, x + 2, y + 3, v5)
+    set_p(mut p, stride, x + 3, y + 3, avg3(g, h, h))
+}
+
+/// Vertical-right diagonal.
+priv fn vr4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let ii = get_p(p, stride, x - 1, y)
+    let jj = get_p(p, stride, x - 1, y + 1)
+    let kk = get_p(p, stride, x - 1, y + 2)
+    let xp = get_p(p, stride, x - 1, y - 1)
+    let a = get_p(p, stride, x, y - 1)
+    let b = get_p(p, stride, x + 1, y - 1)
+    let c = get_p(p, stride, x + 2, y - 1)
+    let dd = get_p(p, stride, x + 3, y - 1)
+    let v0 = avg2(xp, a)
+    set_p(mut p, stride, x, y, v0)
+    set_p(mut p, stride, x + 1, y + 2, v0)
+    let v1 = avg2(a, b)
+    set_p(mut p, stride, x + 1, y, v1)
+    set_p(mut p, stride, x + 2, y + 2, v1)
+    let v2 = avg2(b, c)
+    set_p(mut p, stride, x + 2, y, v2)
+    set_p(mut p, stride, x + 3, y + 2, v2)
+    set_p(mut p, stride, x + 3, y, avg2(c, dd))
+    set_p(mut p, stride, x, y + 3, avg3(kk, jj, ii))
+    set_p(mut p, stride, x, y + 2, avg3(jj, ii, xp))
+    let v3 = avg3(ii, xp, a)
+    set_p(mut p, stride, x, y + 1, v3)
+    set_p(mut p, stride, x + 1, y + 3, v3)
+    let v4 = avg3(xp, a, b)
+    set_p(mut p, stride, x + 1, y + 1, v4)
+    set_p(mut p, stride, x + 2, y + 3, v4)
+    let v5 = avg3(a, b, c)
+    set_p(mut p, stride, x + 2, y + 1, v5)
+    set_p(mut p, stride, x + 3, y + 3, v5)
+    set_p(mut p, stride, x + 3, y + 1, avg3(b, c, dd))
+}
+
+/// Vertical-left diagonal.
+priv fn vl4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let a = get_p(p, stride, x, y - 1)
+    let b = get_p(p, stride, x + 1, y - 1)
+    let c = get_p(p, stride, x + 2, y - 1)
+    let dd = get_p(p, stride, x + 3, y - 1)
+    let e = get_p(p, stride, x + 4, y - 1)
+    let f = get_p(p, stride, x + 5, y - 1)
+    let g = get_p(p, stride, x + 6, y - 1)
+    let h = get_p(p, stride, x + 7, y - 1)
+    let v0 = avg2(a, b)
+    set_p(mut p, stride, x, y, v0)
+    let v1 = avg2(b, c)
+    set_p(mut p, stride, x + 1, y, v1)
+    set_p(mut p, stride, x, y + 2, v1)
+    let v2 = avg2(c, dd)
+    set_p(mut p, stride, x + 2, y, v2)
+    set_p(mut p, stride, x + 1, y + 2, v2)
+    let v3 = avg2(dd, e)
+    set_p(mut p, stride, x + 3, y, v3)
+    set_p(mut p, stride, x + 2, y + 2, v3)
+    set_p(mut p, stride, x, y + 1, avg3(a, b, c))
+    let v4 = avg3(b, c, dd)
+    set_p(mut p, stride, x + 1, y + 1, v4)
+    set_p(mut p, stride, x, y + 3, v4)
+    let v5 = avg3(c, dd, e)
+    set_p(mut p, stride, x + 2, y + 1, v5)
+    set_p(mut p, stride, x + 1, y + 3, v5)
+    let v6 = avg3(dd, e, f)
+    set_p(mut p, stride, x + 3, y + 1, v6)
+    set_p(mut p, stride, x + 2, y + 3, v6)
+    set_p(mut p, stride, x + 3, y + 2, avg3(e, f, g))
+    set_p(mut p, stride, x + 3, y + 3, avg3(f, g, h))
+}
+
+/// Horizontal-up diagonal.
+priv fn hu4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let ii = get_p(p, stride, x - 1, y)
+    let jj = get_p(p, stride, x - 1, y + 1)
+    let kk = get_p(p, stride, x - 1, y + 2)
+    let ll = get_p(p, stride, x - 1, y + 3)
+    let v0 = avg2(ii, jj)
+    set_p(mut p, stride, x, y, v0)
+    let v1 = avg2(jj, kk)
+    set_p(mut p, stride, x + 2, y, v1)
+    set_p(mut p, stride, x, y + 1, v1)
+    let v2 = avg2(kk, ll)
+    set_p(mut p, stride, x + 2, y + 1, v2)
+    set_p(mut p, stride, x, y + 2, v2)
+    let v3 = avg3(ii, jj, kk)
+    set_p(mut p, stride, x + 1, y, v3)
+    let v4 = avg3(jj, kk, ll)
+    set_p(mut p, stride, x + 3, y, v4)
+    set_p(mut p, stride, x + 1, y + 1, v4)
+    let v5 = avg3(kk, ll, ll)
+    set_p(mut p, stride, x + 3, y + 1, v5)
+    set_p(mut p, stride, x + 1, y + 2, v5)
+    set_p(mut p, stride, x + 3, y + 2, ll)
+    set_p(mut p, stride, x + 2, y + 2, ll)
+    set_p(mut p, stride, x, y + 3, ll)
+    set_p(mut p, stride, x + 1, y + 3, ll)
+    set_p(mut p, stride, x + 2, y + 3, ll)
+    set_p(mut p, stride, x + 3, y + 3, ll)
+}
+
+/// Horizontal-down diagonal.
+priv fn hd4_pred(mut p: Vec<u8>, stride: u64, x: i64, y: i64) {
+    let ii = get_p(p, stride, x - 1, y)
+    let jj = get_p(p, stride, x - 1, y + 1)
+    let kk = get_p(p, stride, x - 1, y + 2)
+    let ll = get_p(p, stride, x - 1, y + 3)
+    let xp = get_p(p, stride, x - 1, y - 1)
+    let a = get_p(p, stride, x, y - 1)
+    let b = get_p(p, stride, x + 1, y - 1)
+    let c = get_p(p, stride, x + 2, y - 1)
+    let v0 = avg2(ii, xp)
+    set_p(mut p, stride, x, y, v0)
+    set_p(mut p, stride, x + 2, y + 1, v0)
+    let v1 = avg2(jj, ii)
+    set_p(mut p, stride, x, y + 1, v1)
+    set_p(mut p, stride, x + 2, y + 2, v1)
+    let v2 = avg2(kk, jj)
+    set_p(mut p, stride, x, y + 2, v2)
+    set_p(mut p, stride, x + 2, y + 3, v2)
+    set_p(mut p, stride, x, y + 3, avg2(ll, kk))
+    set_p(mut p, stride, x + 3, y, avg3(a, b, c))
+    set_p(mut p, stride, x + 2, y, avg3(xp, a, b))
+    let v3 = avg3(ii, xp, a)
+    set_p(mut p, stride, x + 1, y, v3)
+    set_p(mut p, stride, x + 3, y + 1, v3)
+    let v4 = avg3(jj, ii, xp)
+    set_p(mut p, stride, x + 1, y + 1, v4)
+    set_p(mut p, stride, x + 3, y + 2, v4)
+    let v5 = avg3(kk, jj, ii)
+    set_p(mut p, stride, x + 1, y + 2, v5)
+    set_p(mut p, stride, x + 3, y + 3, v5)
+    set_p(mut p, stride, x + 1, y + 3, avg3(ll, kk, jj))
+}
+
+/// The luma 4x4 predictor dispatch.
+priv fn pred4(mut p: Vec<u8>, stride: u64, mode: u64, x: i64, y: i64) {
+    if mode == 0 {
+        dc_pred(mut p, stride, x, y, 4, true, true)
+    } else if mode == 1 {
+        pred_tm(mut p, stride, x, y, 4)
+    } else if mode == 2 {
+        ve4_pred(mut p, stride, x, y)
+    } else if mode == 3 {
+        he4_pred(mut p, stride, x, y)
+    } else if mode == 4 {
+        rd4_pred(mut p, stride, x, y)
+    } else if mode == 5 {
+        vr4_pred(mut p, stride, x, y)
+    } else if mode == 6 {
+        ld4_pred(mut p, stride, x, y)
+    } else if mode == 7 {
+        vl4_pred(mut p, stride, x, y)
+    } else if mode == 8 {
+        hd4_pred(mut p, stride, x, y)
+    } else {
+        hu4_pred(mut p, stride, x, y)
+    }
+}
+
+/// The 16x16 luma predictor dispatch; `mode` is already checked.
+priv fn pred16(mut p: Vec<u8>, stride: u64, mode: u64, x: i64, y: i64) {
+    if mode == 0 {
+        dc_pred(mut p, stride, x, y, 16, true, true)
+    } else if mode == 1 {
+        pred_tm(mut p, stride, x, y, 16)
+    } else if mode == 2 {
+        ve_copy(mut p, stride, x, y, 16)
+    } else if mode == 3 {
+        he_copy(mut p, stride, x, y, 16)
+    } else if mode == 4 {
+        dc_pred(mut p, stride, x, y, 16, false, true)
+    } else if mode == 5 {
+        dc_pred(mut p, stride, x, y, 16, true, false)
+    } else {
+        dc_pred(mut p, stride, x, y, 16, false, false)
+    }
+}
+
+/// The 8x8 chroma predictor dispatch; `mode` is already checked.
+priv fn pred_chroma(mut p: Vec<u8>, stride: u64, mode: u64, x: i64, y: i64) {
+    if mode == 0 {
+        dc_pred(mut p, stride, x, y, 8, true, true)
+    } else if mode == 1 {
+        pred_tm(mut p, stride, x, y, 8)
+    } else if mode == 2 {
+        ve_copy(mut p, stride, x, y, 8)
+    } else if mode == 3 {
+        he_copy(mut p, stride, x, y, 8)
+    } else if mode == 4 {
+        dc_pred(mut p, stride, x, y, 8, false, true)
+    } else if mode == 5 {
+        dc_pred(mut p, stride, x, y, 8, true, false)
+    } else {
+        dc_pred(mut p, stride, x, y, 8, false, false)
+    }
+}
+
+/// The mode of a block at the picture border falls back to a flat predictor.
+priv fn check_mode(mb_x: u64, mb_y: u64, mode: u64) -> u64 {
+    if mode != 0 { return mode }
+    if mb_x == 0 {
+        if mb_y == 0 { 6 } else { 5 }
+    } else {
+        if mb_y == 0 { 4 } else { 0 }
+    }
+}
+
+/// The 4x4 blocks of the right column take their top samples from the
+/// macroblock to the right, or from their own left column at the border.
+priv fn replicate_top_right(mut d: Dec, mb_x: u64, mb_y: u64) {
+    let col = (mb_x * 16 + 16).to_i64()
+    let row0 = (mb_y * 16).to_i64() - 1
+    let s0: u64 = 127
+    let s1: u64 = 127
+    let s2: u64 = 127
+    let s3: u64 = 127
+    if mb_y > 0 {
+        if mb_x < d.mb_w - 1 {
+            // the next macroblock's stashed top samples, unfiltered
+            let base = (mb_x + 1) * 16
+            s0 = d.top_y[base].to_u64()
+            s1 = d.top_y[base + 1].to_u64()
+            s2 = d.top_y[base + 2].to_u64()
+            s3 = d.top_y[base + 3].to_u64()
+        } else {
+            let v = d.top_y[mb_x * 16 + 15].to_u64()
+            s0 = v
+            s1 = v
+            s2 = v
+            s3 = v
+        }
+    }
+    let r: u64 = 0
+    while r < 4 {
+        let ry = row0 + (r * 4).to_i64()
+        set_p(mut d.y_plane, d.y_stride, col, ry, s0)
+        set_p(mut d.y_plane, d.y_stride, col + 1, ry, s1)
+        set_p(mut d.y_plane, d.y_stride, col + 2, ry, s2)
+        set_p(mut d.y_plane, d.y_stride, col + 3, ry, s3)
+        r += 1
+    }
+}
+
+/// Predicts and transforms every macroblock of the current row.
+priv fn reconstruct_row(mut d: Dec) {
+    load_top_border(mut d)
+    let mb_y = d.mb_y
+    let x: u64 = 0
+    while x < d.mb_w {
+        let mb_x = x
+        let bx = (mb_x * 16).to_i64()
+        let by = (mb_y * 16).to_i64()
+        if d.is_i4x4[mb_x] == 1 {
+            replicate_top_right(mut d, mb_x, mb_y)
+        }
+        if d.is_i4x4[mb_x] == 0 {
+            let m = check_mode(mb_x, mb_y, d.imodes[mb_x * 16])
+            pred16(mut d.y_plane, d.y_stride, m, bx, by)
+            let bits: u64 = d.non_zero_y[mb_x]
+            let n: u64 = 0
+            while n < 16 {
+                if bits != 0 {
+                    do_transform(mut d, mb_x * 384 + n * 16, bx + ((n % 4) * 4).to_i64(), by + ((n / 4) * 4).to_i64(), bits)
+                }
+                bits = bits << 2
+                n += 1
+            }
+        } else {
+            let bits: u64 = d.non_zero_y[mb_x]
+            let n: u64 = 0
+            while n < 16 {
+                let mode = d.imodes[mb_x * 16 + n]
+                pred4(mut d.y_plane, d.y_stride, mode, bx + ((n % 4) * 4).to_i64(), by + ((n / 4) * 4).to_i64())
+                do_transform(mut d, mb_x * 384 + n * 16, bx + ((n % 4) * 4).to_i64(), by + ((n / 4) * 4).to_i64(), bits)
+                bits = bits << 2
+                n += 1
+            }
+        }
+        // the chroma of this macroblock
+        let cm = check_mode(mb_x, mb_y, d.uvmode[mb_x])
+        let cx = (mb_x * 8).to_i64()
+        let cy = (mb_y * 8).to_i64()
+        pred_chroma(mut d.u_plane, d.uv_stride, cm, cx, cy)
+        pred_chroma(mut d.v_plane, d.uv_stride, cm, cx, cy)
+        let bits_uv = d.non_zero_uv[mb_x]
+        do_uv_transform(mut d, mb_x * 384 + 256, cx, cy, bits_uv, 1)
+        do_uv_transform(mut d, mb_x * 384 + 320, cx, cy, bits_uv >> 8, 2)
+        x += 1
+    }
+    stash_top(mut d)
+    // put the filtered top border back: prediction is done with the unfiltered
+    // copy, and the vertical loop filter and the output both need the filtered
+    // samples that the row above produced
+    if d.mb_y > 0 {
+        let row = (d.mb_y * 16 - 1).to_i64()
+        let crow = (d.mb_y * 8 - 1).to_i64()
+        let i: u64 = 0
+        while i < d.mb_w * 16 {
+            set_p(mut d.y_plane, d.y_stride, i.to_i64(), row, d.filt_y[i].to_u64())
+            i += 1
+        }
+        let i: u64 = 0
+        while i < d.mb_w * 8 {
+            set_p(mut d.u_plane, d.uv_stride, i.to_i64(), crow, d.filt_u[i].to_u64())
+            set_p(mut d.v_plane, d.uv_stride, i.to_i64(), crow, d.filt_v[i].to_u64())
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- loop filter
+
+/// The 2-tap kernel: smooths the edge between the samples at `x, y` and
+/// `x + ex, y + ey` (section 15.3.1). The edge direction is `(ex, ey)`.
+priv fn df2(mut p: Vec<u8>, stride: u64, x: i64, y: i64, ex: i64, ey: i64) {
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    let a = 3 * (q0 - p0) + clip_to(p1 - q1, -128, 127)
+    let a1 = clip_to((a + 4) >> 3, -16, 15)
+    let a2 = clip_to((a + 3) >> 3, -16, 15)
+    set_p(mut p, stride, x + ex, y + ey, clip8(p0 + a2))
+    set_p(mut p, stride, x, y, clip8(q0 - a1))
+}
+
+/// The 4-tap kernel of the inner edges (section 15.3.2).
+priv fn df4(mut p: Vec<u8>, stride: u64, x: i64, y: i64, ex: i64, ey: i64) {
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    let a = 3 * (q0 - p0)
+    let a1 = clip_to((a + 4) >> 3, -16, 15)
+    let a2 = clip_to((a + 3) >> 3, -16, 15)
+    let a3 = (a1 + 1) >> 1
+    set_p(mut p, stride, x + 2 * ex, y + 2 * ey, clip8(p1 + a3))
+    set_p(mut p, stride, x + ex, y + ey, clip8(p0 + a2))
+    set_p(mut p, stride, x, y, clip8(q0 - a1))
+    set_p(mut p, stride, x - ex, y - ey, clip8(q1 - a3))
+}
+
+/// The 6-tap kernel, used where neither side of the edge is steep.
+priv fn df6(mut p: Vec<u8>, stride: u64, x: i64, y: i64, ex: i64, ey: i64) {
+    let p2 = get_p(p, stride, x + 3 * ex, y + 3 * ey).to_i64()
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    let q2 = get_p(p, stride, x - 2 * ex, y - 2 * ey).to_i64()
+    let a = clip_to(3 * (q0 - p0) + clip_to(p1 - q1, -128, 127), -128, 127)
+    let a1 = (27 * a + 63) >> 7
+    let a2 = (18 * a + 63) >> 7
+    let a3 = (9 * a + 63) >> 7
+    set_p(mut p, stride, x + 3 * ex, y + 3 * ey, clip8(p2 + a3))
+    set_p(mut p, stride, x + 2 * ex, y + 2 * ey, clip8(p1 + a2))
+    set_p(mut p, stride, x + ex, y + ey, clip8(p0 + a1))
+    set_p(mut p, stride, x, y, clip8(q0 - a1))
+    set_p(mut p, stride, x - ex, y - ey, clip8(q1 - a2))
+    set_p(mut p, stride, x - 2 * ex, y - 2 * ey, clip8(q2 - a3))
+}
+
+/// Whether the edge at `x, y` is soft enough to filter.
+priv fn needs_filter(p: [u8], stride: u64, x: i64, y: i64,
+                     ex: i64, ey: i64, t: i64) -> bool {
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    4 * (p0 - q0).abs() + (p1 - q1).abs() <= t
+}
+
+/// Whether the edge is soft enough to filter, and the pixels around it are
+/// flat enough for the 6-tap kernel to be safe.
+priv fn needs_filter2(p: [u8], stride: u64, x: i64, y: i64,
+                      ex: i64, ey: i64, t: i64, it: i64) -> bool {
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let p2 = get_p(p, stride, x + 3 * ex, y + 3 * ey).to_i64()
+    let p3 = get_p(p, stride, x + 4 * ex, y + 4 * ey).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    let q2 = get_p(p, stride, x - 2 * ex, y - 2 * ey).to_i64()
+    let q3 = get_p(p, stride, x - 3 * ex, y - 3 * ey).to_i64()
+    if 4 * (p0 - q0).abs() + (p1 - q1).abs() > t {
+        return false
+    }
+    (p3 - p2).abs() <= it && (p2 - p1).abs() <= it && (p1 - p0).abs() <= it &&
+    (q3 - q2).abs() <= it && (q2 - q1).abs() <= it && (q1 - q0).abs() <= it
+}
+
+/// Whether either side of the edge is steep, which forces the 2-tap kernel.
+priv fn hev_check(p: [u8], stride: u64, x: i64, y: i64,
+                  ex: i64, ey: i64, thresh: i64) -> bool {
+    let p1 = get_p(p, stride, x + 2 * ex, y + 2 * ey).to_i64()
+    let p0 = get_p(p, stride, x + ex, y + ey).to_i64()
+    let q0 = get_p(p, stride, x, y).to_i64()
+    let q1 = get_p(p, stride, x - ex, y - ey).to_i64()
+    (p1 - p0).abs() > thresh || (q1 - q0).abs() > thresh
+}
+
+/// The 6-tap filter loop over `size` edges.
+priv fn filter_loop26(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                      ex: i64, ey: i64, sx: i64, sy: i64, size: u64,
+                      thresh: u64, ithresh: u64, hev_thresh: u64) {
+    let t2 = (2 * thresh + 1).to_i64()
+    let it = ithresh.to_i64()
+    let ht = hev_thresh.to_i64()
+    let i: u64 = 0
+    while i < size {
+        let px = x0 + i.to_i64() * sx
+        let py = y0 + i.to_i64() * sy
+        if needs_filter2(p, stride, px, py, ex, ey, t2, it) {
+            if hev_check(p, stride, px, py, ex, ey, ht) {
+                df2(mut p, stride, px, py, ex, ey)
+            } else {
+                df6(mut p, stride, px, py, ex, ey)
+            }
+        }
+        i += 1
+    }
+}
+
+/// The 4-tap filter loop over `size` edges, for the inner ones.
+priv fn filter_loop24(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                      ex: i64, ey: i64, sx: i64, sy: i64, size: u64,
+                      thresh: u64, ithresh: u64, hev_thresh: u64) {
+    let t2 = (2 * thresh + 1).to_i64()
+    let it = ithresh.to_i64()
+    let ht = hev_thresh.to_i64()
+    let i: u64 = 0
+    while i < size {
+        let px = x0 + i.to_i64() * sx
+        let py = y0 + i.to_i64() * sy
+        if needs_filter2(p, stride, px, py, ex, ey, t2, it) {
+            if hev_check(p, stride, px, py, ex, ey, ht) {
+                df2(mut p, stride, px, py, ex, ey)
+            } else {
+                df4(mut p, stride, px, py, ex, ey)
+            }
+        }
+        i += 1
+    }
+}
+
+/// The simple filter on a 16-pixel edge (section 15.2).
+priv fn simple_v16(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64, thresh: u64) {
+    let t2 = (2 * thresh + 1).to_i64()
+    let i: u64 = 0
+    while i < 16 {
+        if needs_filter(p, stride, x0 + i.to_i64(), y0, 0, -1, t2) {
+            df2(mut p, stride, x0 + i.to_i64(), y0, 0, -1)
+        }
+        i += 1
+    }
+}
+
+priv fn simple_h16(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64, thresh: u64) {
+    let t2 = (2 * thresh + 1).to_i64()
+    let i: u64 = 0
+    while i < 16 {
+        if needs_filter(p, stride, x0, y0 + i.to_i64(), -1, 0, t2) {
+            df2(mut p, stride, x0, y0 + i.to_i64(), -1, 0)
+        }
+        i += 1
+    }
+}
+
+priv fn simple_v16i(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64, thresh: u64) {
+    let k: u64 = 0
+    while k < 3 {
+        simple_v16(mut p, stride, x0, y0 + (4 + k * 4).to_i64(), thresh)
+        k += 1
+    }
+}
+
+priv fn simple_h16i(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64, thresh: u64) {
+    let k: u64 = 0
+    while k < 3 {
+        simple_h16(mut p, stride, x0 + (4 + k * 4).to_i64(), y0, thresh)
+        k += 1
+    }
+}
+
+/// The complex filter on the macroblock edges (section 15.3).
+priv fn v16_filter(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                   thresh: u64, it: u64, hev: u64) {
+    filter_loop26(mut p, stride, x0, y0, 0, -1, 1, 0, 16, thresh, it, hev)
+}
+
+priv fn h16_filter(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                   thresh: u64, it: u64, hev: u64) {
+    filter_loop26(mut p, stride, x0, y0, -1, 0, 0, 1, 16, thresh, it, hev)
+}
+
+priv fn v16i_filter(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                    thresh: u64, it: u64, hev: u64) {
+    let k: u64 = 0
+    while k < 3 {
+        filter_loop24(mut p, stride, x0, y0 + (4 + k * 4).to_i64(), 0, -1, 1, 0, 16, thresh, it, hev)
+        k += 1
+    }
+}
+
+priv fn h16i_filter(mut p: Vec<u8>, stride: u64, x0: i64, y0: i64,
+                    thresh: u64, it: u64, hev: u64) {
+    let k: u64 = 0
+    while k < 3 {
+        filter_loop24(mut p, stride, x0 + (4 + k * 4).to_i64(), y0, -1, 0, 0, 1, 16, thresh, it, hev)
+        k += 1
+    }
+}
+
+/// The complex filter on the chroma edges, 8 pixels wide.
+priv fn v8_filter(mut d: Dec, x0: i64, y0: i64, thresh: u64, it: u64, hev: u64) {
+    filter_loop26(mut d.u_plane, d.uv_stride, x0, y0, 0, -1, 1, 0, 8, thresh, it, hev)
+    filter_loop26(mut d.v_plane, d.uv_stride, x0, y0, 0, -1, 1, 0, 8, thresh, it, hev)
+}
+
+priv fn h8_filter(mut d: Dec, x0: i64, y0: i64, thresh: u64, it: u64, hev: u64) {
+    filter_loop26(mut d.u_plane, d.uv_stride, x0, y0, -1, 0, 0, 1, 8, thresh, it, hev)
+    filter_loop26(mut d.v_plane, d.uv_stride, x0, y0, -1, 0, 0, 1, 8, thresh, it, hev)
+}
+
+priv fn v8i_filter(mut d: Dec, x0: i64, y0: i64, thresh: u64, it: u64, hev: u64) {
+    filter_loop24(mut d.u_plane, d.uv_stride, x0, y0 + 4, 0, -1, 1, 0, 8, thresh, it, hev)
+    filter_loop24(mut d.v_plane, d.uv_stride, x0, y0 + 4, 0, -1, 1, 0, 8, thresh, it, hev)
+}
+
+priv fn h8i_filter(mut d: Dec, x0: i64, y0: i64, thresh: u64, it: u64, hev: u64) {
+    filter_loop24(mut d.u_plane, d.uv_stride, x0 + 4, y0, -1, 0, 0, 1, 8, thresh, it, hev)
+    filter_loop24(mut d.v_plane, d.uv_stride, x0 + 4, y0, -1, 0, 0, 1, 8, thresh, it, hev)
+}
+
+/// Filters one macroblock (section 15.1).
+priv fn do_filter(mut d: Dec, mb_x: u64, mb_y: u64) {
+    let seg = d.seg[mb_x]
+    let i4 = d.is_i4x4[mb_x]
+    let limit = d.fst_limit[seg][i4]
+    if limit == 0 {
+        return
+    }
+    let ilevel = d.fst_ilevel[seg][i4]
+    let hev = d.fst_hev[seg][i4]
+    let f_inner = d.f_inner[mb_x]
+    let x0 = (mb_x * 16).to_i64()
+    let y0 = (mb_y * 16).to_i64()
+    if d.filter_type == 1 {
+        if mb_x > 0 {
+            simple_h16(mut d.y_plane, d.y_stride, x0, y0, limit + 4)
+        }
+        if f_inner == 1 {
+            simple_h16i(mut d.y_plane, d.y_stride, x0, y0, limit)
+        }
+        if mb_y > 0 {
+            simple_v16(mut d.y_plane, d.y_stride, x0, y0, limit + 4)
+        }
+        if f_inner == 1 {
+            simple_v16i(mut d.y_plane, d.y_stride, x0, y0, limit)
+        }
+    } else {
+        let cx = (mb_x * 8).to_i64()
+        let cy = (mb_y * 8).to_i64()
+        if mb_x > 0 {
+            h16_filter(mut d.y_plane, d.y_stride, x0, y0, limit + 4, ilevel, hev)
+            h8_filter(mut d, cx, cy, limit + 4, ilevel, hev)
+        }
+        if f_inner == 1 {
+            h16i_filter(mut d.y_plane, d.y_stride, x0, y0, limit, ilevel, hev)
+            h8i_filter(mut d, cx, cy, limit, ilevel, hev)
+        }
+        if mb_y > 0 {
+            v16_filter(mut d.y_plane, d.y_stride, x0, y0, limit + 4, ilevel, hev)
+            v8_filter(mut d, cx, cy, limit + 4, ilevel, hev)
+        }
+        if f_inner == 1 {
+            v16i_filter(mut d.y_plane, d.y_stride, x0, y0, limit, ilevel, hev)
+            v8i_filter(mut d, cx, cy, limit, ilevel, hev)
+        }
+    }
+}
+
+/// Filters the whole current macroblock row.
+priv fn filter_row(mut d: Dec) {
+    if d.filter_type > 0 {
+        let x: u64 = 0
+        while x < d.mb_w {
+            do_filter(mut d, x, d.mb_y)
+            x += 1
+        }
+    }
+    // stash the bottom row of this MB row, filtered (or raw with no filter),
+    // so the next row can put it back as the top border once prediction has
+    // consumed the unfiltered copy
+    let row = (d.mb_y * 16 + 15).to_i64()
+    let crow = (d.mb_y * 8 + 7).to_i64()
+    let i: u64 = 0
+    while i < d.mb_w * 16 {
+        d.filt_y[i] = get_p(d.y_plane, d.y_stride, i.to_i64(), row).to_u8()
+        i += 1
+    }
+    let i: u64 = 0
+    while i < d.mb_w * 8 {
+        d.filt_u[i] = get_p(d.u_plane, d.uv_stride, i.to_i64(), crow).to_u8()
+        d.filt_v[i] = get_p(d.v_plane, d.uv_stride, i.to_i64(), crow).to_u8()
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- planes
+
+/// Allocates the three planes with their one-pixel borders and padding. The
+/// left column is 129 and the top row is 127, as the spec requires; the rest
+/// is filled in as the rows are reconstructed.
+priv fn alloc_planes(mut d: Dec) {
+    let yw = d.mb_w * 16
+    let xh = d.mb_h * 8
+    let xw = d.mb_w * 8
+    d.y_stride = yw + 9
+    d.uv_stride = xw + 9
+    let yr = d.mb_h * 16 + 9
+    let ur = d.mb_h * 8 + 9
+    let yv: Vec<u8> = Vec.with_capacity(d.y_stride * yr)
+    let i: u64 = 0
+    while i < d.y_stride * yr { yv.push(0); i += 1 }
+    d.y_plane = yv
+    let uvv: Vec<u8> = Vec.with_capacity(d.uv_stride * ur)
+    let j: u64 = 0
+    while j < d.uv_stride * ur { uvv.push(0); j += 1 }
+    d.u_plane = uvv
+    let vvv: Vec<u8> = Vec.with_capacity(d.uv_stride * ur)
+    let k: u64 = 0
+    while k < d.uv_stride * ur { vvv.push(0); k += 1 }
+    d.v_plane = vvv
+    // the borders: left column 129, top row 127, corner 127
+    let r: u64 = 0
+    while r < yr {
+        set_p(mut d.y_plane, d.y_stride, -1, r.to_i64() - 1, 129)
+        r += 1
+    }
+    let c: u64 = 0
+    while c < d.y_stride {
+        set_p(mut d.y_plane, d.y_stride, c.to_i64() - 1, -1, 127)
+        c += 1
+    }
+    set_p(mut d.y_plane, d.y_stride, -1, -1, 127)
+    let r: u64 = 0
+    while r < ur {
+        set_p(mut d.u_plane, d.uv_stride, -1, r.to_i64() - 1, 129)
+        set_p(mut d.v_plane, d.uv_stride, -1, r.to_i64() - 1, 129)
+        r += 1
+    }
+    let c: u64 = 0
+    while c < d.uv_stride {
+        set_p(mut d.u_plane, d.uv_stride, c.to_i64() - 1, -1, 127)
+        set_p(mut d.v_plane, d.uv_stride, c.to_i64() - 1, -1, 127)
+        c += 1
+    }
+    set_p(mut d.u_plane, d.uv_stride, -1, -1, 127)
+    set_p(mut d.v_plane, d.uv_stride, -1, -1, 127)
+    // the stashed top samples of the row above
+    d.top_y = Vec.with_capacity(yw)
+    d.top_u = Vec.with_capacity(xw)
+    d.top_v = Vec.with_capacity(xw)
+    let i: u64 = 0
+    while i < yw { d.top_y.push(0); i += 1 }
+    let i: u64 = 0
+    while i < xw { d.top_u.push(0); i += 1 }
+    let i: u64 = 0
+    while i < xw { d.top_v.push(0); i += 1 }
+    d.filt_y = Vec.with_capacity(yw)
+    d.filt_u = Vec.with_capacity(xw)
+    d.filt_v = Vec.with_capacity(xw)
+    let i: u64 = 0
+    while i < yw { d.filt_y.push(0); i += 1 }
+    let i: u64 = 0
+    while i < xw { d.filt_u.push(0); i += 1 }
+    let i: u64 = 0
+    while i < xw { d.filt_v.push(0); i += 1 }
+}
+
+/// Puts the stashed top samples of the row above into the plane's top border
+/// row, so that prediction reads the unfiltered samples there.
+priv fn load_top_border(mut d: Dec) {
+    if d.mb_y == 0 { return }
+    let row = (d.mb_y * 16 - 1).to_i64()
+    let crow = (d.mb_y * 8 - 1).to_i64()
+    let x: u64 = 0
+    while x < d.mb_w * 16 {
+        let v = d.top_y[x].to_u64()
+        set_p(mut d.y_plane, d.y_stride, x.to_i64(), row, v)
+        x += 1
+    }
+    let x: u64 = 0
+    while x < d.mb_w * 8 {
+        let vu = d.top_u[x].to_u64()
+        set_p(mut d.u_plane, d.uv_stride, x.to_i64(), crow, vu)
+        let vv = d.top_v[x].to_u64()
+        set_p(mut d.v_plane, d.uv_stride, x.to_i64(), crow, vv)
+        x += 1
+    }
+}
+
+/// Stashes the bottom row of the current row as the top samples of the next,
+/// before the loop filter runs over it.
+priv fn stash_top(mut d: Dec) {
+    let row = (d.mb_y * 16 + 15).to_i64()
+    let crow = (d.mb_y * 8 + 7).to_i64()
+    let x: u64 = 0
+    while x < d.mb_w * 16 {
+        d.top_y[x] = get_p(d.y_plane, d.y_stride, x.to_i64(), row).to_u8()
+        x += 1
+    }
+    let x: u64 = 0
+    while x < d.mb_w * 8 {
+        d.top_u[x] = get_p(d.u_plane, d.uv_stride, x.to_i64(), crow).to_u8()
+        d.top_v[x] = get_p(d.v_plane, d.uv_stride, x.to_i64(), crow).to_u8()
+        x += 1
+    }
+}
+
+// ---------------------------------------------------------------- the frame
+
+/// Decodes every macroblock row of the frame into the planes.
+priv fn decode_frame(mut d: Dec) -> Result<(), str> {
+    alloc_planes(mut d)
+    d.mb_y = 0
+    while d.mb_y < d.mb_h {
+        process_row(mut d)?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- YUV to RGB
+
+/// The high half of a product, as the fixed-point conversion wants it.
+priv fn mult_hi(v: i64, c: i64) -> i64 {
+    (v * c) >> 8
+}
+
+/// Clips a YUV-to-RGB result: in range it is shifted down, out of range it
+/// saturates (section J.6 of the spec's reference converter).
+priv fn clip_yuv(v: i64) -> u64 {
+    if v < 0 {
+        0
+    } else if v > 16383 {
+        255
+    } else {
+        (v >> 6).to_u64()
+    }
+}
+
+/// One sample triple to an opaque pixel.
+priv fn yuv_to_rgb(y: i64, u: i64, v: i64) -> u32 {
+    let r = clip_yuv(mult_hi(y, 19077) + mult_hi(v, 26149) - 14234)
+    let g = clip_yuv(mult_hi(y, 19077) - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708)
+    let b = clip_yuv(mult_hi(y, 19077) + mult_hi(u, 33050) - 17685)
+    let argb = (255 << 24) | (r << 16) | (g << 8) | b
+    argb.to_u32()
+}
+
+/// The fancy upsampler over one pair of luma rows (section J.2). `luma_bot`
+/// and `dst_bot` are -1 for the mirrored single row at the picture edge; the
+/// chroma of the top and bottom rows are `chroma_top` and `chroma_bot`.
+priv fn upsample_line_pair(d: Dec, mut out: Vec<u32>, width: u64,
+                           luma_top: i64, luma_bot: i64,
+                           chroma_top: u64, chroma_bot: u64,
+                           dst_top: u64, dst_bot: i64) {
+    let stride = d.uv_stride
+    let last_pair = (width - 1) >> 1
+    let tl_u = get_p(d.u_plane, stride, 0, chroma_top.to_i64()).to_i64()
+    let tl_v = get_p(d.v_plane, stride, 0, chroma_top.to_i64()).to_i64()
+    let l_u = get_p(d.u_plane, stride, 0, chroma_bot.to_i64()).to_i64()
+    let l_v = get_p(d.v_plane, stride, 0, chroma_bot.to_i64()).to_i64()
+    // the first pixel of each row
+    let uv0_u = (3 * tl_u + l_u + 2) >> 2
+    let uv0_v = (3 * tl_v + l_v + 2) >> 2
+    let y0 = get_p(d.y_plane, d.y_stride, 0, luma_top).to_i64()
+    out[dst_top] = yuv_to_rgb(y0, uv0_u, uv0_v)
+    if luma_bot >= 0 {
+        let bu0_u = (3 * l_u + tl_u + 2) >> 2
+        let bu0_v = (3 * l_v + tl_v + 2) >> 2
+        let yb0 = get_p(d.y_plane, d.y_stride, 0, luma_bot).to_i64()
+        out[dst_bot.to_u64()] = yuv_to_rgb(yb0, bu0_u, bu0_v)
+    }
+    let x: u64 = 1
+    while x <= last_pair {
+        let t_u = get_p(d.u_plane, stride, x.to_i64(), chroma_top.to_i64()).to_i64()
+        let t_v = get_p(d.v_plane, stride, x.to_i64(), chroma_top.to_i64()).to_i64()
+        let c_u = get_p(d.u_plane, stride, x.to_i64(), chroma_bot.to_i64()).to_i64()
+        let c_v = get_p(d.v_plane, stride, x.to_i64(), chroma_bot.to_i64()).to_i64()
+        let avg_u = tl_u + t_u + l_u + c_u + 8
+        let avg_v = tl_v + t_v + l_v + c_v + 8
+        let d12_u = (avg_u + 2 * (t_u + l_u)) >> 3
+        let d12_v = (avg_v + 2 * (t_v + l_v)) >> 3
+        let d03_u = (avg_u + 2 * (tl_u + c_u)) >> 3
+        let d03_v = (avg_v + 2 * (tl_v + c_v)) >> 3
+        // the top row's two pixels
+        let tu0 = (d12_u + tl_u) >> 1
+        let tv0 = (d12_v + tl_v) >> 1
+        let tu1 = (d03_u + t_u) >> 1
+        let tv1 = (d03_v + t_v) >> 1
+        let ya = get_p(d.y_plane, d.y_stride, (2 * x - 1).to_i64(), luma_top).to_i64()
+        out[dst_top + (2 * x - 1)] = yuv_to_rgb(ya, tu0, tv0)
+        let yb = get_p(d.y_plane, d.y_stride, (2 * x).to_i64(), luma_top).to_i64()
+        out[dst_top + (2 * x)] = yuv_to_rgb(yb, tu1, tv1)
+        if luma_bot >= 0 {
+            let ba = get_p(d.y_plane, d.y_stride, (2 * x - 1).to_i64(), luma_bot).to_i64()
+            out[(dst_bot + (2 * x - 1).to_i64()).to_u64()] = yuv_to_rgb(ba, (d03_u + l_u) >> 1, (d03_v + l_v) >> 1)
+            let bb = get_p(d.y_plane, d.y_stride, (2 * x).to_i64(), luma_bot).to_i64()
+            out[(dst_bot + (2 * x).to_i64()).to_u64()] = yuv_to_rgb(bb, (d12_u + c_u) >> 1, (d12_v + c_v) >> 1)
+        }
+        tl_u = t_u
+        tl_v = t_v
+        l_u = c_u
+        l_v = c_v
+        x += 1
+    }
+    if width % 2 == 0 {
+        // the last pixel of each row
+        let uv0_u = (3 * tl_u + l_u + 2) >> 2
+        let uv0_v = (3 * tl_v + l_v + 2) >> 2
+        let yl = get_p(d.y_plane, d.y_stride, (width - 1).to_i64(), luma_top).to_i64()
+        out[dst_top + width - 1] = yuv_to_rgb(yl, uv0_u, uv0_v)
+        if luma_bot >= 0 {
+            let bu0_u = (3 * l_u + tl_u + 2) >> 2
+            let bu0_v = (3 * l_v + tl_v + 2) >> 2
+            let ybl = get_p(d.y_plane, d.y_stride, (width - 1).to_i64(), luma_bot).to_i64()
+            out[(dst_bot + (width - 1).to_i64()).to_u64()] = yuv_to_rgb(ybl, bu0_u, bu0_v)
+        }
+    }
+}
+
+/// Converts the decoded planes to an RGB picture, cropping to the frame size.
+priv fn to_image(d: Dec) -> bloodos.image.Image {
+    let width = d.width
+    let height = d.height
+    let out: Vec<u32> = Vec.with_capacity(width * height)
+    let i: u64 = 0
+    while i < width * height { out.push(0xFF000000u32); i += 1 }
+    // the first row is mirrored against the top edge
+    upsample_line_pair(d, mut out, width, 0, -1, 0, 0, 0, -1)
+    let k: u64 = 1
+    while 2 * k < height {
+        upsample_line_pair(d, mut out, width, (2 * k - 1).to_i64(), (2 * k).to_i64(),
+                           k - 1, k, (2 * k - 1) * width, (2 * k).to_i64() * width.to_i64())
+        k += 1
+    }
+    if height % 2 == 0 {
+        // the last row is mirrored against the bottom edge
+        let c = (height - 1) / 2
+        upsample_line_pair(d, mut out, width, (height - 1).to_i64(), -1, c, c,
+                           (height - 1) * width, -1)
+    }
+    bloodos.image.Image { width, height, pixels: out }
+}
+
+// ---------------------------------------------------------------- the entry
+
+/// Decodes the VP8 bitstream at `data[at .. at + len]` into an RGB picture.
+pub fn decode_bitstream(data: [u8], at: u64, len: u64) -> Result<bloodos.image.Image, str> {
+    let d = dec_empty()
+    parse_header(mut d, data, at, len)?
+    if d.width == 0 || d.height == 0 { return .Err("empty VP8 frame") }
+    if d.width * d.height > MAX_PIXELS { return .Err("VP8 frame too large") }
+    decode_frame(mut d)?
+    .Ok(to_image(d))
+}

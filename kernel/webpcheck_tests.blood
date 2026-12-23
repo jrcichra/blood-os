@@ -1,0 +1,95 @@
+namespace bloodos.webp
+
+/// The driver half of test/webpcheck.sh: the script makes the pictures with
+/// magick and the RGBA bytes they must decode to; here every lossless WebP and
+/// every GIF in build/webpcheck is decoded and compared with those bytes.
+/// Appends one report line for `name` to `report` and returns how many pixels
+/// differ (or the size when the bytes do not match the picture at all).
+priv fn corpus_line(mut report: std.bytes.Bytes, name: str, img: bloodos.image.Image, rgba: [u8]) -> u64 {
+    let w = img.width
+    let h = img.height
+    let npix = w * h
+    if npix * 4 != rgba.len() {
+        report.push_str("$name: size ${w}x$h, rgba ${rgba.len()} bytes\n")
+        return 1
+    }
+    let bad: u64 = 0
+    let first_bad: i64 = -1
+    for i in 0..npix {
+        let r = rgba[(i * 4)].to_u64()
+        let g = rgba[(i * 4 + 1)].to_u64()
+        let b = rgba[(i * 4 + 2)].to_u64()
+        let a = rgba[(i * 4 + 3)].to_u64()
+        let want = ((a << 24) | (r << 16) | (g << 8) | b).to_u32()
+        if img.pixels[i] != want {
+            bad += 1
+            if first_bad < 0 { first_bad = i.to_i64() }
+        }
+    }
+    if bad > 0 {
+        report.push_str("$name: $bad of $npix differ, first at $first_bad\n")
+    } else {
+        report.push_str("$name: ok ${w}x$h\n")
+    }
+    bad
+}
+
+test "webpcheck corpus webp" {
+    provide { std.sys.Host } {
+        let dir = "build/webpcheck"
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+        let report = std.bytes.Bytes.new()
+        let checked: u64 = 0
+        let bad_total: u64 = 0
+        for e in entries {
+            let name = e.name.clone()
+            if !name.ends_with(".webp") { continue }
+            let data = try { std.sys.Fs.read("$dir/$name")? } catch { _ => Vec.new() }
+            let rgba = try { std.sys.Fs.read("$dir/$name.out.rgba")? } catch { _ => Vec.new() }
+            if rgba.len() == 0 { continue }
+            checked += 1
+            match bloodos.webp.decode(data) {
+                .Ok(img) => {
+                    if corpus_line(mut report, name, img, rgba) > 0 { bad_total += 1 }
+                }
+                .Err(msg) => {
+                    bad_total += 1
+                    report.push_str("$name: decode failed: $msg\n")
+                }
+            }
+        }
+        report.push_str("webp checked=$checked bad=$bad_total\n")
+        let _ = try { std.sys.Fs.write("build/webpcheck_results.txt", std.bytes.Bytes.into_vec(report))? } catch { _ => () }
+        assert bad_total == 0
+    }
+}
+
+test "webpcheck corpus gif" {
+    provide { std.sys.Host } {
+        let dir = "build/webpcheck"
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+        let report = std.bytes.Bytes.new()
+        let checked: u64 = 0
+        let bad_total: u64 = 0
+        for e in entries {
+            let name = e.name.clone()
+            if !name.ends_with(".gif") { continue }
+            let data = try { std.sys.Fs.read("$dir/$name")? } catch { _ => Vec.new() }
+            let rgba = try { std.sys.Fs.read("$dir/$name.out.rgba")? } catch { _ => Vec.new() }
+            if rgba.len() == 0 { continue }
+            checked += 1
+            match bloodos.gif.decode(data) {
+                .Ok(img) => {
+                    if corpus_line(mut report, name, img, rgba) > 0 { bad_total += 1 }
+                }
+                .Err(msg) => {
+                    bad_total += 1
+                    report.push_str("$name: decode failed: $msg\n")
+                }
+            }
+        }
+        report.push_str("gif checked=$checked bad=$bad_total\n")
+        let _ = try { std.sys.Fs.write("build/gifcheck_results.txt", std.bytes.Bytes.into_vec(report))? } catch { _ => () }
+        assert bad_total == 0
+    }
+}
