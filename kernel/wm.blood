@@ -79,6 +79,13 @@ pub struct WM {
     focused: Option<u64>,
     next_id: u64 = 1,
     screen: bloodos.gfx.Rect,
+    /// The window ids most recently used first, for Alt-Tab.
+    mru: Vec<u64> = [],
+    /// The Alt-Tab cycle under way: the list it walks and its position, live
+    /// while Alt stays held.
+    cyc_list: Vec<u64> = [],
+    cyc_pos: i64 = -1,
+    cyc_live: bool = false,
 }
 
 fn clamp(v: i64) -> i64 { if v < -LIMIT { -LIMIT } else if v > LIMIT { LIMIT } else { v } }
@@ -189,6 +196,7 @@ pub fn WM.open_min(mut w: WM, title: str, at: bloodos.gfx.Rect, min_w: u64, min_
     w.next_id += 1
     w.wins.push(Window { id: id, title: title.clone(), rect: bloodos.gfx.Rect { x: x, y: y, w: rw, h: rh }, min_w: min_w, min_h: min_h })
     w.focused = .Some(id)
+    WM.mru_front(mut w, id)
     id
 }
 
@@ -220,10 +228,16 @@ pub fn WM.close(mut w: WM, id: u64) {
     if w.focused is .Some(f) {
         if f == id { w.focused = WM.top_id(w) }
     }
+    let rest: Vec<u64> = Vec.new()
+    for x in w.mru {
+        if x != id { rest.push(x) }
+    }
+    w.mru = rest
 }
 
-/// Raises a window to the top of the z-order and focuses it.
-pub fn WM.focus(mut w: WM, id: u64) {
+/// Raises a window to the top of the z-order and focuses it, and puts it at
+/// the front of the most-recently-used order.
+priv fn WM.raise(mut w: WM, id: u64) {
     let kept: Vec<Window> = Vec.new()
     let top: Option<Window> = .None
     for x in w.wins {
@@ -233,7 +247,29 @@ pub fn WM.focus(mut w: WM, id: u64) {
     w.wins = kept
     if top is .Some(win) { w.wins.push(win) }
     w.focused = .Some(id)
+    WM.mru_front(mut w, id)
 }
+
+/// Raises a window to the top of the z-order and focuses it.
+pub fn WM.focus(mut w: WM, id: u64) {
+    WM.raise(mut w, id)
+    w.cyc_live = false
+}
+
+/// Puts `id` at the front of the most-recently-used order.
+priv fn WM.mru_front(mut w: WM, id: u64) {
+    let rest: Vec<u64> = Vec.new()
+    for x in w.mru {
+        if x != id { rest.push(x) }
+    }
+    let mru: Vec<u64> = Vec.new()
+    mru.push(id)
+    for x in rest { mru.push(x) }
+    w.mru = mru
+}
+
+/// The window ids most recently used first.
+pub fn WM.mru_ids(w: WM) -> Vec<u64> { w.mru.clone() }
 
 /// Hides a window. Focus moves on when the minimised window had it.
 pub fn WM.minimize(mut w: WM, id: u64) {
@@ -392,23 +428,35 @@ pub fn WM.is_maximized(w: WM, id: u64) -> bool {
     false
 }
 
-/// Alt-Tab: focuses the window after the focused one in opening order, wrapping
-/// around and unminimising it when it had been hidden. With one window, or none,
-/// it focuses that one (or nothing). Returns the focused id.
-pub fn WM.cycle(mut w: WM) -> Option<u64> {
-    let order = WM.open_order(w)
-    if order.len() == 0 { return .None }
-    if order.len() == 1 { let id = order[0]; WM.restore(mut w, id); return .Some(id) }
-    let at: i64 = -1
-    if w.focused is .Some(f) {
-        for i in 0..order.len() {
-            if order[i] == f { at = i.to_i64() }
-        }
+/// Alt-Tab: the next window in the most-recently-used order. The first press
+/// after Alt came up starts a fresh walk from the window in use; while Alt
+/// stays held (`held`), each press walks on to the next, wrapping. The walk
+/// uses the order as it was at its start, so focusing a window does not move
+/// the goal posts under the pointer. Returns the focused id.
+pub fn WM.alt_tab(mut w: WM, held: bool) -> Option<u64> {
+    // A press without Alt held, or the first of a hold, walks a fresh list:
+    // the window in use sits at the position the walk starts from.
+    if !held || !w.cyc_live || w.cyc_list.len() == 0 { w.cyc_list = w.mru.clone(); w.cyc_pos = 0 }
+    if w.cyc_list.len() == 0 { w.cyc_live = false; return .None }
+    let n = w.cyc_list.len().to_i64()
+    let guard: i64 = 0
+    let target: Option<u64> = .None
+    while guard < n && target is .None {
+        w.cyc_pos += 1
+        if w.cyc_pos >= n { w.cyc_pos = 0 }
+        let id = w.cyc_list[w.cyc_pos.to_u64()]
+        if index_of(w, id) is .Some(_) { target = .Some(id) }
+        guard += 1
     }
-    let next = order[((at + 1) % order.len().to_i64()).to_u64()]
-    if WM.is_minimized(w, next) { WM.restore(mut w, next) } else { WM.focus(mut w, next) }
-    w.focused = .Some(next)
-    .Some(next)
+    w.cyc_live = held
+    if target is .Some(id) {
+        let t = id
+        if WM.is_minimized(w, t) { WM.restore(mut w, t) } else { WM.raise(mut w, t) }
+        w.cyc_live = held
+        return .Some(t)
+    }
+    w.cyc_list = Vec.new()
+    .None
 }
 
 /// Alt-F4: closes the focused window, returning its id so the desktop can ask

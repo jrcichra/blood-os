@@ -51,13 +51,11 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
         0x01 => .Some(.Escape),
         0x0E => .Some(.Backspace),
         0x1C => .Some(.Enter),
-        0x49 => .Some(.PageUp),
-        0x51 => .Some(.PageDown),
-        0x47 => .Some(.Home),
-        0x4F => .Some(.End),
-        0x53 => .Some(.Delete),
         0x0F => if k.alt { .Some(.AltTab) } else { .Some(if k.shift { .ShiftTab } else { .Tab }) },
-        0x3F => if k.alt { .Some(.AltF4) } else { .None },
+        // F4 is scancode 0x3E; 0x3F is F5 and has no chord of its own.
+        0x3E => if k.alt { .Some(.AltF4) } else { .None },
+        // The navigation keys live in the extended table only: set 1 sends
+        // them behind 0xE0, and the main codes 0x47..0x53 are undefined.
         _ => {
             if code.to_u64() >= PLAIN.len() { return .None }
             // A Ctrl chord wins over the letter it sits on.
@@ -123,6 +121,10 @@ pub fn Keyboard.lone_escape(mut k: Keyboard) -> Option<Key> {
 /// Whether Shift is held right now: the key just polled came with it, and the
 /// release arrives as its own poll, so a Shift chord is read whole.
 pub fn Keyboard.shift_held(k: Keyboard) -> bool { k.shift }
+
+/// Whether Alt is held right now, for the chord that just came and for the
+/// Alt-Tab cycle that keeps going while Alt stays down.
+pub fn Keyboard.alt_held(k: Keyboard) -> bool { k.alt }
 
 /// Puts `key` back for the next poll: keys read while a blocking operation ran
 /// belong to the next line, not to it. The queue is capped so a long operation

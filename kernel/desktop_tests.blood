@@ -534,3 +534,66 @@ test "fuzz: terminal selection and editor geometry at every size" {
         let _ = bloodos.settings.click(b, bloodos.settings.Settings.default(), b.x - 10, b.y + 10)
     }
 }
+
+/// A window slot of the given kind, for the escape ordering tests.
+fn slot_of(kind: Kind, id: u64) -> Slot {
+    Slot {
+        id: id,
+        kind: kind,
+        term: Term { lines: Vec.new<str>(), cwd: "/", prog: bloodos.basic.Basic.new() },
+        files: Files {},
+        editor: Editor { path: "/x", buf: bloodos.edit.Buffer.from_text("ab") },
+        browser: bloodos.browser.Browser.new(),
+        mines: bloodos.mines.Game.new(0),
+        calc: bloodos.calc.Calc.new(),
+    }
+}
+
+test "desktop: escape closes the innermost thing before the menu" {
+    let w = bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: 1024, h: 768 })
+    let id = bloodos.wm.WM.open(mut w, "e", bloodos.gfx.Rect { x: 0, y: 0, w: 400, h: 300 })
+    let slots: Vec<Slot> = Vec.new()
+    slots.push(slot_of(.Editor, id))
+    // A clean editor: escape is free to open the menu.
+    assert !escape_inner(slots, w)
+    // A selection: escape clears it first.
+    let _ = slots[0].editor.buf.select_all()
+    assert escape_inner(slots, w)
+    // A find bar: escape closes it first.
+    slots[0].editor.find.mode = 1
+    assert escape_inner(slots, w)
+    slots[0].editor.find.mode = 0
+    slots[0].editor.buf = bloodos.edit.Buffer.from_text("")
+    // A name input in Files: escape closes it first.
+    slots[0].kind = .Files
+    slots[0].files.mode = 1
+    assert escape_inner(slots, w)
+    slots[0].files.mode = 0
+    assert !escape_inner(slots, w)
+    // A terminal selection: escape clears it first.
+    slots[0].kind = .Terminal
+    slots[0].term.sel = .Some(TSel { a_line: 0, a_col: 0, b_line: 0, b_col: 2 })
+    assert escape_inner(slots, w)
+    slots[0].term.sel = .None
+    assert !escape_inner(slots, w)
+    // A name being typed in Paint: escape closes it first.
+    slots[0].kind = .Paint
+    slots[0].paint.pending = 1
+    assert escape_inner(slots, w)
+    slots[0].paint.pending = 0
+    assert !escape_inner(slots, w)
+    // No window under the pointer at all: the menu is innermost.
+    assert !escape_inner(Vec.new<Slot>(), w)
+}
+
+test "desktop: the replace bar's two fields fit beside the buttons" {
+    for bw in [646i64, 328, 1012] {
+        let b = bloodos.gfx.Rect { x: 8, y: 40, w: bw, h: 414 }
+        let bar = editor_bar(b)
+        let (f1, f2) = bar_fields(bar, 3)
+        assert f1.x >= bar.x
+        assert f2.x + f2.w <= editor_bar_button(b, 0, 3).x
+        assert f1.w >= 8
+        assert f2.w >= 8
+    }
+}

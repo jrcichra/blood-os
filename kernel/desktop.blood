@@ -128,6 +128,9 @@ struct Editor {
     input: str = "",
     /// Which field the replace bar types in: 0 the query, 1 the replacement.
     field: u64 = 0,
+    /// The ask-before-replacing question is up: "All" with an empty
+    /// replacement would take every match out without a word.
+    ask_replace: bool = false,
 }
 
 /// A window and the app in it.
@@ -226,11 +229,17 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The last title-bar press (id, tick): a second one soon after is a double
     // click, which maximises or restores.
     let last_title: (u64, u64) = (0, 0)
+    // The tick of a press that restored a maximised window: the second press of
+    // that double click must not maximise it straight back.
+    let rest_tick: u64 = 0
     // The clipboard the programs share.
     let clip = bloodos.clip.Clip.new()
     // The app window whose body holds the pointer: a Pictures pan or a
     // Paint stroke, with the last pointer position.
     let app_drag: Option<(u64, i64, i64)> = .None
+    // Where the pointer stood when a window drag began: until it moves, the
+    // window stays where it is, even if the grab restored it from maximised.
+    let drag_at: (i64, i64) = (0, 0)
     let was_left = false
     let was_right = false
     let clock: str = ""
@@ -295,20 +304,30 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             bloodos.wm.WM.focus(mut wm, id)
                             menu_open = false
                             let now = bloodos.hw.Hw.ticks()
-                            if last_title.0 == id && now < last_title.1 + 40 {
-                                // A double click on the title maximises or restores.
-                                bloodos.wm.WM.toggle_max(mut wm, id)
-                                drag = .None
-                                last_title = (0, 0)
+                            if last_title.0 == id && now < last_title.1 + 60 {
+                                // A double click on the title maximises or restores;
+                                // the press before a restoring double click has
+                                // already restored it, so this one stands down.
+                                if rest_tick != 0 && now < rest_tick + 60 {
+                                    drag = .None
+                                    last_title = (0, 0)
+                                } else {
+                                    bloodos.wm.WM.toggle_max(mut wm, id)
+                                    drag = .None
+                                    last_title = (0, 0)
+                                }
                             } else if bloodos.wm.WM.window(wm, id) is .Some(win) {
                                 if bloodos.wm.WM.is_maximized(wm, id) {
                                     // Dragging a maximised window restores it under the pointer.
                                     bloodos.wm.WM.unmaximize(mut wm, id)
+                                    rest_tick = now
                                     if bloodos.wm.WM.window(wm, id) is .Some(win2) {
                                         drag = .Some((id, win2.rect.w / 2, mouse.y - win2.rect.y))
+                                        drag_at = (mouse.x, mouse.y)
                                     }
                                 } else {
                                     drag = .Some((id, mouse.x - win.rect.x, mouse.y - win.rect.y))
+                                    drag_at = (mouse.x, mouse.y)
                                 }
                                 last_title = (id, now)
                             }
@@ -324,7 +343,8 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             menu_open = false
                         }
                         .Cycle => {
-                            if bloodos.wm.WM.cycle(mut wm) is .Some(id) { relist(mut slots, mut sys, id) }
+                            // The click match never sees a cycle, but it stays whole.
+                            if bloodos.wm.WM.alt_tab(mut wm, false) is .Some(id) { relist(mut slots, mut sys, id) }
                             menu_open = false
                         }
                         .CloseFocused => {
@@ -341,12 +361,14 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                     }
                 }
             }
-            if !mouse.left {
+            // Only the edge of a release ends a drag: clearing every frame with
+            // the button up would wipe the double click's memory between the
+            // two presses.
+            if was_left && !mouse.left {
                 drag = .None
                 grip = .None
                 edge_drag = .None
                 app_drag = .None
-                last_title = (0, 0)
                 for s in mut slots {
                     if s.kind == .Browser { bloodos.browser.pointer_up(mut s.browser) }
                     if s.kind == .Paint { bloodos.paint.up(mut s.paint) }
@@ -360,10 +382,14 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             was_left = mouse.left
             was_right = mouse.right
             if drag is .Some((id, ox, oy)) {
-                // The grab offset keeps the window under the pointer, edges too.
-                bloodos.wm.WM.move_to(mut wm, id, mouse.x - ox, mouse.y - oy)
-                // Dragged to a screen edge, the window fills that half.
-                if bloodos.wm.WM.snap(mut wm, id) { moved = true }
+                // The grab offset keeps the window under the pointer, edges too,
+                // but only once the pointer has actually moved.
+                if mouse.x != drag_at.0 || mouse.y != drag_at.1 {
+                    bloodos.wm.WM.move_to(mut wm, id, mouse.x - ox, mouse.y - oy)
+                    // Dragged to a screen edge, the window fills that half.
+                    if bloodos.wm.WM.snap(mut wm, id) { moved = true }
+                    drag_at = (mouse.x, mouse.y)
+                }
             } else if app_drag is .Some((id, px0, py0)) {
                 // The pointer moves an app's content: a Pictures pan, a Paint
                 // stroke or a terminal selection, by the delta since the last
@@ -432,11 +458,17 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                     }
                 } else {
                     let act = bloodos.wm.WM.key(wm, k)
-                    if act == .Menu && !escape_stops_page(slots, wm) {
+                    if k == .Escape && escape_inner(slots, wm) {
+                        // Escape closes the innermost thing first: a question,
+                        // a bar, a name input, a selection; the menu waits.
+                        route(mut sys, mut slots, mut wm, mut clip, k)
+                    } else if act == .Menu && !escape_stops_page(slots, wm) {
                         menu_open = true
                         menu_sel = 0
                     } else if act == .Cycle {
-                        if bloodos.wm.WM.cycle(mut wm) is .Some(id) { relist(mut slots, mut sys, id) }
+                        // Alt-Tab walks the most recently used windows, and on
+                        // to the next while Alt stays held.
+                        if bloodos.wm.WM.alt_tab(mut wm, sys.keys.alt_held()) is .Some(id) { relist(mut slots, mut sys, id) }
                     } else if act == .CloseFocused {
                         if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut slots, mut wm, id) }
                     } else if route(mut sys, mut slots, mut wm, mut clip, k) is .Some(open) {
@@ -644,6 +676,27 @@ priv fn escape_stops_page(slots: Vec<Slot>, wm: bloodos.wm.WM) -> bool {
     for s in slots {
         if s.id == id && s.kind == .Browser {
             return bloodos.browser.is_loading(s.browser) && !bloodos.browser.is_editing(s.browser)
+        }
+    }
+    false
+}
+
+/// True when the focused window holds something Escape must close first: an
+/// editor question, bar or selection, a Files job or delete question, a
+/// terminal selection, a Paint name input, or a browser field or page.
+priv fn escape_inner(slots: Vec<Slot>, wm: bloodos.wm.WM) -> bool {
+    let fid = bloodos.wm.WM.focused_id(wm)
+    if fid is .None { return false }
+    let id = fid.unwrap_or(0)
+    for s in slots {
+        if s.id != id { continue }
+        return match s.kind {
+            .Editor => s.editor.confirm || s.editor.ask_replace || s.editor.find.mode != 0 || s.editor.pending != 0 || s.editor.buf.has_selection(),
+            .Files => s.files.mode != 0,
+            .Terminal => term_has_sel(s.term),
+            .Paint => s.paint.pending != 0,
+            .Browser => bloodos.browser.is_editing(s.browser) || bloodos.browser.is_loading(s.browser),
+            _ => false,
         }
     }
     false
@@ -1179,6 +1232,7 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                         .Left | .Right | .Home | .End => {
                             if shift { let _ = term_sel_key(mut s.term, k) }
                         }
+                        .Escape => s.term.sel = .None,
                         .CtrlA => term_select_all(mut s.term),
                         .CtrlC => {
                             // Without a selection there is nothing to copy; a running
@@ -1237,7 +1291,21 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                 if bloodos.paint.take_saved(mut s.paint) { let _ = touch_and_save(mut sys) }
             }
             .Editor => {
-                if s.editor.pending != 0 || s.editor.find.mode != 0 {
+                if s.editor.confirm {
+                    // The ask-before-closing dialog: Escape cancels it.
+                    if k == .Escape { s.editor.confirm = false }
+                } else if s.editor.ask_replace {
+                    // The ask-before-replacing dialog: Enter goes ahead, Escape cancels.
+                    match k {
+                        .Escape => s.editor.ask_replace = false,
+                        .Enter => {
+                            sync_field(mut s.editor)
+                            replace_all_now(mut s)
+                            s.editor.ask_replace = false
+                        }
+                        _ => {}
+                    }
+                } else if s.editor.pending != 0 || s.editor.find.mode != 0 {
                     // A bar or an ask is up: the keys edit its text.
                     match k {
                         .Char(c) => { if s.editor.input.len() < 60 { s.editor.input = "${s.editor.input}${ch(c)}" } }
@@ -1245,7 +1313,7 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                         .Tab => {
                             if s.editor.find.mode == 2 {
                                 // The replace bar types one field at a time.
-                                if s.editor.field == 0 { s.editor.find.query = s.editor.input.clone() } else { s.editor.find.repl = s.editor.input.clone() }
+                                sync_field(mut s.editor)
                                 s.editor.field = if s.editor.field == 0 { 1 } else { 0 }
                                 s.editor.input = if s.editor.field == 0 { s.editor.find.query.clone() } else { s.editor.find.repl.clone() }
                             }
@@ -1258,11 +1326,14 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                                 s.editor.find.query = s.editor.input.clone()
                                 let _ = s.editor.buf.find_next(s.editor.find.query.clone())
                             } else if s.editor.find.mode == 2 {
-                                if s.editor.field == 0 { s.editor.find.query = s.editor.input.clone() } else { s.editor.find.repl = s.editor.input.clone() }
-                                let _ = s.editor.buf.replace_selection(s.editor.find.repl.clone())
-                                let _ = s.editor.buf.find_next(s.editor.find.query.clone())
-                                s.editor.field = 0
-                                s.editor.input = s.editor.find.query.clone()
+                                sync_field(mut s.editor)
+                                if s.editor.find.repl.len() == 0 {
+                                    // An empty replacement is a question, not a deletion.
+                                    s.editor.ask_replace = true
+                                } else {
+                                    let _ = s.editor.buf.replace_selection(s.editor.find.repl.clone())
+                                    let _ = s.editor.buf.find_next(s.editor.find.query.clone())
+                                }
                             }
                         }
                         .Escape => { s.editor.pending = 0; s.editor.input = ""; s.editor.find.mode = 0; s.editor.field = 0 }
@@ -1619,6 +1690,16 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
                 }
                 break
             }
+            if s.editor.ask_replace {
+                let (box, rb, cb) = repl_dialog(win)
+                if rb.contains(x, y) {
+                    replace_all_now(mut s)
+                    s.editor.ask_replace = false
+                } else if cb.contains(x, y) {
+                    s.editor.ask_replace = false
+                }
+                break
+            }
             let b = body_rect(win)
             if editor_button(b, 0).contains(x, y) {
                 save_editor(mut s, mut sys)
@@ -1647,17 +1728,31 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
                     s.editor.input = ""
                 }
             } else if s.editor.find.mode == 2 {
-                // The replace bar: Replace, All and Close.
-                if editor_bar_button(b, 0, 3).contains(x, y) {
-                    if s.editor.field == 0 { s.editor.find.query = s.editor.input.clone() } else { s.editor.find.repl = s.editor.input.clone() }
-                    let _ = s.editor.buf.replace_selection(s.editor.find.repl.clone())
-                    let _ = s.editor.buf.find_next(s.editor.find.query.clone())
-                    s.editor.field = 0
-                    s.editor.input = s.editor.find.query.clone()
+                // The replace bar: a click on a field types in it, and the
+                // buttons replace this one, replace all, or close.
+                let (f1, f2) = bar_fields(editor_bar(b), 3)
+                if f1.contains(x, y) {
+                    if s.editor.field != 0 {
+                        sync_field(mut s.editor)
+                        s.editor.field = 0
+                        s.editor.input = s.editor.find.query.clone()
+                    }
+                } else if f2.contains(x, y) {
+                    if s.editor.field != 1 {
+                        sync_field(mut s.editor)
+                        s.editor.field = 1
+                        s.editor.input = s.editor.find.repl.clone()
+                    }
+                } else if editor_bar_button(b, 0, 3).contains(x, y) {
+                    sync_field(mut s.editor)
+                    if s.editor.find.repl.len() == 0 { s.editor.ask_replace = true }
+                    else {
+                        let _ = s.editor.buf.replace_selection(s.editor.find.repl.clone())
+                        let _ = s.editor.buf.find_next(s.editor.find.query.clone())
+                    }
                 } else if editor_bar_button(b, 1, 3).contains(x, y) {
-                    if s.editor.field == 0 { s.editor.find.query = s.editor.input.clone() } else { s.editor.find.repl = s.editor.input.clone() }
-                    let n = s.editor.buf.replace_all(s.editor.find.query.clone(), s.editor.find.repl.clone())
-                    s.editor.msg = "replaced $n"
+                    sync_field(mut s.editor)
+                    if s.editor.find.repl.len() == 0 { s.editor.ask_replace = true } else { replace_all_now(mut s) }
                 } else if editor_bar_button(b, 2, 3).contains(x, y) {
                     s.editor.find.mode = 0
                     s.editor.input = ""
@@ -1826,6 +1921,19 @@ priv fn editor_goto(mut s: Slot) {
     s.editor.buf.goto_line(n)
 }
 
+/// Puts the bar's typed text into the field it is being typed in.
+priv fn sync_field(mut ed: Editor) {
+    if ed.field == 0 { ed.find.query = ed.input.clone() } else { ed.find.repl = ed.input.clone() }
+}
+
+/// Replaces every match with the typed replacement: one undo step, and the
+/// count goes to the status line.
+priv fn replace_all_now(mut s: Slot) {
+    sync_field(mut s.editor)
+    let n = s.editor.buf.replace_all(s.editor.find.query.clone(), s.editor.find.repl.clone())
+    s.editor.msg = "replaced $n"
+}
+
 /// The Editor's toolbar buttons: Save, Open, Save as, Undo, Redo, Close. They
 /// share the body's width, so a narrow window shrinks them instead of pushing
 /// them off the edge.
@@ -1848,6 +1956,35 @@ priv fn editor_bar_button(b: bloodos.gfx.Rect, i: u64, n: u64) -> bloodos.gfx.Re
     let gap: i64 = 6
     let total = n.to_i64() * (bw + gap) - gap
     bloodos.gfx.Rect { x: b.x + b.w - 6 - total + i.to_i64() * (bw + gap), y: b.y + 30, w: bw, h: 22 }
+}
+
+/// The replace bar's two fields: the find box and the with box, sharing what
+/// the buttons and the labels leave.
+priv fn bar_fields(b: bloodos.gfx.Rect, nbtn: u64) -> (bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let total = nbtn.to_i64() * 70 - 6
+    let avail = b.w - 6 - total - 46 - 6 - 42 - 8
+    let bw = std.num.clamp(avail / 2, 8, 400)
+    (
+        bloodos.gfx.Rect { x: b.x + 46, y: b.y + 2, w: bw, h: b.h - 4 },
+        bloodos.gfx.Rect { x: b.x + 94 + bw, y: b.y + 2, w: bw, h: b.h - 4 },
+    )
+}
+
+/// The ask-before-replacing dialog: its box and its Replace and Cancel buttons.
+priv fn repl_dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bw = if win.rect.w - 40 < 340 { win.rect.w - 40 } else { 340 }
+    let bw = if bw < 160 { 160 } else { bw }
+    let bh: i64 = 110
+    let bx = win.rect.x + (win.rect.w - bw) / 2
+    let by = win.rect.y + bloodos.wm.TITLE_H + (win.rect.h - bloodos.wm.TITLE_H - bh) / 2
+    if by < win.rect.y + bloodos.wm.TITLE_H + 4 { by = win.rect.y + bloodos.wm.TITLE_H + 4 }
+    let y = by + bh - 36
+    let bwd = (bw - 36) / 2
+    (
+        bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh },
+        bloodos.gfx.Rect { x: bx + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 24 + bwd, y: y, w: bwd, h: 24 },
+    )
 }
 
 /// How many digits the largest line number has.
@@ -2301,9 +2438,12 @@ priv fn files_key(mut fi: Files, mut fs: bloodos.fs.Fs, k: bloodos.keyboard.Key)
 /// the same row within a few ticks opens it. Returns what the press asked
 /// for.
 priv fn files_click(mut fi: Files, mut fs: bloodos.fs.Fs, b: bloodos.gfx.Rect, x: i64, y: i64, now: u64) -> Option<FileOpen> {
-    // The toolbar.
+    // The toolbar: the whole cell of a button counts as a hit, so the four
+    // pixels between two labels are not a dead zone.
     for i in 0..5u64 {
-        if files_button(b, i).contains(x, y) {
+        let t = files_toolbar(b)
+        let cell = bloodos.gfx.Rect { x: t.x + 4 + i.to_i64() * ((t.w - 16) / 5), y: t.y + 2, w: (t.w - 16) / 5, h: t.h - 4 }
+        if cell.contains(x, y) {
             fi.input = if i == 1 { selected_name(fi) } else { "" }
             if i == 4 {
                 // Delete asks first, and says how many files a folder holds.
@@ -2345,7 +2485,7 @@ priv fn files_click(mut fi: Files, mut fs: bloodos.fs.Fs, b: bloodos.gfx.Rect, x
     let n = up + fi.entries.len().to_i64()
     if row >= n { return .None }
     // The double click: the same row again, soon after the last press.
-    if fi.last_seen && row == fi.last_row.to_i64() && now < fi.last_tick + 40 {
+    if fi.last_seen && row == fi.last_row.to_i64() && now < fi.last_tick + 60 {
         fi.last_seen = false
         fi.last_row = 0
         return open_row_at(fi, fs, row.to_u64())
@@ -2507,22 +2647,40 @@ priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
         let col = if i == 3 && !ed.buf.can_undo() { DIM } else if i == 4 && !ed.buf.can_redo() { DIM } else { TEXT }
         let _ = ui_text(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(r.y, r.h), lab, col)
     }
-    // The bar: find, replace or go to line.
+    // The bar: find, replace or go to line. The buttons wear a border of
+    // their own, and the replace bar shows both fields at once.
     let bar = editor_bar(body)
     let bar_up = ed.find.mode != 0 || ed.pending == 3
     if bar_up {
         c.round(bar, 3, BAR)
-        c.frame(bar, ACCENT)
-        let prompt = if ed.pending == 3 { "go to line: " } else if ed.find.mode == 1 { "find: " } else { if ed.field == 0 { "find: " } else { "with: " } }
         let nbtn: u64 = if ed.pending == 3 { 1 } else if ed.find.mode == 1 { 2 } else { 3 }
         let blabs: [str; 3] = if ed.pending == 3 { ["Go", "", ""] } else if ed.find.mode == 1 { ["Next", "Close", ""] } else { ["Replace", "All", "Close"] }
-        let total = nbtn.to_i64() * 70 - 6
-        let shown = if ed.input.len() == 0 { prompt } else { "${prompt}${ed.input}" }
-        let fit = bloodos.type.fit(tf, shown, 13, bar.w - total - 20)
-        let _ = ui_text(mut c, mut tf, bar.x + 8, ui_base(bar.y, bar.h), fit, TEXT)
+        if ed.find.mode == 2 {
+            // Both fields at once: the one being typed in wears the accent.
+            let (f1, f2) = bar_fields(bar, 3)
+            let _ = ui_text(mut c, mut tf, bar.x + 6, ui_base(bar.y, bar.h), "find:", DIM)
+            let _ = ui_text(mut c, mut tf, f2.x - 40, ui_base(bar.y, bar.h), "with:", DIM)
+            let q = if ed.field == 0 { ed.input.clone() } else { ed.find.query.clone() }
+            let r = if ed.field == 1 { ed.input.clone() } else { ed.find.repl.clone() }
+            c.round(f1, 3, BAR)
+            c.frame(f1, if ed.field == 0 { ACCENT } else { BAR_LINE })
+            c.round(f2, 3, BAR)
+            c.frame(f2, if ed.field == 1 { ACCENT } else { BAR_LINE })
+            let qf = bloodos.type.fit(tf, q, 13, f1.w - 8)
+            let _ = ui_text(mut c, mut tf, f1.x + 4, ui_base(f1.y, f1.h), qf, TEXT)
+            let rf = bloodos.type.fit(tf, r, 13, f2.w - 8)
+            let _ = ui_text(mut c, mut tf, f2.x + 4, ui_base(f2.y, f2.h), rf, if ed.field == 1 && r.len() == 0 { DIM } else { TEXT })
+        } else {
+            let prompt = if ed.pending == 3 { "go to line: " } else { "find: " }
+            let shown = if ed.input.len() == 0 { prompt } else { "${prompt}${ed.input}" }
+            let total = nbtn.to_i64() * 70 - 6
+            let fit = bloodos.type.fit(tf, shown, 13, bar.w - total - 20)
+            let _ = ui_text(mut c, mut tf, bar.x + 8, ui_base(bar.y, bar.h), fit, TEXT)
+        }
         for i in 0..nbtn {
             let br = editor_bar_button(body, i, nbtn)
             c.round(br, 3, BAR_BTN)
+            c.frame(br, BAR_LINE)
             let lab = bloodos.type.fit(tf, blabs[i], 13, br.w - 8)
             let _ = ui_text(mut c, mut tf, br.x + (br.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(br.y, br.h), lab, TEXT)
         }
@@ -2595,6 +2753,18 @@ priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
         let _ = ui_text(mut c, mut tf, ui_mid(tf, dd.x, dd.x + dd.w, "Discard"), ui_base(dd.y, dd.h), "Discard", TEXT)
         c.round(cc, 4, BAR_BTN)
         let _ = ui_text(mut c, mut tf, ui_mid(tf, cc.x, cc.x + cc.w, "Cancel"), ui_base(cc.y, cc.h), "Cancel", TEXT)
+    }
+    if ed.ask_replace {
+        // "All" with an empty replacement asks first, in so many words.
+        c.blend(body, 0x000000u32, 130)
+        let (box, rb, cb) = repl_dialog(win)
+        c.round(box, 6, POP)
+        let q = bloodos.type.fit(tf, "Replace every match with nothing?", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q), box.y + 24, q, TEXT)
+        c.round(rb, 4, ACCENT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, rb.x, rb.x + rb.w, "Replace"), ui_base(rb.y, rb.h), "Replace", TEXT)
+        c.round(cb, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, cb.x, cb.x + cb.w, "Cancel"), ui_base(cb.y, cb.h), "Cancel", TEXT)
     }
 }
 

@@ -378,6 +378,49 @@ scen_desk() {
     report desk $f
 }
 
+
+# --- set: change the settings in the desktop with the mouse, power off, boot
+# again and read the settings file back: what was clicked must survive.
+scen_set() {
+    f=0
+    img=$D/set.img
+    truncate -s 16M $img
+    {
+        i=0
+        until grep -qa '^> ' $D/set1.log 2>/dev/null || [ $i -gt 400 ]; do sleep 0.05; i=$((i + 1)); done
+        for k in d e s k t o p; do printf "sendkey $k\n"; sleep 0.06; done
+        printf 'sendkey ret\n'; sleep 2.5
+        printf 'sendkey esc\n'; sleep 0.3
+        for i in 1 2 3 4 5 6 7 8 9; do printf 'sendkey down\n'; sleep 0.1; done   # Settings, the 10th entry
+        printf 'sendkey ret\n'; sleep 0.8
+        # The pointer starts at 512,384; the Settings window sits at 40,320, so
+        # its body starts at 41,345 and the rows at 353, 389, 425 and 461.
+        printf 'mouse_move -261 -18\n'; sleep 0.15     # (251,366) the fourth wallpaper swatch
+        printf 'mouse_button 1\n'; sleep 0.15; printf 'mouse_button 0\n'; sleep 0.25
+        printf 'mouse_move -81 72\n'; sleep 0.15       # (170,438) 12-hour
+        printf 'mouse_button 1\n'; sleep 0.15; printf 'mouse_button 0\n'; sleep 0.25
+        printf 'mouse_move 135 36\n'; sleep 0.15       # (305,474) the time zone plus
+        printf 'mouse_button 1\n'; sleep 0.15; printf 'mouse_button 0\n'; sleep 0.25
+        # Fast last: it scales every move after it, and the walk above assumes
+        # the pointer moves one pixel per pixel.
+        printf 'mouse_move 14 -72\n'; sleep 0.15       # (319,402) Fast
+        printf 'mouse_button 1\n'; sleep 0.15; printf 'mouse_button 0\n'; sleep 0.25
+        # power off from the menu
+        printf 'sendkey esc\n'; sleep 0.3
+        for i in $(seq 1 20); do printf 'sendkey down\n'; sleep 0.1; done
+        printf 'sendkey ret\n'; sleep 1.5
+    } | timeout 90 qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot -display none \
+          -serial file:$D/set1.log -monitor stdio -drive file=$img,format=raw,if=ide,index=0,media=disk \
+          $ACC -accel tcg >/dev/null 2>&1
+    # Run 2: boot again and read the settings file back.
+    bootd $img $D/set2.log 30 "cat /settings.txt" "off"
+    want $D/set2.log "wallpaper=3" || f=1
+    want $D/set2.log "mouse=2" || f=1
+    want $D/set2.log "clock=12" || f=1
+    want $D/set2.log "tz=1" || f=1
+    report set $f
+}
+
 # --- big: more than 200 KiB of files whose contents differ in every block, saved,
 # rebooted and compared byte for byte. The image is built host side with three
 # files at the file system's 1 MiB maximum and one of 64 KiB, so it proves the
@@ -422,13 +465,24 @@ scen_old() {
 
 # Wave 1: the scenarios that do not need the shared base image, run alongside
 # building that base image (two valid slots: slot0=ALPHA seq1, slot1=BETA seq2).
-scen_a > $D/a.out 2>&1 & pa=$!
-scen_e > $D/e.out 2>&1 & pe=$!
-scen_f > $D/f.out 2>&1 & pf=$!
-scen_g > $D/g.out 2>&1 & pg=$!
-scen_desk > $D/desk.out 2>&1 & pd=$!
-scen_big > $D/big.out 2>&1 & pbig=$!
-scen_old > $D/old.out 2>&1 & pold=$!
+# PERSIST_SERIAL=1 runs one scenario at a time: at most one QEMU at once, for
+# machines with little memory to spare.
+launch() {
+    if [ -n "$PERSIST_SERIAL" ]; then
+        "$1" > "$D/$2.out" 2>&1
+    else
+        "$1" > "$D/$2.out" 2>&1 &
+        echo $! > "$D/$2.pid"
+    fi
+}
+launch scen_a a
+launch scen_e e
+launch scen_f f
+launch scen_g g
+launch scen_desk desk
+launch scen_big big
+launch scen_old old
+launch scen_set set
 
 truncate -s 16M $D/base.img
 bootd $D/base.img $D/base.log 30 "write /a.txt ALPHA" "write /a.txt BETA" "off"
@@ -444,35 +498,29 @@ for name,i in [('slot0',0),('slot1',1)]:
 " "$D/base.img" 2>/dev/null || base_ok=0
 
 # Wave 2: the scenarios that copy the base image.
-pb=""; pc=""; pdd=""; ph=""
 if [ $base_ok = 1 ]; then
-    scen_b > $D/b.out 2>&1 & pb=$!
-    scen_c > $D/c.out 2>&1 & pc=$!
-    scen_d > $D/d.out 2>&1 & pdd=$!
-    scen_h > $D/h.out 2>&1 & ph=$!
+    launch scen_b b
+    launch scen_c c
+    launch scen_d d
+    launch scen_h h
 else
     echo "base image preparation failed" > $D/base.out
     for n in b c d h; do echo "FAIL $n: no base image" > $D/$n.out; fails=1; done
 fi
 
-wait $pa || fails=1
-wait $pe || fails=1
-wait $pf || fails=1
-wait $pg || fails=1
-wait $pd || fails=1
-wait $pbig || fails=1
-wait $pold || fails=1
-[ -n "$pb" ] && { wait $pb || fails=1; }
-[ -n "$pc" ] && { wait $pc || fails=1; }
-[ -n "$pdd" ] && { wait $pdd || fails=1; }
-[ -n "$ph" ] && { wait $ph || fails=1; }
+for n in a e f g desk big old set b c d h; do
+    if [ -f "$D/$n.pid" ]; then
+        wait "$(cat $D/$n.pid)" || fails=1
+        rm -f "$D/$n.pid"
+    fi
+done
 
-for n in a b c d e f g h desk big old; do cat $D/$n.out 2>/dev/null; done
+for n in a b c d e f g h desk set big old; do cat $D/$n.out 2>/dev/null; done
 [ -f $D/base.out ] && cat $D/base.out
 # The exit status must not depend on a scenario remembering to return nonzero:
 # a report of FAIL in any scenario's output fails the run, so a scenario that
 # prints FAIL can no longer leave the script exiting 0.
-for n in a b c d e f g h desk big old; do
+for n in a b c d e f g h desk set big old; do
     grep -q '^FAIL' $D/$n.out 2>/dev/null && fails=1
 done
 [ $fails = 0 ] && echo "boot test passed: persist"

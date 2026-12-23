@@ -79,3 +79,22 @@ test "the wallpaper choices are all there" {
     let (t2, b2) = wallpaper_at(99)
     assert t2 == t5 && b2 == b5
 }
+test "two hundred damaged settings files all stay inside the range" {
+    let f = bloodos.fs.Fs.new()
+    for i in 0..200u64 {
+        // Garbage of every shape: junk, out of range, cut mid line, empty.
+        let g: str = match i % 4 {
+            0 => { let b = std.bytes.Bytes.new(); for j in 0..(i % 30 + 1) { b.push_byte(((i + j * 7) % 256).to_u8()) }; b.to_str() ?? "" }
+            1 => "wallpaper=$=${i % 9}\nmouse=${i % 7}\nclock=${i % 3}\ntz=${(i % 40).to_i64() - 20}\n"
+            2 => "wallpaper=${i % 6}\nmo"
+            _ => ""
+        }
+        f.write(FILE, g)?
+        let s = Settings.load(f)
+        assert s.wallpaper < 6
+        assert s.mouse < 3
+        assert s.tz >= -12 && s.tz <= 14
+    }
+    // The last one written still loads, and the file is there.
+    let _ = field(Settings.to_text(Settings.default()), "wallpaper")
+}

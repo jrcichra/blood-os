@@ -357,21 +357,30 @@ test "wm: dragging to a screen edge fills that half" {
     assert !WM.snap(mut w, id)
 }
 
-test "wm: alt-tab cycles the windows and alt-f4 closes the focused one" {
+test "wm: alt-tab walks the most recently used windows, on to the next while Alt is held" {
     let w = desk()
     let a = WM.open(mut w, "a", at(0, 0, 300, 200))
     let b = WM.open(mut w, "b", at(0, 0, 300, 200))
     let c = WM.open(mut w, "c", at(0, 0, 300, 200))
     assert WM.focused_id(w) == .Some(c)
-    // Alt-Tab walks the opening order, wrapping.
+    // The most recently used order: c was opened last, b before it, a first.
+    let mru = WM.mru_ids(w)
+    assert mru[0] == c && mru[1] == b && mru[2] == a
+    // Use a: it leads the order now.
+    WM.focus(mut w, a)
+    assert WM.mru_ids(w)[0] == a
     if WM.key(w, .AltTab) != .Cycle { assert false }
-    assert WM.cycle(mut w) == .Some(a)
-    assert WM.cycle(mut w) == .Some(b)
-    assert WM.cycle(mut w) == .Some(c)
+    // The first press, Alt held: a fresh walk to the next most recent.
+    assert WM.alt_tab(mut w, true) == .Some(c)
+    // Alt still held: each press goes on to the next, wrapping.
+    assert WM.alt_tab(mut w, true) == .Some(b)
+    assert WM.alt_tab(mut w, true) == .Some(a)
+    // Alt released: the next press walks a fresh list from the window in use.
+    assert WM.alt_tab(mut w, false) == .Some(b)
     // A minimised window comes back when cycled to.
     WM.minimize(mut w, b)
-    assert WM.cycle(mut w) == .Some(a)
-    assert WM.cycle(mut w) == .Some(b)
+    WM.focus(mut w, a)
+    assert WM.alt_tab(mut w, true) == .Some(b)
     assert !WM.is_minimized(w, b)
     // Alt-F4 names the focused window so the desktop can ask first.
     WM.focus(mut w, a)
@@ -379,10 +388,12 @@ test "wm: alt-tab cycles the windows and alt-f4 closes the focused one" {
     let gone = WM.close_focused(mut w)
     assert gone == .Some(a)
     assert WM.count(w) == 2
-    // With nothing focused, nothing closes.
+    // The closed window leaves the most recently used order.
+    assert !WM.mru_ids(w).contains(a)
+    // With nothing focused, nothing cycles or closes.
     let w2 = WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: 800, h: 600 })
     assert WM.close_focused(mut w2) == .None
-    assert WM.cycle(mut w2) == .None
+    assert WM.alt_tab(mut w2, false) == .None
 }
 
 test "wm: a window's own minimum size is kept when it resizes" {
@@ -427,7 +438,7 @@ test "wm: fuzz, random screens, windows, drags and resizes never trap" {
             WM.toggle_max(mut w, id)
             WM.toggle_max(mut w, id)
             if rnd2(mut r) % 2 == 0 { WM.minimize(mut w, id) } else { WM.restore(mut w, id) }
-            let _ = WM.cycle(mut w)
+            let _ = WM.alt_tab(mut w, rnd2(mut r) % 2 == 0)
             let _ = WM.hit(w, ((rnd2(mut r) % 6000).to_i64() - 3000), ((rnd2(mut r) % 6000).to_i64() - 3000), rnd2(mut r) % 2 == 0, rnd2(mut r) % 20)
             let _ = WM.close_focused(mut w)
         }

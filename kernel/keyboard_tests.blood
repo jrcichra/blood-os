@@ -72,12 +72,14 @@ test "Ctrl and Alt chords come through as keys of their own" {
     // Released, the letters are letters again.
     assert k.scancode(0x9D) == .None
     assert k.scancode(0x2E) == .Some(.Char('c'))
-    // Alt held: Tab and F4 become chords.
+    // Alt held: Tab and F4 become chords. F4 is scancode 0x3E; 0x3F is F5.
     assert k.scancode(0x38) == .None
     assert k.scancode(0x0F) == .Some(.AltTab)
-    assert k.scancode(0x3F) == .Some(.AltF4)
+    assert k.scancode(0x3E) == .Some(.AltF4)
+    assert k.scancode(0x3F) == .None
     assert k.scancode(0xB8) == .None
     assert k.scancode(0x0F) == .Some(.Tab)
+    assert k.scancode(0x3E) == .None
     // Ctrl-C on the serial line is byte 3.
     let s = Keyboard {}
     assert s.serial(3) == .Some(.CtrlC)
@@ -98,4 +100,65 @@ test "keys read during a blocking wait are kept for the next line" {
     // The queue is capped, so a long wait cannot grow it without bound.
     for i in 0..200u64 { assert !k.wait_key(.Char((97 + i % 26).to_u8())) }
     assert k.held_count() <= 64
+}
+
+test "every scancode of the set 1 table maps to its key" {
+    let k = Keyboard {}
+    // The main block's letters and digits, pair by pair against set 1:
+    // code 2..13 are 1..0 - =, 16..27 are qwertyuiop[], 30..41 are
+    // asdfghjkl;'` and backslash at 43, 44..53 are zxcvbnm,./ and the
+    // keypad star at 55, space at 57.
+    let table: [(u64, u8); 49] = [
+        (2, '1'), (3, '2'), (4, '3'), (5, '4'), (6, '5'), (7, '6'), (8, '7'), (9, '8'),
+        (10, '9'), (11, '0'), (12, '-'), (13, '='),
+        (16, 'q'), (17, 'w'), (18, 'e'), (19, 'r'), (20, 't'), (21, 'y'), (22, 'u'), (23, 'i'),
+        (24, 'o'), (25, 'p'), (26, '['), (27, ']'),
+        (30, 'a'), (31, 's'), (32, 'd'), (33, 'f'), (34, 'g'), (35, 'h'), (36, 'j'), (37, 'k'),
+        (38, 'l'), (39, ';'), (40, '\''), (41, '`'), (43, '\\'),
+        (44, 'z'), (45, 'x'), (46, 'c'), (47, 'v'), (48, 'b'), (49, 'n'), (50, 'm'), (51, ','),
+        (52, '.'), (53, '/'), (55, '*'), (57, ' '),
+    ]
+    for (code, want) in table {
+        if k.scancode(code.to_u8()) != .Some(.Char(want)) { assert false }
+    }
+    // The keys the table does not cover are the named ones; the arrows and
+    // the rest of the navigation live behind 0xE0, checked below.
+    assert k.scancode(0x01) == .Some(.Escape)
+    assert k.scancode(0x0E) == .Some(.Backspace)
+    assert k.scancode(0x1C) == .Some(.Enter)
+    // The main codes 0x47..0x53 are undefined in set 1, not navigation.
+    assert k.scancode(0x47) == .None
+    assert k.scancode(0x48) == .None
+    assert k.scancode(0x53) == .None
+    // The extended table, against the same set 1: the prefix comes before
+    // every code, and is spent by it.
+    let k3 = Keyboard {}
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x47) == .Some(.Home)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x48) == .Some(.Up)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x49) == .Some(.PageUp)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x4B) == .Some(.Left)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x4D) == .Some(.Right)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x4F) == .Some(.End)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x50) == .Some(.Down)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x51) == .Some(.PageDown)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x53) == .Some(.Delete)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x1C) == .Some(.Enter)
+    assert k3.scancode(0xE0) == .None
+    assert k3.scancode(0x35) == .Some(.Char('/'))
+    // The modifier presses are swallowed and tracked, and F5 has no chord.
+    let k4 = Keyboard {}
+    assert k4.scancode(0x2A) == .None && k4.scancode(0x36) == .None
+    assert k4.scancode(0x1D) == .None && k4.scancode(0x38) == .None
+    assert k4.scancode(0x3A) == .None
+    assert k4.scancode(0x3B) == .None && k4.scancode(0x3F) == .None
 }

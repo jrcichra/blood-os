@@ -49,15 +49,22 @@ pub fn part_text(r: Row) -> str {
 }
 
 /// Interface text size, the band the desktop speaks in.
-const UI: u64 = 14
+pub const UI: u64 = 14
 
 /// The row height of the monitor's list.
 pub const ROW: i64 = 20
 
+/// The baseline of the first list rows: the rows start inside the body and the
+/// text is centred on its baseline, so no row peeks under the title bar.
+pub fn baseline_at(b: bloodos.gfx.Rect, row: u64) -> i64 {
+    b.y + 4 + row.to_i64() * ROW + UI.to_i64() - 3
+}
+
 /// The monitor: memory, uptime, each window's share, network and disk, as a
-/// list of rows.
+/// list of rows. `y` is the top of a row; the text goes on the baseline that
+/// centres it, so no row peeks under the title bar.
 pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, m: Mon) {
-    let y = b.y + 6
+    let y = b.y + 4
     // Memory and uptime.
     y = line(mut c, mut tf, b, y, "Memory", mem_text(m))
     y = line(mut c, mut tf, b, y, "Uptime", up_text(m))
@@ -65,31 +72,35 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
     y = line(mut c, mut tf, b, y, "Disk", m.disk.clone())
     // The windows and their share of the last second.
     y = y + 6
-    let head = "Windows"
-    let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, head, UI, 0x97909Fu32, b)
+    if y + UI.to_i64() <= b.y + b.h {
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "Windows", UI, 0x97909Fu32, b)
+    }
     y = y + ROW
     if m.wins.len() == 0 {
-        let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, "none open", UI, 0x97909Fu32, b)
+        if y + UI.to_i64() <= b.y + b.h {
+            let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "none open", UI, 0x97909Fu32, b)
+        }
         return
     }
     for r in m.wins {
-        if y > b.y + b.h - ROW { break }
+        if y + UI.to_i64() > b.y + b.h { break }
         let title = bloodos.type.fit(tf, r.title, UI, b.w - 110)
-        let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y, title, UI, 0xDCD6E2u32, b)
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y + UI.to_i64() - 3, title, UI, 0xDCD6E2u32, b)
         let pt = part_text(r)
         let pw = bloodos.type.width(tf, pt, UI).to_i64()
-        let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y, pt, UI, 0x97909Fu32, b)
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y + UI.to_i64() - 3, pt, UI, 0x97909Fu32, b)
         y = y + ROW
     }
 }
 
 /// One labelled line: the label dim at the left, the value bright after it.
-/// Returns the y the next line starts at.
+/// `y` is the top of the row. Returns the y the next row starts at.
 priv fn line(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, y: i64, label: str, value: str) -> i64 {
-    if y > b.y + b.h - ROW { return y }
-    let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, label, UI, 0x97909Fu32, b)
+    if y + UI.to_i64() > b.y + b.h { return y }
+    let base = y + UI.to_i64() - 3
+    let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, base, label, UI, 0x97909Fu32, b)
     let vx = b.x + 96
     let v = bloodos.type.fit(tf, value, UI, b.x + b.w - 8 - vx)
-    let _ = bloodos.type.draw(mut c, mut tf, vx, y, v, UI, 0xDCD6E2u32, b)
+    let _ = bloodos.type.draw(mut c, mut tf, vx, base, v, UI, 0xDCD6E2u32, b)
     y + ROW
 }
