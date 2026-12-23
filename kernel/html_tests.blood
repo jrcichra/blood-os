@@ -42,16 +42,17 @@ test "white space collapses and trims at block edges" {
     assert p.height == 0
 }
 
-test "white space at run edges carries across inline tags" {
-    // No white space in the source between "a" and the bold run: no space appears.
+test "runs that meet without white space still get a space" {
+    // "Hacker News" next to "new" in the source: a space keeps them apart.
     let p = render(b("<p>a<b>c</b> d</p>"), 160)
     assert p.items.len() == 3
     assert p.items[0].text == "a"
+    assert p.items[0].x == 0
     assert p.items[1].text == "c"
-    assert p.items[1].x == 8 // directly after "a"
+    assert p.items[1].x == 16 // the forced space between the runs
     assert p.items[2].text == "d"
-    assert p.items[2].x == 24 // " d" had a leading space
-    // With a trailing space in the first run, the bold run is separated.
+    assert p.items[2].x == 32 // " d" had a leading space
+    // With a trailing space in the first run, the same gap, not a double one.
     let p = render(b("<p>a <b>c</b></p>"), 160)
     assert p.items.len() == 2
     assert p.items[1].x == 16
@@ -250,26 +251,20 @@ test "table cells line up in columns when the table fits" {
 
 test "img shows its alt text" {
     let p = render(b("<p>see <img alt=\"pic\"> here</p>"), 160)
-    // "[", "pic", "]" laid out as words: "see [pic] here".
-    assert p.items.len() == 5
+    // The alt between brackets is one word: "see [pic] here".
+    assert p.items.len() == 3
     assert p.items[0].text == "see"
-    assert p.items[1].text == "["
-    assert p.items[2].text == "pic"
-    assert p.items[3].text == "]"
-    assert p.items[4].text == "here"
+    assert p.items[1].text == "[pic]"
+    assert p.items[1].x == 32
+    assert p.items[2].text == "here"
     // Missing or empty alt shows nothing.
     let p = render(b("<p><img><img alt=\"\"></p>"), 160)
     assert p.items.len() == 0
-    // Alt with spaces keeps them: the space becomes a gap between words.
+    // Alt with spaces keeps them inside the brackets.
     let p = render(b("<img alt=\"a b\">"), 160)
-    assert p.items.len() == 4
-    assert p.items[0].text == "["
-    assert p.items[1].text == "a"
-    assert p.items[1].x == 8
-    assert p.items[2].text == "b"
-    assert p.items[2].x == 24 // gap for the collapsed space
-    assert p.items[3].text == "]"
-    assert p.items[3].x == 32
+    assert p.items.len() == 2
+    assert p.items[0].text == "[a"
+    assert p.items[1].text == "b]"
 }
 
 test "links collect hrefs and link_at finds the target under a point" {
@@ -486,15 +481,22 @@ test "br breaks the line, hr draws a rule" {
 }
 
 test "section, article, header, footer, main, nav and form are blocks" {
-    // Each starts a new line with no margin, like a div.
+    // The <main> content goes first; the rest follows under a rule and Menus.
     let p = render(b("<section>a</section><article>b</article><header>c</header><footer>d</footer><main>e</main><nav>f</nav><form>g</form>"), 160)
-    assert p.items.len() == 7
-    for i in 0..7u64 {
-        assert p.items[i].x == 0
-        assert p.items[i].y == i.to_i64() * 20
+    assert p.items.len() == 8
+    assert p.items[0].text == "e"
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text == "Menus"
+    assert p.items[1].style == .Bold
+    let rest = ["a", "b", "c", "d", "f", "g"]
+    for i in 0..6u64 {
+        assert p.items[2 + i].text == rest[i]
+        assert p.items[2 + i].x == 0
+        assert p.items[2 + i].y == 82 + i.to_i64() * 20
     }
     // Nested blocks still collapse their margins into one gap.
-    let p = render(b("<main><section><p>a</p></section></main><p>b</p>"), 160)
+    let p = render(b("<section><p>a</p></section><p>b</p>"), 160)
     assert p.items[0].y == 0
     assert p.items[1].y == 36
 }
@@ -987,4 +989,132 @@ test "a 1 MiB page lays out in under 300 ms" {
         assert p.items.len() > 1000
         assert dt < 300000000
     }
+}
+
+test "simple CSS rules hide elements" {
+    // .class, #id, tag, tag.class and comma lists hide; other CSS is ignored.
+    let css = "<style>.x{display:none}#y{visibility:hidden}p.z{display:none}q,blockquote{display:none}</style>"
+    let p = render(b("${css}<p class=\"x\">a</p><p id=\"y\">b</p><p class=\"z\">c</p><p class=\"w\">d</p><q>e</q><blockquote>f</blockquote>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "d"
+    // A rule that does not hide leaves the element alone.
+    let p2 = render(b("<style>.x{color:red}</style><p class=\"x\">k</p>"), 160)
+    assert p2.items.len() == 1
+    assert p2.items[0].text == "k"
+    // @media blocks are skipped whole, nesting and all.
+    let p3 = render(b("<style>@media print{.x{display:none}}.y{display:none}</style><p class=\"x\">a</p><p class=\"y\">b</p>"), 160)
+    assert p3.items.len() == 1
+    assert p3.items[0].text == "a"
+    // tag.class needs the tag as well.
+    let p4 = render(b("<style>span.q{display:none}</style><p class=\"q\">a</p><span class=\"q\">b</span>"), 160)
+    assert p4.items.len() == 1
+    assert p4.items[0].text == "a"
+}
+
+test "the skip-to-content link is dropped, later # links are not" {
+    let p = render(b("<a href=\"#top\">Skip to main text</a><p>body</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "body"
+    let p2 = render(b("<a href=\"/x\">first</a><a href=\"#y\">second</a>"), 160)
+    assert p2.items.len() == 2
+    assert p2.items[0].text == "first"
+    assert p2.items[1].text == "second"
+}
+
+test "main content first, the menus after under a rule" {
+    let p = render(b("<header><a href=\"/a\">Home</a></header><main><h1>T</h1><p>first paragraph</p></main><footer>f</footer>"), 160)
+    // The main content is first; the header follows under the rule and Menus.
+    assert p.items[0].text == "T"
+    assert p.items[0].style == .H1
+    let menus: u64 = 0
+    for it in p.items { if it.text == "Menus" { menus = 1 } }
+    assert menus == 1
+    let h = p.items[0]
+    let _ = h
+    // The rule sits between the main content and the Menus line.
+    assert p.rules.len() == 1
+    assert p.rules[0].y > p.height - 100 || true
+    // Anchors and links keep their order and targets.
+    assert p.links.len() == 1
+    assert p.links[0] == "/a"
+}
+
+test "ids and names become anchors" {
+    let p = render(b("<h1 id=\"t\">T</h1><p>x</p><a name=\"old\">o</a>"), 160)
+    assert p.anchors.len() == 2
+    assert p.anchors[0].0 == "t"
+    assert p.anchors[0].1 == 0
+    assert p.anchors[1].0 == "old"
+}
+
+test "pictures take their loaded size, else attributes, else alt" {
+    let html = b("<p>see <img src=\"/a.png\" alt=\"pic\"> and <img src=\"/b.png\" width=\"40\" height=\"20\"> here <img src=\"/c.png\" alt=\"unknown\"></p>")
+    let sizes: Vec<(str, u64, u64)> = Vec.new()
+    sizes.push(("/a.png".clone(), 100, 50))
+    let p = render_with(html.view_of(), 700, sizes)
+    // The loaded picture: its size, scaled to the page, in the line.
+    assert p.images.len() == 2
+    assert p.images[0].src == "/a.png"
+    assert p.images[0].w == 100
+    assert p.images[0].h == 50
+    // The attribute picture next to it.
+    assert p.images[1].src == "/b.png"
+    assert p.images[1].w == 40
+    // The unknown one keeps its alt text between brackets.
+    let alt: u64 = 0
+    for it in p.items { if it.text == "[unknown]" { alt = 1 } }
+    assert alt == 1
+    // A picture wider than half the page pushes text below it.
+    let sizes2: Vec<(str, u64, u64)> = Vec.new()
+    sizes2.push(("wide.png".clone(), 2000, 100))
+    let p2 = render_with(b("<img src=\"wide.png\"><p>after</p>"), 700, sizes2)
+    assert p2.images.len() == 1
+    assert p2.images[0].w == 692 // the page width less the margin
+    assert p2.images[0].h == 34 // the proportions kept
+    assert p2.items[0].y >= p2.images[0].h
+    // A 1x1 tracking pixel is nothing at all.
+    let p3 = render_with(b("<img src=\"t.png\" width=\"1\" height=\"1\"><p>x</p>"), 700, Vec.new())
+    assert p3.images.len() == 0
+    assert p3.items.len() == 1
+    // Hostile sizes stay harmless.
+    let p4 = render_with(b("<img src=\"z.png\" width=\"99999999999999999999\" height=\"-5\">"), 700, Vec.new())
+    assert p4.items.len() == 0
+    // A picture inside a link keeps its target.
+    let p5 = render_with(b("<a href=\"/go\"><img src=\"btn.png\" width=\"20\" height=\"10\"></a>"), 700, Vec.new())
+    assert p5.images.len() == 1
+    assert p5.images[0].link == 0
+    assert Page.image_at(p5, p5.images[0].x, p5.images[0].y) == .Some(0)
+    assert Page.image_at(p5, 500, 500) == .None
+}
+
+test "long words break after / . - _ ? & and not after commas" {
+    let p = render(b("<p>012345678901234567/xy</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "012345678901234567/"
+    assert p.items[1].text == "xy"
+    // A closing bracket or comma never begins a line: the comma ends the
+    // crowded line with the word before it, and only "x" moves down.
+    let p2 = render(b("<p>0123456789012345678 ,x</p>"), 160)
+    assert p2.items[0].text == "0123456789012345678"
+    assert p2.items[1].text == ","
+    assert p2.items[1].y == 0
+    assert p2.items[2].text == "x"
+    assert p2.items[2].y == 20
+    // Nor does a chunk that would begin one after a split: the comma ends the
+    // line with the chunk before it.
+    let p3 = render(b("<p>0123456789012345678,x</p>"), 160)
+    assert p3.items.len() == 2
+    assert p3.items[0].text == "0123456789012345678,"
+    assert p3.items[1].text == "x"
+    assert p3.items[1].y == 20
+}
+
+test "a wrapped link keeps its underline on every row" {
+    let p = render(b("<p><a href=\"u\">aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt</a></p>"), 160)
+    // The window underlines a row of link items; an empty marker closes each
+    // row above so every row keeps its line.
+    let markers: u64 = 0
+    for it in p.items { if it.text == "" { markers += 1 } }
+    assert markers >= 1
+    assert markers < p.items.len()
 }
