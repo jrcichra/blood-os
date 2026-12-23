@@ -131,6 +131,26 @@ test "crc32 matches the known zlib value" {
     let b = std.bytes.of_str("123456789")
     assert crc32(b.view_of()) == 0xCBF4_3926
 }
+
+test "a header with a sequence above 2^63 is invalid" {
+    // The old code accepted any u64 sequence, so a crafted disk carrying
+    // 0xFFFF_FFFF_FFFF_FFFF made save() compute seq + 1, which trapped and
+    // halted the machine. Sequences in the top half of the range are now
+    // refused; the largest accepted one still parses and one more is safe.
+    let payload = encode(sample())?
+    let top = head_pack(0x8000_0000_0000_0000, payload.len(), crc32(payload))
+    assert head_parse(top.view_of()) is .None
+    let max = head_pack(0xFFFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload))
+    assert head_parse(max.view_of()) is .None
+    let ok = head_pack(0x7FFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload))
+    let h = head_parse(ok.view_of()) ?? Head { seq: 0, length: 0, crc: 0 }
+    assert h.seq == 0x7FFF_FFFF_FFFF_FFFF
+    // A slot carrying the huge sequence never wins a pick, whatever the other.
+    let p0 = encode(sample())?
+    let h_good = head_pack(2, p0.len(), crc32(p0))
+    let empty = Vec.new<u8>()
+    assert pick_index(h_good.view_of(), p0.view_of(), max.view_of(), empty.view_of()) is .Some(0)
+}
 // A chain of nested directories serialises to a payload that grows with the
 // square of the depth, so the slot holds at most ~1000 levels; that is the
 // deepest tree we can store and round-trip. The walk uses an explicit stack,

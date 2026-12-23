@@ -80,12 +80,14 @@ enum Ask {
 
 /// A shutdown in progress: the way out (`power`: true for a power off, false
 /// for a restart), whether one is under way, the question, if any, that is up,
-/// and the button the keyboard has selected.
+/// the button the keyboard has selected, and the editor windows this shutdown
+/// has already asked about.
 struct Going {
     power: bool = false,
     active: bool = false,
     ask: Ask = .None,
     sel: u64 = 0,
+    answered: Vec<u64> = [],
 }
 
 /// Runs the desktop until Restart or Power off is chosen: the text console does
@@ -412,16 +414,18 @@ priv fn begin_shutdown(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut 
     going.power = power
     going.active = true
     going.sel = 0
-    match first_unsaved(slots) {
+    going.answered.clear()
+    match first_unsaved(slots, going.answered) {
         .Some(id) => { going.ask = .Editor(id); going.sel = shut_default(.Editor(id)) }
         .None => save_and_go(mut sys, mut going),
     }
 }
 
-/// The id of the first editor window with unsaved changes, if any.
-priv fn first_unsaved(slots: Vec<Slot>) -> Option<u64> {
+/// The id of the first editor window with unsaved changes that this shutdown
+/// has not asked about yet, if any.
+priv fn first_unsaved(slots: Vec<Slot>, answered: Vec<u64>) -> Option<u64> {
     for s in slots {
-        if s.kind == .Editor && s.editor.buf.modified { return .Some(s.id) }
+        if s.kind == .Editor && s.editor.buf.modified && !answered.contains(s.id) { return .Some(s.id) }
     }
     .None
 }
@@ -458,19 +462,22 @@ priv fn shut_choose(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut goi
     }
 }
 
-/// Answers the unsaved-editor question: Save writes the buffer and the tree,
-/// Discard drops the changes, Cancel calls the shutdown off. After Save or
-/// Discard the next unsaved editor is asked about, or the tree is saved.
+/// Answers the unsaved-editor question: Save writes the buffer and the tree;
+/// Discard changes nothing yet, so cancelling a later question loses no work;
+/// Cancel calls the shutdown off. The next unsaved editor is asked about, or
+/// the tree is saved and the machine goes.
 priv fn answer_editor(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
     if btn == 2 { going.active = false; going.ask = .None; return }
     let id = match going.ask { .Editor(id) => id, _ => 0 }
-    for s in mut slots {
-        if s.id == id && s.kind == .Editor {
-            if btn == 0 { save_editor(mut s, mut sys) } else { s.editor.buf.modified = false }
-            break
+    if btn == 0 {
+        for s in mut slots {
+            if s.id == id && s.kind == .Editor { save_editor(mut s, mut sys); break }
         }
     }
-    match first_unsaved(slots) {
+    // A Discard leaves the buffer's unsaved mark alone until the machine
+    // really goes; the window is only remembered as answered.
+    going.answered.push(id)
+    match first_unsaved(slots, going.answered) {
         .Some(nid) => { going.ask = .Editor(nid); going.sel = shut_default(.Editor(nid)) }
         .None => save_and_go(mut sys, mut going),
     }

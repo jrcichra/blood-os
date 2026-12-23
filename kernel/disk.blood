@@ -1,7 +1,10 @@
 /// A thin ATA PIO driver for the primary master disk: IDENTIFY to find it and
-/// learn its size, 28-bit LBA reads and writes of 512-byte sectors, and a cache
-/// flush. Every wait has a timeout and checks BSY/DRQ/ERR/DF, so a missing,
-/// foreign or wedged disk never hangs the machine and is never written over.
+/// learn its size, 28-bit LBA reads and writes of 512-byte sectors in runs of
+/// up to MAX_RUN sectors per command, and a cache flush. Every sector's data
+/// moves with one `rep insl` / `rep outsl` after waiting for DRQ, so a sector
+/// costs one instruction instead of 256 port writes. Every wait has a timeout
+/// and checks BSY/DRQ/ERR/DF, so a missing, foreign or wedged disk never hangs
+/// the machine and is never written over.
 namespace bloodos.disk
 
 /// What the disk turned out to be, decided once when it is probed.
@@ -65,6 +68,14 @@ const CMD_FLUSH: u8 = 0xE7
 
 /// A generous wait for a real command, in timer ticks (100 Hz): two seconds.
 const TIMEOUT: u64 = 200
+/// The most sectors one command carries: the sector count register is 8 bits
+/// and 0 would mean 65536, so runs stay small and every sector still waits
+/// for its own DRQ before its data moves.
+const MAX_RUN: u64 = 128
+/// Dwords in a sector. Sectors move as 32-bit port accesses, not 16-bit: under
+/// a hypervisor every port access costs a VM exit and a hypervisor does not
+/// batch string out, so 128 dwords are twice as cheap as 256 words per sector.
+const SECTOR_DWORDS: u64 = bloodos.store.SECTOR / 4
 /// How long an all-zero status (no device answering) is tolerated before we
 /// conclude there is no disk. A present drive raises DRQ at once, so this only
 /// delays the no-disk case, keeping it to a couple of hundred ms.
@@ -87,13 +98,13 @@ pub fn detect() -> u64 needs { bloodos.hw.Hw } {
         if bloodos.hw.Hw.ticks() - t1 > TIMEOUT { break false }
     }
     if !answered { return 0 }
-    // Words 60-61 hold the 28-bit LBA sector count.
-    let sectors: u64 = 0
-    for i in 0..256u64 {
-        let w = bloodos.hw.Hw.inw(DATA)
-        if i == 60 { sectors = sectors | w.to_u64() }
-        if i == 61 { sectors = sectors | (w.to_u64() << 16) }
-    }
+    // Words 60-61 hold the 28-bit LBA sector count; one rep insl reads them.
+    let ident: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512u64 { ident.push(0) }
+    bloodos.hw.Hw.insl(DATA, mut ident, SECTOR_DWORDS)
+    let w60 = ident[120].to_u64() | (ident[121].to_u64() << 8)
+    let w61 = ident[122].to_u64() | (ident[123].to_u64() << 8)
+    let sectors = w60 | (w61 << 16)
     let t2 = bloodos.hw.Hw.ticks()
     while true {
         let s = bloodos.hw.Hw.inb(STAT_CMD)
@@ -132,59 +143,96 @@ priv fn wait_drq(start: u64) -> bool needs { bloodos.hw.Hw } {
     }
 }
 
-/// Sets up a single-sector LBA command. Call only once BSY is clear.
-priv fn issue(cmd: u8, lba: u64) -> () needs { bloodos.hw.Hw } {
+/// Sets up an LBA command for `count` sectors at `lba`. Call only once BSY is
+/// clear.
+priv fn issue(cmd: u8, lba: u64, count: u64) -> () needs { bloodos.hw.Hw } {
     bloodos.hw.Hw.outb(LBA0, lba.to_u8())
     bloodos.hw.Hw.outb(LBA1, (lba >> 8).to_u8())
     bloodos.hw.Hw.outb(LBA2, (lba >> 16).to_u8())
     bloodos.hw.Hw.outb(LBA3, (0xE0 | ((lba >> 24) & 0x0F)).to_u8())
-    bloodos.hw.Hw.outb(SECT_CNT, 1)
+    bloodos.hw.Hw.outb(SECT_CNT, count.to_u8())
     bloodos.hw.Hw.outb(STAT_CMD, cmd)
+}
+
+/// Reads `count` sectors from `lba`, appending their bytes to `out`. The run is
+/// split into commands of at most MAX_RUN sectors; before every sector the
+/// driver waits for DRQ and then moves the 512 bytes with one `rep insl`.
+/// Refuses runs that reach past the end of the disk.
+pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
+    if count == 0 { return true }
+    if lba >= limit || count > limit - lba { return false }
+    let scratch: Vec<u8> = Vec.with_capacity(bloodos.store.SECTOR)
+    for _ in 0..bloodos.store.SECTOR { scratch.push(0) }
+    let at = lba
+    let left = count
+    while left > 0 {
+        let n = if left > MAX_RUN { MAX_RUN } else { left }
+        let t0 = bloodos.hw.Hw.ticks()
+        if !wait_bsy(t0) { return false }
+        issue(CMD_READ, at, n)
+        for _ in 0..n {
+            let t1 = bloodos.hw.Hw.ticks()
+            if !wait_drq(t1) { return false }
+            bloodos.hw.Hw.insl(DATA, mut scratch, SECTOR_DWORDS)
+            for b in scratch.view_of() { out.push(b) }
+        }
+        let t2 = bloodos.hw.Hw.ticks()
+        while true {
+            let s = bloodos.hw.Hw.inb(STAT_CMD)
+            if s & BAD != 0 { return false }
+            if s & BSY == 0 { break }
+            if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
+        }
+        at += n
+        left -= n
+    }
+    true
+}
+
+/// Writes `count` sectors starting at `lba` from `data` (exactly
+/// count * 512 bytes). The run is split into commands of at most MAX_RUN
+/// sectors; before every sector the driver waits for DRQ and then moves the
+/// 512 bytes with one `rep outsl`. Refuses runs past the end of the disk.
+pub fn write_run(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
+    if count == 0 { return true }
+    if lba >= limit || count > limit - lba { return false }
+    if data.len() != count * bloodos.store.SECTOR { return false }
+    let at = lba
+    let left = count
+    let sent: u64 = 0
+    while left > 0 {
+        let n = if left > MAX_RUN { MAX_RUN } else { left }
+        let t0 = bloodos.hw.Hw.ticks()
+        if !wait_bsy(t0) { return false }
+        issue(CMD_WRITE, at, n)
+        for _ in 0..n {
+            let t1 = bloodos.hw.Hw.ticks()
+            if !wait_drq(t1) { return false }
+            let from = sent * bloodos.store.SECTOR
+            bloodos.hw.Hw.outsl(DATA, data[from..from + bloodos.store.SECTOR], SECTOR_DWORDS)
+            sent += 1
+        }
+        let t2 = bloodos.hw.Hw.ticks()
+        while true {
+            let s = bloodos.hw.Hw.inb(STAT_CMD)
+            if s & BAD != 0 { return false }
+            if s & BSY == 0 && s & DRDY != 0 { break }
+            if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
+        }
+        at += n
+        left -= n
+    }
+    true
 }
 
 /// Reads one sector, appending its 512 bytes to `out`. Refuses lba past the end.
 priv fn read_sector(lba: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
-    if lba >= limit { return false }
-    let t0 = bloodos.hw.Hw.ticks()
-    if !wait_bsy(t0) { return false }
-    issue(CMD_READ, lba)
-    let t1 = bloodos.hw.Hw.ticks()
-    if !wait_drq(t1) { return false }
-    for _ in 0..256u64 {
-        let w = bloodos.hw.Hw.inw(DATA)
-        out.push(w.to_u8())
-        out.push((w >> 8).to_u8())
-    }
-    let t2 = bloodos.hw.Hw.ticks()
-    while true {
-        let s = bloodos.hw.Hw.inb(STAT_CMD)
-        if s & BAD != 0 { return false }
-        if s & BSY == 0 { break }
-        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
-    }
-    true
+    read_run(lba, 1, limit, mut out)
 }
 
 /// Writes one sector from `data` (exactly 512 bytes). Refuses lba past the end.
 priv fn write_sector(lba: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
-    if lba >= limit || data.len() != bloodos.store.SECTOR { return false }
-    let t0 = bloodos.hw.Hw.ticks()
-    if !wait_bsy(t0) { return false }
-    issue(CMD_WRITE, lba)
-    let t1 = bloodos.hw.Hw.ticks()
-    if !wait_drq(t1) { return false }
-    for i in 0..256u64 {
-        let w = data[i * 2].to_u16() | (data[i * 2 + 1].to_u16() << 8)
-        bloodos.hw.Hw.outw(DATA, w)
-    }
-    let t2 = bloodos.hw.Hw.ticks()
-    while true {
-        let s = bloodos.hw.Hw.inb(STAT_CMD)
-        if s & BAD != 0 { return false }
-        if s & BSY == 0 && s & DRDY != 0 { break }
-        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
-    }
-    true
+    write_run(lba, 1, limit, data)
 }
 
 /// Asks the drive to push its cache to the platter.
@@ -226,14 +274,11 @@ priv fn write_tree(mut st: State, target: u64, seq: u64, f: bloodos.fs.Fs) -> bo
     let length = payload.len()
     let base = target * bloodos.store.SLOT_SECTORS
     let data_sectors = (length + bloodos.store.SECTOR - 1) / bloodos.store.SECTOR
-    for i in 0..data_sectors {
-        let from = i * bloodos.store.SECTOR
-        let chunk: Vec<u8> = Vec.new()
-        for j in from..from + bloodos.store.SECTOR {
-            chunk.push(if j < length { payload[j] } else { 0 })
-        }
-        if !write_sector(base + 1 + i, limit, chunk.view_of()) { return false }
-    }
+    // One padded buffer for the whole payload, then runs of sectors per command.
+    let padded = std.bytes.Bytes.with_capacity(data_sectors * bloodos.store.SECTOR)
+    padded.push_bytes(payload)
+    while padded.len() < data_sectors * bloodos.store.SECTOR { padded.push_byte(0) }
+    if !write_run(base + 1, data_sectors, limit, padded.view_of()) { return false }
     let head = bloodos.store.head_pack(seq, length, bloodos.store.crc32(payload))
     if !write_sector(base, limit, head.view_of()) { return false }
     flush()
@@ -256,10 +301,7 @@ pub fn load(mut st: State) -> Option<bloodos.fs.Fs> needs { bloodos.hw.Hw } {
         any_ours = true // this slot's header carries our magic and version
         let data_sectors = (head.length + bloodos.store.SECTOR - 1) / bloodos.store.SECTOR
         let data: Vec<u8> = Vec.new()
-        let ok = true
-        for i in 0..data_sectors {
-            if !read_sector(base + 1 + i, limit, mut data) { ok = false; break }
-        }
+        let ok = read_run(base + 1, data_sectors, limit, mut data)
         if !ok { heads.push(head_b); payloads.push(Vec.new()); continue }
         if data.len() > head.length { data.truncate(head.length) }
         heads.push(head_b)

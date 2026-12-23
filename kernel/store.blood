@@ -61,7 +61,9 @@ pub fn head_pack(seq: u64, length: u64, crc: u32) -> Vec<u8> {
 }
 
 /// Reads a header sector. None when it is too short, not ours, the wrong
-/// version, or the length could never fit a slot.
+/// version, the length could never fit a slot, or the sequence sits above
+/// 2^63: such a header is treated as invalid, because save() computes
+/// seq + 1 and a sequence in the top half of the range could trap there.
 pub fn head_parse(b: [u8]) -> Option<Head> {
     if b.len() < HEAD_LEN { return .None }
     if (r_u32(b, 0) ?? 0) != MAGIC { return .None }
@@ -70,6 +72,7 @@ pub fn head_parse(b: [u8]) -> Option<Head> {
     let length = r_u64(b, 16) ?? 0
     let crc = r_u32(b, 24) ?? 0
     if length > MAX_PAYLOAD { return .None }
+    if seq > 0x7FFF_FFFF_FFFF_FFFF { return .None }
     .Some(Head { seq, length, crc })
 }
 
