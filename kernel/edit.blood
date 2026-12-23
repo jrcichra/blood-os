@@ -1,8 +1,38 @@
-/// A full-screen text editor: title bar, 23 text rows, help bar.
+/// A text editor's buffer: the lines, the cursor, the scroll, a selection,
+/// undo and redo behind a memory limit, find and replace, go to line. Pure
+/// logic, no hardware, no trap: every index is clamped and every slice kept on
+/// a character boundary. The full-screen text editor of the shell and the
+/// Editor window of the desktop both live on this buffer.
 namespace bloodos.edit
 
 priv const ROWS: u64 = 23
 priv const COLS: u64 = 80
+
+/// How much the undo and redo snapshots may hold between them, in bytes of
+/// text: a 256 KiB file costs about 256 KiB per snapshot, so the limit keeps
+/// a dozen or so steps of a big file and drops the oldest when it fills.
+pub const MAX_HIST: u64 = 4 * 1024 * 1024
+
+/// The most snapshots either stack keeps, whatever their size.
+const MAX_STEPS: u64 = 64
+
+/// A selection over the buffer: two positions, (line, column), in any order.
+@derive(Copy)
+pub struct BSel {
+    pub a_line: u64 = 0,
+    pub a_col: u64 = 0,
+    pub b_line: u64 = 0,
+    pub b_col: u64 = 0,
+}
+
+/// One undo snapshot: the whole text and the cursor with it.
+struct Snap {
+    lines: Vec<str>,
+    cx: u64,
+    cy: u64,
+    /// The bytes the snapshot's text holds, for the memory limit.
+    bytes: u64,
+}
 
 pub struct Buffer {
     pub lines: Vec<str>,
@@ -11,7 +41,32 @@ pub struct Buffer {
     pub top: u64 = 0,
     pub left: u64 = 0,
     pub modified: bool = false,
+    /// The rows and columns the view shows: the full-screen editor's 23x80 by
+    /// default, the Editor window's own size when the desktop sets it.
+    pub vrows: u64 = 23,
+    pub vcols: u64 = 80,
+    /// The selection under way, when there is one.
+    pub sel: Option<BSel> = .None,
+    /// Undo and redo, oldest first, and the bytes each stack holds.
+    undo: Vec<Snap> = [],
+    redo: Vec<Snap> = [],
+    undo_bytes: u64 = 0,
+    redo_bytes: u64 = 0,
+    /// Whether the next edit opens a new undo burst: typing runs coalesce into
+    /// one step, movement and mode changes close the burst.
+    open_burst: bool = false,
 }
+
+/// The find and replace bar of an editor window.
+pub struct Find {
+    /// 0 closed, 1 the find bar, 2 the replace bar.
+    pub mode: u64 = 0,
+    pub query: str = "",
+    pub repl: str = "",
+}
+
+/// A fresh find bar.
+pub fn Find.new() -> Find { Find {} }
 
 /// Splits text on newlines. Empty text is one empty line.
 pub fn Buffer.from_text(text: str) -> Buffer {
@@ -25,56 +80,355 @@ pub fn Buffer.to_text(b: Buffer) -> str {
     std.text.join(b.lines, "\n")
 }
 
-/// Handles one key press, then scrolls to keep the cursor visible.
-pub fn Buffer.key(mut b: Buffer, k: bloodos.keyboard.Key) {
+/// The bytes the snapshot's text holds, plus a little per line for the Vec.
+priv fn snap_bytes(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { n += l.len() + 16 }
+    n
+}
+
+/// Puts the current state on the undo stack, at the start of a burst: the
+/// first edit of a run takes the snapshot, the rest of the run coalesces into
+/// it. The oldest snapshots go when the memory limit is reached.
+priv fn Buffer.push_snap(mut b: Buffer) {
+    if b.open_burst { return }
+    b.open_burst = true
+    let bytes = snap_bytes(b.lines)
+    b.undo.push(Snap { lines: b.lines.clone(), cx: b.cx, cy: b.cy, bytes: bytes })
+    b.undo_bytes += bytes
+    while b.undo.len() > MAX_STEPS || b.undo_bytes > MAX_HIST / 2 {
+        if b.undo.len() == 0 { break }
+        let old = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        b.undo_bytes = sub_at(b.undo_bytes, old.bytes)
+    }
+}
+
+/// The snapshot's bytes, never below zero.
+priv fn sub_at(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// One undo step: the buffer goes back to the newest snapshot and forward
+/// again becomes possible. True when something was undone.
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    if b.undo.len() == 0 { return false }
+    b.open_burst = false
+    let bytes = snap_bytes(b.lines)
+    b.redo.push(Snap { lines: b.lines.clone(), cx: b.cx, cy: b.cy, bytes: bytes })
+    b.redo_bytes += bytes
+    while b.redo.len() > MAX_STEPS || b.redo_bytes > MAX_HIST / 2 {
+        if b.redo.len() == 0 { break }
+        let old = b.redo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        b.redo_bytes = sub_at(b.redo_bytes, old.bytes)
+    }
+    let snap = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+    b.undo_bytes = sub_at(b.undo_bytes, snap.bytes)
+    b.lines = snap.lines
+    if b.lines.len() == 0 { b.lines.push("") }
+    b.cy = if snap.cy < b.lines.len() { snap.cy } else { b.lines.len() - 1 }
+    let len = b.lines[b.cy].len()
+    b.cx = if snap.cx < len { snap.cx } else { len }
+    b.sel = .None
+    b.fix_view()
+    true
+}
+
+/// One redo step. True when something was redone.
+pub fn Buffer.redo(mut b: Buffer) -> bool {
+    if b.redo.len() == 0 { return false }
+    b.open_burst = false
+    let bytes = snap_bytes(b.lines)
+    b.undo.push(Snap { lines: b.lines.clone(), cx: b.cx, cy: b.cy, bytes: bytes })
+    b.undo_bytes += bytes
+    while b.undo.len() > MAX_STEPS || b.undo_bytes > MAX_HIST / 2 {
+        if b.undo.len() == 0 { break }
+        let old = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        b.undo_bytes = sub_at(b.undo_bytes, old.bytes)
+    }
+    let snap = b.redo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+    b.redo_bytes = sub_at(b.redo_bytes, snap.bytes)
+    b.lines = snap.lines
+    if b.lines.len() == 0 { b.lines.push("") }
+    b.cy = if snap.cy < b.lines.len() { snap.cy } else { b.lines.len() - 1 }
+    let len = b.lines[b.cy].len()
+    b.cx = if snap.cx < len { snap.cx } else { len }
+    b.sel = .None
+    b.fix_view()
+    true
+}
+
+/// True when the undo or the redo stack can still step.
+pub fn Buffer.can_undo(b: Buffer) -> bool { b.undo.len() > 0 }
+pub fn Buffer.can_redo(b: Buffer) -> bool { b.redo.len() > 0 }
+
+/// A (line, column) kept inside the buffer: the line exists and the column is
+/// within it, on a character boundary.
+priv fn pos_clamp(b: Buffer, line: u64, col: u64) -> (u64, u64) {
+    let last = if b.lines.len() == 0 { 0 } else { b.lines.len() - 1 }
+    let l = if line > last { last } else { line }
+    let len = b.lines[l].len()
+    let c = if col > len { len } else { col }
+    (l, b.lines[l].floor_char_boundary(c))
+}
+
+/// The selection clamped into the buffer and in order: (start line, start
+/// column, end line, end column), or none when it covers nothing. Positions
+/// that went stale as the text changed are kept inside it.
+priv fn sel_now(b: Buffer) -> Option<(u64, u64, u64, u64)> {
+    if b.sel is .None { return .None }
+    let s = b.sel.unwrap_or(BSel {})
+    let (al, ac) = pos_clamp(b, s.a_line, s.a_col)
+    let (bl, bc) = pos_clamp(b, s.b_line, s.b_col)
+    let (l0, c0, l1, c1) = if al < bl || (al == bl && ac <= bc) { (al, ac, bl, bc) } else { (bl, bc, al, ac) }
+    if l1 == l0 && c1 == c0 { return .None }
+    .Some((l0, c0, l1, c1))
+}
+
+/// True when a selection is under way and covers something.
+pub fn Buffer.has_selection(b: Buffer) -> bool { sel_now(b) is .Some(_) }
+
+/// The selection clamped and in order, for drawing: (start line, start column,
+/// end line, end column), or none when nothing is selected.
+pub fn Buffer.sel_span(b: Buffer) -> Option<(u64, u64, u64, u64)> { sel_now(b) }
+
+/// The selected text, lines joined with newlines; "" without a selection.
+pub fn Buffer.selected_text(b: Buffer) -> str {
+    let span = sel_now(b)
+    if span is .None { return "" }
+    let (l0, c0, l1, c1) = span.unwrap_or((0, 0, 0, 0))
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for li in l0..=l1 {
+        let line = b.lines[li]
+        let from = if li == l0 { c0 } else { 0 }
+        let to = if li == l1 { c1 } else { line.len() }
+        if from >= to { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        out.push_str(line[from..to].clone())
+    }
+    out.to_str() ?? ""
+}
+
+/// Selects the whole buffer: the first position to the last.
+pub fn Buffer.select_all(mut b: Buffer) {
+    let last = if b.lines.len() == 0 { 0 } else { b.lines.len() - 1 }
+    let len = b.lines[last].len()
+    b.sel = .Some(BSel { a_line: 0, a_col: 0, b_line: last, b_col: len })
+    b.cy = last
+    b.cx = len
+    b.fix_view()
+}
+
+/// Takes the selection out of the buffer and puts the cursor at its start.
+/// True when something went.
+pub fn Buffer.delete_selection(mut b: Buffer) -> bool {
+    if sel_now(b) is .None { b.sel = .None; return false }
+    b.begin_edit()
+    b.del_sel()
+    b.modified = true
+    b.fix_view()
+    true
+}
+
+/// Removes the selection from the lines, with the snapshots left alone: the
+/// caller decides whether the removal is an edit of its own or part of one.
+priv fn Buffer.del_sel(mut b: Buffer) {
+    let span = sel_now(b)
+    if span is .None { return }
+    let (l0, c0, l1, c1) = span.unwrap_or((0, 0, 0, 0))
+    let head = b.lines[l0][0..c0].clone()
+    let tail = b.lines[l1][c1..b.lines[l1].len()].clone()
+    let joined = "${head}${tail}"
+    let lines = Vec.new<str>()
+    for i in 0..l0 { lines.push(b.lines[i].clone()) }
+    lines.push(joined)
+    for i in l1 + 1..b.lines.len() { lines.push(b.lines[i].clone()) }
+    b.lines = lines
+    b.cy = l0
+    b.cx = c0
+    b.sel = .None
+}
+
+/// Opens a new undo burst and snapshots the buffer before an edit that stands
+/// apart from the typing around it.
+priv fn Buffer.begin_edit(mut b: Buffer) {
+    b.open_burst = false
+    b.push_snap()
+}
+
+/// Puts `text` at the cursor, replacing the selection: newlines in it split
+/// lines. The cursor lands after the inserted text.
+pub fn Buffer.insert_text(mut b: Buffer, text: str) {
+    b.begin_edit()
+    b.del_sel()
+    let parts = text.split("\n")
+    if parts.len() == 1 {
+        let line = b.lines[b.cy]
+        let out = std.bytes.Bytes.new()
+        out.push_str(line[0..b.cx].clone())
+        out.push_str(parts[0])
+        out.push_str(line[b.cx..line.len()].clone())
+        b.lines[b.cy] = out.to_str() ?? ""
+        b.cx += parts[0].len()
+    } else {
+        // The current line splits: its head takes the first part, its tail the
+        // last, and the parts between become lines of their own.
+        let line = b.lines[b.cy]
+        let head = line[0..b.cx].clone()
+        let tail = line[b.cx..line.len()].clone()
+        let first = "${head}${parts[0]}"
+        let last = parts[parts.len() - 1]
+        let lines = Vec.new<str>()
+        for i in 0..b.cy { lines.push(b.lines[i].clone()) }
+        lines.push(first)
+        for i in 1..parts.len() - 1 { lines.push(parts[i].clone()) }
+        let joined = if last.len() == 0 { tail.clone() } else { "${last}${tail}" }
+        lines.push(joined)
+        for i in b.cy + 1..b.lines.len() { lines.push(b.lines[i].clone()) }
+        b.lines = lines
+        b.cy += parts.len() - 1
+        b.cx = last.len()
+    }
+    b.modified = true
+    b.fix_view()
+}
+
+/// Moves the cursor to line `n`, counted from one, and selects nothing.
+pub fn Buffer.goto_line(mut b: Buffer, n: u64) {
+    b.open_burst = false
+    b.sel = .None
+    let last = if b.lines.len() == 0 { 0 } else { b.lines.len() - 1 }
+    b.cy = if n == 0 { 0 } else if n - 1 > last { last } else { n - 1 }
+    b.cx = 0
+    b.fix_view()
+}
+
+/// Finds `query` from the cursor onwards, wrapping to the top: the match is
+/// selected and the cursor lands at its end. True when a match was found.
+pub fn Buffer.find_next(mut b: Buffer, query: str) -> bool {
+    if query.len() == 0 { return false }
+    let hit = line_from(b, query, b.cy, b.cx)
+    if hit is .None { hit = line_from(b, query, 0, 0) }
+    if hit is .None { return false }
+    let (i, j) = hit.unwrap_or((0, 0))
+    let line = b.lines[i]
+    let end = j + query.len()
+    b.sel = .Some(BSel { a_line: i, a_col: j, b_line: i, b_col: end })
+    b.cy = i
+    b.cx = if end < line.len() { end } else { line.len() }
+    b.open_burst = false
+    b.fix_view()
+    true
+}
+
+/// The first match of `query` at or after (from_line, from_col), scanning on
+/// to the end of the buffer, or none.
+priv fn line_from(b: Buffer, query: str, from_line: u64, from_col: u64) -> Option<(u64, u64)> {
+    let n = b.lines.len()
+    let i = from_line
+    while i < n {
+        let line = b.lines[i]
+        let start = if i == from_line { from_col } else { 0 }
+        if line_find(line, query, start) is .Some(j) { return .Some((i, j)) }
+        i += 1
+    }
+    .None
+}
+
+/// The byte index of `query` in `line` at or after `from`, on a character
+/// boundary, or none.
+priv fn line_find(line: str, query: str, from: u64) -> Option<u64> {
+    let at = from
+    while at <= line.len() {
+        let hit: Option<u64> = try { .Some(line.find_from(query, at)?) } catch { _ => .None }
+        if hit is .None { return .None }
+        let j = hit.unwrap_or(0)
+        if line.is_char_boundary(j) && line.is_char_boundary(j + query.len()) { return .Some(j) }
+        at = j + 1
+    }
+    .None
+}
+
+/// Replaces the selection with `repl`. True when the selection went.
+pub fn Buffer.replace_selection(mut b: Buffer, repl: str) -> bool {
+    if !Buffer.has_selection(b) { return false }
+    let text = repl.clone()
+    b.insert_text(text)
+    true
+}
+
+/// Replaces every `query` in the buffer with `repl` and returns how many went.
+pub fn Buffer.replace_all(mut b: Buffer, query: str, repl: str) -> u64 {
+    if query.len() == 0 { return 0 }
+    b.begin_edit()
+    let count: u64 = 0
+    for i in 0..b.lines.len() { count += count_line_matches(b.lines[i], query) }
+    for i in 0..b.lines.len() { b.lines[i] = replace_in_line(b.lines[i], query, repl) }
+    b.sel = .None
+    b.modified = true
+    b.fix_view()
+    count
+}
+
+/// The matches `query` holds in `line`, on character boundaries.
+priv fn count_line_matches(line: str, query: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at <= line.len() {
+        let hit: Option<u64> = try { .Some(line.find_from(query, at)?) } catch { _ => .None }
+        if hit is .None { return n }
+        let j = hit.unwrap_or(0)
+        if line.is_char_boundary(j) && line.is_char_boundary(j + query.len()) { n += 1; at = j + query.len() }
+        else { at = j + 1 }
+    }
+    n
+}
+
+/// `line` with every match of `query` replaced by `repl`.
+priv fn replace_in_line(line: str, query: str, repl: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let at: u64 = 0
+    while at <= line.len() {
+        let hit: Option<u64> = try { .Some(line.find_from(query, at)?) } catch { _ => .None }
+        if hit is .None {
+            out.push_str(line[at..line.len()].clone())
+            return out.to_str() ?? ""
+        }
+        let j = hit.unwrap_or(0)
+        if line.is_char_boundary(j) && line.is_char_boundary(j + query.len()) {
+            out.push_str(line[at..j].clone())
+            out.push_str(repl)
+            at = j + query.len()
+        } else {
+            // The match starts inside a character: that byte goes as it is.
+            let stop = line.floor_char_boundary(at + 1)
+            out.push_str(line[at..stop].clone())
+            at = stop
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The status line's text: the row and column of the cursor, and whether the
+/// buffer changed.
+pub fn Buffer.status(b: Buffer) -> str {
+    let mark = if b.modified { "  changed" } else { "" }
+    "Ln ${b.cy + 1}, Col ${b.cx + 1}$mark"
+}
+
+/// Keeps the cursor visible in the view's rows and columns.
+pub fn Buffer.fix_view(mut b: Buffer) {
+    let rows = if b.vrows == 0 { 1 } else { b.vrows }
+    let cols = if b.vcols == 0 { 1 } else { b.vcols }
+    if b.cy < b.top { b.top = b.cy }
+    if b.cy >= b.top + rows { b.top = b.cy + 1 - rows }
+    if b.cx < b.left { b.left = b.cx }
+    if b.cx >= b.left + cols { b.left = b.cx + 1 - cols }
+}
+
+/// Moves the cursor by the key, clearing or extending the selection: Shift
+/// held extends it from the anchor, plain movement clears it.
+priv fn Buffer.move_by(mut b: Buffer, k: bloodos.keyboard.Key) {
     match k {
-        .Char(c) => {
-            let line = b.lines[b.cy]
-            let out = std.bytes.Bytes.new()
-            out.push_str(line[0..b.cx].clone())
-            out.push_byte(c)
-            out.push_str(line[b.cx..line.len()].clone())
-            b.lines[b.cy] = out.to_str() ?? ""
-            b.cx += 1
-            b.modified = true
-        }
-        .Enter => {
-            let line = b.lines[b.cy]
-            let head = line[0..b.cx].clone()
-            let tail = line[b.cx..line.len()].clone()
-            let lines = Vec.new<str>()
-            for i in 0..b.cy { lines.push(b.lines[i].clone()) }
-            lines.push(head)
-            lines.push(tail)
-            for i in b.cy + 1..b.lines.len() { lines.push(b.lines[i].clone()) }
-            b.lines = lines
-            b.cy += 1
-            b.cx = 0
-            b.modified = true
-        }
-        .Backspace => {
-            if b.cx > 0 {
-                let line = b.lines[b.cy]
-                let out = std.bytes.Bytes.new()
-                out.push_str(line[0..b.cx - 1].clone())
-                out.push_str(line[b.cx..line.len()].clone())
-                b.lines[b.cy] = out.to_str() ?? ""
-                b.cx -= 1
-                b.modified = true
-            } else if b.cy > 0 {
-                let join_at = b.lines[b.cy - 1].len()
-                let joined = "${b.lines[b.cy - 1]}${b.lines[b.cy]}"
-                let lines = Vec.new<str>()
-                for i in 0..b.lines.len() {
-                    if i == b.cy - 1 { lines.push(joined.clone()) }
-                    else if i != b.cy { lines.push(b.lines[i].clone()) }
-                }
-                b.lines = lines
-                b.cx = join_at
-                b.cy -= 1
-                b.modified = true
-            }
-        }
         .Left => {
             if b.cx > 0 { b.cx -= 1 }
             else if b.cy > 0 { b.cy -= 1; b.cx = b.lines[b.cy].len() }
@@ -97,13 +451,136 @@ pub fn Buffer.key(mut b: Buffer, k: bloodos.keyboard.Key) {
                 if b.cx > len { b.cx = len }
             }
         }
-        .Escape | .PageUp | .PageDown | .Home | .End | .Delete | .Tab | .ShiftTab => {}
+        .Home => { b.cx = 0 }
+        .End => { b.cx = b.lines[b.cy].len() }
+        .PageUp => {
+            let rows = if b.vrows == 0 { 1 } else { b.vrows }
+            if b.cy >= rows { b.cy -= rows } else { b.cy = 0 }
+            let len = b.lines[b.cy].len()
+            if b.cx > len { b.cx = len }
+        }
+        .PageDown => {
+            let rows = if b.vrows == 0 { 1 } else { b.vrows }
+            if b.cy + rows < b.lines.len() { b.cy += rows } else { b.cy = b.lines.len() - 1 }
+            let len = b.lines[b.cy].len()
+            if b.cx > len { b.cx = len }
+        }
+        _ => {}
     }
-    // Keep the cursor visible in the 23x80 window.
-    if b.cy < b.top { b.top = b.cy }
-    if b.cy >= b.top + ROWS { b.top = b.cy + 1 - ROWS }
-    if b.cx < b.left { b.left = b.cx }
-    if b.cx >= b.left + COLS { b.left = b.cx + 1 - COLS }
+}
+
+/// Handles one key press, then scrolls to keep the cursor visible.
+pub fn Buffer.key(mut b: Buffer, k: bloodos.keyboard.Key) {
+    b.key_sel(k, false)
+}
+
+/// One key with the Shift state known: Shift with a movement key extends the
+/// selection, plain movement clears it. Editing keys act on the selection
+/// first: a character replaces it, Backspace and Delete take it out.
+pub fn Buffer.key_sel(mut b: Buffer, k: bloodos.keyboard.Key, shift: bool) {
+    match k {
+        .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown => {
+            if shift {
+                if b.sel is .None {
+                    b.sel = .Some(BSel { a_line: b.cy, a_col: b.cx, b_line: b.cy, b_col: b.cx })
+                }
+                b.move_by(k)
+                // The far end of the selection follows the cursor.
+                if b.sel is .Some(s) {
+                    b.sel = .Some(BSel { a_line: s.a_line, a_col: s.a_col, b_line: b.cy, b_col: b.cx })
+                }
+            } else {
+                b.sel = .None
+                b.open_burst = false
+                b.move_by(k)
+            }
+            b.fix_view()
+            return
+        }
+        .Escape => { b.open_burst = false; return }
+        _ => {}
+    }
+    match k {
+        .Char(c) => {
+            if b.has_selection() { b.begin_edit(); b.del_sel() } else { b.push_snap() }
+            let line = b.lines[b.cy]
+            let out = std.bytes.Bytes.new()
+            out.push_str(line[0..b.cx].clone())
+            out.push_byte(c)
+            out.push_str(line[b.cx..line.len()].clone())
+            b.lines[b.cy] = out.to_str() ?? ""
+            b.cx += 1
+            b.modified = true
+        }
+        .Enter => {
+            if b.has_selection() { b.begin_edit(); b.del_sel() } else { b.push_snap() }
+            let line = b.lines[b.cy]
+            let head = line[0..b.cx].clone()
+            let tail = line[b.cx..line.len()].clone()
+            let lines = Vec.new<str>()
+            for i in 0..b.cy { lines.push(b.lines[i].clone()) }
+            lines.push(head)
+            lines.push(tail)
+            for i in b.cy + 1..b.lines.len() { lines.push(b.lines[i].clone()) }
+            b.lines = lines
+            b.cy += 1
+            b.cx = 0
+            b.modified = true
+        }
+        .Backspace => {
+            if b.has_selection() { b.begin_edit(); b.del_sel(); b.modified = true; b.fix_view(); return }
+            if b.cx > 0 {
+                let line = b.lines[b.cy]
+                let from = line.floor_char_boundary(b.cx - 1)
+                let out = std.bytes.Bytes.new()
+                out.push_str(line[0..from].clone())
+                out.push_str(line[b.cx..line.len()].clone())
+                b.push_snap()
+                b.lines[b.cy] = out.to_str() ?? ""
+                b.cx = from
+                b.modified = true
+            } else if b.cy > 0 {
+                let join_at = b.lines[b.cy - 1].len()
+                let joined = "${b.lines[b.cy - 1]}${b.lines[b.cy]}"
+                let lines = Vec.new<str>()
+                for i in 0..b.lines.len() {
+                    if i == b.cy - 1 { lines.push(joined.clone()) }
+                    else if i != b.cy { lines.push(b.lines[i].clone()) }
+                }
+                b.push_snap()
+                b.lines = lines
+                b.cx = join_at
+                b.cy -= 1
+                b.modified = true
+            }
+        }
+        .Delete => {
+            if b.has_selection() { b.begin_edit(); b.del_sel(); b.modified = true; b.fix_view(); return }
+            let line = b.lines[b.cy]
+            if b.cx < line.len() {
+                let to = line.floor_char_boundary(b.cx + 1)
+                let out = std.bytes.Bytes.new()
+                out.push_str(line[0..b.cx].clone())
+                out.push_str(line[to..line.len()].clone())
+                b.push_snap()
+                b.lines[b.cy] = out.to_str() ?? ""
+                b.modified = true
+            } else if b.cy + 1 < b.lines.len() {
+                // At the end of a line: join the next one onto it.
+                let joined = "${line}${b.lines[b.cy + 1]}"
+                let lines = Vec.new<str>()
+                for i in 0..b.lines.len() {
+                    if i == b.cy { lines.push(joined.clone()) }
+                    else if i != b.cy + 1 { lines.push(b.lines[i].clone()) }
+                }
+                b.push_snap()
+                b.lines = lines
+                b.modified = true
+            }
+        }
+        _ => {}
+    }
+    b.fix_view()
 }
 
 /// Draws the whole screen: title bar, text rows and help bar.

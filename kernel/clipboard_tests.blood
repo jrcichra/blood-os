@@ -1,0 +1,39 @@
+/// Tests for the shared clipboard: copy, paste and the length limit, on a
+/// character boundary so a cut text is never half a letter.
+namespace bloodos.clip
+
+test "copy and paste round trip" {
+    let c = Clip.new()
+    assert is_empty(c)
+    assert paste(c) == ""
+    copy(mut c, "hello")
+    assert !is_empty(c)
+    assert paste(c) == "hello"
+    // Overwriting keeps the newest.
+    copy(mut c, "world")
+    assert paste(c) == "world"
+    // An empty copy empties it.
+    copy(mut c, "")
+    assert is_empty(c)
+}
+
+test "a long copy is kept within the limit on a character boundary" {
+    let c = Clip.new()
+    let long = std.bytes.Bytes.with_capacity(bloodos.clip.MAX + 64)
+    for _ in 0..(bloodos.clip.MAX / 4 + 16) { long.push_str("abcd") }
+    let t = long.to_str() ?? ""
+    copy(mut c, t)
+    let p = paste(c)
+    assert p.len() <= bloodos.clip.MAX
+    assert t.starts_with(p.clone())
+    // The cut lands on a character boundary: whole letters only.
+    assert p.len() % 4 == 0
+    // Wide letters cut whole too.
+    let c2 = Clip.new()
+    let wide = std.bytes.Bytes.with_capacity(bloodos.clip.MAX + 64)
+    for _ in 0..(bloodos.clip.MAX / 8 + 16) { wide.push_str("é") }
+    copy(mut c2, wide.to_str() ?? "")
+    let p2 = paste(c2)
+    assert p2.len() <= bloodos.clip.MAX
+    assert p2.len() % 2 == 0
+}

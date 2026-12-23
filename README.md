@@ -24,6 +24,8 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | ![Minesweeper with a flagged cell and an open area beside the Calculator showing 1+3 = 4](docs/apps.png) |
 | Files, Pictures and Paint |
 | ![The Files window listing the root in its columns, the demo landscape in Pictures, and two strokes drawn in Paint](docs/files.png) |
+| Editor, Settings and System monitor |
+| ![The Editor with its line numbers and status line, the Settings window with its wallpaper and clock choices, and the System monitor with memory, uptime and the windows' time shares](docs/tools.png) |
 
 ## How it's made
 

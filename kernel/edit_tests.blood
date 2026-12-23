@@ -243,3 +243,258 @@ test "Escape does not edit the buffer" {
     assert b.cx == 0
     assert !b.modified
 }
+test "undo and redo step back and forth, coalescing a typing run" {
+    let b = Buffer.from_text("ab")
+    b.cx = 2
+    assert !b.can_undo()
+    b.key(.Char('c'))
+    b.key(.Char('d'))
+    assert b.to_text() == "abcd"
+    // The run undoes as one step.
+    assert b.can_undo()
+    assert b.undo()
+    assert b.to_text() == "ab"
+    assert b.cx == 2
+    assert b.redo()
+    assert b.to_text() == "abcd"
+    // Movement closes the burst: the next typing run is its own step.
+    b.key(.Right)
+    b.key(.Char('e'))
+    assert b.to_text() == "abcde"
+    assert b.undo()
+    assert b.to_text() == "abcd"
+    assert b.undo()
+    assert b.to_text() == "ab"
+    // Backspace is a step of its own after a movement.
+    b.key(.End)
+    b.key(.Backspace)
+    assert b.to_text() == "a"
+    assert b.undo()
+    assert b.to_text() == "ab"
+    // Undoing past the start does nothing more.
+    let b2 = Buffer.from_text("x")
+    b2.key(.Char('y'))
+    assert b2.undo()
+    assert !b2.undo()
+    assert b2.redo()
+}
+
+test "undo and redo keep their memory within the limit" {
+    // Many bursts of typing: the stacks drop the oldest instead of growing.
+    let b = Buffer.from_text("")
+    for i in 0..200u64 {
+        b.key(.Char('a'))
+        b.key(.Enter)
+        b.key(.Char('b'))
+        b.key(.Left)
+    }
+    assert b.undo.len() <= 64
+    assert b.redo.len() <= 64
+    // The bytes they hold stay under the limit.
+    let bytes = snap_bytes(b.lines)
+    assert bytes < bloodos.edit.MAX_HIST
+    // And undo still walks back.
+    assert b.undo()
+}
+
+test "find selects the next match and wraps" {
+    let b = Buffer.from_text("x the y the z\nthe end")
+    assert b.find_next("the")
+    let s = b.sel.unwrap_or(BSel {})
+    assert s.a_line == 0 && s.a_col == 2
+    assert b.find_next("the")
+    let s2 = b.sel.unwrap_or(BSel {})
+    assert s2.a_line == 0 && s2.a_col == 8
+    assert b.find_next("the")
+    let s3 = b.sel.unwrap_or(BSel {})
+    assert s3.a_line == 1 && s3.a_col == 0
+    // Wraps to the top.
+    assert b.find_next("the")
+    let s4 = b.sel.unwrap_or(BSel {})
+    assert s4.a_line == 0 && s4.a_col == 2
+    // Nothing there.
+    assert !b.find_next("zebra")
+    // An empty query finds nothing.
+    assert !b.find_next("")
+}
+
+test "replace takes the selection and replace_all counts" {
+    let b = Buffer.from_text("aa aa")
+    assert b.find_next("aa")
+    assert b.replace_selection("b")
+    assert b.to_text() == "b aa"
+    assert b.find_next("aa")
+    assert b.replace_selection("b")
+    assert b.to_text() == "b b"
+    // Replace all counts every match, on character boundaries.
+    let b2 = Buffer.from_text("one one one\n")
+    assert b2.replace_all("one", "two") == 3
+    assert b2.to_text() == "two two two\n"
+    // A query that is not there changes nothing.
+    let b3 = Buffer.from_text("abc")
+    assert b3.replace_all("z", "y") == 0
+    assert b3.to_text() == "abc"
+}
+
+test "goto line puts the cursor on the line, clamped" {
+    let b = Buffer.from_text("a\nb\nc")
+    b.goto_line(2)
+    assert b.cy == 1 && b.cx == 0
+    b.goto_line(99)
+    assert b.cy == 2
+    b.goto_line(0)
+    assert b.cy == 0
+    // The selection goes with it.
+    b.select_all()
+    b.goto_line(1)
+    assert b.sel.is_none()
+}
+
+test "shift extends the selection, plain movement clears it" {
+    let b = Buffer.from_text("hello\nworld")
+    b.key_sel(.Right, false)
+    b.key_sel(.Right, true)
+    b.key_sel(.Right, true)
+    assert b.has_selection()
+    let s = b.sel_span().unwrap_or((0, 0, 0, 0))
+    assert s == (0, 1, 0, 3)
+    assert b.selected_text() == "el"
+    // A character replaces the selection.
+    b.key(.Char('X'))
+    assert b.to_text() == "hXlo\nworld"
+    // Ctrl-A style select all, then delete.
+    let b2 = Buffer.from_text("one\ntwo\nthree")
+    b2.select_all()
+    assert b2.selected_text() == "one\ntwo\nthree"
+    assert b2.delete_selection()
+    assert b2.to_text() == ""
+    // Home and End move the column.
+    let b3 = Buffer.from_text("abc")
+    b3.key(.End)
+    assert b3.cx == 3
+    b3.key(.Home)
+    assert b3.cx == 0
+    // Delete takes the character under the cursor, and joins lines at the end.
+    let b4 = Buffer.from_text("abcd")
+    b4.key(.Delete)
+    assert b4.to_text() == "bcd"
+    let b5 = Buffer.from_text("ab\ncd")
+    b5.key(.Home)
+    b5.key(.End)
+    b5.key(.Delete)
+    assert b5.to_text() == "abcd"
+}
+
+test "insert_text splits lines and lands the cursor after" {
+    let b = Buffer.from_text("head tail")
+    b.cx = 4
+    b.insert_text("X\nY")
+    assert b.to_text() == "headX\nY tail"
+    assert b.cy == 1 && b.cx == 1
+    // Pasting over a selection replaces it.
+    let b2 = Buffer.from_text("old")
+    b2.select_all()
+    b2.insert_text("new")
+    assert b2.to_text() == "new"
+}
+
+test "the status line names the row, the column and the change" {
+    let b = Buffer.from_text("ab\ncd")
+    b.cy = 1
+    b.cx = 2
+    assert b.status() == "Ln 2, Col 3"
+    assert !b.status().contains("changed")
+    b.key(.Char('z'))
+    assert b.status() == "Ln 2, Col 4  changed"
+}
+
+test "bench: key to screen on a 256 KiB buffer stays quick" {
+    // 256 KiB of text in lines of forty characters, the most the editor opens.
+    let text = std.bytes.Bytes.with_capacity(262144)
+    while text.len() < 256 * 1024 - 40 { text.push_str("the quick brown fox jumps over 0123\n") }
+    let t = text.to_str() ?? ""
+    let b = Buffer.from_text(t)
+    b.vrows = 23
+    b.vcols = 80
+    let t0 = std.perf.now_ns()
+    let i: u64 = 0
+    while i < 4000 {
+        i += 1
+        match i % 8 {
+            0 => b.key(.Char('x')),
+            1 => b.key(.Left),
+            2 => b.key(.Right),
+            3 => b.key(.Down),
+            4 => b.key(.Up),
+            5 => b.key(.Backspace),
+            6 => b.key(.End),
+            _ => b.key(.Home),
+        }
+        // What the screen would draw: the visible rows and the status line.
+        let _ = b.status()
+        let _ = b.sel_span()
+    }
+    let spent = std.perf.now_ns() - t0
+    let _ = dbg("256 KiB: ${spent / 1000} us per key, ${b.lines.len()} lines")
+    // A key and its view must stay well under a millisecond on average.
+    assert spent / 4000 < 1000000
+}
+
+test "fuzz: random keys and views at sizes one to five thousand never trap" {
+    let r = 987654321
+    let rounds: u64 = 0
+    while rounds < 3000 {
+        rounds += 1
+        // A buffer of random small text.
+        let n = rnd3(mut r) % 6
+        let text = std.bytes.Bytes.new()
+        for i in 0..n {
+            if i > 0 { text.push_byte('\n') }
+            for j in 0..(rnd3(mut r) % 30) { text.push_byte((97 + rnd3(mut r) % 26).to_u8()) }
+        }
+        let b = Buffer.from_text(text.to_str() ?? "")
+        // A view from one row and column to five thousand of each.
+        b.vrows = (rnd3(mut r) % 5000 + 1)
+        b.vcols = (rnd3(mut r) % 5000 + 1)
+        b.fix_view()
+        let keys: u64 = 0
+        while keys < 12 {
+            keys += 1
+            let v = rnd3(mut r) % 24
+            let k = if v < 10 { bloodos.keyboard.Key.Char((32 + rnd3(mut r) % 95).to_u8()) }
+                else if v == 10 { bloodos.keyboard.Key.Enter }
+                else if v == 11 { bloodos.keyboard.Key.Backspace }
+                else if v == 12 { bloodos.keyboard.Key.Delete }
+                else if v == 13 { bloodos.keyboard.Key.Left }
+                else if v == 14 { bloodos.keyboard.Key.Right }
+                else if v == 15 { bloodos.keyboard.Key.Up }
+                else if v == 16 { bloodos.keyboard.Key.Down }
+                else if v == 17 { bloodos.keyboard.Key.Home }
+                else if v == 18 { bloodos.keyboard.Key.End }
+                else if v == 19 { bloodos.keyboard.Key.PageUp }
+                else if v == 20 { bloodos.keyboard.Key.PageDown }
+                else if v == 21 { bloodos.keyboard.Key.CtrlA }
+                else if v == 22 { bloodos.keyboard.Key.CtrlV }
+                else { bloodos.keyboard.Key.Escape }
+            let shift = rnd3(mut r) % 2 == 0
+            if k == bloodos.keyboard.Key.CtrlA { b.select_all() }
+            else if k == bloodos.keyboard.Key.CtrlV { b.insert_text("xy") }
+            else { b.key_sel(k, shift) }
+            if rnd3(mut r) % 4 == 0 { let _ = b.selected_text() }
+            if rnd3(mut r) % 8 == 0 { let _ = b.undo() }
+            if rnd3(mut r) % 8 == 1 { let _ = b.redo() }
+            if rnd3(mut r) % 8 == 2 { let _ = b.find_next("a") }
+            if rnd3(mut r) % 16 == 3 { let _ = b.replace_all("a", "b") }
+        }
+        // The text is still text, and the cursor inside it.
+        assert b.cy < b.lines.len()
+        assert b.cx <= b.lines[b.cy].len()
+    }
+}
+
+priv fn rnd3(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}

@@ -55,3 +55,47 @@ test "Tab is a key of its own" {
     assert k.scancode(0x1D) is .None
     assert k.scancode(0x38) is .None
 }
+
+test "Ctrl and Alt chords come through as keys of their own" {
+    let k = Keyboard {}
+    // Ctrl held: the letters become chords.
+    assert k.scancode(0x1D) == .None
+    assert k.scancode(0x2E) == .Some(.CtrlC)
+    assert k.scancode(0x1E) == .Some(.CtrlA)
+    assert k.scancode(0x2F) == .Some(.CtrlV)
+    assert k.scancode(0x2D) == .Some(.CtrlX)
+    assert k.scancode(0x21) == .Some(.CtrlF)
+    assert k.scancode(0x23) == .Some(.CtrlH)
+    assert k.scancode(0x26) == .Some(.CtrlL)
+    assert k.scancode(0x2C) == .Some(.CtrlZ)
+    assert k.scancode(0x15) == .Some(.CtrlY)
+    // Released, the letters are letters again.
+    assert k.scancode(0x9D) == .None
+    assert k.scancode(0x2E) == .Some(.Char('c'))
+    // Alt held: Tab and F4 become chords.
+    assert k.scancode(0x38) == .None
+    assert k.scancode(0x0F) == .Some(.AltTab)
+    assert k.scancode(0x3F) == .Some(.AltF4)
+    assert k.scancode(0xB8) == .None
+    assert k.scancode(0x0F) == .Some(.Tab)
+    // Ctrl-C on the serial line is byte 3.
+    let s = Keyboard {}
+    assert s.serial(3) == .Some(.CtrlC)
+    assert s.serial(97) == .Some(.Char(97))
+}
+
+test "keys read during a blocking wait are kept for the next line" {
+    let k = Keyboard {}
+    // Escape and Ctrl-C cancel; nothing is held for them.
+    assert k.wait_key(.Escape)
+    assert k.wait_key(.CtrlC)
+    assert k.held_count() == 0
+    // Everything else waits for the next line, in order.
+    assert !k.wait_key(.Char('a'))
+    assert !k.wait_key(.Char('b'))
+    assert !k.wait_key(.Left)
+    assert k.held_count() == 3
+    // The queue is capped, so a long wait cannot grow it without bound.
+    for i in 0..200u64 { assert !k.wait_key(.Char((97 + i % 26).to_u8())) }
+    assert k.held_count() <= 64
+}

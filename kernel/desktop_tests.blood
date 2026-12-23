@@ -474,3 +474,63 @@ test "a rename that fails half way keeps the original" {
     assert (try { f.read("/t/a.bin")?; true } catch { _ => false })
     assert (try { f.read("/t/b.bin")?; true } catch { _ => false })
 }
+
+test "fuzz: terminal selection and editor geometry at every size" {
+    let r = 424242
+    let rounds: u64 = 0
+    while rounds < 3000 {
+        rounds += 1
+        // A terminal with random output lines.
+        let lines: Vec<str> = Vec.new()
+        for i in 0..(rnd(mut r) % 8) {
+            let s = std.bytes.Bytes.new()
+            for j in 0..(rnd(mut r) % 40) { s.push_byte((97 + rnd(mut r) % 26).to_u8()) }
+            lines.push(s.to_str() ?? "")
+        }
+        let t = Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
+        // A body from one pixel to five thousand, wherever it likes.
+        let b = bloodos.gfx.Rect {
+            x: (rnd(mut r) % 10000).to_i64() - 5000,
+            y: (rnd(mut r) % 10000).to_i64() - 5000,
+            w: (rnd(mut r) % 5000 + 1).to_i64(),
+            h: (rnd(mut r) % 5000 + 1).to_i64(),
+        }
+        let t2 = t
+        // A press in the output, a drag, and the release.
+        let (l, c) = term_pos(t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000)
+        t2.sel = .Some(TSel { a_line: l, a_col: c, b_line: l, b_col: c })
+        for _ in 0..(rnd(mut r) % 5) {
+            desktop_term_move(mut t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000)
+        }
+        desktop_term_up(mut t2)
+        // Shift keys, select all, cut and copy.
+        for _ in 0..(rnd(mut r) % 6) {
+            let v = rnd(mut r) % 6
+            let k = if v == 0 { bloodos.keyboard.Key.Up } else if v == 1 { bloodos.keyboard.Key.Down }
+                else if v == 2 { bloodos.keyboard.Key.Left } else if v == 3 { bloodos.keyboard.Key.Right }
+                else if v == 4 { bloodos.keyboard.Key.Home } else { bloodos.keyboard.Key.End }
+            term_sel_key(mut t2, k)
+        }
+        term_select_all(mut t2)
+        let _ = term_sel_text(t2)
+        term_cut_output(mut t2)
+        term_select_all(mut t2)
+        let _ = term_sel_text(t2)
+        // The editor's geometry computes for the same wild bodies.
+        let text = std.bytes.Bytes.new()
+        for i in 0..(rnd(mut r) % 5) {
+            if i > 0 { text.push_byte('\n') }
+            for j in 0..(rnd(mut r) % 20) { text.push_byte((97 + rnd(mut r) % 26).to_u8()) }
+        }
+        let ed = Editor { path: "/x", buf: bloodos.edit.Buffer.from_text(text.to_str() ?? "") }
+        let (vr, vc) = editor_view(b, ed)
+        let _ = vr
+        let _ = vc
+        for i in 0..6u64 { let _ = editor_button(b, i) }
+        for i in 0..3u64 { let _ = editor_bar_button(b, i, 3) }
+        let _ = editor_bar(b)
+        // The settings' controls too.
+        for i in 0..6u64 { let _ = bloodos.settings.wallpaper_rect(b, i) }
+        let _ = bloodos.settings.click(b, bloodos.settings.Settings.default(), b.x - 10, b.y + 10)
+    }
+}

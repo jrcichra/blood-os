@@ -7,6 +7,9 @@ pub struct Mouse {
     /// The furthest the pointer can go.
     max_x: i64
     max_y: i64
+    /// The speed the distances are multiplied by, as a percentage from the
+    /// settings: 50 slow, 100 the pointer as it has always been, 200 fast.
+    pub speed: u64 = 100
     left: bool = false
     right: bool = false
     packet: Vec<u8> = []
@@ -23,8 +26,9 @@ pub fn Mouse.byte(mut m: Mouse, b: u8) -> bool {
     let dy = m.packet[2].to_i64() - (if flags & 0x20 != 0 { 256 } else { 0 })
     m.packet.clear()
     if flags & 0xC0 != 0 { return false } // overflowed: the distances are junk
-    m.x = std.num.clamp(m.x + dx, 0, m.max_x)
-    m.y = std.num.clamp(m.y - dy, 0, m.max_y)
+    let sp = if m.speed == 0 { 100i64 } else { m.speed.to_i64() }
+    m.x = std.num.clamp(m.x + dx * sp / 100, 0, m.max_x)
+    m.y = std.num.clamp(m.y - dy * sp / 100, 0, m.max_y)
     m.left = flags & 1 != 0
     m.right = flags & 2 != 0
     true

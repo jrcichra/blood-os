@@ -13,6 +13,9 @@ pub struct System {
     /// The disk to save to, and whether the tree changed since the last save.
     disk: bloodos.disk.State
     dirty: bool = false
+    /// The desktop's settings, loaded from the file system when the desktop
+    /// starts; a damaged file means defaults.
+    settings: bloodos.settings.Settings = bloodos.settings.Settings.default()
     /// Set when off/reboot could not save; `force_cmd` names the command that
     /// failed. Repeating that same command goes ahead; any other command
     /// clears both.
@@ -238,9 +241,9 @@ priv fn System.show_net(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe
 
 /// Resolves and pings HOST, reporting the round trip or the reason.
 priv fn System.do_ping(mut sys: System, host: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    match sys.online.resolve(host) {
+    match sys.online.resolve(host, mut sys.keys) {
         .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
-        .Ok(ip) => match sys.online.ping(ip) {
+        .Ok(ip) => match sys.online.ping(ip, mut sys.keys) {
             .Ok(ms) => sys.screen.println("$host replied in $ms ms"),
             .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
         },
@@ -345,8 +348,8 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             if !sys.online_ready() {
                 sys.screen.color(.LightRed, "net: no network card\n")
             } else if !sys.online.has_address() {
-                sys.screen.println("no address yet; asking for one (Esc to stop)")
-                if sys.online.start() is .Err(msg) {
+                sys.screen.println("no address yet; asking for one (Esc or Ctrl-C to stop)")
+                if sys.online.start(mut sys.keys) is .Err(msg) {
                     sys.screen.color(.LightRed, "net: $msg\n")
                 } else {
                     sys.show_net()
@@ -361,8 +364,8 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             } else if !sys.online_ready() {
                 sys.screen.color(.LightRed, "ping: no network card\n")
             } else if !sys.online.has_address() {
-                sys.screen.println("no address yet; asking for one (Esc to stop)")
-                if sys.online.start() is .Err(msg) {
+                sys.screen.println("no address yet; asking for one (Esc or Ctrl-C to stop)")
+                if sys.online.start(mut sys.keys) is .Err(msg) {
                     sys.screen.color(.LightRed, "ping: $msg\n")
                 } else {
                     sys.do_ping(rest)
@@ -378,7 +381,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             } else if !sys.online_ready() {
                 sys.screen.color(.LightRed, "get: no network card\n")
             } else {
-                match sys.online.http_get(url) {
+                match sys.online.http_get(url, mut sys.keys) {
                     .Ok(pair) => {
                         let code = pair.0
                         let body = pair.1

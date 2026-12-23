@@ -1,0 +1,225 @@
+/// Settings: the desktop's preferences, kept in a small file on disk. Everything
+/// is pure state: the desktop reads them, the Settings window edits them, and a
+/// missing, damaged or out-of-range file means defaults, field by field.
+namespace bloodos.settings
+
+/// The wallpaper choices: gradient colours, top and bottom.
+pub const WALLPAPERS: [(u32, u32); 6] = [
+    (0x261B26, 0x120D13),
+    (0x1B2633, 0x0D1420),
+    (0x1E2B1E, 0x101A10),
+    (0x2A1B33, 0x150D1A),
+    (0x33261B, 0x1A120D),
+    (0x222226, 0x111114),
+]
+
+/// The mouse speeds, slow to fast, as a percentage of the pointer's own
+/// distance: 100 is the pointer as it has always been.
+pub const SPEEDS: [u64; 3] = [50, 100, 200]
+
+/// The file the settings live in, at the root of the tree.
+pub const FILE: str = "/settings.txt"
+
+/// The preferences: which wallpaper, the mouse speed, the clock's format and
+/// the time zone offset in hours.
+@derive(Copy)
+pub struct Settings {
+    /// Which wallpaper: an index into WALLPAPERS.
+    pub wallpaper: u64 = 0,
+    /// The mouse speed: an index into SPEEDS.
+    pub mouse: u64 = 1,
+    /// True for the 24-hour clock, false for 12.
+    pub clock24: bool = true,
+    /// The time zone offset in hours, -12 to 14.
+    pub tz: i64 = 0,
+}
+
+/// The defaults: what a missing or damaged file means.
+pub fn Settings.default() -> Settings { Settings {} }
+
+/// The gradient for a wallpaper index, kept inside the choices.
+pub fn wallpaper_at(i: u64) -> (u32, u32) {
+    let k = if i > 5 { 5 } else { i }
+    WALLPAPERS[k]
+}
+
+/// The value after `key=` on a line of its own, trimmed, or none.
+priv fn field(text: str, key: str) -> Option<str> {
+    let pre = "${key}="
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with(pre) { return .Some(t[pre.len()..t.len()].trim().clone()) }
+    }
+    .None
+}
+
+/// Reads the settings from `text`: one `key=value` line each. A missing,
+/// damaged or out-of-range field falls back to its default, so a broken file
+/// never traps.
+pub fn Settings.from_text(text: str) -> Settings {
+    let s = Settings.default()
+    if field(text, "wallpaper") is .Some(v) {
+        let n = parse_u64_ok(v)
+        if n is .Some(x) {
+            if x < 6 { s.wallpaper = x }
+        }
+    }
+    if field(text, "mouse") is .Some(v) {
+        let n = parse_u64_ok(v)
+        if n is .Some(x) {
+            if x < 3 { s.mouse = x }
+        }
+    }
+    if field(text, "clock") is .Some(v) {
+        if v == "12" { s.clock24 = false }
+        else if v == "24" { s.clock24 = true }
+    }
+    if field(text, "tz") is .Some(v) {
+        let n = parse_i64_ok(v)
+        if n is .Some(x) { s.tz = std.num.clamp(x, -12, 14) }
+    }
+    s
+}
+
+/// The number a field holds, or none when it is not one: a damaged value
+/// leaves the default alone instead of becoming a zero.
+priv fn parse_u64_ok(s: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+    r
+}
+
+/// The signed number a field holds, or none.
+priv fn parse_i64_ok(s: str) -> Option<i64> {
+    let r: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    r
+}
+
+/// The settings as text: one `key=value` line each.
+pub fn Settings.to_text(s: Settings) -> str {
+    let clock = if s.clock24 { "24" } else { "12" }
+    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\n"
+}
+
+/// Reads the settings from the file system: a missing or unreadable file means
+/// defaults, and a damaged file is defaults field by field.
+pub fn Settings.load(fs: bloodos.fs.Fs) -> Settings {
+    let r: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(FILE)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(t) => Settings.from_text(t),
+        .Err(_) => Settings.default(),
+    }
+}
+
+/// Writes the settings to the file system; true when they were written.
+pub fn Settings.save(mut fs: bloodos.fs.Fs, s: Settings) -> bool {
+    let r: Result<(), bloodos.fs.FsError> = try { fs.write(FILE, s.to_text())?; .Ok(()) } catch { e => .Err(e) }
+    r.is_ok()
+}
+
+// ---- the settings window ----------------------------------------------------
+
+/// Interface text size, the band the desktop speaks in.
+const UI: u64 = 14
+
+/// The height of one control row.
+pub const ROW: i64 = 36
+
+/// The control row `i`: 0 wallpaper, 1 mouse speed, 2 clock, 3 time zone.
+pub fn row_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 8, y: b.y + 8 + i.to_i64() * ROW, w: b.w - 16, h: ROW - 8 }
+}
+
+/// The label's width at the left of a row.
+const LABEL_W: i64 = 96
+
+/// Wallpaper swatch `i` of six in row 0.
+pub fn wallpaper_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 0)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 32, y: r.y + 3, w: 28, h: r.h - 6 }
+}
+
+/// Mouse speed button `i` of three in row 1.
+pub fn mouse_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 1)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 72, y: r.y + 1, w: 68, h: r.h - 2 }
+}
+
+/// Clock button `i` of two in row 2: 12-hour or 24-hour.
+pub fn clock_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 2)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 72, y: r.y + 1, w: 68, h: r.h - 2 }
+}
+
+/// The time zone's minus button in row 3.
+pub fn tz_minus_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 3)
+    bloodos.gfx.Rect { x: r.x + LABEL_W, y: r.y + 1, w: 32, h: r.h - 2 }
+}
+
+/// The time zone's plus button in row 3.
+pub fn tz_plus_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 3)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + 150, y: r.y + 1, w: 32, h: r.h - 2 }
+}
+
+/// One press in the body: the swatch, button or time zone key under it. Returns
+/// the new settings when something changed, none otherwise.
+pub fn click(b: bloodos.gfx.Rect, s: Settings, x: i64, y: i64) -> Option<Settings> {
+    for i in 0..6u64 {
+        if wallpaper_rect(b, i).contains(x, y) { return .Some(Settings { wallpaper: i, ..s }) }
+    }
+    for i in 0..3u64 {
+        if mouse_rect(b, i).contains(x, y) { return .Some(Settings { mouse: i, ..s }) }
+    }
+    if clock_rect(b, 0).contains(x, y) { return .Some(Settings { clock24: false, ..s }) }
+    if clock_rect(b, 1).contains(x, y) { return .Some(Settings { clock24: true, ..s }) }
+    if tz_minus_rect(b).contains(x, y) { return .Some(Settings { tz: std.num.clamp(s.tz - 1, -12, 14), ..s }) }
+    if tz_plus_rect(b).contains(x, y) { return .Some(Settings { tz: std.num.clamp(s.tz + 1, -12, 14), ..s }) }
+    .None
+}
+
+/// The baseline that centres interface text of height `h` pixels at `y`.
+priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64() - 3 }
+
+/// The settings window: the four rows of controls, the chosen one marked.
+pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, s: Settings) {
+    let labels: [str; 4] = ["Wallpaper", "Mouse speed", "Clock", "Time zone"]
+    for i in 0..4u64 {
+        let r = row_rect(b, i)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x, ui_base(r.y, r.h), labels[i], UI, 0x97909Fu32, b)
+    }
+    // The wallpaper swatches: the gradient's top colour, the chosen one framed.
+    for i in 0..6u64 {
+        let r = wallpaper_rect(b, i)
+        let (top, _) = wallpaper_at(i)
+        c.round(r, 3, top)
+        if s.wallpaper == i { c.frame(r, 0xF2EEF6u32) }
+    }
+    // The mouse speed and clock buttons.
+    let mlabels: [str; 3] = ["Slow", "Normal", "Fast"]
+    for i in 0..3u64 {
+        let r = mouse_rect(b, i)
+        let on = s.mouse == i
+        c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = bloodos.type.fit(tf, mlabels[i], UI, r.w - 8)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, UI).to_i64()) / 2, ui_base(r.y, r.h), lab, UI, 0xDCD6E2u32, b)
+    }
+    let clabels: [str; 2] = ["12-hour", "24-hour"]
+    for i in 0..2u64 {
+        let r = clock_rect(b, i)
+        let on = (i == 0 && !s.clock24) || (i == 1 && s.clock24)
+        c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = bloodos.type.fit(tf, clabels[i], UI, r.w - 8)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, UI).to_i64()) / 2, ui_base(r.y, r.h), lab, UI, 0xDCD6E2u32, b)
+    }
+    // The time zone: minus, the offset, plus.
+    let minus = tz_minus_rect(b)
+    c.round(minus, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, minus.x + 12, ui_base(minus.y, minus.h), "-", UI, 0xDCD6E2u32, b)
+    let plus = tz_plus_rect(b)
+    c.round(plus, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, plus.x + 11, ui_base(plus.y, plus.h), "+", UI, 0xDCD6E2u32, b)
+    let off = if s.tz == 0 { "UTC" } else if s.tz > 0 { "UTC+${s.tz}" } else { "UTC${s.tz}" }
+    let r = row_rect(b, 3)
+    let _ = bloodos.type.draw(mut c, mut tf, r.x + LABEL_W + 44, ui_base(r.y, r.h), off, UI, 0xDCD6E2u32, b)
+}

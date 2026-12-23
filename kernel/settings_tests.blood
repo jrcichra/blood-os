@@ -1,0 +1,81 @@
+/// Tests for the settings: the text round trip, a damaged file falling back to
+/// defaults field by field, the file on disk, and the window's controls.
+namespace bloodos.settings
+
+test "the text round trips" {
+    let s = Settings { wallpaper: 3, mouse: 2, clock24: false, tz: -5 }
+    let back = Settings.from_text(s.to_text())
+    assert back.wallpaper == 3 && back.mouse == 2 && !back.clock24 && back.tz == -5
+    let d = Settings.default()
+    let back2 = Settings.from_text(d.to_text())
+    assert back2.wallpaper == d.wallpaper && back2.mouse == d.mouse && back2.clock24 == d.clock24 && back2.tz == d.tz
+}
+
+test "a damaged file means defaults, field by field" {
+    // Nothing at all.
+    let d = Settings.default()
+    let s = Settings.from_text("")
+    assert s.wallpaper == d.wallpaper && s.mouse == d.mouse && s.clock24 == d.clock24 && s.tz == d.tz
+    // Garbage of every kind: out of range, not a number, missing lines.
+    let s2 = Settings.from_text("wallpaper=99\nmouse=77\nclock=36\ntz=999\n")
+    assert s2.wallpaper == d.wallpaper && s2.mouse == d.mouse && s2.clock24 == d.clock24 && s2.tz == 14
+    let s3 = Settings.from_text("wallpaper=abc\nmouse=\nclock=x\ntz=abc\n")
+    assert s3.wallpaper == d.wallpaper && s3.mouse == d.mouse && s3.clock24 && s3.tz == 0
+    // One good line among the junk still reads.
+    let s4 = Settings.from_text("junk\nwallpaper=2\nmore junk\n")
+    assert s4.wallpaper == 2 && s4.mouse == d.mouse
+    // The time zone stays inside -12..14.
+    let s5 = Settings.from_text("tz=-100\nclock=12\n")
+    assert s5.tz == -12 && !s5.clock24
+}
+
+test "the settings live in a file, and a broken one still loads" {
+    let f = bloodos.fs.Fs.new()
+    // No file yet: defaults.
+    let s = Settings.load(f)
+    assert s.wallpaper == 0 && s.mouse == 1 && s.clock24 && s.tz == 0
+    // Save, load back.
+    assert Settings.save(mut f, Settings { wallpaper: 5, mouse: 0, clock24: false, tz: 3 })
+    let s2 = Settings.load(f)
+    assert s2.wallpaper == 5 && s2.mouse == 0 && !s2.clock24 && s2.tz == 3
+    // A damaged file: defaults, not a trap.
+    f.write(FILE, "nonsense\n")?
+    let s3 = Settings.load(f)
+    assert s3.wallpaper == 0 && s3.mouse == 1 && s3.clock24 && s3.tz == 0
+}
+
+test "the window's controls answer a press" {
+    let b = bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 220 }
+    let s = Settings.default()
+    // A wallpaper swatch.
+    let wr = wallpaper_rect(b, 4)
+    if click(b, s, wr.x + 2, wr.y + 2) is .Some(n) { assert n.wallpaper == 4 } else { assert false }
+    // The mouse speed and the clock buttons.
+    let mr = mouse_rect(b, 2)
+    if click(b, s, mr.x + 2, mr.y + 2) is .Some(n) { assert n.mouse == 2 } else { assert false }
+    let cr = clock_rect(b, 0)
+    if click(b, s, cr.x + 2, cr.y + 2) is .Some(n) { assert !n.clock24 } else { assert false }
+    // The time zone keys clamp.
+    let s14 = Settings { tz: 14, ..s }
+    if click(b, s14, tz_plus_rect(b).x + 2, tz_plus_rect(b).y + 2) is .Some(n) { assert n.tz == 14 } else { assert false }
+    let s0 = Settings { tz: 0, ..s }
+    if click(b, s0, tz_minus_rect(b).x + 2, tz_minus_rect(b).y + 2) is .Some(n) { assert n.tz == -1 } else { assert false }
+    // A press on nothing changes nothing.
+    assert click(b, s, 2, 2).is_none()
+    // Tiny and huge bodies still compute every control.
+    for body in [bloodos.gfx.Rect { x: -40000, y: -40000, w: 90000, h: 90000 }, bloodos.gfx.Rect { x: 0, y: 0, w: 3, h: 3 }] {
+        for i in 0..6u64 { let _ = wallpaper_rect(body, i) }
+        for i in 0..3u64 { let _ = mouse_rect(body, i) }
+        let _ = click(body, s, body.x - 100, body.y + 50000)
+    }
+}
+
+test "the wallpaper choices are all there" {
+    assert WALLPAPERS.len() == 6
+    let (t, bot) = wallpaper_at(0)
+    assert t == 0x261B26 && bot == 0x120D13
+    // Out of range clamps into the choices.
+    let (t5, b5) = WALLPAPERS[5]
+    let (t2, b2) = wallpaper_at(99)
+    assert t2 == t5 && b2 == b5
+}

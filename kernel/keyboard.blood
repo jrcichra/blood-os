@@ -2,16 +2,26 @@
 namespace bloodos.keyboard
 
 @derive(Copy, Eq, Show)
-pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Tab, ShiftTab }
+pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Tab, ShiftTab,
+    /// Ctrl chords: select all, copy, find, replace, go to line, paste, cut,
+    /// undo and redo.
+    CtrlA, CtrlC, CtrlF, CtrlH, CtrlL, CtrlV, CtrlX, CtrlY, CtrlZ,
+    /// Alt chords: cycle the windows, close the focused one.
+    AltTab, AltF4 }
 
 pub struct Keyboard {
     shift: bool = false
     caps: bool = false
     extended: bool = false
+    /// Ctrl and Alt are held: the next key is a chord or an ordinary key.
+    ctrl: bool = false
+    alt: bool = false
     /// Progress through a serial `ESC [ X` sequence.
     escape: u64 = 0
     /// Polls since a lone ESC arrived.
     quiet: u64 = 0
+    /// Keys read while a blocking operation ran, kept for the next line.
+    held: Vec<Key> = []
 }
 
 const PLAIN: str = "..1234567890-=..qwertyuiop[]..asdfghjkl;'`.\\zxcvbnm,./.*. "
@@ -33,6 +43,10 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
     match code {
         0x2A | 0x36 => { k.shift = true; .None }
         0xAA | 0xB6 => { k.shift = false; .None }
+        0x1D => { k.ctrl = true; .None }
+        0x9D => { k.ctrl = false; .None }
+        0x38 => { k.alt = true; .None }
+        0xB8 => { k.alt = false; .None }
         0x3A => { k.caps = !k.caps; .None }
         0x01 => .Some(.Escape),
         0x0E => .Some(.Backspace),
@@ -42,10 +56,25 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
         0x47 => .Some(.Home),
         0x4F => .Some(.End),
         0x53 => .Some(.Delete),
-        0x0F => .Some(if k.shift { .ShiftTab } else { .Tab }),
-        0x1D | 0x38 => .None,
+        0x0F => if k.alt { .Some(.AltTab) } else { .Some(if k.shift { .ShiftTab } else { .Tab }) },
+        0x3F => if k.alt { .Some(.AltF4) } else { .None },
         _ => {
             if code.to_u64() >= PLAIN.len() { return .None }
+            // A Ctrl chord wins over the letter it sits on.
+            if k.ctrl {
+                return match code {
+                    0x1E => .Some(.CtrlA),
+                    0x15 => .Some(.CtrlY),
+                    0x21 => .Some(.CtrlF),
+                    0x23 => .Some(.CtrlH),
+                    0x26 => .Some(.CtrlL),
+                    0x2C => .Some(.CtrlZ),
+                    0x2D => .Some(.CtrlX),
+                    0x2E => .Some(.CtrlC),
+                    0x2F => .Some(.CtrlV),
+                    _ => .None
+                }
+            }
             let c = PLAIN.byte(code.to_u64())
             let letter = c >= 'a' && c <= 'z'
             let up = if letter { k.shift != k.caps } else { k.shift }
@@ -72,6 +101,8 @@ pub fn Keyboard.serial(mut k: Keyboard, b: u8) -> Option<Key> {
     k.escape = 0
     match b {
         27 => { k.escape = 1; k.quiet = 0; .None }
+        // Ctrl-C on the serial line: byte 3.
+        3 => .Some(.CtrlC),
         '\r' | '\n' => .Some(.Enter),
         8 | 127 => .Some(.Backspace),
         '\t' => .Some(.Tab),
@@ -89,8 +120,26 @@ pub fn Keyboard.lone_escape(mut k: Keyboard) -> Option<Key> {
     .Some(.Escape)
 }
 
-/// The next key press, if there is one.
+/// Whether Shift is held right now: the key just polled came with it, and the
+/// release arrives as its own poll, so a Shift chord is read whole.
+pub fn Keyboard.shift_held(k: Keyboard) -> bool { k.shift }
+
+/// Puts `key` back for the next poll: keys read while a blocking operation ran
+/// belong to the next line, not to it. The queue is capped so a long operation
+/// cannot grow it without bound.
+pub fn Keyboard.hold(mut k: Keyboard, key: Key) {
+    if k.held.len() >= 64 { k.held = k.held.slice(1, k.held.len()) }
+    k.held.push(key)
+}
+
+/// The next key press, if there is one. Keys held back by `hold` come first.
 pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
+    if k.held.len() > 0 {
+        let n = k.held.len()
+        let key = k.held[n - 1]
+        k.held = k.held.slice(0, n - 1)
+        return .Some(key)
+    }
     loop {
         let code = bloodos.hw.Hw.key()
         if code < 0 { break }
@@ -100,6 +149,42 @@ pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
         if k.serial(bloodos.hw.Hw.inb(0x3F8)) is .Some(key) { return .Some(key) }
     }
     k.lone_escape()
+}
+
+/// What one key read while a blocking operation runs means: Escape and Ctrl-C
+/// cancel it, and every other key is held for the next line instead of being
+/// dropped. True when the operation should stop.
+pub fn Keyboard.wait_key(mut k: Keyboard, key: Key) -> bool {
+    match key {
+        .Escape | .CtrlC => true,
+        _ => { k.hold(key); false }
+    }
+}
+
+/// How many keys are held back for the next line.
+pub fn Keyboard.held_count(k: Keyboard) -> u64 { k.held.len() }
+
+/// Reads keys while a blocking operation of the shell runs. Only Escape and
+/// Ctrl-C are taken, and they cancel the operation; every other key is held
+/// for the next line instead of being dropped. True when the operation should
+/// stop. Both the PS/2 ring and the serial line are read.
+pub fn Keyboard.cancel_wait(mut k: Keyboard) -> bool needs { bloodos.hw.Hw } {
+    loop {
+        let code = bloodos.hw.Hw.key()
+        if code < 0 { break }
+        if k.scancode(code.to_u8()) is .Some(key) {
+            if k.wait_key(key) { return true }
+        }
+    }
+    while bloodos.hw.Hw.inb(0x3FD) & 1 != 0 {
+        let b = bloodos.hw.Hw.inb(0x3F8)
+        if b == 3 { return true }
+        if k.serial(b) is .Some(key) {
+            if k.wait_key(key) { return true }
+        }
+    }
+    if k.lone_escape() is .Some(.Escape) { return true }
+    false
 }
 
 /// Sleeps until a key is pressed. The timer wakes the CPU to check the serial port.

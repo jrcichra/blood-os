@@ -5,10 +5,14 @@
 namespace bloodos.wm
 
 pub const TITLE_H: i64 = 24
-/// Edge of a title-bar button (close, minimise).
+/// Edge of a title-bar button (close, minimise, maximise).
 pub const BTN: i64 = 16
 /// Edge of the resize grip at the bottom-right corner.
 pub const GRIP: i64 = 14
+/// Thickness of the resize edges around a window.
+pub const EDGE: i64 = 6
+/// How close a dragged window must come to a screen edge to fill that half.
+pub const SNAP: i64 = 12
 /// Height of the task bar.
 pub const TASK_H: i64 = 36
 pub const MIN_W: i64 = 240
@@ -16,6 +20,12 @@ pub const MIN_H: i64 = 140
 /// Start-menu popup: width and row height.
 pub const MENU_W: i64 = 170
 pub const MENU_ROW: i64 = 24
+
+/// The resize edges, as bits of the edge mask a drag carries.
+pub const N: u64 = 1
+pub const S: u64 = 2
+pub const W: u64 = 4
+pub const E: u64 = 8
 
 /// Coordinates are clamped to this range first, so no sum below can overflow.
 const LIMIT: i64 = 100000
@@ -27,6 +37,12 @@ pub struct Window {
     pub title: str,
     pub rect: bloodos.gfx.Rect,
     pub minimized: bool = false,
+    /// The window's own smallest size; zero means the global minimum.
+    pub min_w: u64 = 0,
+    pub min_h: u64 = 0,
+    /// Whether the window fills the desktop area, and the rect it had before.
+    pub maximized: bool = false,
+    pub saved: bloodos.gfx.Rect = bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 },
 }
 
 /// What a click or a key means, without applying it.
@@ -37,16 +53,24 @@ pub enum Action {
     Focus(u64),
     Close(u64),
     Minimize(u64),
+    /// Maximise or restore from the title-bar button.
+    Maximize(u64),
     /// Pressed the title bar: focus, then drag by the pointer.
     Drag(u64),
     /// Pressed the bottom-right grip: resize by the pointer.
     Resize(u64),
+    /// Pressed an edge or corner: resize by the pointer, carrying the edges.
+    ResizeEdge(u64, u64),
     /// The task bar's menu button.
     Menu,
     /// An entry of the open start menu.
     MenuItem(u64),
     /// A task bar window button.
     TaskWindow(u64),
+    /// Alt-Tab: focus the next window in opening order.
+    Cycle,
+    /// Alt-F4: close the focused window.
+    CloseFocused,
 }
 
 /// The manager: windows bottom to top in z-order, the focused id, and the screen.
@@ -147,16 +171,41 @@ pub fn WM.task_button_rect(w: WM, i: u64) -> bloodos.gfx.Rect {
 /// Opens a window: grown to the minimum size, kept wholly inside the desktop area,
 /// focused and on top. Returns its id.
 pub fn WM.open(mut w: WM, title: str, at: bloodos.gfx.Rect) -> u64 {
+    WM.open_min(mut w, title, at, 0, 0)
+}
+
+/// Opens a window with the program's own minimum size, where zero means the
+/// global minimum. The window is grown to at least that minimum and kept wholly
+/// inside the desktop area, focused and on top.
+pub fn WM.open_min(mut w: WM, title: str, at: bloodos.gfx.Rect, min_w: u64, min_h: u64) -> u64 {
     let a = WM.area(w)
-    let rw = small(big(MIN_W, at.w), big(MIN_W, a.w))
-    let rh = small(big(MIN_H, at.h), big(MIN_H, a.h))
+    let mw = if min_w > 0 { min_w } else { MIN_W.to_u64() }
+    let mh = if min_h > 0 { min_h } else { MIN_H.to_u64() }
+    let rw = small(big(mw.to_i64(), at.w), big(mw.to_i64(), a.w))
+    let rh = small(big(mh.to_i64(), at.h), big(mh.to_i64(), a.h))
     let x = small(big(at.x, a.x), big(a.x, a.x + a.w - rw))
     let y = small(big(at.y, a.y), big(a.y, a.y + a.h - rh))
     let id = w.next_id
     w.next_id += 1
-    w.wins.push(Window { id: id, title: title.clone(), rect: bloodos.gfx.Rect { x: x, y: y, w: rw, h: rh } })
+    w.wins.push(Window { id: id, title: title.clone(), rect: bloodos.gfx.Rect { x: x, y: y, w: rw, h: rh }, min_w: min_w, min_h: min_h })
     w.focused = .Some(id)
     id
+}
+
+/// The window's smallest width and height: its own when set, the global ones otherwise.
+pub fn WM.min_of(w: WM, id: u64) -> (i64, i64) {
+    if index_of(w, id) is .Some(idx) {
+        let win = w.wins[idx]
+        let mw = if win.min_w > 0 { win.min_w.to_i64() } else { MIN_W }
+        let mh = if win.min_h > 0 { win.min_h.to_i64() } else { MIN_H }
+        return (mw, mh)
+    }
+    (MIN_W, MIN_H)
+}
+
+/// Gives a window its program's minimum size, for resizes that come later.
+pub fn WM.set_min(mut w: WM, id: u64, min_w: u64, min_h: u64) {
+    if index_of(w, id) is .Some(idx) { w.wins[idx].min_w = min_w; w.wins[idx].min_h = min_h }
 }
 
 /// Removes a window. Focus moves to the topmost window left, or to none.
@@ -232,16 +281,144 @@ pub fn WM.move_to(mut w: WM, id: u64, x: i64, y: i64) {
     }
 }
 
-/// Resizes from the bottom-right corner: never below the minimum size, never past the
-/// desktop area. The top-left corner stays put.
+/// Resizes from the bottom-right corner: never below the window's minimum size,
+/// never past the desktop area. The top-left corner stays put.
 pub fn WM.resize(mut w: WM, id: u64, to: bloodos.gfx.Rect) {
     if index_of(w, id) is .Some(idx) {
         let a = WM.area(w)
         let r = w.wins[idx].rect
-        let rw = small(big(to.w, MIN_W), big(MIN_W, a.x + a.w - r.x))
-        let rh = small(big(to.h, MIN_H), big(MIN_H, a.y + a.h - r.y))
+        let (mw, mh) = WM.min_of(w, id)
+        let rw = small(big(to.w, mw), big(mw, a.x + a.w - r.x))
+        let rh = small(big(to.h, mh), big(mh, a.y + a.h - r.y))
         w.wins[idx].rect = bloodos.gfx.Rect { x: r.x, y: r.y, w: rw, h: rh }
     }
+}
+
+/// Resizes by the edges the mask names, moving the edge under the pointer to
+/// (x, y): never below the window's minimum size, never past the desktop area.
+/// A maximised window does not resize. The edges not in the mask stay put.
+pub fn WM.resize_edge(mut w: WM, id: u64, edges: u64, x: i64, y: i64) {
+    if index_of(w, id) is .None { return }
+    let idx = index_of(w, id).unwrap_or(0)
+    if w.wins[idx].maximized { return }
+    let a = WM.area(w)
+    let (mw, mh) = WM.min_of(w, id)
+    let r = w.wins[idx].rect
+    let nx = r.x
+    let ny = r.y
+    let nw = r.w
+    let nh = r.h
+    if edges & W != 0 {
+        // The left edge follows the pointer, but never past the right edge less the minimum.
+        let hi = big(a.x, r.x + r.w - mw)
+        nx = std.num.clamp(x, a.x, hi)
+        nw = r.x + r.w - nx
+    }
+    if edges & E != 0 {
+        let want = x - r.x
+        let hi = big(mw, a.x + a.w - r.x)
+        nw = std.num.clamp(want, mw, hi)
+    }
+    if edges & N != 0 {
+        let hi = big(a.y, r.y + r.h - mh)
+        ny = std.num.clamp(y, a.y, hi)
+        nh = r.y + r.h - ny
+    }
+    if edges & S != 0 {
+        let want = y - r.y
+        let hi = big(mh, a.y + a.h - r.y)
+        nh = std.num.clamp(want, mh, hi)
+    }
+    w.wins[idx].rect = bloodos.gfx.Rect { x: nx, y: ny, w: nw, h: nh }
+}
+
+/// Fills the half of the desktop area a dragged window touched: its left or
+/// right edge within SNAP of the screen edge fills that half. True when the
+/// window was snapped. A maximised window is left alone.
+pub fn WM.snap(mut w: WM, id: u64) -> bool {
+    if index_of(w, id) is .None { return false }
+    let idx = index_of(w, id).unwrap_or(0)
+    if w.wins[idx].maximized { return false }
+    let a = WM.area(w)
+    if a.w < 2 || a.h < 1 { return false }
+    let r = w.wins[idx].rect
+    if r.x <= a.x + SNAP {
+        w.wins[idx].rect = bloodos.gfx.Rect { x: a.x, y: a.y, w: a.w / 2, h: a.h }
+        return true
+    }
+    if r.x + r.w >= a.x + a.w - SNAP {
+        w.wins[idx].rect = bloodos.gfx.Rect { x: a.x + a.w / 2, y: a.y, w: a.w - a.w / 2, h: a.h }
+        return true
+    }
+    false
+}
+
+/// Fills the whole desktop area with the window, remembering the rect it had.
+/// Maximising an already maximised window does nothing.
+pub fn WM.maximize(mut w: WM, id: u64) {
+    if index_of(w, id) is .None { return }
+    let idx = index_of(w, id).unwrap_or(0)
+    if w.wins[idx].maximized { return }
+    w.wins[idx].saved = w.wins[idx].rect
+    w.wins[idx].maximized = true
+    w.wins[idx].rect = WM.area(w)
+}
+
+/// Gives a maximised window the rect it had before, clamped to the desktop area.
+pub fn WM.unmaximize(mut w: WM, id: u64) {
+    if index_of(w, id) is .None { return }
+    let idx = index_of(w, id).unwrap_or(0)
+    if !w.wins[idx].maximized { return }
+    let a = WM.area(w)
+    let s = w.wins[idx].saved
+    let rw = small(big(s.w, 1), big(1, a.w))
+    let rh = small(big(s.h, 1), big(1, a.h))
+    let x = small(big(s.x, a.x), big(a.x, a.x + a.w - rw))
+    let y = small(big(s.y, a.y), big(a.y, a.y + a.h - rh))
+    w.wins[idx].maximized = false
+    w.wins[idx].rect = bloodos.gfx.Rect { x: x, y: y, w: rw, h: rh }
+}
+
+/// Maximises a window that had its own size, or restores one that was maximised.
+pub fn WM.toggle_max(mut w: WM, id: u64) {
+    if index_of(w, id) is .None { return }
+    let idx = index_of(w, id).unwrap_or(0)
+    if w.wins[idx].maximized { WM.unmaximize(mut w, id) } else { WM.maximize(mut w, id) }
+}
+
+/// True when the window fills the desktop area.
+pub fn WM.is_maximized(w: WM, id: u64) -> bool {
+    if index_of(w, id) is .Some(idx) { return w.wins[idx].maximized }
+    false
+}
+
+/// Alt-Tab: focuses the window after the focused one in opening order, wrapping
+/// around and unminimising it when it had been hidden. With one window, or none,
+/// it focuses that one (or nothing). Returns the focused id.
+pub fn WM.cycle(mut w: WM) -> Option<u64> {
+    let order = WM.open_order(w)
+    if order.len() == 0 { return .None }
+    if order.len() == 1 { let id = order[0]; WM.restore(mut w, id); return .Some(id) }
+    let at: i64 = -1
+    if w.focused is .Some(f) {
+        for i in 0..order.len() {
+            if order[i] == f { at = i.to_i64() }
+        }
+    }
+    let next = order[((at + 1) % order.len().to_i64()).to_u64()]
+    if WM.is_minimized(w, next) { WM.restore(mut w, next) } else { WM.focus(mut w, next) }
+    w.focused = .Some(next)
+    .Some(next)
+}
+
+/// Alt-F4: closes the focused window, returning its id so the desktop can ask
+/// an editor about unsaved changes first.
+pub fn WM.close_focused(mut w: WM) -> Option<u64> {
+    if w.focused is .Some(id) {
+        WM.close(mut w, id)
+        return .Some(id)
+    }
+    .None
 }
 
 /// The title bar of a window.
@@ -259,7 +436,7 @@ pub fn WM.close_rect(win: Window) -> bloodos.gfx.Rect {
     }
 }
 
-/// The minimise button, left of the close button.
+/// The minimise button, left of the maximise button.
 pub fn WM.min_rect(win: Window) -> bloodos.gfx.Rect {
     bloodos.gfx.Rect {
         x: win.rect.x + win.rect.w - BTN - 6 - 4 - BTN,
@@ -267,6 +444,28 @@ pub fn WM.min_rect(win: Window) -> bloodos.gfx.Rect {
         w: BTN,
         h: BTN,
     }
+}
+
+/// The maximise button, left of the minimise button.
+pub fn WM.max_rect(win: Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect {
+        x: win.rect.x + win.rect.w - BTN - 6 - 4 - BTN - 4 - BTN,
+        y: win.rect.y + (TITLE_H - BTN) / 2,
+        w: BTN,
+        h: BTN,
+    }
+}
+
+/// The resize edges under (x, y): the bits of the edges the point touches, or
+/// zero when it is inside the window and away from every edge.
+pub fn WM.edges_at(win: Window, x: i64, y: i64) -> u64 {
+    let r = win.rect
+    let e: u64 = 0
+    if x < r.x + EDGE { e = e | W }
+    if x >= r.x + r.w - EDGE { e = e | E }
+    if y < r.y + EDGE { e = e | N }
+    if y >= r.y + r.h - EDGE { e = e | S }
+    e
 }
 
 /// The resize grip, at the bottom-right corner.
@@ -295,6 +494,9 @@ pub fn WM.hit(w: WM, x: i64, y: i64, menu_open: bool, menu_items: u64) -> Action
         if !win.rect.contains(x, y) { continue }
         if WM.close_rect(win).contains(x, y) { return .Close(win.id) }
         if WM.min_rect(win).contains(x, y) { return .Minimize(win.id) }
+        if WM.max_rect(win).contains(x, y) { return .Maximize(win.id) }
+        let edges = WM.edges_at(win, x, y)
+        if edges != 0 && !win.maximized { return .ResizeEdge(win.id, edges) }
         if WM.grip_rect(win).contains(x, y) { return .Resize(win.id) }
         if WM.title_rect(win).contains(x, y) { return .Drag(win.id) }
         return .Focus(win.id)
@@ -313,9 +515,15 @@ pub fn WM.taskbar_hit(w: WM, x: i64, y: i64) -> Action {
     .None
 }
 
-/// What a key press means outside a window: Escape opens and closes the menu.
+/// What a key press means outside a window: Escape opens and closes the menu,
+/// Alt-Tab cycles the windows and Alt-F4 closes the focused one.
 pub fn WM.key(_w: WM, k: bloodos.keyboard.Key) -> Action {
-    match k { .Escape => .Menu, _ => .None }
+    match k {
+        .Escape => .Menu,
+        .AltTab => .Cycle,
+        .AltF4 => .CloseFocused,
+        _ => .None
+    }
 }
 
 /// The topmost window that is not minimised, if any.

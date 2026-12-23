@@ -1,0 +1,95 @@
+/// The system monitor: memory, uptime, the open windows with their share of
+/// time per second, the network and the disk. Pure state: the desktop feeds it
+/// a sample once a second and draws it; nothing here touches hardware.
+namespace bloodos.sysmon
+
+/// One window's row: its title and its share of the last second, in per mille
+/// of a second (1000 is the whole second).
+pub struct Row {
+    pub title: str = "",
+    pub part: u64 = 0,
+}
+
+/// The monitor's sample: what the window shows.
+pub struct Mon {
+    /// Memory, in KiB: free of total.
+    pub mem_free: u64 = 0,
+    pub mem_total: u64 = 0,
+    /// Uptime in seconds.
+    pub up: u64 = 0,
+    /// The open windows, in opening order, with their time share.
+    pub wins: Vec<Row> = [],
+    /// The network and the disk, as words.
+    pub net: str = "",
+    pub disk: str = "",
+}
+
+/// A fresh monitor, nothing sampled yet.
+pub fn Mon.new() -> Mon { Mon {} }
+
+/// The uptime as H:MM:SS.
+pub fn up_text(m: Mon) -> str {
+    "${m.up / 3600}:${two(m.up / 60 % 60)}:${two(m.up % 60)}"
+}
+
+/// Two digits, zero kept.
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The memory line: free of total, in KiB.
+pub fn mem_text(m: Mon) -> str {
+    "${m.mem_free / 1024} KiB free of ${m.mem_total / 1024} KiB"
+}
+
+/// The window's share as a percentage with one decimal, for the row's right.
+pub fn part_text(r: Row) -> str {
+    let p = if r.part > 1000 { 1000 } else { r.part }
+    let pct = p / 10
+    let tenth = p % 10
+    "${pct}.${tenth}%"
+}
+
+/// Interface text size, the band the desktop speaks in.
+const UI: u64 = 14
+
+/// The row height of the monitor's list.
+pub const ROW: i64 = 20
+
+/// The monitor: memory, uptime, each window's share, network and disk, as a
+/// list of rows.
+pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, m: Mon) {
+    let y = b.y + 6
+    // Memory and uptime.
+    y = line(mut c, mut tf, b, y, "Memory", mem_text(m))
+    y = line(mut c, mut tf, b, y, "Uptime", up_text(m))
+    y = line(mut c, mut tf, b, y, "Network", m.net.clone())
+    y = line(mut c, mut tf, b, y, "Disk", m.disk.clone())
+    // The windows and their share of the last second.
+    y = y + 6
+    let head = "Windows"
+    let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, head, UI, 0x97909Fu32, b)
+    y = y + ROW
+    if m.wins.len() == 0 {
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, "none open", UI, 0x97909Fu32, b)
+        return
+    }
+    for r in m.wins {
+        if y > b.y + b.h - ROW { break }
+        let title = bloodos.type.fit(tf, r.title, UI, b.w - 110)
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y, title, UI, 0xDCD6E2u32, b)
+        let pt = part_text(r)
+        let pw = bloodos.type.width(tf, pt, UI).to_i64()
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y, pt, UI, 0x97909Fu32, b)
+        y = y + ROW
+    }
+}
+
+/// One labelled line: the label dim at the left, the value bright after it.
+/// Returns the y the next line starts at.
+priv fn line(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, y: i64, label: str, value: str) -> i64 {
+    if y > b.y + b.h - ROW { return y }
+    let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y, label, UI, 0x97909Fu32, b)
+    let vx = b.x + 96
+    let v = bloodos.type.fit(tf, value, UI, b.x + b.w - 8 - vx)
+    let _ = bloodos.type.draw(mut c, mut tf, vx, y, v, UI, 0xDCD6E2u32, b)
+    y + ROW
+}

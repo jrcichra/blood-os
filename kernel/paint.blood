@@ -108,12 +108,21 @@ priv fn pixel_at(b: bloodos.gfx.Rect, x: i64, y: i64) -> Option<(u64, u64)> {
 }
 
 // ---- toolbar geometry -----------------------------------------------------
+//
+// The rows share the body's width: the tool buttons split it, the palette
+// fills what is left between the sizes and the undo and redo buttons, so a
+// narrow window shrinks the controls instead of pushing them off the edge.
+
+/// The width of one tool button in a body of width `bw`.
+priv fn tool_w(bw: i64) -> i64 {
+    let room = bw - 12 - 5 * 4
+    std.num.clamp(if room > 0 { room / 6 } else { 0 }, 34, 74)
+}
 
 /// Tool button `i` of six.
 pub fn tool_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
-    let w: i64 = 74
-    let gap: i64 = 4
-    bloodos.gfx.Rect { x: b.x + 6 + i.to_i64() * (w + gap), y: b.y + 4, w: w, h: ROW1_H - 6 }
+    let w = tool_w(b.w)
+    bloodos.gfx.Rect { x: b.x + 6 + i.to_i64() * (w + 4), y: b.y + 4, w: w, h: ROW1_H - 6 }
 }
 
 /// Size button `i` of four.
@@ -121,14 +130,22 @@ priv fn size_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
     bloodos.gfx.Rect { x: b.x + 6 + i * 32, y: b.y + ROW1_H + 4, w: 28, h: ROW2_H - 6 }
 }
 
-/// Palette swatch `i` of sixteen.
-priv fn swatch_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
-    bloodos.gfx.Rect { x: b.x + 140 + i * 18, y: b.y + ROW1_H + 4, w: 16, h: ROW2_H - 6 }
+/// The step between palette swatches in a body of width `bw`, and their width.
+priv fn swatch_step(bw: i64) -> i64 {
+    let hist_x = bw - 6 - 108
+    let room = hist_x - 8 - 142
+    std.num.clamp(if room > 0 { room / 16 } else { 0 }, 8, 18)
 }
 
-/// The Undo or Redo button (0 or 1).
+/// Palette swatch `i` of sixteen.
+priv fn swatch_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    let step = swatch_step(b.w)
+    bloodos.gfx.Rect { x: b.x + 142 + i * step, y: b.y + ROW1_H + 4, w: step - 2, h: ROW2_H - 6 }
+}
+
+/// The Undo or Redo button (0 or 1), at the right of row two.
 priv fn hist_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
-    bloodos.gfx.Rect { x: b.x + 434 + i * 56, y: b.y + ROW1_H + 4, w: 52, h: ROW2_H - 6 }
+    bloodos.gfx.Rect { x: b.x + b.w - 6 - 108 + i * 56, y: b.y + ROW1_H + 4, w: 52, h: ROW2_H - 6 }
 }
 
 /// The New, Open or Save button (0, 1 or 2).
@@ -138,7 +155,8 @@ priv fn file_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
 
 /// The name input shown while a file name is being typed.
 priv fn input_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
-    bloodos.gfx.Rect { x: b.x + 196, y: b.y + ROW1_H + ROW2_H + 4, w: b.w - 204, h: ROW3_H - 6 }
+    let w = if b.w > 204 { b.w - 204 } else { 0 }
+    bloodos.gfx.Rect { x: b.x + 196, y: b.y + ROW1_H + ROW2_H + 4, w: w, h: ROW3_H - 6 }
 }
 
 // ---- keys and clicks -------------------------------------------------------

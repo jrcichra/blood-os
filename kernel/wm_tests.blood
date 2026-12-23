@@ -255,3 +255,189 @@ test "wm: rename changes the title" {
     let .Some(win) = WM.window(w, id) else { assert false }
     assert win.title == "new"
 }
+
+test "wm: maximize fills the area and restore brings the old rect back" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    WM.maximize(mut w, id)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    let a = WM.area(w)
+    assert win.rect.x == a.x && win.rect.y == a.y && win.rect.w == a.w && win.rect.h == a.h
+    assert WM.is_maximized(w, id)
+    // Maximising again does nothing.
+    WM.maximize(mut w, id)
+    let .Some(win2) = WM.window(w, id) else { assert false }
+    assert win2.rect.w == a.w
+    WM.unmaximize(mut w, id)
+    let .Some(win3) = WM.window(w, id) else { assert false }
+    assert win3.rect.x == 100 && win3.rect.y == 100 && win3.rect.w == 300 && win3.rect.h == 200
+    assert !WM.is_maximized(w, id)
+    // The toggle follows.
+    WM.toggle_max(mut w, id)
+    assert WM.is_maximized(w, id)
+    WM.toggle_max(mut w, id)
+    assert !WM.is_maximized(w, id)
+    // A maximised window does not resize from its edges.
+    WM.maximize(mut w, id)
+    WM.resize_edge(mut w, id, S | E, 0, 0)
+    let .Some(win4) = WM.window(w, id) else { assert false }
+    assert win4.rect.w == a.w && win4.rect.h == a.h
+}
+
+test "wm: edges resize the window, corners take two edges, minimums hold" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    // The right edge follows the pointer.
+    WM.resize_edge(mut w, id, E, 500, 0)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w == 400 && win.rect.x == 100
+    // The left edge moves the window's left, keeping the right.
+    WM.resize_edge(mut w, id, W, 60, 0)
+    let .Some(win2) = WM.window(w, id) else { assert false }
+    assert win2.rect.x == 60 && win2.rect.w == 440
+    // A corner takes two edges at once.
+    WM.resize_edge(mut w, id, S | E, 600, 400)
+    let .Some(win3) = WM.window(w, id) else { assert false }
+    assert win3.rect.x == 60 && win3.rect.y == 100 && win3.rect.w == 540 && win3.rect.h == 300
+    // Below the minimum the edge stops.
+    WM.resize_edge(mut w, id, W, 100000, 100000)
+    let .Some(win4) = WM.window(w, id) else { assert false }
+    assert win4.rect.w >= MIN_W
+    // Past the area the edge stops at the area.
+    WM.resize_edge(mut w, id, E, 100000, 100000)
+    let .Some(win5) = WM.window(w, id) else { assert false }
+    assert win5.rect.x + win5.rect.w <= 800 && win5.rect.y + win5.rect.h <= 600 - TASK_H
+    // A window with its own minimum stops there.
+    WM.set_min(mut w, id, 500, 300)
+    WM.resize_edge(mut w, id, E, 0, 0)
+    let .Some(win6) = WM.window(w, id) else { assert false }
+    assert win6.rect.w >= 500
+}
+
+test "wm: the hit test finds the edges and corners around the buttons" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    // The top edge, over the title bar but above the buttons.
+    if WM.hit(w, 150, win.rect.y + 2, false, 0) is .ResizeEdge(i, e) { assert i == id && e == N } else { assert false }
+    // The left and right edges, mid height.
+    if WM.hit(w, win.rect.x + 2, 200, false, 0) is .ResizeEdge(i, e) { assert i == id && e == W } else { assert false }
+    if WM.hit(w, win.rect.x + win.rect.w - 2, 200, false, 0) is .ResizeEdge(i, e) { assert i == id && e == E } else { assert false }
+    // The bottom-left corner takes two.
+    if WM.hit(w, win.rect.x + 2, win.rect.y + win.rect.h - 2, false, 0) is .ResizeEdge(i, e) { assert i == id && e == S | W } else { assert false }
+    // The title bar below its top edge still drags.
+    assert WM.hit(w, 150, win.rect.y + 12, false, 0) == .Drag(id)
+    // The maximise button sits between minimise and close.
+    let xr = WM.max_rect(win)
+    let mr = WM.min_rect(win)
+    let cr = WM.close_rect(win)
+    assert xr.x + xr.w <= mr.x && mr.x + mr.w <= cr.x
+    assert WM.hit(w, xr.x + 2, xr.y + 2, false, 0) == .Maximize(id)
+}
+
+test "wm: dragging to a screen edge fills that half" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(300, 200, 300, 200))
+    WM.move_to(mut w, id, 4, 100)
+    assert WM.snap(mut w, id)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    let a = WM.area(w)
+    assert win.rect.x == 0 && win.rect.w == a.w / 2 && win.rect.h == a.h
+    // Away from the edge, no snap.
+    WM.move_to(mut w, id, 300, 100)
+    assert !WM.snap(mut w, id)
+    // The right edge fills the right half.
+    WM.move_to(mut w, id, 800 - 300 - 4, 100)
+    assert WM.snap(mut w, id)
+    let .Some(win2) = WM.window(w, id) else { assert false }
+    assert win2.rect.x == a.w / 2 && win2.rect.w == a.w - a.w / 2
+    // A maximised window is left alone.
+    WM.maximize(mut w, id)
+    WM.move_to(mut w, id, 0, 0)
+    assert !WM.snap(mut w, id)
+}
+
+test "wm: alt-tab cycles the windows and alt-f4 closes the focused one" {
+    let w = desk()
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(0, 0, 300, 200))
+    let c = WM.open(mut w, "c", at(0, 0, 300, 200))
+    assert WM.focused_id(w) == .Some(c)
+    // Alt-Tab walks the opening order, wrapping.
+    if WM.key(w, .AltTab) != .Cycle { assert false }
+    assert WM.cycle(mut w) == .Some(a)
+    assert WM.cycle(mut w) == .Some(b)
+    assert WM.cycle(mut w) == .Some(c)
+    // A minimised window comes back when cycled to.
+    WM.minimize(mut w, b)
+    assert WM.cycle(mut w) == .Some(a)
+    assert WM.cycle(mut w) == .Some(b)
+    assert !WM.is_minimized(w, b)
+    // Alt-F4 names the focused window so the desktop can ask first.
+    WM.focus(mut w, a)
+    if WM.key(w, .AltF4) != .CloseFocused { assert false }
+    let gone = WM.close_focused(mut w)
+    assert gone == .Some(a)
+    assert WM.count(w) == 2
+    // With nothing focused, nothing closes.
+    let w2 = WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: 800, h: 600 })
+    assert WM.close_focused(mut w2) == .None
+    assert WM.cycle(mut w2) == .None
+}
+
+test "wm: a window's own minimum size is kept when it resizes" {
+    let w = desk()
+    let id = WM.open_min(mut w, "t", at(100, 100, 500, 400), 400, 300)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w == 500 && win.rect.h == 400
+    WM.resize(mut w, id, at(100, 100, 10, 10))
+    let .Some(win2) = WM.window(w, id) else { assert false }
+    assert win2.rect.w == 400 && win2.rect.h == 300
+    let (mw, mh) = WM.min_of(w, id)
+    assert mw == 400 && mh == 300
+    // Without one, the global minimums answer.
+    let id2 = WM.open(mut w, "u", at(0, 0, 300, 200))
+    let (gw, gh) = WM.min_of(w, id2)
+    assert gw == MIN_W && gh == MIN_H
+}
+
+test "wm: fuzz, random screens, windows, drags and resizes never trap" {
+    let r = 12345
+    let rounds: u64 = 0
+    while rounds < 3000 {
+        rounds += 1
+        // A screen from one pixel to five thousand.
+        let sw = (rnd2(mut r) % 5000 + 1).to_i64()
+        let sh = (rnd2(mut r) % 5000 + 1).to_i64()
+        let w = WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: sw, h: sh })
+        let ids: Vec<u64> = Vec.new()
+        for _ in 0..(rnd2(mut r) % 4 + 1) {
+            let x = ((rnd2(mut r) % 6000).to_i64() - 3000)
+            let y = ((rnd2(mut r) % 6000).to_i64() - 3000)
+            let ww = (rnd2(mut r) % 5000).to_i64()
+            let hh = (rnd2(mut r) % 5000).to_i64()
+            let id = WM.open(mut w, "f", at(x, y, ww, hh))
+            ids.push(id)
+        }
+        for id in ids {
+            WM.drag(mut w, id, ((rnd2(mut r) % 20000).to_i64() - 10000), ((rnd2(mut r) % 20000).to_i64() - 10000))
+            let _ = WM.snap(mut w, id)
+            WM.resize_edge(mut w, id, rnd2(mut r) % 16, ((rnd2(mut r) % 6000).to_i64() - 3000), ((rnd2(mut r) % 6000).to_i64() - 3000))
+            WM.resize(mut w, id, at(((rnd2(mut r) % 6000).to_i64() - 3000), ((rnd2(mut r) % 6000).to_i64() - 3000), (rnd2(mut r) % 6000).to_i64(), (rnd2(mut r) % 6000).to_i64()))
+            WM.toggle_max(mut w, id)
+            WM.toggle_max(mut w, id)
+            if rnd2(mut r) % 2 == 0 { WM.minimize(mut w, id) } else { WM.restore(mut w, id) }
+            let _ = WM.cycle(mut w)
+            let _ = WM.hit(w, ((rnd2(mut r) % 6000).to_i64() - 3000), ((rnd2(mut r) % 6000).to_i64() - 3000), rnd2(mut r) % 2 == 0, rnd2(mut r) % 20)
+            let _ = WM.close_focused(mut w)
+        }
+        assert WM.count(w) <= 4
+    }
+}
+
+priv fn rnd2(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}

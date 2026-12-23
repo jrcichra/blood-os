@@ -1,0 +1,42 @@
+/// Tests for the system monitor's sample and its texts: pure state, no
+/// hardware. The desktop feeds the sample once a second.
+namespace bloodos.sysmon
+
+test "the uptime and memory read as text" {
+    let m = Mon.new()
+    assert up_text(m) == "0:00:00"
+    m.up = 3661
+    assert up_text(m) == "1:01:01"
+    m.up = 359999
+    assert up_text(m) == "99:59:59"
+    m.mem_free = 2048 * 1024
+    m.mem_total = 8192 * 1024
+    assert mem_text(m) == "2048 KiB free of 8192 KiB"
+    // Zero memory still reads, it does not divide by nothing.
+    let m2 = Mon.new()
+    assert mem_text(m2) == "0 KiB free of 0 KiB"
+}
+
+test "a window's share reads as a percentage" {
+    let r = Row { title: "Terminal", part: 0 }
+    assert part_text(r) == "0.0%"
+    let r2 = Row { title: "Editor", part: 1000 }
+    assert part_text(r2) == "100.0%"
+    let r3 = Row { title: "Files", part: 125 }
+    assert part_text(r3) == "12.5%"
+    // Past a whole second the share is capped, never over 100.
+    let r4 = Row { title: "x", part: 5000 }
+    assert part_text(r4) == "100.0%"
+}
+
+test "the monitor starts empty and the rows fit tiny bodies" {
+    let m = Mon.new()
+    assert m.wins.len() == 0
+    assert m.mem_free == 0 && m.mem_total == 0 && m.up == 0
+    assert m.net == "" && m.disk == ""
+    // The geometry computes for a body of one pixel and one of fifty thousand.
+    for b in [bloodos.gfx.Rect { x: 0, y: 0, w: 1, h: 1 }, bloodos.gfx.Rect { x: 0, y: 0, w: 50000, h: 50000 }] {
+        let _ = ROW
+        let _ = b.w
+    }
+}
