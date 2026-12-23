@@ -89,15 +89,16 @@ test "ref: pages are laid out like Chromium" {
             let (h, n, rep) = ref_page("test/layout-ref", name, fonts)
             all.push_str("== ${name} ${h}/${n}\n")
             all.push_str(rep)
-            // Require every element to land where Chromium put it. nightpost is
-            // the one page that cannot reach that: its <strong> sits one
-            // word-wrap boundary away. The word "river." ends exactly on the
-            // line's right edge (x=428); Chromium keeps it on the line, the
-            // layout here wraps it, which shifts every later wrap point and
-            // moves the <strong> down a line. The parse tree is verified
-            // correct against the standard, and the wrap is decided in the
-            // layout, so nightpost keeps the old floor; see NOTES-parser.md.
-            let ok = if name == "nightpost" { h * 20 >= n * 17 } else { h == n }
+            // Require every element to land where Chromium put it. nightpost
+            // used to sit one word-wrap boundary away: the word "river." ends
+            // exactly on the line's right edge, and Chromium keeps it on the
+            // line while the layout here wrapped it, because the flex shares
+            // of the page's two columns were cut whole and the pixel left over
+            // went nowhere -- the article came out 412px where Chromium has
+            // 412.6875. The shares are now handed out by largest remainder,
+            // the article gets its 413rd pixel, and the line holds; see
+            // NOTES-text.md.
+            let ok = h == n
             if n == 0 || !ok { low = true }
         }
         let t = all.to_str() ?? ""

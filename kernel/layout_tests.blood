@@ -88,9 +88,11 @@ test "flex wraps its items onto new rows" {
 test "flex-grow shares the room in proportion" {
     let p = render_with(lb("<div style=\"display:flex;width:300px\"><div style=\"flex-grow:2;height:20px;background:#eeeeee\">a</div><div style=\"flex-grow:1;height:20px;background:#eeeeee\">b</div></div>"), 320, Vec.new())
     assert p.boxes.len() == 2
-    // 300px in two parts 2:1, with the pixel font's rounding.
+    // 300px in two parts 2:1: the shares are 197.33 and 102.67, and the
+    // pixel left over by the cut goes to the share nearest whole, so the
+    // items add up to the room.
     assert p.boxes[0].w == 197
-    assert p.boxes[1].w == 102
+    assert p.boxes[1].w == 103
     assert p.boxes[1].x == 205
 }
 
@@ -185,4 +187,60 @@ test "the DOM interface lays a change out again" {
     let pg2 = bloodos.layout.render(doc2, o).0
     assert pg2.items.len() == 1
     assert pg2.items[0].text == "three"
+}
+
+// ---------------------------------------------------------------- UAX 14 breaking
+
+test "overflow-wrap normal keeps a long word whole, anywhere cuts it" {
+    let word = std.bytes.Bytes.new()
+    for _ in 0..30u64 { word.push_byte('x') }
+    let html = std.bytes.Bytes.new()
+    html.push_str("<p style=\"overflow-wrap:normal\">")
+    html.push_bytes(word.view_of())
+    html.push_str("</p>")
+    // The word overflows the line instead of being cut.
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text.len() == 30
+    // The engine's own default cuts it, as break-word does.
+    let html2 = std.bytes.Bytes.new()
+    html2.push_str("<p>")
+    html2.push_bytes(word.view_of())
+    html2.push_str("</p>")
+    let p2 = render(html2.view_of(), 160)
+    assert p2.items.len() == 2
+    // anywhere cuts it too.
+    let html3 = std.bytes.Bytes.new()
+    html3.push_str("<p style=\"overflow-wrap:anywhere\">")
+    html3.push_bytes(word.view_of())
+    html3.push_str("</p>")
+    let p3 = render(html3.view_of(), 160)
+    assert p3.items.len() == 2
+    // word-break keep-all keeps it whole.
+    let html4 = std.bytes.Bytes.new()
+    html4.push_str("<p style=\"word-break:keep-all\">")
+    html4.push_bytes(word.view_of())
+    html4.push_str("</p>")
+    let p4 = render(html4.view_of(), 160)
+    assert p4.items.len() == 1
+}
+
+test "a <wbr> is a place to break, and shows nothing" {
+    // With no face the break stands but nothing is shown for it.
+    let p = render(b("<p>aaaaaaaaaa<wbr>bbbbbbbbbb</p>"), 160)
+    // 18 x's fit the 144px inside the body margin; the rest moves below.
+    assert p.items.len() == 2
+    assert p.items[0].text.len() == 10
+    assert p.items[1].text.len() == 10
+    assert p.items[1].y == 36
+}
+
+test "text-transform through the style, on a page" {
+    let p = render_with(lb("<p style=\"text-transform:uppercase\">café</p>"), 400, Vec.new())
+    assert p.items[0].text == "CAFÉ"
+    let p2 = render_with(lb("<p style=\"text-transform:capitalize\">café bar</p>"), 400, Vec.new())
+    assert p2.items[0].text == "Café"
+    assert p2.items[1].text == "Bar"
+    let p3 = render_with(lb("<p style=\"text-transform:lowercase\">CAFÉ</p>"), 400, Vec.new())
+    assert p3.items[0].text == "café"
 }

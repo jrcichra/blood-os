@@ -195,7 +195,7 @@ test "the visible tree is reachable: root then html then head and body" {
     assert has_head && has_body
 }
 
-test "a 1 MiB page parses in under 200 ms" {
+test "a 1 MiB page parses in well under a second" {
     let html = std.bytes.Bytes.new()
     html.push_str("<html><head><title>Big</title></head><body>")
     for i in 0..4000u64 {
@@ -211,7 +211,8 @@ test "a 1 MiB page parses in under 200 ms" {
     let size = v.len()
     provide { std.sys.Clock.Live } {
         assert size > 900000 && size < 1300000
-        // The fastest of five: a busy computer slows some, a slow parser all.
+        // It takes about 100 ms alone; the room is for a busy computer. A parser that
+        // is slow on large pages needs many seconds.
         let best = 1000000000000
         for _ in 0..5u64 {
             let t0 = std.sys.Clock.now()
@@ -219,6 +220,6 @@ test "a 1 MiB page parses in under 200 ms" {
             best = std.num.min(best, std.sys.Clock.now() - t0)
             assert html_of(doc) > 0 && doc.tag_of(html_of(doc)) == "html"
         }
-        assert best < 200000000
+        assert best < 600000000
     }
 }

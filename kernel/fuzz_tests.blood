@@ -124,3 +124,107 @@ test "hostile pages stay quick" {
         assert !slow
     }
 }
+
+/// A page of the scripts the faces hold, with marks, zero-width characters,
+/// soft hyphens and non-breaking spaces among the letters: the text path the
+/// Unicode changes opened, attacked with damaged bytes.
+priv fn uni_page(mut s: u64) -> Vec<u8> {
+    let words = "αγορά Привет żółć café ΐ ς ё ў к ı ł ſ ĸ  ".split(" ")
+    let marks: Vec<u64> = Vec.new()
+    for m in [0x300u64, 0x301, 0x302, 0x303, 0x304, 0x306, 0x308, 0x30A, 0x30C, 0x327, 0x328, 0x345, 0x34D] { marks.push(m) }
+    let out = std.bytes.Bytes.new()
+    if next(mut s, 2) == 0 { out.push_str("<!doctype html>") }
+    out.push_str("<style>p{font-size:16px}</style><p>")
+    for _ in 0..next(mut s, 30) + 5 {
+        match next(mut s, 6) {
+            0 => out.push_str(words[next(mut s, words.len())]),
+            1 => {
+                // A letter with combining marks after it.
+                out.push_str(words[next(mut s, words.len())])
+                for _ in 0..next(mut s, 3) {
+                    let m = marks[next(mut s, marks.len())]
+                    out.push_byte((0xC0 | (m >> 6)).to_u8())
+                    out.push_byte((0x80 | (m & 0x3F)).to_u8())
+                }
+            }
+            2 => out.push_str("a\u{200B}b\u{AD}c\u{A0}d\u{2060}e"),
+            3 => out.push_str("<wbr>"),
+            4 => out.push_str("\u{1F600}\u{1F601}\u{1F602}\u{1F603}"),
+            _ => out.push_str("x"),
+        }
+        out.push_byte(32)
+    }
+    out.push_str("</p>")
+    let v: Vec<u8> = Vec.new()
+    for c in out.view_of() { v.push(c) }
+    // Now and then a byte is wrong, or the end is missing.
+    if v.len() > 0 && next(mut s, 3) == 0 { for _ in 0..next(mut s, 6) { let k = next(mut s, v.len()); v[k] = next(mut s, 256).to_u8() } }
+    if v.len() > 0 && next(mut s, 4) == 0 { let k = next(mut s, v.len()); v.truncate(k) }
+    v
+}
+
+test "fuzz: Unicode pages, damaged, with faces" {
+    provide { std.sys.Host } {
+        let sans = ref_face("vendor/fonts/sans-regular.ttf")
+        let fonts = Fonts { sans: sans, mono: ref_face("vendor/fonts/mono-regular.ttf") }
+        let s0 = 0xC0FFEE123456789
+        let s = s0
+        for i in 0..400 {
+            let page = uni_page(mut s)
+            let w = match next(mut s, 3) { 0 => 160, 1 => 688, _ => next(mut s, 1200).to_i64() }
+            let _ = render_fonts(page.view_of(), w, Vec.new(), fonts.clone(), 700)
+        }
+    }
+}
+
+test "fuzz: the text functions with damaged letters" {
+    provide { std.sys.Host } {
+        let sans = ref_face("vendor/fonts/sans-regular.ttf")
+        let fonts = Fonts { sans: sans, mono: .None }
+        let s = 0xDEADBEEFCAFEBABE
+        // Random strings of the code points the text path cares about: letters
+        // of every script, marks, zero-width characters, and the odd hole.
+        let cps: Vec<u64> = Vec.new()
+        for cp in [0x65u64, 0x41, 0xE9, 0x142, 0x3B1, 0x3AC, 0x390, 0x435, 0x451, 0x423, 0x45E, 0x301, 0x308, 0x345,
+                   0x200B, 0xAD, 0xA0, 0x2060, 0x200D, 0xFEFF, 0x1F600, 0x6F22, 0x2D, 0x2013, 0x2014, 0x27] {
+            cps.push(cp)
+        }
+        for _ in 0..3000 {
+            let n = next(mut s, 24)
+            let b = std.bytes.Bytes.new()
+            for _ in 0..n {
+                let cp = cps[next(mut s, cps.len())]
+                // Sometimes damage the encoding of the letter itself.
+                if next(mut s, 8) == 0 && cp >= 0x80 {
+                    b.push_byte((0xC0 | (cp >> 6)).to_u8())
+                    if next(mut s, 2) == 0 { continue }
+                    b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                    continue
+                }
+                if cp < 0x80 { b.push_byte(cp.to_u8()) }
+                else if cp < 0x800 {
+                    b.push_byte((0xC0 | (cp >> 6)).to_u8())
+                    b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                } else if cp < 0x10000 {
+                    b.push_byte((0xE0 | (cp >> 12)).to_u8())
+                    b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                } else {
+                    b.push_byte((0xF0 | (cp >> 18)).to_u8())
+                    b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+                    b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                }
+            }
+            let t = std.text.from_utf8(b.into_vec()) ?? { continue }
+            let (shown, brks) = bloodos.html.show_text_face(t, fonts.clone(), false, 0)
+            // Every break offset lands in the shown text.
+            for k in 0..brks.len() { assert brks[k] <= shown.len() }
+            // The case folding keeps every byte length.
+            let up = bloodos.utf8.fold(t)
+            assert up.len() == t.len()
+            let dn = bloodos.utf8.fold(up)
+            assert dn == up
+        }
+    }
+}

@@ -1,0 +1,93 @@
+/// The breaker's own rules, asked directly: the words of a text and
+/// the case it is set in.
+namespace bloodos.layout
+
+test "words_of breaks at the places a zero-width space or soft hyphen stood" {
+    // "foobar" with breaks after the a and the o: three pieces, the last two
+    // of them may start a line.
+    let brks: Vec<u64> = Vec.new()
+    brks.push(1)
+    brks.push(3)
+    let (ws, _) = words_of("foobar", false, false, brks.view_of())
+    assert ws.len() == 3
+    assert ws[0].s == 0 && ws[0].e == 1
+    assert ws[1].s == 1 && ws[1].e == 3 && ws[1].brk
+    assert ws[2].s == 3 && ws[2].e == 6 && ws[2].brk
+    // An empty text that stands for a break, as a <wbr> does, is one piece.
+    let one: Vec<u64> = Vec.new()
+    one.push(0)
+    let (ws2, _) = words_of("", false, false, one.view_of())
+    assert ws2.len() == 1
+    assert ws2[0].s == 0 && ws2[0].e == 0 && ws2[0].brk
+    // A break offset at a word start or the text end changes nothing.
+    let edge: Vec<u64> = Vec.new()
+    edge.push(0)
+    edge.push(6)
+    let (ws3, _) = words_of("foobar", false, false, edge.view_of())
+    assert ws3.len() == 1
+    assert !ws3[0].brk
+}
+
+test "a hyphen between Greek or Cyrillic letters is a place to break" {
+    let (ws, _) = words_of("ποδο-σφαιρα", false, false, Vec.new<u64>().view_of())
+    assert ws.len() == 2
+    // π ο δ ο are two bytes each, the hyphen the ninth.
+    assert ws[0].e == 9
+    assert ws[1].s == 9 && ws[1].brk
+    let (ws2, _) = words_of("под-сол", false, false, Vec.new<u64>().view_of())
+    assert ws2.len() == 2
+    assert ws2[0].e == 7
+    assert ws2[1].brk
+    // A hyphen that is not between two letters is not.
+    let (ws3, _) = words_of("a-1", false, false, Vec.new<u64>().view_of())
+    assert ws3.len() == 1
+}
+
+test "a line may break after an en or em dash" {
+    // a, the en dash (three bytes), b, the em dash, c.
+    let (ws, _) = words_of("a–b—c", false, false, Vec.new<u64>().view_of())
+    assert ws.len() == 3
+    assert ws[0].e == 4
+    assert ws[1].s == 4 && ws[1].e == 8 && ws[1].brk
+    assert ws[2].s == 8 && ws[2].brk
+}
+
+test "no line begins with a closing bracket or punctuation" {
+    let (ws, _) = words_of("a ) b", false, false, Vec.new<u64>().view_of())
+    assert ws.len() == 3
+    // The first word carries no break of its own; the bracket takes none.
+    assert !ws[0].brk
+    assert !ws[1].brk
+    assert ws[2].brk
+    // Nor with a Greek or Cyrillic closing mark.
+    let (ws2, _) = words_of("a » b", false, false, Vec.new<u64>().view_of())
+    assert !ws2[1].brk
+}
+
+test "a non-breaking space never breaks, and keeps its width" {
+    // U+00A0 is no white space for the breaker: the word runs through it.
+    let (ws, _) = words_of("a\u{A0}b", false, false, Vec.new<u64>().view_of())
+    assert ws.len() == 1
+    // Two words around it still break at the spaces around it.
+    let (ws2, _) = words_of("a\u{A0}b c", false, false, Vec.new<u64>().view_of())
+    assert ws2.len() == 2
+    assert ws2[0].e == 4
+    assert ws2[1].brk
+}
+
+
+
+test "text-transform upper, lower and capitalize in the faces' scripts" {
+    // Latin beyond ASCII, Greek and Cyrillic, all three ways.
+    assert recase("żółć café", 1) == "ŻÓŁĆ CAFÉ"
+    assert recase("ŻÓŁĆ", 2) == "żółć"
+    assert recase("αγορά", 1) == "ΑΓΟΡΆ"
+    assert recase("ΑΓΟΡΆ", 2) == "αγορά"
+    assert recase("γεια σου", 3) == "Γεια Σου"
+    assert recase("привет мир", 1) == "ПРИВЕТ МИР"
+    assert recase("ПРИВЕТ", 2) == "привет"
+    assert recase("привет мир", 3) == "Привет Мир"
+    // The byte lengths hold, so the breaks in a text stay where they were.
+    assert recase("αγορά", 1).len() == "αγορά".len()
+    assert recase("привет", 2).len() == "привет".len()
+}

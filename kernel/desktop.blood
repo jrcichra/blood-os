@@ -26,6 +26,8 @@ const SEL_BG: u32 = 0x3d5a80
 
 /// Interface text size in pixels; the desktop speaks at 15, inside the 14..16 band.
 const UI: u64 = 15
+/// The size of the text rows of the Terminal and Editor windows.
+const TS: u64 = 13
 
 /// Draws `text` with the TrueType face at (x, baseline), inside the canvas's
 /// current clip.
@@ -189,6 +191,9 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             return
         }
     }
+    // The Terminal and the Editor are monospace windows: the mono face draws
+    // them, and holds the box drawing and the rest the sans family lacks.
+    let tm = match bloodos.type.mono() { .Some(f) => f, .None => tf.clone() }
     let .Some(at) = bloodos.display.open() else {
         sys.screen.println("desktop: no graphics adapter")
         return
@@ -254,7 +259,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let pics_slot: u64 = 0
     let pics_mark: u64 = 0
 
-    draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+    draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
     let _ = flush(mut canvas, mut prev, at)
     while true {
         // The pointer keeps the speed the settings ask for, and the wallpaper
@@ -292,7 +297,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             bloodos.wm.WM.focus(mut wm, id)
                             menu_open = false
                             relist(mut slots, mut sys, id)
-                            let (open, holds) = click_app(mut sys, mut slots, mut wm, id, mouse.x, mouse.y)
+                            let (open, holds) = click_app(mut sys, mut slots, mut wm, id, mouse.x, mouse.y, tm)
                             if open is .Some(o) { open_app(mut wm, mut slots, mut sys, o.0, o.1) }
                             if holds { app_drag = .Some((id, mouse.x, mouse.y)) }
                         }
@@ -408,7 +413,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             } else if s.kind == .Paint {
                                 if bloodos.paint.move_to(mut s.paint, body_rect(win), mouse.x, mouse.y) { moved = true }
                             } else if s.kind == .Terminal {
-                                if desktop_term_move(mut s.term, body_rect(win), mouse.x, mouse.y) { moved = true }
+                                if desktop_term_move(mut s.term, body_rect(win), mouse.x, mouse.y, tm) { moved = true }
                             }
                         }
                     }
@@ -636,7 +641,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             clock_at = t
         }
         if event {
-            draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+            draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
             let _ = flush(mut canvas, mut prev, at)
         }
         if !event && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
@@ -1703,7 +1708,7 @@ priv fn term_sel_key(mut t: Term, k: bloodos.keyboard.Key) -> bool {
 
 /// The output position under a pointer at (x, y) inside `body`: the line and
 /// the column, both clamped to the output.
-priv fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64) -> (u64, u64) {
+priv fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> (u64, u64) {
     if t.lines.len() == 0 { return (0, 0) }
     let row: i64 = 16
     let iy = body.y + body.h - row - 2
@@ -1711,8 +1716,22 @@ priv fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64) -> (u64, u64) 
     let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
     let rel = y - body.y - 4 - start * row
     let li = if rel < 0 { 0 } else if rel.to_u64() >= t.lines.len() { t.lines.len() - 1 } else { (rel / row).to_u64() }
+    // The column under the pointer: the characters before it, however wide.
     let dx = x - body.x - 8
-    let col = if dx <= 0 { 0 } else { let c = (dx / 8).to_u64(); if c > t.lines[li].len() { t.lines[li].len() } else { c } }
+    let line = t.lines[li]
+    let col = 0u64
+    if dx > 0 {
+        let acc = 0i64
+        let i = 0u64
+        while i < line.len() {
+            let (cp, nb) = bloodos.type.decode(line, i)
+            let w = bloodos.type.advance_cp(tm, cp, TS).to_i64()
+            if acc + w > dx { break }
+            acc += w
+            i += if nb == 0 { 1 } else { nb }
+        }
+        col = i
+    }
     (li, col)
 }
 
@@ -1741,9 +1760,9 @@ priv fn term_cut_output(mut t: Term) {
 
 /// The pointer moved while a selection drag is under way: the selection's far
 /// end follows it. True when the selection changed.
-pub fn desktop_term_move(mut t: Term, body: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
+pub fn desktop_term_move(mut t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> bool {
     if t.sel is .None { return false }
-    let (l, c) = term_pos(t, body, x, y)
+    let (l, c) = term_pos(t, body, x, y, tm)
     let s = t.sel.unwrap_or(TSel {})
     if s.b_line == l && s.b_col == c { return false }
     t.sel = .Some(TSel { a_line: s.a_line, a_col: s.a_col, b_line: l, b_col: c })
@@ -1816,7 +1835,7 @@ priv fn refresh_title(mut wm: bloodos.wm.WM, s: Slot) {
 
 /// What a click inside a window means for its app: the Editor's buttons, a Files
 /// row. Returns an app to open, if the click asked for one.
-priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64, x: i64, y: i64) -> (Option<(str, str)>, bool) needs { bloodos.hw.Hw } {
+priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64, x: i64, y: i64, tm: bloodos.type.Face) -> (Option<(str, str)>, bool) needs { bloodos.hw.Hw } {
     let win = if bloodos.wm.WM.window(wm, id) is .Some(w) { w } else { return (.None, false) }
     let want_close = false
     let open: Option<(str, str)> = .None
@@ -1915,7 +1934,7 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             // below follows with the pointer.
             let b = body_rect(win)
             if term_in_output(b, y) {
-                let (l, c0) = term_pos(s.term, b, x, y)
+                let (l, c0) = term_pos(s.term, b, x, y, tm)
                 s.term.sel = .Some(TSel { a_line: l, a_col: c0, b_line: l, b_col: c0 })
                 holds = true
             }
@@ -2189,14 +2208,14 @@ priv fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, b
 
 /// One frame of the desktop into the back-buffer canvas. The drawing ticks of
 /// every window go into `acc`, for the system monitor's time shares.
-priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, top_col, bot_col)
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
         let t0 = bloodos.hw.Hw.tsc()
-        draw_window(mut c, f, mut tf, win, focused == .Some(win.id), slots)
+        draw_window(mut c, f, mut tf, mut tm, win, focused == .Some(win.id), slots)
         let t1 = bloodos.hw.Hw.tsc()
         add_ticks(mut acc, win.id, if t1 > t0 { t1 - t0 } else { 0 })
     }
@@ -2228,7 +2247,7 @@ priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bl
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.
 /// The app state is looked up by id and borrowed, never cloned: a browser page
 /// can hold tens of thousands of items.
-priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
     let r = win.rect
     c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
     c.round(r, 6, WIN_EDGE)
@@ -2253,9 +2272,9 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
         let body = bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
         c.set_clip(body)
         match s.kind {
-            .Terminal => draw_term(mut c, f, body, s.term),
+            .Terminal => draw_term(mut c, mut tm, body, s.term),
             .Files => draw_files(mut c, f, mut tf, body, s.files),
-            .Editor => draw_editor(mut c, f, mut tf, win, body, s.editor),
+            .Editor => draw_editor(mut c, mut tf, mut tm, win, body, s.editor),
             .Mines => bloodos.mines.draw(mut c, f, mut tf, win.rect, s.mines),
             .Calc => bloodos.calc.draw(mut c, f, mut tf, win.rect, s.calc),
             .About => draw_about(mut c, f, mut tf, body, s.about, uptime_str()),
@@ -2272,32 +2291,39 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
 
 /// The terminal: output rows above, prompt and input below. A selection is
 /// drawn as a band behind the text it covers.
-priv fn draw_term(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, t: Term) {
+/// The Terminal window's rows and prompt in the TrueType face, so UTF-8 shows
+/// as it is; the selection and the caret sit at the widths the face gives.
+priv fn draw_term(mut c: bloodos.gfx.Canvas, mut tm: bloodos.type.Face, body: bloodos.gfx.Rect, t: Term) {
     let row: i64 = 16
     let iy = body.y + body.h - row - 2
     let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
     let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
     let has = term_has_sel(t)
     let (sl0, sc0, sl1, sc1) = if has { term_sel_now(t) } else { (0u64, 0u64, 0u64, 0u64) }
+    let cl = c.clip
     for i in start..t.lines.len().to_i64() {
         let li = i.to_u64()
         let y = body.y + 4 + (i - start) * row
+        let base = y + 12
         if has && li >= sl0 && li <= sl1 {
             let line = t.lines[li]
             let from = if li == sl0 { sc0 } else { 0 }
             let to = if li == sl1 { sc1 } else { line.len() }
             if to > from {
-                let x0 = body.x + 8 + from.to_i64() * 8
-                let x1 = body.x + 8 + to.to_i64() * 8
+                let a = line.floor_char_boundary(from)
+                let b = line.floor_char_boundary(to)
+                let x0 = body.x + 8 + bloodos.type.width(tm, line[0..a].clone(), TS).to_i64()
+                let x1 = body.x + 8 + bloodos.type.width(tm, line[0..b].clone(), TS).to_i64()
                 c.fill(bloodos.gfx.Rect { x: x0, y: y, w: x1 - x0, h: row - 2 }, SEL_BG)
             }
         }
-        let _ = c.text(f, body.x + 8, y, t.lines[li], TEXT)
+        let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, base, t.lines[li], TS, TEXT, cl)
     }
     let prompt = if t.basic { "BASIC> " } else { "> " }
-    let px = c.text(f, body.x + 8, iy, prompt, DIM)
-    let _ = c.text(f, px, iy, t.input, TEXT)
-    let cx = px + t.input.len().to_i64() * 8
+    let px = body.x + 8 + bloodos.type.width(tm, prompt, TS).to_i64()
+    let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, iy + 12, prompt, TS, DIM, cl)
+    let _ = bloodos.type.draw(mut c, mut tm, px, iy + 12, t.input, TS, TEXT, cl)
+    let cx = px + bloodos.type.width(tm, t.input, TS).to_i64()
     c.fill(bloodos.gfx.Rect { x: cx + 1, y: iy + 2, w: 2, h: 12 }, ACCENT)
 }
 
@@ -2784,7 +2810,7 @@ priv fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: blood
 /// The editor: Save and Close buttons, then the text with its caret.
 /// The editor: toolbar, the find, replace or go-to bar when one is up, the
 /// text with its line numbers and selection, and the status line.
-priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
+priv fn draw_editor(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
     // The toolbar: Save, Open, Save as, Undo, Redo, Close.
     let labels: [str; 6] = ["Save", "Open", "Save as", "Undo", "Redo", "Close"]
     for i in 0..6u64 {
@@ -2834,25 +2860,40 @@ priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
         }
     }
     // The text rows, with their line numbers in the gutter and the selection
-    // as a band behind the text it covers.
-    let (rows, chars) = editor_view(body, ed)
+    // as a band behind the text it covers. The face draws them, so UTF-8 shows
+    // as it is and the band and the caret sit at the widths it gives.
+    let (rows, _) = editor_view(body, ed)
     let ty = body.y + if bar_up { 56 } else { 32 }
     let gw = gutter_w(ed)
     let span = ed.buf.sel_span()
     let row: i64 = 16
+    let cl = c.clip
+    let cw = body.w - 16 - gw
     for i in 0..rows {
         let li = ed.buf.top + i
         if li >= ed.buf.lines.len() { break }
         let line = ed.buf.lines[li]
         let y = ty + i.to_i64() * row
+        let base = y + 12
         // The line number, right-aligned in the gutter.
         let num = num_str(li + 1)
-        let nx = body.x + 8 + gw - 8 - num.len().to_i64() * 8
-        let _ = c.text(f, nx, y, num, DIM)
-        // The text, from the scroll's left column.
+        let nx = body.x + 8 + gw - 8 - bloodos.type.width(tm, num, TS).to_i64()
+        let _ = bloodos.type.draw(mut c, mut tm, nx, base, num, TS, DIM, cl)
+        // The text, from the scroll's left column, as much as fits the width.
         let from = line.floor_char_boundary(ed.buf.left)
-        let to = line.floor_char_boundary(if ed.buf.left + chars < line.len() { ed.buf.left + chars } else { line.len() })
+        let to = from
+        let acc = 0i64
+        let k = from
+        while k < line.len() {
+            let (cp, nb) = bloodos.type.decode(line, k)
+            let w = bloodos.type.advance_cp(tm, cp, TS).to_i64()
+            if acc + w > cw { break }
+            acc += w
+            k += if nb == 0 { 1 } else { nb }
+        }
+        let to = k
         let tx = body.x + 8 + gw
+        let wfrom = bloodos.type.width(tm, line[0..from].clone(), TS).to_i64()
         if from < to {
             // The selection's band over this line, when it covers part of it.
             if span is .Some(sp) {
@@ -2860,33 +2901,34 @@ priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
                 if li >= sl0 && li <= sl1 {
                     let sfrom = if li == sl0 { sc0 } else { 0 }
                     let sto = if li == sl1 { sc1 } else { line.len() }
-                    let a = if sfrom > ed.buf.left { sfrom } else { ed.buf.left }
-                    let b = if sto < ed.buf.left + chars { sto } else { ed.buf.left + chars }
+                    let a = line.floor_char_boundary(if sfrom > ed.buf.left { sfrom } else { ed.buf.left })
+                    let b = line.floor_char_boundary(if sto < line.len() { sto } else { line.len() })
                     if b > a {
-                        let x0 = tx + (a - ed.buf.left).to_i64() * 8
-                        let x1 = tx + (b - ed.buf.left).to_i64() * 8
+                        let x0 = tx + bloodos.type.width(tm, line[0..a].clone(), TS).to_i64() - wfrom
+                        let x1 = tx + bloodos.type.width(tm, line[0..b].clone(), TS).to_i64() - wfrom
                         c.fill(bloodos.gfx.Rect { x: x0, y: y, w: x1 - x0, h: row - 2 }, SEL_BG)
                     }
                 }
             }
-            let _ = c.text(f, tx, y, line[from..to].clone(), TEXT)
+            let _ = bloodos.type.draw(mut c, mut tm, tx, base, line[from..to].clone(), TS, TEXT, cl)
         }
         // The caret, where the next character would be typed.
         if li == ed.buf.cy && ed.buf.cx >= ed.buf.left {
-            let cx = tx + (ed.buf.cx - ed.buf.left).to_i64() * 8
+            let cx = tx + bloodos.type.width(tm, line[0..ed.buf.cx].clone(), TS).to_i64() - wfrom
             c.fill(bloodos.gfx.Rect { x: cx, y: y + 1, w: 2, h: 13 }, ACCENT)
         }
     }
     // The status line: the row and column, whether the buffer changed, and the
     // last message.
     let st = ed.buf.status()
-    let _ = c.text(f, body.x + 8, body.y + body.h - 16, st, DIM)
+    let sb = body.y + body.h - 4
+    let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, sb, st, TS, DIM, cl)
     if ed.msg.len() > 0 {
-        let mx = body.x + 8 + st.len().to_i64() * 8 + 16
+        let mx = body.x + 8 + bloodos.type.width(tm, st, TS).to_i64() + 16
         if mx < body.x + body.w - 8 {
             let room = body.x + body.w - 8 - mx
-            let m = fit_text(f, ed.msg, room)
-            let _ = c.text(f, mx, body.y + body.h - 16, m, DIM)
+            let m = bloodos.type.fit(tm, ed.msg, TS, room)
+            let _ = bloodos.type.draw(mut c, mut tm, mx, sb, m, TS, DIM, cl)
         }
     }
     if ed.confirm {

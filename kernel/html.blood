@@ -500,6 +500,215 @@ priv fn push_qrun(mut out: std.bytes.Bytes, n: u64) {
     if n >= 3 { out.push_str("?") } else { for _ in 0..n { out.push_byte('?') } }
 }
 
+// ---------------------------------------------------------------- the text a face draws
+
+/// True when the face a run in `mono`, `bold` and `italic` is drawn with has a
+/// glyph for `cp`. The bold and oblique siblings are asked when the run has
+/// them, as the drawing side draws them; no face is handed out, so no font
+/// bytes are copied to ask.
+pub fn has_glyph_in(f: Fonts, mono: bool, kind: u64, cp: u64) -> bool {
+    if kind == 1 {
+        if mono { match f.mono { .Some(x) => { if !x.bold.is_empty() { return bloodos.type.has_glyph(x.bold[0], cp) } }, .None => {} } }
+        match f.sans { .Some(x) => { if !x.bold.is_empty() { return bloodos.type.has_glyph(x.bold[0], cp) } }, .None => {} }
+    } else if kind == 2 {
+        if mono { match f.mono { .Some(x) => { if !x.italic.is_empty() { return bloodos.type.has_glyph(x.italic[0], cp) } }, .None => {} } }
+        match f.sans { .Some(x) => { if !x.italic.is_empty() { return bloodos.type.has_glyph(x.italic[0], cp) } }, .None => {} }
+    }
+    if mono { match f.mono { .Some(x) => bloodos.type.has_glyph(x, cp), .None => match f.sans { .Some(x) => bloodos.type.has_glyph(x, cp), .None => false } } }
+    else { match f.sans { .Some(x) => bloodos.type.has_glyph(x, cp), .None => false } }
+}
+
+/// True for a combining mark: the Combining Diacritical Marks block, which is
+/// what a page carries an accent as after the letter it goes on.
+priv fn is_mark(cp: u64) -> bool { cp >= 0x300 && cp <= 0x36F }
+
+/// The letter a base and a combining mark compose into, 0 when the two make no
+/// single letter: the Latin, Greek and Cyrillic pairs the bundled fonts hold
+/// precomposed. Every result is one the font may or may not have; the caller
+/// asks before it uses it.
+priv fn compose(base: u64, mark: u64) -> u64 {
+    match (base, mark) {
+        // grave
+        (0x41, 0x300) => 0xC0, (0x45, 0x300) => 0xC8, (0x49, 0x300) => 0xCC, (0x4F, 0x300) => 0xD2, (0x55, 0x300) => 0xD9,
+        (0x61, 0x300) => 0xE0, (0x65, 0x300) => 0xE8, (0x69, 0x300) => 0xEC, (0x6F, 0x300) => 0xF2, (0x75, 0x300) => 0xF9,
+        // acute
+        (0x41, 0x301) => 0xC1, (0x43, 0x301) => 0x106, (0x45, 0x301) => 0xC9, (0x49, 0x301) => 0xCD, (0x4C, 0x301) => 0x139,
+        (0x4E, 0x301) => 0x143, (0x4F, 0x301) => 0xD3, (0x52, 0x301) => 0x154, (0x53, 0x301) => 0x15A, (0x55, 0x301) => 0xDA,
+        (0x59, 0x301) => 0xDD, (0x5A, 0x301) => 0x179,
+        (0x61, 0x301) => 0xE1, (0x63, 0x301) => 0x107, (0x65, 0x301) => 0xE9, (0x69, 0x301) => 0xED, (0x6C, 0x301) => 0x13A,
+        (0x6E, 0x301) => 0x144, (0x6F, 0x301) => 0xF3, (0x72, 0x301) => 0x155, (0x73, 0x301) => 0x15B, (0x75, 0x301) => 0xFA,
+        (0x79, 0x301) => 0xFD, (0x7A, 0x301) => 0x17A,
+        // Greek tonos
+        (0x3B1, 0x301) => 0x3AC, (0x3B5, 0x301) => 0x3AD, (0x3B7, 0x301) => 0x3AE, (0x3B9, 0x301) => 0x3AF, (0x3BF, 0x301) => 0x3CC,
+        (0x3C5, 0x301) => 0x3CD, (0x3C9, 0x301) => 0x3CE,
+        (0x391, 0x301) => 0x386, (0x395, 0x301) => 0x388, (0x397, 0x301) => 0x389, (0x399, 0x301) => 0x38A, (0x39F, 0x301) => 0x38C,
+        (0x3A5, 0x301) => 0x38E, (0x3A9, 0x301) => 0x38F,
+        // Cyrillic acute
+        (0x41A, 0x301) => 0x40C, (0x43A, 0x301) => 0x45C,
+        // circumflex
+        (0x41, 0x302) => 0xC2, (0x43, 0x302) => 0x108, (0x45, 0x302) => 0xCA, (0x47, 0x302) => 0x11C, (0x48, 0x302) => 0x124,
+        (0x49, 0x302) => 0xCE, (0x4A, 0x302) => 0x134, (0x4F, 0x302) => 0xD4, (0x53, 0x302) => 0x15C, (0x55, 0x302) => 0xDB,
+        (0x61, 0x302) => 0xE2, (0x63, 0x302) => 0x109, (0x65, 0x302) => 0xEA, (0x67, 0x302) => 0x11D, (0x68, 0x302) => 0x125,
+        (0x69, 0x302) => 0xEE, (0x6A, 0x302) => 0x135, (0x6F, 0x302) => 0xF4, (0x73, 0x302) => 0x15D, (0x75, 0x302) => 0xFB,
+        // tilde
+        (0x41, 0x303) => 0xC3, (0x49, 0x303) => 0x128, (0x4E, 0x303) => 0xD1, (0x4F, 0x303) => 0xD5, (0x55, 0x303) => 0x168,
+        (0x61, 0x303) => 0xE3, (0x69, 0x303) => 0x129, (0x6E, 0x303) => 0xF1, (0x75, 0x303) => 0x169,
+        // macron
+        (0x41, 0x304) => 0x100, (0x45, 0x304) => 0x112, (0x49, 0x304) => 0x12A, (0x4F, 0x304) => 0x14C, (0x55, 0x304) => 0x16A,
+        (0x61, 0x304) => 0x101, (0x65, 0x304) => 0x113, (0x69, 0x304) => 0x12B, (0x6F, 0x304) => 0x14D, (0x75, 0x304) => 0x16B,
+        // breve
+        (0x41, 0x306) => 0x102, (0x45, 0x306) => 0x114, (0x49, 0x306) => 0x12C, (0x4F, 0x306) => 0x14E, (0x55, 0x306) => 0x16C,
+        (0x61, 0x306) => 0x103, (0x65, 0x306) => 0x115, (0x69, 0x306) => 0x12D, (0x6F, 0x306) => 0x14F, (0x75, 0x306) => 0x16D,
+        (0x423, 0x306) => 0x40E, (0x443, 0x306) => 0x45E,
+        // diaeresis
+        (0x41, 0x308) => 0xC4, (0x45, 0x308) => 0xCB, (0x49, 0x308) => 0xCF, (0x4F, 0x308) => 0xD6, (0x55, 0x308) => 0xDC,
+        (0x59, 0x308) => 0x178,
+        (0x61, 0x308) => 0xE4, (0x65, 0x308) => 0xEB, (0x69, 0x308) => 0xEF, (0x6F, 0x308) => 0xF6, (0x75, 0x308) => 0xFC,
+        (0x79, 0x308) => 0xFF,
+        (0x415, 0x308) => 0x401, (0x435, 0x308) => 0x451, (0x406, 0x308) => 0x407, (0x456, 0x308) => 0x457,
+        // ring above
+        (0x41, 0x30A) => 0xC5, (0x55, 0x30A) => 0x16E, (0x61, 0x30A) => 0xE5, (0x75, 0x30A) => 0x16F,
+        // caron
+        (0x43, 0x30C) => 0x10C, (0x44, 0x30C) => 0x10E, (0x45, 0x30C) => 0x11A, (0x4C, 0x30C) => 0x13D, (0x4E, 0x30C) => 0x147,
+        (0x52, 0x30C) => 0x158, (0x53, 0x30C) => 0x160, (0x54, 0x30C) => 0x164, (0x5A, 0x30C) => 0x17D,
+        (0x63, 0x30C) => 0x10D, (0x64, 0x30C) => 0x10F, (0x65, 0x30C) => 0x11B, (0x6C, 0x30C) => 0x13E, (0x6E, 0x30C) => 0x148,
+        (0x72, 0x30C) => 0x159, (0x73, 0x30C) => 0x161, (0x74, 0x30C) => 0x165, (0x7A, 0x30C) => 0x17E,
+        // double acute
+        (0x4F, 0x30B) => 0x150, (0x55, 0x30B) => 0x170, (0x6F, 0x30B) => 0x151, (0x75, 0x30B) => 0x171,
+        // cedilla
+        (0x43, 0x327) => 0xC7, (0x47, 0x327) => 0x122, (0x4B, 0x327) => 0x136, (0x4C, 0x327) => 0x13B, (0x4E, 0x327) => 0x145,
+        (0x52, 0x327) => 0x156, (0x54, 0x327) => 0x162,
+        (0x63, 0x327) => 0xE7, (0x67, 0x327) => 0x123, (0x6B, 0x327) => 0x137, (0x6C, 0x327) => 0x13C, (0x6E, 0x327) => 0x146,
+        (0x72, 0x327) => 0x157, (0x74, 0x327) => 0x163,
+        // ogonek
+        (0x41, 0x328) => 0x104, (0x45, 0x328) => 0x118, (0x49, 0x328) => 0x12E, (0x55, 0x328) => 0x172,
+        (0x61, 0x328) => 0x105, (0x65, 0x328) => 0x119, (0x69, 0x328) => 0x12F, (0x75, 0x328) => 0x173,
+        _ => 0
+    }
+}
+
+/// Appends the UTF-8 of one code point to a `Bytes`.
+pub fn push_cp_b(mut b: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 { b.push_byte(cp.to_u8()) }
+    else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// The text a page shows when a face draws it. Every code point the face has a
+/// glyph for stays as it is; a combining mark composes with the letter before
+/// it when the face has the composed letter, and is dropped otherwise; a code
+/// point the face lacks becomes its stand-in from `map_codepoint`, and a run of
+/// them collapses to one "?". A zero-width space and a soft hyphen leave no
+/// trace but a place a line may break, given back in `brks` as byte offsets
+/// into the text shown; the zero-width and word joiners and the byte order mark
+/// go without a trace; U+00A0 stays, and no line breaks at it.
+pub fn show_text_face(s: str, f: Fonts, mono: bool, kind: u64) -> (str, Vec<u64>) {
+    let sv: Vec<u8> = std.bytes.of_str(s)
+    let svv: [u8] = sv.view_of()
+    let n = svv.len()
+    let b = std.bytes.Bytes.new()
+    let brks: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    // The letter a mark may compose with, held back until the next character
+    // says whether it stays or becomes the composed one; and the mark dropped
+    // after it, for the Greek dialytika-and-tonos pairs.
+    let base = 0u64
+    let dropped = 0u64
+    // The run of stand-in question marks being counted.
+    let run = 0u64
+    while i < n {
+        let c = svv[i]
+        if c < 0x80 {
+            if base > 0 { push_cp_b(mut b, base); base = 0; dropped = 0 }
+            if c >= 32 || c == 9 || c == 10 || c == 13 {
+                push_qrun(mut b, run)
+                run = 0
+                // Held like any other letter: a mark after it composes.
+                base = c.to_u64()
+            } else {
+                run += 1
+            }
+            i += 1
+            continue
+        }
+        let (cp, used) = utf8_at(svv, i)
+        i += used
+        if cp == 0 {
+            // A damaged sequence: one stand-in.
+            if base > 0 { push_cp_b(mut b, base); base = 0; dropped = 0 }
+            run += 1
+            continue
+        }
+        if is_mark(cp) {
+            let comp = 0u64
+            if base > 0 {
+                if cp == 0x301 && dropped == 0x308 && (base == 0x3B9 || base == 0x3C5) {
+                    // A diaeresis dropped after iota or upsilon and then a
+                    // tonos: the precomposed Greek letter, if the face has it.
+                    comp = if base == 0x3B9 { 0x390 } else { 0x3B0 }
+                    if !has_glyph_in(f, mono, kind, comp) { comp = compose(base, cp) }
+                } else {
+                    comp = compose(base, cp)
+                }
+            }
+            if comp > 0 && has_glyph_in(f, mono, kind, comp) {
+                base = comp
+                dropped = 0
+                continue
+            }
+            dropped = if cp == 0x308 { cp } else { 0 }
+            continue
+        }
+        dropped = 0
+        // A zero-width space or a soft hyphen: no trace, but a place to break.
+        if cp == 0x200B || cp == 0xAD {
+            if base > 0 { push_cp_b(mut b, base); base = 0 }
+            push_qrun(mut b, run)
+            run = 0
+            brks.push(b.len())
+            continue
+        }
+        // The joiners and the byte order mark: nothing at all.
+        if cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF {
+            if base > 0 { push_cp_b(mut b, base); base = 0 }
+            continue
+        }
+        if has_glyph_in(f, mono, kind, cp) {
+            if base > 0 { push_cp_b(mut b, base); base = 0 }
+            push_qrun(mut b, run)
+            run = 0
+            // Held back, not pushed: the next mark may compose it into one
+            // letter, and then this one never reaches the text at all.
+            base = cp
+            continue
+        }
+        // No glyph: the stand-in table. A stand-in that is a "?" joins the run
+        // that may collapse to one; any other stand-in ends the run first.
+        if base > 0 { push_cp_b(mut b, base); base = 0 }
+        let m = std.bytes.Bytes.new()
+        map_codepoint(mut m, cp)
+        if m.len() == 1 && m.view_of()[0] == '?' { run += 1 } else {
+            push_qrun(mut b, run)
+            run = 0
+            b.push_bytes(m.view_of())
+        }
+    }
+    if base > 0 { push_cp_b(mut b, base) }
+    push_qrun(mut b, run)
+    (b.to_str() ?? "", brks)
+}
+
 /// The text a page shows: every letter the fonts have no glyph for becomes its
 /// ASCII form, a run of them collapses to one "?", and control bytes go. It is
 /// applied where the layout takes a text node's text, never in the parser, which

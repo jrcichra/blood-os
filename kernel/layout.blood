@@ -153,6 +153,9 @@ priv struct Box {
     /// The first and last run of a text box, or fragment of an inline box.
     r0: i64 = -1,
     r1: i64 = -1,
+    /// The byte offsets, in a text box's text, of the places a line may break
+    /// at a zero-width space or a soft hyphen.
+    brks: Vec<u64> = Vec.new(),
 }
 
 /// A word on a line, relative to the LINES box `lb`: `y` is the top of the
@@ -1176,7 +1179,13 @@ priv fn build(mut ctx: Ctx) {
     let body_node = find_tag_under(ctx, html_node, "body")
     let content = if body_node > 0 { body_node } else { html_node }
     let title_node = find_title(ctx)
-    if title_node > 0 { ctx.title = join_words(bloodos.html.show_text(bloodos.dom.Doc.text_of(ctx.doc, title_node))) }
+    if title_node > 0 {
+        let tt = bloodos.dom.Doc.text_of(ctx.doc, title_node)
+        // The title bar draws it with the face the window has, so it keeps its
+        // Unicode; with no face the old stand-ins stand.
+        let t = if ctx.fonts.on() { bloodos.html.show_text_face(tt, ctx.fonts, false, 0).0 } else { bloodos.html.show_text(tt) }
+        ctx.title = join_words(t)
+    }
     let (h1, h2) = style_node(mut ctx, if html_node > 0 { html_node } else { NO_NODE }, "html")
     if h1.bg != bloodos.css.NO_COLOR { ctx.page_bg = h1.bg }
     // `rem` stands for the size the page gave its root.
@@ -1262,11 +1271,22 @@ priv fn home_of(mut ctx: Ctx, p0: u64, kind: u64, line_level: bool, floats: bool
     p
 }
 
+/// The text of a node under the box `p`, as the page shows it: kept Unicode
+/// when the face that will draw it has the glyph, and the old stand-ins when
+/// the pixel font lays the page out. The breaks a zero-width space or a soft
+/// hyphen stands in for come back with it.
+priv fn node_text(mut ctx: Ctx, p: u64, t: str) -> (str, Vec<u64>) {
+    if !ctx.fonts.on() { return (bloodos.html.show_text(t), Vec.new()) }
+    let st = ctx.boxes[p].sty
+    let c = ctx.comps[ctx.boxes[st].cx]
+    bloodos.html.show_text_face(t, ctx.fonts, c.mono, run_kind(c.bold, c.italic))
+}
+
 /// Files a run of text under the box `p`.
 priv fn add_text(mut ctx: Ctx, p: u64, move t: str) {
-    let t = bloodos.html.show_text(t)
+    let (t, brks) = node_text(mut ctx, p, t)
     let pk = ctx.boxes[p].kind
-    if is_blank(t) {
+    if is_blank(t) && brks.len() == 0 {
         // White space between blocks, and in tables, stands for nothing.
         if pk == K_TABLE || pk == K_GROUP || pk == K_ROW || pk == K_FLEX || pk == K_GRID { return }
         if pk != K_INLINE && !ctx.comps[ctx.boxes[ctx.boxes[p].sty].cx].pre {
@@ -1278,18 +1298,23 @@ priv fn add_text(mut ctx: Ctx, p: u64, move t: str) {
     let tb = new_box(mut ctx, h.to_i64(), K_TEXT, NO_NODE)
     let tr = ctx.comps[ctx.boxes[ctx.boxes[tb].sty].cx].transform
     ctx.boxes[tb].text = if tr == 0 { t } else { recase(t, tr) }
+    if brks.len() > 0 { ctx.boxes[tb].brks = brks }
 }
 
-/// `s` in upper case, in lower case, or with every word capitalized. ASCII
-/// letters only: the other letters keep their case.
+/// `s` in upper case, in lower case, or with every word capitalized: the ASCII,
+/// Latin, Greek and Cyrillic letters the faces hold. Every mapping keeps its
+/// byte length, so the breaks in the text stay where they were.
 priv fn recase(s: str, how: u64) -> str {
     let out = std.bytes.Bytes.new()
     let start = true
-    for i in 0..s.len() {
-        let c = s.byte(i)
+    let i = 0u64
+    while i < s.len() {
+        let (cp, nb) = bloodos.type.decode(s, i)
+        i += if nb == 0 { 1 } else { nb }
         let up = how == 1 || (how == 3 && start)
-        out.push_byte(if up && c >= 'a' && c <= 'z' { c - 32 } else if how == 2 && c >= 'A' && c <= 'Z' { c + 32 } else { c })
-        start = is_ws(c)
+        let c = if up { bloodos.utf8.upper_cp(cp) } else if how == 2 { bloodos.utf8.lower_cp(cp) } else { cp }
+        bloodos.html.push_cp_b(mut out, c)
+        start = c == 32 || (c >= 9 && c <= 13)
     }
     out.to_str() ?? s.clone()
 }
@@ -1302,6 +1327,14 @@ priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
     }
     let tag = bloodos.dom.Doc.tag_of(ctx.doc, node)
     if tag_skip(tag) || tag == "col" || tag == "colgroup" { return }
+    if tag == "wbr" {
+        // A word-break opportunity: nothing shown, but a place a line may
+        // break. With no face there is nothing to mark, and the break stands.
+        let h = home_of(mut ctx, p, K_TEXT, true, false)
+        let tb = new_box(mut ctx, h.to_i64(), K_TEXT, NO_NODE)
+        if ctx.fonts.on() { ctx.boxes[tb].brks.push(0) }
+        return
+    }
     let itype = if tag == "input" { lower_of(attr(ctx, node, "type")) } else { "" }
     let (c1, c2) = style_node(mut ctx, node, tag)
     ctx.styles[node] = file_style(mut ctx, c1.clone())
@@ -1488,7 +1521,7 @@ priv fn set_li(mut ctx: Ctx, b: u64, node: u64) {
 priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
     if tag == "img" {
         let src = attr(ctx, node, "src")
-        let label = bloodos.html.show_text(attr(ctx, node, "alt"))
+        let label = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, node, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, node, "alt")) }
         let nw = 0u64
         let nh = 0u64
         if src.len() > 0 {
@@ -1929,6 +1962,10 @@ priv struct Font {
     space: i64,
     nowrap: bool,
     pre: bool,
+    /// overflow-wrap: 0 normal, 1 break-word, 2 anywhere.
+    ow: u64,
+    /// word-break: 0 normal, 1 break-all, 2 keep-all.
+    wb: u64,
 }
 
 /// The font of the text in box `b`.
@@ -1940,7 +1977,7 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
     let q = std.num.max(std.num.min(if c.font_q > 0 { c.font_q } else { size * 64 }, 6144), 64)
     let (mono, bold, italic, nowrap, pre) = (c.mono, c.bold, c.italic, c.nowrap, c.pre)
     let lh = if c.line_abs > 0 { c.line_abs.to_i64() * 64 } else if c.line_pct > 0 { q.to_i64() * c.line_pct.to_i64() / 100 } else { 0 }
-    let f = Font { size: size, q: q, mono: mono, bold: bold, italic: italic, asc: 16, desc: 4, up: 16, dn: 4, lh: 0, scale: 1, space: 512, nowrap: nowrap, pre: pre }
+    let f = Font { size: size, q: q, mono: mono, bold: bold, italic: italic, asc: 16, desc: 4, up: 16, dn: 4, lh: 0, scale: 1, space: 512, nowrap: nowrap, pre: pre, ow: c.owrap, wb: c.wbreak }
     match face_for(ctx, mono, run_kind(bold, italic)) {
         .Some(face) => {
             let (asc, desc) = bloodos.type.metrics_q(face, q)
@@ -1976,8 +2013,38 @@ priv fn width_of(mut ctx: Ctx, f: Font, t: str) -> i64 {
 /// before it, and whether a line may break before it.
 priv struct Word { s: u64, e: u64, sp: bool, nl: bool, brk: bool }
 
-/// The words of `t`, and whether white space follows the last one.
-priv fn words_of(t: str, pre: bool, nowrap: bool) -> (Vec<Word>, bool) {
+/// True when `cp` is a letter of a script the bundled faces hold: Latin,
+/// Greek or Cyrillic, accented and plain. A hyphen between two of them, as
+/// between two ASCII letters, is a place to break.
+priv fn letter_cp(cp: u64) -> bool {
+    (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')
+        || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF)
+        || (cp >= 0x100 && cp <= 0x17F)
+        || (cp >= 0x386 && cp <= 0x3CB) || (cp >= 0x3AC && cp <= 0x3CE) || (cp >= 0x3D0 && cp <= 0x3D7) || (cp >= 0x3F5 && cp <= 0x3FB)
+        || (cp >= 0x400 && cp <= 0x45F)
+}
+
+/// The code point of the character that ends at byte `end`, or 0 when `end`
+/// is 0 or the bytes before it are not one whole character.
+priv fn cp_ending_at(t: str, end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let st = t.floor_char_boundary(end - 1)
+    let (cp, nb) = bloodos.type.decode(t, st)
+    if st + nb != end { return 0 }
+    cp
+}
+
+/// True when the character at byte `i` starts a word that no line may begin
+/// with: a closing bracket or punctuation (UAX 14 never breaks before it).
+priv fn no_line_start_cp(cp: u64) -> bool {
+    cp == ')' || cp == ']' || cp == '}' || cp == ',' || cp == ';' || cp == ':' || cp == '!' || cp == '?' || cp == '|'
+        || cp == 0x2019 || cp == 0x201D || cp == 0x00BB || cp == 0x2026
+}
+
+/// The words of `t`, and whether white space follows the last one. `brks` are
+/// the byte offsets, in the text shown, of the places a zero-width space or a
+/// soft hyphen stands: a line may break at each of them.
+priv fn words_of(t: str, pre: bool, nowrap: bool, brks: [u64]) -> (Vec<Word>, bool) {
     let out: Vec<Word> = Vec.new()
     let n = t.len()
     let i = 0u64
@@ -2005,14 +2072,31 @@ priv fn words_of(t: str, pre: bool, nowrap: bool) -> (Vec<Word>, bool) {
         return (out, false)
     }
     let sp = false
+    let bi = 0u64
     while i < n {
         if is_ws(t.byte(i)) { sp = true; i += 1; continue }
         let s = i
         let first = true
         while i < n && !is_ws(t.byte(i)) {
             i += 1
+            // A place a zero-width space or a soft hyphen stood: break here.
+            while bi < brks.len() && brks[bi] <= i {
+                let x = brks[bi]
+                bi += 1
+                if x > s && x < n {
+                    out.push(Word { s: s, e: x, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
+                    s = x
+                    first = false
+                }
+            }
             // A hyphen between two letters is a place to break.
-            if t.byte(i - 1) == '-' && i - s > 2 && i < n && alnum(t.byte(i)) && alnum(t.byte(i - 2)) {
+            if t.byte(i - 1) == '-' && i - s > 2 && i < n && letter_cp(cp_ending_at(t, i - 1)) && letter_cp(bloodos.type.decode(t, i).0) {
+                out.push(Word { s: s, e: i, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
+                s = i
+                first = false
+            }
+            // An en or em dash: a line may break after it.
+            if i >= s + 3 && i < n && t.byte(i - 3) == 0xE2 && t.byte(i - 2) == 0x80 && (t.byte(i - 1) == 0x93 || t.byte(i - 1) == 0x94) {
                 out.push(Word { s: s, e: i, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
                 s = i
                 first = false
@@ -2021,10 +2105,18 @@ priv fn words_of(t: str, pre: bool, nowrap: bool) -> (Vec<Word>, bool) {
         out.push(Word { s: s, e: i, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
         sp = false
     }
+    // An empty text that stands for a break (a <wbr>) is still a place to break.
+    if out.len() == 0 && brks.len() > 0 { out.push(Word { s: 0, e: 0, sp: false, nl: false, brk: !nowrap }) }
+    // No line begins with a closing bracket or punctuation.
+    let k = 0u64
+    while k < out.len() {
+        let w = out[k]
+        if w.e > w.s && no_line_start_cp(bloodos.type.decode(t, w.s).0) { out[k].brk = false }
+        k += 1
+    }
     (out, sp)
 }
 
-priv fn alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
 
 // ---------------------------------------------------------------- inline content, flat
 
@@ -2160,7 +2252,7 @@ priv fn intr_lines(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
             I_TEXT => {
                 let f = font_of(mut ctx, c)
                 space = f.space
-                let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap)
+                let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap, ctx.boxes[c].brks.view_of())
                 for w in ws {
                     let t = ctx.boxes[c].text[w.s..w.e].clone()
                     let ww = width_of(mut ctx, f, t)
@@ -2825,10 +2917,19 @@ priv fn put_text(mut ctx: Ctx, mut l: Ln, c: u64) {
     ctx.boxes[c].r1 = -1
     let f = font_of(mut ctx, c)
     let sh = shift_of(ctx, c)
-    let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap)
+    let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap, ctx.boxes[c].brks.view_of())
     for w in ws {
         if w.nl { end_line(mut ctx, mut l, true); l.loose = false }
-        if w.s == w.e { continue }
+        if w.s == w.e {
+            // An empty piece that stands for a break, as a <wbr> does.
+            if w.brk && !f.nowrap {
+                let sp = if l.pend > 0 { l.pend } else { 0 }
+                l.pend = 0
+                l.loose = false
+                put(mut ctx, mut l, Piece { k: Q_TEXT, b: c, s: w.s, e: w.e, sp: sp, w: 0, brk: true, up: f.up, dn: f.dn, sh: sh })
+            }
+            continue
+        }
         let t = ctx.boxes[c].text[w.s..w.e].clone()
         let ww = width_of(mut ctx, f, t)
         let sp = if w.sp && l.pend == 0 { f.space } else { l.pend }
@@ -2836,7 +2937,10 @@ priv fn put_text(mut ctx: Ctx, mut l: Ln, c: u64) {
         l.pend = 0
         l.loose = false
         let p = Piece { k: Q_TEXT, b: c, s: w.s, e: w.e, sp: sp, w: ww, brk: brk, up: f.up, dn: f.dn, sh: sh }
-        if ww <= l.iw * 64 || f.nowrap { put(mut ctx, mut l, p); continue }
+        // A word wider than the line is cut into pieces that fit, unless the
+        // page asked for none of it: overflow-wrap normal, or word-break
+        // keep-all, or white-space nowrap.
+        if ww <= l.iw * 64 || f.nowrap || f.ow == 0 || f.wb == 2 { put(mut ctx, mut l, p); continue }
         // A word wider than the whole line is cut into pieces that fit.
         let s = 0u64
         let n = t.len()
@@ -2917,6 +3021,11 @@ priv fn flex_sizes(base: [i64], lo: [i64], hi: [i64], grow: [i64], shrink: [i64]
     }
     let up = sum < room
     let round = 0u64
+    let last_free = 0i64
+    let last_factor = 0i64
+    // True once a round has shared the room out: the shares were cut whole
+    // then, and only then can the cutting have left a pixel over.
+    let shared = false
     while round <= n && round < 64 {
         round += 1
         let free = room
@@ -2926,6 +3035,9 @@ priv fn flex_sizes(base: [i64], lo: [i64], hi: [i64], grow: [i64], shrink: [i64]
             if !done[i] { factor += if up { grow[i] } else { shrink[i] * std.num.max(base[i], 1) } }
         }
         if factor == 0 || (up && free <= 0) || (!up && free >= 0) { break }
+        last_free = free
+        last_factor = factor
+        shared = true
         let hit = false
         for i in 0..n {
             if done[i] { continue }
@@ -2936,6 +3048,26 @@ priv fn flex_sizes(base: [i64], lo: [i64], hi: [i64], grow: [i64], shrink: [i64]
             if c != v { done[i] = true; hit = true }
         }
         if !hit { break }
+    }
+    // The shares were cut whole, and the cuts left a little over: give each
+    // pixel to the item whose share was closest to whole, so the items add up
+    // to the room and none loses a pixel it was owed.
+    let total = sum_of(out)
+    let left = if shared { room - total } else { 0i64 }
+    let guard = 0u64
+    while left > 0 && guard < 64 {
+        guard += 1
+        let best = -1i64
+        let rem = -1i64
+        for i in 0..n {
+            if done[i] { continue }
+            let f = if up { grow[i] } else { shrink[i] * std.num.max(base[i], 1) }
+            let r = if last_factor > 0 { (last_free * f) % last_factor } else { 0 }
+            if r > rem { rem = r; best = i.to_i64() }
+        }
+        if best < 0 { break }
+        out[best.to_u64()] += 1
+        left -= 1
     }
     out
 }
@@ -3890,7 +4022,8 @@ priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
     let n = ctx.boxes[b].node
     let src = attr(ctx, n, "src")
     if src.len() == 0 { return }
-    ctx.images.push(bloodos.html.Picture { src: src, alt: bloodos.html.show_text(attr(ctx, n, "alt")), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
+    let alt = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, n, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, n, "alt")) }
+    ctx.images.push(bloodos.html.Picture { src: src, alt: alt, x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
 }
 
 /// Files the bullet or the number of a list item, in the room before it.

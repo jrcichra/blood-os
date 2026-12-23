@@ -28,3 +28,45 @@ test "cut_to ends on a character boundary" {
     assert cut_to("a€𝈀", 8) == "a€𝈀"
     assert cut_to("xä", 0) == ""
 }
+
+test "fold puts every letter in its lower case, and keeps every length" {
+    assert fold("ABC") == "abc"
+    assert fold("ÀÁÂÃÄÅÆÇÈÉ") == "àáâãäåæçèé"
+    assert fold("ŻÓŁĆŹŰŽ") == "żółćźűž"
+    assert fold("ΑΓΟΡΆΈΗΊΌΎΩΣΡ") == "αγοράέηίόύωσρ"
+    assert fold("ПРИВЕТ ЁЖХЪ") == "привет ёжхъ"
+    // The letter that stands alone, and the ones with no simple pair.
+    assert fold("ı") == "ı"
+    assert fold("İ") == "İ"
+    assert fold("ſ") == "ſ"
+    // Empty and damaged text pass through without a trap.
+    assert fold("") == ""
+    let bad = std.bytes.of_str("a\u{FFFD}z")
+    assert fold(bad.view_of().to_str() ?? "") == "a\u{FFFD}z"
+    // Every mapping keeps the byte length, so offsets stay valid.
+    assert fold(" café àgorá привет").len() == " café àgorá привет".len()
+    // Upper and lower agree on the fixed point.
+    assert fold("CAFÉ") == fold("café")
+    assert fold("ΑΓΟΡΆ") == fold("αγορά")
+    assert fold("ПРИВЕТ") == fold("привет")
+}
+
+test "upper_cp and lower_cp round trip the letters they know" {
+    for cp in [0x41u64, 0x7A, 0xC9, 0xE9, 0x141, 0x142, 0x178, 0xFF, 0x391, 0x3B1, 0x386, 0x3AC, 0x410, 0x430, 0x400, 0x450] {
+        let up = upper_cp(cp)
+        let lo = lower_cp(up)
+        // A letter with a simple pair comes back to itself; one without
+        // keeps its own case.
+        if up != cp { assert lower_cp(up) == cp }
+        if lo != cp { assert upper_cp(lo) == cp }
+    }
+    // The pairs the text asks for.
+    assert upper_cp(0x142) == 0x141
+    assert lower_cp(0x141) == 0x142
+    assert upper_cp(0x17C) == 0x17B
+    assert lower_cp(0x17B) == 0x17C
+    assert upper_cp(0x131) == 0x49
+    assert lower_cp(0x386) == 0x3AC
+    assert upper_cp(0x3C2) == 0x3A3
+    assert lower_cp(0x3A3) == 0x3C3
+}

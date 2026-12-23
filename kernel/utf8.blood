@@ -17,3 +17,123 @@ pub fn cut_to(s: str, n: u64) -> str {
     if n >= s.len() { return s.clone() }
     s[0..s.floor_char_boundary(n)].clone()
 }
+
+/// The code point at byte `i` of `s` and the bytes it takes: a damaged
+/// sequence gives 0 and one byte, so every loop over the text makes progress.
+priv fn decode_at(s: str, i: u64) -> (u64, u64) {
+    let n = s.len()
+    if i >= n { return (0, 0) }
+    let b0 = s.byte(i)
+    if b0 < 0x80 { return (b0.to_u64(), 1) }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if i + 1 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
+        return (((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F), 2)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if i + 2 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
+        let cp = (b0.to_u64() & 0x0F) << 12 | (b1.to_u64() & 0x3F) << 6 | (b2.to_u64() & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
+        return (cp, 3)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if i + 3 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        let b3 = s.byte(i + 3)
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 { return (0, 1) }
+        let cp = (b0.to_u64() & 0x07) << 18 | (b1.to_u64() & 0x3F) << 12
+            | (b2.to_u64() & 0x3F) << 6 | (b3.to_u64() & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
+        return (cp, 4)
+    }
+    (0, 1)
+}
+
+/// The upper case of `cp`, in the Latin, Greek and Cyrillic the faces hold.
+/// Every mapping keeps the code point's byte length, so the offsets in a text
+/// stay where they were.
+pub fn upper_cp(cp: u64) -> u64 {
+    if cp >= 'a' && cp <= 'z' { return cp - 32 }
+    if cp >= 0xE0 && cp <= 0xEF { return cp - 32 }
+    if cp == 0xF0 { return 0xD0 }
+    if cp == 0xF1 { return 0xD1 }
+    if cp >= 0xF2 && cp <= 0xF6 { return cp - 32 }
+    if cp == 0xF8 { return 0xD8 }
+    if cp >= 0xF9 && cp <= 0xFE { return cp - 32 }
+    if cp == 0xFF { return 0x178 }
+    if cp == 0x131 { return 0x49 }
+    if cp >= 0x101 && cp <= 0x177 && cp % 2 == 1 && cp != 0x149 { return cp - 1 }
+    // The stroke and the Z cluster run the other way: odd stands for the upper.
+    if cp == 0x142 { return 0x141 }
+    if cp >= 0x17A && cp <= 0x17E && cp % 2 == 0 { return cp - 1 }
+    // Greek: the plain letters, then the tonos letters, the final sigma.
+    if (cp >= 0x3B1 && cp <= 0x3C1) || (cp >= 0x3C3 && cp <= 0x3C9) { return cp - 32 }
+    if cp == 0x3AC { return 0x386 }
+    if cp == 0x3AD { return 0x388 }
+    if cp == 0x3AE { return 0x389 }
+    if cp == 0x3AF { return 0x38A }
+    if cp == 0x3CC { return 0x38C }
+    if cp == 0x3CD { return 0x38E }
+    if cp == 0x3CE { return 0x38F }
+    if cp == 0x3C2 || cp == 0x3C3 { return 0x3A3 }
+    // Cyrillic: the whole block, the Yi letters and the rest.
+    if cp >= 0x430 && cp <= 0x44F { return cp - 32 }
+    if cp >= 0x450 && cp <= 0x45F { return cp - 80 }
+    cp
+}
+
+/// The lower case of `cp`, as `upper_cp` is the upper.
+pub fn lower_cp(cp: u64) -> u64 {
+    if cp >= 'A' && cp <= 'Z' { return cp + 32 }
+    if (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE) { return cp + 32 }
+    if cp == 0x178 { return 0xFF }
+    if cp >= 0x100 && cp <= 0x177 && cp % 2 == 0 && cp != 0x130 && cp != 0x138 { return cp + 1 }
+    if cp == 0x141 { return 0x142 }
+    if cp >= 0x179 && cp <= 0x17D && cp % 2 == 1 { return cp + 1 }
+    if cp == 0x386 { return 0x3AC }
+    if cp == 0x388 { return 0x3AD }
+    if cp == 0x389 { return 0x3AE }
+    if cp == 0x38A { return 0x3AF }
+    if cp == 0x38C { return 0x3CC }
+    if cp == 0x38E { return 0x3CD }
+    if cp == 0x38F { return 0x3CE }
+    if (cp >= 0x391 && cp <= 0x3A1) || (cp >= 0x3A3 && cp <= 0x3A9) { return cp + 32 }
+    if cp == 0x3A3 { return 0x3C3 }
+    if cp >= 0x410 && cp <= 0x42F { return cp + 32 }
+    if cp >= 0x400 && cp <= 0x40F { return cp + 80 }
+    cp
+}
+
+/// `s` with every letter it holds in its lower case, for matching text without
+/// regard to case in the Latin, Greek and Cyrillic. Every mapping keeps its
+/// byte length and its character boundaries, so the offsets in the folded text
+/// are the offsets in `s`.
+pub fn fold(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let (cp, nb) = decode_at(s, i)
+        i += if nb == 0 { 1 } else { nb }
+        let c = lower_cp(cp)
+        if c < 0x80 { out.push_byte(c.to_u8()) }
+        else if c < 0x800 {
+            out.push_byte((0xC0 | (c >> 6)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else if c < 0x10000 {
+            out.push_byte((0xE0 | (c >> 12)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+    out.to_str() ?? s.clone()
+}

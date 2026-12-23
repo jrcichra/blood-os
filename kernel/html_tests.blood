@@ -2126,3 +2126,166 @@ test "a stylesheet link without an href, and a non-stylesheet link, are ignored"
     let p = render(html, 400)
     assert p.sheets.len() == 0
 }
+
+// ---------------------------------------------------------------- Unicode text
+
+/// The bundled sans face, for the tests of the text a face draws.
+priv fn ttf_face() -> Option<bloodos.type.Face> needs { std.sys.Fs } {
+    ref_face("vendor/fonts/sans-regular.ttf")
+}
+
+test "the text a face draws keeps its Unicode" {
+    provide { std.sys.Host } {
+        let face = ttf_face() ?? { assert false; return }
+        let fonts = Fonts { sans: .Some(face), mono: .None }
+        // Greek, Cyrillic, Polish, French and symbols: the faces hold them.
+        let (t, brks) = show_text_face("αγορά Привет żółć café — «» → …", fonts, false, 0)
+        assert t == "αγορά Привет żółć café — «» → …"
+        assert brks.len() == 0
+        // A page laid out with the faces keeps the letters in its items.
+        let html = b("<p>αγορά</p>")
+        let p = render_fonts(html, 400, Vec.new(), fonts.clone(), 0)
+        assert p.items.len() == 1
+        assert p.items[0].text == "αγορά"
+        // And the title, which the title bar draws with the same faces.
+        let p2 = render_fonts(b("<title>Привет мир</title><p>x</p>"), 400, Vec.new(), fonts, 0)
+        assert p2.title == "Привет мир"
+    }
+}
+
+test "a code point the face lacks gets its stand-in, and a run of them collapses" {
+    provide { std.sys.Host } {
+        let face = ttf_face() ?? { assert false; return }
+        let fonts = Fonts { sans: .Some(face), mono: .None }
+        // An emoji: no glyph in the faces, so the stand-in table answers.
+        let (t, _) = show_text_face("a\u{1F600}b", fonts, false, 0)
+        assert t == "a?b"
+        // Three in a row collapse to one "?", two stay two.
+        let (t2, _) = show_text_face("\u{1F600}\u{1F601}\u{1F602}", fonts, false, 0)
+        assert t2 == "?"
+        let (t3, _) = show_text_face("\u{1F600}\u{1F601}", fonts, false, 0)
+        assert t3 == "??"
+        // A letter the face has stays, even where the stand-ins would map it.
+        let (t4, _) = show_text_face("€", fonts, false, 0)
+        // The bundled faces lack the euro sign: it becomes its stand-in.
+        assert t4 == "EUR"
+        let (t5, _) = show_text_face("é", fonts, false, 0)
+        assert t5 == "é"
+    }
+}
+
+test "a combining mark composes with the letter before it, or goes" {
+    provide { std.sys.Host } {
+        let face = ttf_face() ?? { assert false; return }
+        let fonts = Fonts { sans: .Some(face), mono: .None }
+        // e + acute: the face has é, so the letter composes.
+        let s = std.bytes.Bytes.new()
+        s.push_str("e")
+        s.push_byte(0xCC)
+        s.push_byte(0x81)
+        let (t, _) = show_text_face(s.to_str() ?? "", fonts, false, 0)
+        assert t == "é"
+        // alpha + tonos: ά.
+        let s2 = std.bytes.Bytes.new()
+        s2.push_str("α")
+        s2.push_byte(0xCC)
+        s2.push_byte(0x81)
+        let (t2, _) = show_text_face(s2.to_str() ?? "", fonts, false, 0)
+        assert t2 == "ά"
+        // iota + diaeresis + tonos: the precomposed ΐ.
+        let s3 = std.bytes.Bytes.new()
+        s3.push_str("ι")
+        s3.push_byte(0xCC)
+        s3.push_byte(0x88)
+        s3.push_byte(0xCC)
+        s3.push_byte(0x81)
+        let (t3, _) = show_text_face(s3.to_str() ?? "", fonts, false, 0)
+        assert t3 == "ΐ"
+        // Cyrillic U + breve: Ў.
+        let s4 = std.bytes.Bytes.new()
+        s4.push_str("У")
+        s4.push_byte(0xCC)
+        s4.push_byte(0x86)
+        let (t4, _) = show_text_face(s4.to_str() ?? "", fonts, false, 0)
+        assert t4 == "Ў"
+        // A mark with no composed letter goes: x + a combining mark nobody
+        // composes with.
+        let s5 = std.bytes.Bytes.new()
+        s5.push_str("x")
+        s5.push_byte(0xCC)
+        s5.push_byte(0x8D)
+        let (t5, _) = show_text_face(s5.to_str() ?? "", fonts, false, 0)
+        assert t5 == "x"
+        // A mark at the start of the text, with no letter before it, goes.
+        let (t6, _) = show_text_face("\u{301}abc", fonts, false, 0)
+        assert t6 == "abc"
+    }
+}
+
+test "zero-width space and soft hyphen break, joiners go, nbsp never breaks" {
+    provide { std.sys.Host } {
+        let face = ttf_face() ?? { assert false; return }
+        let fonts = Fonts { sans: .Some(face), mono: .None }
+        // A zero-width space leaves no trace, but a place to break.
+        let (t, brks) = show_text_face("a\u{200B}b", fonts, false, 0)
+        assert t == "ab"
+        assert brks.len() == 1 && brks[0] == 1
+        // A soft hyphen the same.
+        let (t2, brks2) = show_text_face("a\u{AD}b", fonts, false, 0)
+        assert t2 == "ab"
+        assert brks2.len() == 1 && brks2[0] == 1
+        // The joiners and the word joiner go without a trace.
+        let (t3, brks3) = show_text_face("a\u{200C}b\u{200D}c\u{2060}d", fonts, false, 0)
+        assert t3 == "abcd"
+        assert brks3.len() == 0
+        // U+00A0 stays, and no line breaks at it.
+        let (t4, brks4) = show_text_face("a\u{A0}b", fonts, false, 0)
+        assert t4 == "a\u{A0}b"
+        assert brks4.len() == 0
+        // A page: a zero-width space inside a word leaves no trace, though the
+        // word now carries a place to break: both pieces sit on one line.
+        let p = render_fonts(b("<p>a\u{200B}b</p>"), 400, Vec.new(), fonts.clone(), 0)
+        assert p.items.len() == 2
+        assert p.items[0].text == "a"
+        assert p.items[1].text == "b"
+        assert p.items[0].y == p.items[1].y
+    }
+}
+
+test "damaged bytes never trap in the text a face draws" {
+    provide { std.sys.Host } {
+        let face = ttf_face() ?? { assert false; return }
+        let fonts = Fonts { sans: .Some(face), mono: .None }
+        // A mixed string of letters, marks and zero-width characters.
+        let base = std.bytes.Bytes.new()
+        base.push_str("aé")
+        base.push_byte(0xCC)
+        base.push_byte(0x81)
+        base.push_str("β")
+        base.push_byte(0xCD)
+        base.push_byte(0x85)
+        base.push_str("x\u{AD}\u{200B}ÿ")
+        let v = base.view_of()
+        // Every prefix, cut anywhere, including inside a sequence.
+        for i in 0..=v.len() {
+            let (t, brks) = show_text_face(v[0..i].clone().to_str() ?? "", fonts, false, 0)
+            assert t.len() <= i + 4
+            assert brks.len() <= i
+        }
+        // Every single-byte damage, at every position.
+        let dam = [0x00u8, 0x80, 0xBF, 0xC0, 0xF5, 0xFF]
+        for i in 0..v.len() {
+            for d in dam {
+                let w: Vec<u8> = Vec.with_capacity(v.len())
+                for k in 0..v.len() { w.push(if k == i { d } else { v[k] }) }
+                let (t, _) = show_text_face(w.view_of().to_str() ?? "", fonts, false, 0)
+                assert t.len() <= v.len() + 4
+            }
+        }
+        // Stray replacement characters are stand-ins, never a trap, and a
+        // run of three collapses to one.
+        let bad = std.bytes.of_str("\u{FFFD}\u{FFFD}\u{FFFD}")
+        let (t, _) = show_text_face(bad.view_of().to_str() ?? "", fonts, false, 0)
+        assert t == "?"
+    }
+}

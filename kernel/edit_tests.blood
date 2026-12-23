@@ -512,3 +512,87 @@ test "a replace all is one undo step" {
     assert b.to_text() == "aa aa\naa"
     assert !b.undo()
 }
+
+
+
+test "find is without regard to case in the Latin, Greek and Cyrillic" {
+    // Latin: the case of the query and the text differ; an accent is no case.
+    let b = Buffer.from_text("Café x CAFÉ y\ncafe z")
+    assert b.find_next("café")
+    let s = b.sel.unwrap_or(BSel {})
+    assert s.a_line == 0 && s.a_col == 0
+    assert b.find_next("CAFÉ")
+    let s2 = b.sel.unwrap_or(BSel {})
+    assert s2.a_line == 0 && s2.a_col == 8
+    // "cafe" matches the plain word, not the accented ones: folding is case,
+    // not accent.
+    assert b.find_next("cafe")
+    let s3 = b.sel.unwrap_or(BSel {})
+    assert s3.a_line == 1 && s3.a_col == 0
+    // Greek: the query in one case, the line in another. The tonos is no
+    // case, so the accented query matches the accented letter only.
+    let b2 = Buffer.from_text("ΑΓΟΡΆ markets\nαγορά now")
+    assert b2.find_next("αγορά")
+    let s4 = b2.sel.unwrap_or(BSel {})
+    assert s4.a_line == 0 && s4.a_col == 0
+    assert b2.find_next("ΑΓΟΡΆ")
+    let s5 = b2.sel.unwrap_or(BSel {})
+    assert s5.a_line == 1 && s5.a_col == 0
+    // Cyrillic.
+    let b3 = Buffer.from_text("Привет мир\nпривет")
+    assert b3.find_next("ПРИВЕТ")
+    let s6 = b3.sel.unwrap_or(BSel {})
+    assert s6.a_line == 0 && s6.a_col == 0
+    assert b3.find_next("привет")
+    let s7 = b3.sel.unwrap_or(BSel {})
+    assert s7.a_line == 1 && s7.a_col == 0
+    // A match in a text with a combining mark is still on a boundary.
+    let b4 = Buffer.from_text("e\u{301}x Éx")
+    assert b4.find_next("Éx")
+    let s8 = b4.sel.unwrap_or(BSel {})
+    assert s8.a_line == 0 && s8.a_col == 5
+}
+
+test "replace_all is without regard to case, and keeps the rest" {
+    let b = Buffer.from_text("café and CAFÉ")
+    let n = b.replace_all("café", "TEA")
+    assert n == 2
+    assert b.to_text() == "TEA and TEA"
+    let b2 = Buffer.from_text("ΑΓΟΡΆ και αγορά")
+    let n2 = b2.replace_all("αγορά", "market")
+    assert n2 == 2
+    assert b2.to_text() == "market και market"
+    let b3 = Buffer.from_text("Привет \u{301}x")
+    let n3 = b3.replace_all("x", "y")
+    assert n3 == 1
+    assert b3.to_text() == "Привет \u{301}y"
+}
+
+test "the caret moves by whole characters, whatever their bytes" {
+    // Two-byte letters: Left and Right step over a whole one.
+    let b = Buffer.from_text(" café")
+    b.cx = 6 // inside the é, which takes two bytes
+    b.key(.Left)
+    // From inside a character, Left lands on the character before it.
+    assert b.cx == b.lines[0].floor_char_boundary(5)
+    let b2 = Buffer.from_text("café")
+    b2.cx = 0
+    b2.key(.Right)
+    b2.key(.Right)
+    b2.key(.Right)
+    assert b2.cx == 3 // c, a, f: the é is the fourth character
+    b2.key(.Right)
+    assert b2.cx == 5 // past the two-byte é
+    b2.key(.Left)
+    assert b2.cx == 3
+    // Backspace at a character boundary takes the whole character.
+    let b3 = Buffer.from_text("café")
+    b3.cx = 5
+    b3.key(.Backspace)
+    assert b3.lines[0] == "caf"
+    // Delete at the start of a two-byte letter takes the whole letter.
+    let b4 = Buffer.from_text("éx")
+    b4.cx = 0
+    b4.key(.Delete)
+    assert b4.lines[0] == "x"
+}
