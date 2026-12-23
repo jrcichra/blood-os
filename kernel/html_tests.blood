@@ -1846,3 +1846,202 @@ test "random forms never overlap their boxes or their text" {
         assert page.height >= 0
     }
 }
+
+// ---------------------------------------------------------------- true type
+
+/// The sans face from the vendor folder, or none when the file is not there.
+priv fn vendor_face(path: str) -> Option<bloodos.type.Face> needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => Vec.new() }
+    if data.len() < 1000 { return .None }
+    match bloodos.type.Face.load(data.view_of()) { .Ok(f) => .Some(f), .Err(_) => .None }
+}
+
+test "a tall heading does not stretch the lines below it" {
+    provide { std.sys.Host } {
+        let f = match vendor_face("vendor/fonts/sans-regular.ttf") { .Some(f) => f, .None => return }
+        let fonts = bloodos.html.Fonts { sans: .Some(f), mono: .None }
+        let html = b("<h1>Big heading</h1><p>one two three four five six seven eight nine ten eleven twelve</p>")
+        let p = bloodos.html.render_fonts(html.view_of(), 200, Vec.new(), fonts, 0)
+        // The paragraph's own lines: each sits one line height below the last.
+        let ys: Vec<i64> = Vec.new()
+        for it in p.items {
+            if it.size != 16 { continue }
+            let last = if ys.len() > 0 { ys[ys.len() - 1] } else { -1 }
+            if it.y != last { ys.push(it.y) }
+        }
+        assert ys.len() >= 3
+        let i = 1u64
+        while i < ys.len() {
+            let gap = ys[i] - ys[i - 1]
+            assert gap > 0 && gap <= 21
+            i += 1
+        }
+    }
+}
+
+test "an unclosed element ends its style scope" {
+    // Each of these leaves its element open; the next one must not inherit
+    // the style of the one before.
+    let p = render(b("<style>li.h{font-weight:bold}</style><ul><li>a<li class=h>B<li>c</ul>"), 200)
+    assert bold_of(p, "c") == false
+    let p2 = render(b("<style>p.h{font-weight:bold}</style><p class=h>a<p>b"), 200)
+    assert bold_of(p2, "b") == false
+    let p3 = render(b("<style>dt.h{font-weight:bold}</style><dl><dt class=h>a<dd>b</dl>"), 200)
+    assert bold_of(p3, "b") == false
+    let p4 = render(b("<style>td.h{font-weight:bold}</style><table><tr><td class=h>a<td>b</table>"), 200)
+    assert bold_of(p4, "b") == false
+    let p5 = render(b("<style>tr.h{font-weight:bold}</style><table><tr class=h><td>a<tr><td>b</table>"), 200)
+    assert bold_of(p5, "b") == false
+    let p6 = render(b("<style>option.h{font-weight:bold}</style><select><option class=h>a<option>b</select>"), 200)
+    assert bold_of(p6, "b") == false
+    // A style that really does apply still applies to its own element.
+    assert bold_of(p, "B") == true
+    assert bold_of(p2, "a") == true
+}
+
+/// True when the item holding `word` is drawn bold.
+priv fn bold_of(p: bloodos.html.Page, word: str) -> bool {
+    for it in p.items { if it.text.contains(word) { return it.style == bloodos.html.Style.Bold } }
+    false
+}
+
+test "a block with auto margins is centred in its column" {
+    // Without auto the block sits at the left of the column; with margin auto
+    // and a max width it sits in the middle of it.
+    let left = render(b("<style>div{max-width:200px}</style><div>xxxx yyyy</div>"), 600)
+    let mid = render(b("<style>div{max-width:200px;margin:auto}</style><div>xxxx yyyy</div>"), 600)
+    let lx = left.items[0].x
+    let mx = mid.items[0].x
+    assert mx > lx + 100
+    // The centred block's own right edge follows its width, not the column.
+    let wide = render(b("<style>div{max-width:400px;margin:auto}</style><div>xxxx yyyy</div>"), 600)
+    assert wide.items[0].x < mx
+}
+
+test "vertical padding moves the content and the box" {
+    let bare = render(b("<div>xxxx</div><p>after</p>"), 300)
+    let pad = render(b("<style>div{padding:12px}</style><div>xxxx</div><p>after</p>"), 300)
+    // The padded div's text sits 12 pixels lower...
+    assert pad.items[0].y == bare.items[0].y + 12
+    // ...and what follows it 12 pixels lower too, the bottom padding counting.
+    let bare_after = bare.items[1].y
+    let pad_after = pad.items[1].y
+    assert pad_after == bare_after + 24
+}
+
+test "empty paragraphs with margins collapse into one gap" {
+    let a = render(b("<p>one</p><p style=\"margin:30px\"></p><p style=\"margin:30px\">two</p>"), 300)
+    // The chain of margins -- the first p's 16, the empty p's 30 and 30, the
+    // last p's 16 -- collapses into the one largest: 20 + 30.
+    assert a.items[1].y == 50
+}
+
+test "the body background fills the page and its margin can go" {
+    let p = render(b("<style>body{background:#aabbcc}</style><p>xxxx yyyy</p>"), 300)
+    assert p.page_bg == 0xAABBCC
+    // The html element's background stands the same way.
+    let p2 = render(b("<style>html{background:#789abc}</style><p>xxxx</p>"), 300)
+    assert p2.page_bg == 0x789ABC
+    // A page with no such background asks for none.
+    let p3 = render(b("<p>xxxx</p>"), 300)
+    assert p3.page_bg == bloodos.css.NO_COLOR
+    // margin:0 on the body leaves the first line at the top of the page.
+    let m0 = render(b("<style>body{margin:0}</style><p>xxxx</p>"), 300)
+    assert m0.items[0].y == 0
+}
+
+test "list bullets are round, square or none, and ol counts from start" {
+    provide { std.sys.Host } {
+        let f = match vendor_face("vendor/fonts/sans-regular.ttf") { .Some(f) => f, .None => return }
+        let fonts = bloodos.html.Fonts { sans: .Some(f), mono: .None }
+        let p = bloodos.html.render_fonts(b("<ul><li>a</ul><ul style=\"list-style:circle\"><li>b</ul><ul style=\"list-style:square\"><li>c</ul><ul style=\"list-style:none\"><li>d</ul><ol start=3><li>e</ol>"), 300, Vec.new(), fonts, 0)
+        let bullets: Vec<str> = Vec.new()
+        for it in p.items {
+            if it.x < 24 && it.text.len() > 0 && it.text.len() <= 3 { bullets.push(it.text.clone()) }
+        }
+        // Four bullets: list-style none draws none of its own.
+        assert bullets.len() == 4
+        assert bullets[0] == "\u{2022}"
+        assert bullets[1] == "\u{25CB}"
+        assert bullets[2] == "\u{25AA}"
+        // The fourth is the ordered list's number, from its start.
+        assert bullets[3] == "3."
+        // With the pixel font the star stands, as it always did.
+        let v = render(b("<ul><li>a</ul>"), 200)
+        assert v.items[0].text == "*"
+    }
+}
+
+/// One step of a wrapping xorshift, so a fuzz run is the same every time.
+priv fn gd_step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let a = a ^ (a >> 7)
+    a ^ (a << 17)
+}
+
+/// One number from the generator, 0..=top.
+priv fn gd_next(s: u64, top: u64) -> (u64, u64) {
+    let n = gd_step(s)
+    if top == 0 { return (0, n) }
+    ((n / 65536) % (top + 1), n)
+}
+
+test "no visible word of 200 random pages goes missing" {
+    // Random pages of every element the renderer knows, with words of their
+    // own: every visible word must come out in the items, and every word a
+    // display:none hides must not.
+    let s = 0x9E3779B97F4A7Cu64
+    for round in 0..200u64 {
+        let src = std.bytes.Bytes.new()
+        src.push_str("<style>.q{display:none}</style>")
+        let vis_n = 0u64
+        let hid_n = 0u64
+        let piece = 0u64
+        while piece < 14u64 {
+            let (what, s2) = gd_next(s, 11)
+            s = s2
+            let (w, s3) = gd_next(s, 4)
+            s = s3
+            let (v1, s4) = gd_next(s, 3)
+            s = s4
+            match what {
+                0 => { src.push_str("<p>w"); src.push_u64(vis_n); src.push_str(" </p>"); vis_n += 1 }
+                1 => { src.push_str("<div>w"); src.push_u64(vis_n); src.push_str(" <span>w"); src.push_u64(vis_n + 1); src.push_str("</span> y</div>"); vis_n += 2 }
+                2 => { src.push_str("<b>w"); src.push_u64(vis_n); src.push_str("</b> z"); vis_n += 1 }
+                3 => { src.push_str("<a href=/x>w"); src.push_u64(vis_n); src.push_str("</a>"); vis_n += 1 }
+                4 => { src.push_str("<h2>w"); src.push_u64(vis_n); src.push_str("</h2>"); vis_n += 1 }
+                5 => { src.push_str("<pre>w"); src.push_u64(vis_n); src.push_str("</pre>"); vis_n += 1 }
+                6 => { src.push_str("<ul><li>w"); src.push_u64(vis_n); src.push_str("<li>w"); src.push_u64(vis_n + 1); src.push_str("</ul>"); vis_n += 2 }
+                7 => { src.push_str("<table><tr><td>w"); src.push_u64(vis_n); src.push_str("<td>w"); src.push_u64(vis_n + 1); src.push_str("</table>"); vis_n += 2 }
+                8 => { src.push_str("<div><div><p>w"); src.push_u64(vis_n); src.push_str("</p></div></div>"); vis_n += 1 }
+                9 => { src.push_str("<code>w"); src.push_u64(vis_n); src.push_str("</code><blockquote>w"); src.push_u64(vis_n + 1); src.push_str("</blockquote>"); vis_n += 2 }
+                10 if v1 == 0 => { src.push_str("<div style=\"display:none\">h"); src.push_u64(hid_n); src.push_str("</div>"); hid_n += 1 }
+                _ => { src.push_str("<p class=q>h"); src.push_u64(hid_n); src.push_str("<span style=\"DISPLAY: NONE\">h"); src.push_u64(hid_n + 1); src.push_str("</span></p>"); hid_n += 2 }
+            }
+            piece += 1
+        }
+        // Noise the page must not put into the items either.
+        src.push_str("<script>SCRIPTWORD</script><!--COMMENTWORD--><title>TITLEWORD</title>")
+        let p = render(src.view_of(), 400)
+        let joined = std.bytes.Bytes.new()
+        for it in p.items { joined.push_str(it.text); joined.push_str(" ") }
+        let text = joined.to_str() ?? ""
+        let v = 0u64
+        while v < vis_n {
+            let probe = std.bytes.Bytes.new()
+            probe.push_str("w"); probe.push_u64(v)
+            assert text.contains(probe.to_str() ?? "?")
+            v += 1
+        }
+        let h = 0u64
+        while h < hid_n {
+            let probe = std.bytes.Bytes.new()
+            probe.push_str("h"); probe.push_u64(h)
+            assert !text.contains(probe.to_str() ?? "?")
+            h += 1
+        }
+        assert !text.contains("SCRIPTWORD")
+        assert !text.contains("COMMENTWORD")
+        assert !text.contains("TITLEWORD")
+    }
+}

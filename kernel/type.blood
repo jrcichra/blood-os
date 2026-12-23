@@ -439,6 +439,19 @@ pub fn width(face: Face, text: str, size: u64) -> u64 {
     total
 }
 
+/// Decodes the code point at byte `i` of `s` and the number of bytes it takes,
+/// the way the measuring and drawing loops do: invalid sequences give 0 and
+/// consume one byte.
+pub fn decode(s: str, i: u64) -> (u64, u64) {
+    decode_at(s, i)
+}
+
+/// The pen move one code point takes at `size`, in pixels: the advance of its
+/// glyph, or the box's when the cmap does not map it.
+pub fn advance_cp(face: Face, cp: u64, size: u64) -> u64 {
+    cell_advance(face, glyph_of(face, cp), clamp_size(size))
+}
+
 // ---- drawing ----------------------------------------------------------------------
 
 /// The style of a draw call.
@@ -449,6 +462,17 @@ pub enum Style { Regular, Bold, Italic }
 pub fn draw(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str,
             size: u64, color: u32, clip: bloodos.gfx.Rect) -> i64 {
     draw_style(mut c, mut face, Style.Regular, x, baseline, text, size, color, clip)
+}
+
+/// The face a style is measured and drawn with: the bold or oblique sibling
+/// when the face has one, the face itself otherwise. Measuring with the regular
+/// face while drawing the sibling would lay the next word over the last glyph.
+pub fn style_face(face: Face, style: Style) -> Face {
+    match style {
+        .Bold => { if !face.bold.is_empty() { face.bold[0].clone() } else { face } }
+        .Italic => { if !face.italic.is_empty() { face.italic[0].clone() } else { face } }
+        .Regular => face,
+    }
 }
 
 /// Like `draw`, in `style`. Bold uses the face's bold sibling when it has one; when
@@ -1189,31 +1213,33 @@ priv fn clamp_fu(v: i64) -> i64 {
 /// Reads the font blob out of the kernel image: `Hw.font_blob` is its first byte and
 /// `Hw.font_blob_end` the byte after its last. Each font sits behind its length as a
 /// little-endian u32. Returns the bytes of bundled font `kind` (0 sans, 1 bold,
-/// 2 oblique, 3 mono) or none when the blob does not hold it.
-priv fn blob_bytes(kind: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+/// 2 oblique, 3 mono) or none when the blob does not hold it. The blob is read
+/// through the Hw service's word accessor, so no raw pointers are needed.
+priv fn blob_bytes(kind: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw } {
     let base = bloodos.hw.Hw.font_blob()
     let end = bloodos.hw.Hw.font_blob_end()
     if end <= base { return .None }
     let n = end - base
-    let p64 = std.ffi.Ptr.from_raw<u64>(base)
-    let p8 = std.ffi.Ptr.from_raw<u8>(base)
     let buf: Vec<u8> = Vec.with_capacity(n)
     let i = 0u64
-    while i + 8 <= n {
-        let w = p64.read_at(i / 8)
+    while i + 4 <= n {
+        let w = bloodos.hw.Hw.load(base + i)
         buf.push(w.to_u8())
         buf.push((w >> 8).to_u8())
         buf.push((w >> 16).to_u8())
         buf.push((w >> 24).to_u8())
-        buf.push((w >> 32).to_u8())
-        buf.push((w >> 40).to_u8())
-        buf.push((w >> 48).to_u8())
-        buf.push((w >> 56).to_u8())
-        i += 8
+        i += 4
     }
-    while i < n {
-        buf.push(p8.read_at(i))
-        i += 1
+    if i < n {
+        // The last few bytes, when the blob is not a whole number of words:
+        // read the word that ends at the blob and keep what is left.
+        let w = bloodos.hw.Hw.load(base + n - 4)
+        let keep = ((n - i) * 8).to_u32()
+        let k = 0u32
+        while k < keep {
+            buf.push(((w >> k).to_u8()))
+            k += 8
+        }
     }
     let pos = 0u64
     for k in 0..4 {
@@ -1235,7 +1261,7 @@ priv fn blob_bytes(kind: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsa
 /// The bundled sans serif family: regular, its bold sibling and its oblique
 /// sibling as italic. Should a bold file ever be missing, `fake_bold` is set and
 /// bold draws twice, one pixel apart.
-pub fn family() -> Option<Face> needs { bloodos.hw.Hw, std.Unsafe } {
+pub fn family() -> Option<Face> needs { bloodos.hw.Hw } {
     let bytes = match blob_bytes(0) { .Some(b) => b, .None => return .None }
     let out = match Face.load(bytes.view_of()) { .Ok(f) => f, .Err(_) => return .None }
     match blob_bytes(1) {
@@ -1251,7 +1277,7 @@ pub fn family() -> Option<Face> needs { bloodos.hw.Hw, std.Unsafe } {
 }
 
 /// The bundled monospace face.
-pub fn mono() -> Option<Face> needs { bloodos.hw.Hw, std.Unsafe } {
+pub fn mono() -> Option<Face> needs { bloodos.hw.Hw } {
     match blob_bytes(3) {
         .Some(b) => match Face.load(b.view_of()) { .Ok(f) => .Some(f), .Err(_) => .None }
         .None => .None

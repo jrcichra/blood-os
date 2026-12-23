@@ -1,0 +1,212 @@
+namespace bloodos.css_tests
+
+// ---------------------------------------------------------------- helpers
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// One step of a wrapping xorshift, so a fuzz run is the same every time.
+priv fn fz_step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let a = a ^ (a >> 7)
+    a ^ (a << 17)
+}
+
+/// One number from the generator, 0..=top.
+priv fn fz_next(s: u64, top: u64) -> (u64, u64) {
+    let n = fz_step(s)
+    if top == 0 { return (0, n) }
+    ((n / 65536) % (top + 1), n)
+}
+
+/// A stylesheet of every shape the parser knows, for the fuzz to corrupt.
+priv fn sheet_base() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("<style>p{color:#0a0;background:rgb(1,2,3)}#x>.y li,a:hover{margin:2px;padding:1em 2%;border:1px solid #123;width:50%;max-width:40em;font-size:12pt;line-height:150%;text-align:center;text-decoration:underline;display:block;font-weight:bold;font-style:italic;font-family:monospace;white-space:pre;list-style:none}</style>")
+    s.push_str("<style>@media screen and (min-width:100px){p{color:red}}@media print{p{display:none}}@media (max-width:3px){q{}}</style>")
+    s.push_str("<div style=\"color:#123;background:#abc\"><p class=\"y\" id=\"x\">t<span style=\"display:none\">h</span></p></div>")
+    s.to_str() ?? ""
+}
+
+/// The page the hostile sheets sit in.
+priv fn page_base() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("<div id=x><p class=y>one</p><ul><li>two<li>three</ul></div><a href=u>link</a><pre>pre</pre><code>cod</code>")
+    s.push_str("<table><tr><td>c<td>d</table><form><input name=a value=v></form><img src=p.png><h1>H</h1>")
+    s.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- colours
+
+test "colour names, #rgb, #rrggbb and rgb() parse" {
+    let d = bloodos.css.parse_decls("color: DarkRed")
+    assert bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0).color == 0x8B0000
+    // rgb() clamps to 0..255; garbage is skipped, never a failure.
+    let d2 = bloodos.css.parse_decls("color: rgb(300, 2, 3)")
+    assert bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0).color == 0xFF0203
+    let d3 = bloodos.css.parse_decls("color: rgb(1, 2, 3) color: #12 color: nosuchcolor color:")
+    let c = bloodos.css.apply(d3, bloodos.css.Computed.base(), 16, 100, 0, 0)
+    assert c.color == 0x010203
+    // Broken pieces are skipped; only the one with a value stands.
+    let d4 = bloodos.css.parse_decls(";}{;color:::;font-size:")
+    assert d4.len() == 1
+}
+
+test "specificity and order decide the winner" {
+    // Same property: the stronger selector wins, and equal ones the later.
+    let sheet = bloodos.css.parse("p{color:#111111}.c{color:#222222}#i{color:#333333}p.c{color:#444444}.c{color:#555555}", 300)
+    let empty: Vec<(str, str, str)> = Vec.new()
+    let (d, _) = bloodos.css.decls_for(sheet, "p", "c", "i", empty.view_of(), 1000)
+    let col = bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0).color
+    // #i (id) beats p.c and .c; among equals the last wins.
+    assert col == 0x333333
+    let (d2, _) = bloodos.css.decls_for(sheet, "p", "c", "", empty.view_of(), 1000)
+    let col2 = bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0).color
+    // p.c is stronger than .c, so it wins whatever the order.
+    assert col2 == 0x444444
+}
+
+test "descendant and child selectors match through the stack" {
+    let sheet = bloodos.css.parse("div p{color:#000001}div>p{color:#000002}", 300)
+    let anc: Vec<(str, str, str)> = Vec.new()
+    anc.push(("div".clone(), "".clone(), "".clone()))
+    let (d, _) = bloodos.css.decls_for(sheet, "p", "", "", anc.view_of(), 1000)
+    assert bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0).color == 0x000002
+    let anc2: Vec<(str, str, str)> = Vec.new()
+    anc2.push(("section".clone(), "".clone(), "".clone()))
+    let (d2, _) = bloodos.css.decls_for(sheet, "p", "", "", anc2.view_of(), 1000)
+    assert bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0).color == 0
+}
+
+test "font sizes in px, em, rem, % and pt" {
+    let d = bloodos.css.parse_decls("font-size: 20px")
+    assert bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 20
+    let d2 = bloodos.css.parse_decls("font-size: 2em")
+    assert bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 32
+    let d3 = bloodos.css.parse_decls("font-size: 1.5rem")
+    assert bloodos.css.apply(d3, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 24
+    let d4 = bloodos.css.parse_decls("font-size: 50%")
+    assert bloodos.css.apply(d4, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 8
+    // pt is px at 96/72.
+    let d5 = bloodos.css.parse_decls("font-size: 12pt")
+    assert bloodos.css.apply(d5, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 16
+    // Nonsense is skipped: the size stays the parent's.
+    let d6 = bloodos.css.parse_decls("font-size: big")
+    assert bloodos.css.apply(d6, bloodos.css.Computed.base(), 16, 100, 0, 0).font_px == 0
+}
+
+test "@media keeps screen and width rules only" {
+    let sheet = bloodos.css.parse("@media screen{p{color:#000001}}@media (min-width: 200px){p{background:#000002}}@media (max-width: 100px){p{color:#000003}}@media print{p{color:#000004}}@media handheld{p{color:#000005}}", 300)
+    let empty: Vec<(str, str, str)> = Vec.new()
+    let (d, _) = bloodos.css.decls_for(sheet, "p", "", "", empty.view_of(), 1000)
+    let c = bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0)
+    // screen applies, min-width 200 applies at 300, max-width 100 and the
+    // print and handheld blocks do not.
+    assert c.color == 0x000001
+    assert c.bg == 0x000002
+}
+
+test "readability keeps the default when one side vanishes" {
+    // A page that paints its text the colour of the paper: the default stands.
+    let p = bloodos.html.render(b("<style>p{color:#ffffff}</style><p>text</p>"), 300)
+    assert p.items.len() == 1
+    assert p.items[0].color == 0
+    // One that paints its background nearly the ink: the background goes, and
+    // with it the box there was to paint.
+    let p2 = bloodos.html.render(b("<style>p{background:#050505}</style><p>text</p>"), 300)
+    assert p2.boxes.len() == 0
+    // A readable pair stands as set: a block's background is its box's, and
+    // an inline run's its own band.
+    let p3 = bloodos.html.render(b("<style>p{color:#777777;background:#eeeeee}</style><p>text</p><span style=\"background:#000000; color:#ffffff\">w</span>"), 300)
+    assert p3.items.len() == 2
+    assert p3.items[0].color == 0x777777
+    assert p3.boxes.len() == 1
+    assert p3.boxes[0].bg == 0xEEEEEE
+    // The inline span keeps its own dark band with light text.
+    assert p3.items[1].color == 0xFFFFFF
+    assert p3.items[1].bg == 0x000000
+}
+
+// ---------------------------------------------------------------- hostile
+
+/// Corrupts random bytes of a hostile sheet and page and lays it out at a
+/// random width from 1 to 3000: a stranger's stylesheet must cost bounded
+/// time and never trap.
+test "random damaged sheets never trap the renderer" {
+    let base = std.bytes.of_str(sheet_base())
+    let page = std.bytes.of_str(page_base())
+    let s = 0xD1B54A32D192ED03u64
+    for round in 0..3000u64 {
+        let v: Vec<u8> = Vec.new()
+        for i in 0..base.len() { v.push(base[i]) }
+        let (n, s2) = fz_next(s, 60)
+        s = s2
+        for _ in 0..n {
+            let (at, s3) = fz_next(s, v.len() - 1)
+            let (what, s4) = fz_next(s3, 10)
+            let (rnd, _) = fz_next(s4, 255)
+            let byte: u8 = match what {
+                0 => '{', 1 => '}', 2 => ';', 3 => ':', 4 => '>',
+                5 => 0xFFu8, 6 => 0u8, 7 => '@', 8 => ',', _ => rnd.to_u8(),
+            }
+            v[at] = byte
+        }
+        let (w, s5) = fz_next(s, 3000)
+        s = s5
+        let width = if w == 0 { 1 } else { w }
+        // The sheet and the page are corrupted independently: sometimes the
+        // page itself is the stranger's.
+        if round % 4 == 3 {
+            for i in 0..page.len() { v.push(page[i]) }
+            let (n2, s6) = fz_next(s, 40)
+            s = s6
+            for _ in 0..n2 {
+                let (at, s7) = fz_next(s, v.len() - 1)
+                let (rnd, s8) = fz_next(s7, 255)
+                s = s8
+                v[at] = rnd.to_u8()
+            }
+        }
+        bloodos.html.render(v.view_of(), width.to_i64())
+    }
+}
+test "vw, vh and ch units measure against the viewport" {
+    // 1vw is a hundredth of the viewport width, 1vh of its height, ch about
+    // half an em: a viewport 800 by 600 with a 16px parent font.
+    let d = bloodos.css.parse_decls("width: 50vw")
+    assert bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 800, 600).width == 400
+    let d2 = bloodos.css.parse_decls("padding-top: 25vh")
+    let c = bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 800, 600)
+    assert c.pt_ == 150
+    let d3 = bloodos.css.parse_decls("width: 10ch")
+    assert bloodos.css.apply(d3, bloodos.css.Computed.base(), 16, 100, 800, 600).width == 80
+    // Without a viewport the units are zero, and never a trap.
+    let d4 = bloodos.css.parse_decls("width: 50vw")
+    assert bloodos.css.apply(d4, bloodos.css.Computed.base(), 16, 100, 0, 0).width == 0
+}
+
+test "light-dark takes the light value, and bare line-height multiplies" {
+    let d = bloodos.css.parse_decls("background: light-dark(#eee, #222)")
+    assert bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0).bg == 0xEEEEEE
+    // A unitless line-height is a multiple: 1.6 is 160 per cent.
+    let d2 = bloodos.css.parse_decls("line-height: 1.6")
+    assert bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0).line_pct == 160
+    let d3 = bloodos.css.parse_decls("line-height: 1.25")
+    assert bloodos.css.apply(d3, bloodos.css.Computed.base(), 16, 100, 0, 0).line_pct == 125
+    // Percent still works, and nonsense is skipped.
+    let d4 = bloodos.css.parse_decls("line-height: 150%")
+    assert bloodos.css.apply(d4, bloodos.css.Computed.base(), 16, 100, 0, 0).line_pct == 150
+    let d5 = bloodos.css.parse_decls("line-height: tall")
+    assert bloodos.css.apply(d5, bloodos.css.Computed.base(), 16, 100, 0, 0).line_pct == 0
+}
+
+test "margin auto is remembered for centring" {
+    let d = bloodos.css.parse_decls("margin: auto")
+    let c = bloodos.css.apply(d, bloodos.css.Computed.base(), 16, 100, 0, 0)
+    assert c.ml_auto && c.mr_auto
+    let d2 = bloodos.css.parse_decls("margin: 0 auto")
+    let c2 = bloodos.css.apply(d2, bloodos.css.Computed.base(), 16, 100, 0, 0)
+    assert c2.ml_auto && c2.mr_auto && c2.mt == 0
+    let d3 = bloodos.css.parse_decls("margin: 10px")
+    let c3 = bloodos.css.apply(d3, bloodos.css.Computed.base(), 16, 100, 0, 0)
+    assert !c3.ml_auto && !c3.mr_auto && c3.mt == 10
+}

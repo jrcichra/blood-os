@@ -1,0 +1,1072 @@
+/// A small CSS engine for the browser's page renderer: it parses the text of
+/// `<style>` blocks and `style=""` attributes, matches selectors against
+/// elements and cascades the declarations that apply.
+///
+/// Pure logic, no hardware. A page comes from a stranger, so every parse is
+/// bounded and nothing can trap: strings are cut at their limits, numbers are
+/// clamped, unknown properties and selectors are skipped the way the CSS
+/// standard says, and `@media` applies the rules of a screen whose width is
+/// known and skips every other kind. The caller passes a budget of match
+/// steps, so a hostile sheet costs bounded time.
+namespace bloodos.css
+
+/// How many rules one page keeps, how many steps one selector may have, and
+/// the default budget of match steps per page.
+pub const MAX_RULES: u64 = 2000
+pub const MAX_STEPS: u64 = 6
+pub const DEFAULT_BUDGET: i64 = 100000
+/// Declaration values are cut here, so nothing runs away.
+const MAX_VALUE: u64 = 200
+
+// ---------------------------------------------------------------- tokens
+
+/// True for ASCII white space.
+priv fn is_ws(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+/// True when `c` can be part of an identifier, a class or an id name.
+priv fn ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+/// Lowercases `s`.
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+/// Strips `/* ... */` comments, replacing them with spaces so an unterminated
+/// comment runs to the end.
+pub fn strip_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && text.byte(i) == '/' && text.byte(i + 1) == '*' {
+            let j = i + 2
+            while j + 1 < n && !(text.byte(j) == '*' && text.byte(j + 1) == '/') {
+                out.push_byte(if text.byte(j) == 10 { 10 } else { ' ' })
+                j += 1
+            }
+            out.push_byte(' ')
+            out.push_byte(' ')
+            i = if j + 1 < n { j + 2 } else { n }
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Value of one hex digit, or -1.
+priv fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
+    if c >= 'a' && c <= 'f' { return c.to_i64() - 87 }
+    if c >= 'A' && c <= 'F' { return c.to_i64() - 55 }
+    -1
+}
+
+// ---------------------------------------------------------------- declarations
+
+/// One declaration: the property, lowercased, and the value as written.
+pub struct Decl { prop: str, value: str }
+
+/// Parses declaration text (`a: b; c: d`) into declarations. A piece without
+/// a colon, or with an empty property or value, is skipped; so is anything
+/// past the limit of declarations one block may hold.
+pub fn parse_decls(text: str) -> Vec<Decl> {
+    let out: Vec<Decl> = Vec.new()
+    let n = std.num.min(text.len(), 8192)
+    let i: u64 = 0
+    while i < n && out.len() < 64 {
+        let start = i
+        while i < n && text.byte(i) != ';' { i += 1 }
+        let piece = text[start..i].clone()
+        i += 1
+        let colon = piece.find(":") ?? 0
+        if colon == 0 || colon >= piece.len() { continue }
+        let prop = lower(piece[0..colon].clone()).trim()
+        let value = piece[colon + 1..piece.len()].clone().trim()
+        if prop.len() == 0 || value.len() == 0 { continue }
+        let value = if value.len() > MAX_VALUE { value[0..MAX_VALUE].clone() } else { value }
+        out.push(Decl { prop: prop, value: value })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- selectors
+
+/// One step of a selector: what it asks of one element. An empty tag, class
+/// or id asks nothing of that part; `star` is `*`.
+pub struct Step { tag: str, cls: str, id: str, child: bool, star: bool }
+
+/// One selector: its steps, left to right.
+pub struct Sel { steps: Vec<Step> }
+
+/// True when `class` holds the white-space separated token `tok`.
+pub fn class_has(class: str, tok: str) -> bool {
+    let n = class.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(class.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ws(class.byte(i)) { i += 1 }
+        if class[start..i].clone() == tok { return true }
+    }
+    false
+}
+
+/// Parses one selector list (`a, b.c > d`) into selectors. A selector with a
+/// pseudo-class, an attribute, another unsupported construct or more steps
+/// than the cap is dropped; the others stand.
+pub fn parse_selectors(text: str) -> Vec<Sel> {
+    let out: Vec<Sel> = Vec.new()
+    for part in text.split(",") {
+        let t = part.trim()
+        if t.len() == 0 { continue }
+        match parse_one(t) {
+            .Some(s) => out.push(s),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Parses one selector without commas, or none when it is not one this
+/// engine understands.
+priv fn parse_one(t: str) -> Option<Sel> {
+    let n = t.len()
+    let steps: Vec<Step> = Vec.new()
+    // The step being read, and the combinator seen after the last one.
+    let cur = Step { tag: "", cls: "", id: "", child: false, star: false }
+    let has = false
+    // 0 none, 1 descendant (white space), 2 child ('>').
+    let pend = 0u64
+    let pend_set = false
+    let i: u64 = 0
+    while i < n {
+        let c = t.byte(i)
+        if is_ws(c) {
+            i += 1
+            if has {
+                if pend == 2 { return .None }
+                steps.push(cur)
+                cur = Step { tag: "", cls: "", id: "", child: false, star: false }
+                has = false
+                pend = 1
+                pend_set = true
+            }
+            continue
+        }
+        if c == '>' {
+            i += 1
+            if pend == 2 || (!has && pend_set && steps.len() == 0) { return .None }
+            if has {
+                steps.push(cur)
+                cur = Step { tag: "", cls: "", id: "", child: false, star: false }
+                has = false
+            }
+            pend = 2
+            pend_set = true
+            continue
+        }
+        if pend == 2 { cur.child = true }
+        else if pend == 1 { cur.child = false }
+        pend_set = false
+        let got = false
+        if c == '*' {
+            cur.star = true
+            got = true
+            i += 1
+        } else if c == '.' {
+            let j = i + 1
+            while j < n && ident_char(t.byte(j)) { j += 1 }
+            if j == i + 1 { return .None }
+            cur.cls = t[(i + 1)..j].clone()
+            got = true
+            i = j
+        } else if c == '#' {
+            let j = i + 1
+            while j < n && ident_char(t.byte(j)) { j += 1 }
+            if j == i + 1 { return .None }
+            cur.id = t[(i + 1)..j].clone()
+            got = true
+            i = j
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            let j = i
+            while j < n && ident_char(t.byte(j)) { j += 1 }
+            cur.tag = lower(t[i..j].clone())
+            got = true
+            i = j
+        }
+        if !got {
+            // ':' pseudo-class, '[' attribute, '+' '~' or anything else.
+            return .None
+        }
+        has = true
+    }
+    if !has || pend_set && !has { return .None }
+    if pend_set { return .None }
+    steps.push(cur)
+    if steps.len() == 0 || steps.len() > MAX_STEPS { return .None }
+    .Some(Sel { steps: steps })
+}
+
+/// The specificity of a selector: (ids, classes, tags), each clamped to 255.
+pub fn specificity(sel: Sel) -> (u64, u64, u64) {
+    let ids: u64 = 0
+    let cls: u64 = 0
+    let tags: u64 = 0
+    for st in sel.steps {
+        if st.id.len() > 0 { ids = std.num.min(ids + 1, 255) }
+        if st.cls.len() > 0 { cls = std.num.min(cls + 1, 255) }
+        if st.tag.len() > 0 { tags = std.num.min(tags + 1, 255) }
+    }
+    (ids, cls, tags)
+}
+
+// ---------------------------------------------------------------- the sheet
+
+/// One rule: its selector list and its declarations in order.
+pub struct Rule { sels: Vec<Sel>, decls: Vec<Decl> }
+
+/// A parsed style sheet: the rules, and indexes of the rules whose last step
+/// can match an element by tag, class or id, so matching never tests every
+/// rule against every element.
+pub struct Sheet {
+    rules: Vec<Rule>,
+    by_tag: std.Map<str, Vec<u64>>,
+    by_cls: std.Map<str, Vec<u64>>,
+    by_id: std.Map<str, Vec<u64>>,
+    by_star: Vec<u64>,
+    /// True when some selector reaches over an ancestor, so a match needs the
+    /// stack; a sheet of plain selectors never does.
+    needs_anc: bool = false,
+}
+
+/// An empty sheet.
+pub fn Sheet.new() -> Sheet {
+    Sheet { rules: Vec.new(), by_tag: std.Map.new(), by_cls: std.Map.new(), by_id: std.Map.new(), by_star: Vec.new(), needs_anc: false }
+}
+
+/// True when the index holds `key`.
+priv fn index_has(m: std.Map<str, Vec<u64>>, key: str) -> bool {
+    let v: Vec<u64> = try { m.get(key)? } catch { _ => Vec.new() }
+    v.len() > 0
+}
+
+/// True when some selector of the sheet reaches over an ancestor.
+pub fn Sheet.needs_anc(sheet: Sheet) -> bool { sheet.needs_anc }
+
+/// Adds one rule to the sheet, up to the cap.
+priv fn add_rule(mut sheet: Sheet, move rule: Rule) {
+    if sheet.rules.len() >= MAX_RULES { return }
+    let idx = sheet.rules.len()
+    sheet.rules.push(rule)
+    let r = sheet.rules[idx]
+    let star = false
+    for sel in r.sels {
+        if sel.steps.len() == 0 { continue }
+        if sel.steps.len() > 1 { sheet.needs_anc = true }
+        let last = sel.steps[sel.steps.len() - 1]
+        if last.star { star = true }
+        if last.tag.len() > 0 { index_into(mut sheet.by_tag, last.tag, idx) }
+        if last.cls.len() > 0 { index_into(mut sheet.by_cls, last.cls, idx) }
+        if last.id.len() > 0 { index_into(mut sheet.by_id, last.id, idx) }
+    }
+    if star { sheet.by_star.push(idx) }
+}
+
+/// Pushes `idx` onto the list for `key` in `m`.
+priv fn index_into(mut m: std.Map<str, Vec<u64>>, key: str, idx: u64) {
+    let v = try { m.get(key.clone())? } catch { _ => Vec.new() }
+    v.push(idx)
+    m.insert(key.clone(), v)
+}
+
+/// Parses `text`, a `<style>` block or a whole document scan, for a viewport
+/// `width` pixels wide. `@media` rules of a screen of that width apply; every
+/// other kind of `@media` and every other at-rule is skipped.
+pub fn parse(text: str, width: i64) -> Sheet {
+    let sheet = Sheet.new()
+    parse_into(mut sheet, strip_comments(text), width)
+    sheet
+}
+
+/// Parses rules from comment-free `text` into `sheet`.
+priv fn parse_into(mut sheet: Sheet, text: str, width: i64) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && sheet.rules.len() < MAX_RULES {
+        while i < n && is_ws(text.byte(i)) { i += 1 }
+        if i >= n { break }
+        if text.byte(i) == '@' {
+            // An at-rule: @media is looked at, everything else is skipped.
+            let head_start = i
+            while i < n && text.byte(i) != '{' && text.byte(i) != ';' { i += 1 }
+            let head = text[head_start..i].clone()
+            if i >= n { break }
+            if text.byte(i) == ';' { i += 1; continue }
+            i += 1
+            let block_start = i
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if text.byte(i) == '{' { depth += 1 }
+                if text.byte(i) == '}' { depth -= 1 }
+                i += 1
+            }
+            if i <= block_start { continue }
+            let body = text[block_start..i - 1].clone()
+            let h = lower(head.trim())
+            if h.starts_with("@media") {
+                let cond = head.trim()[6..head.trim().len()].clone()
+                if media_applies(cond.trim(), width) { parse_into(mut sheet, body, width) }
+            }
+            continue
+        }
+        // A rule: the selector list runs to '{', the declarations to '}'.
+        let sel_start = i
+        while i < n && text.byte(i) != '{' && text.byte(i) != '}' { i += 1 }
+        if i >= n { break }
+        let sel_text = text[sel_start..i].clone()
+        i += 1
+        let decl_start = i
+        let depth: u64 = 1
+        while i < n && depth > 0 {
+            if text.byte(i) == '{' { depth += 1 }
+            if text.byte(i) == '}' { depth -= 1 }
+            i += 1
+        }
+        if i <= decl_start { continue }
+        let decl_text = text[decl_start..i - 1].clone()
+        let sels = parse_selectors(sel_text.trim())
+        if sels.len() == 0 { continue }
+        let decls = parse_decls(decl_text)
+        if decls.len() == 0 { continue }
+        add_rule(mut sheet, Rule { sels: sels, decls: decls })
+    }
+}
+
+/// True when a `@media` condition applies to a screen of `width`: the screen
+/// kind or no kind, with only simple min-width and max-width constraints.
+/// Everything else -- print, speech, other features -- is skipped.
+priv fn media_applies(cond: str, width: i64) -> bool {
+    let c = lower(cond)
+    if c.contains("print") || c.contains("speech") { return false }
+    let n = c.len()
+    let i: u64 = 0
+    let typed = false
+    while i < n {
+        let ch = c.byte(i)
+        if ch == '(' {
+            let j = i + 1
+            while j < n && c.byte(j) != ')' { j += 1 }
+            let inner = c[(i + 1)..std.num.min(j, n)].clone()
+            if !inner.starts_with("min-width") && !inner.starts_with("max-width") { return false }
+            let colon = inner.find(":") ?? 0
+            if colon == 0 || colon + 1 >= inner.len() { return false }
+            let num = parse_px(inner[colon + 1..inner.len()].clone())
+            if num is .None { return false }
+            let v = num.unwrap_or(0).to_i64()
+            if inner.starts_with("min-width") && width < v { return false }
+            if inner.starts_with("max-width") && width > v { return false }
+            i = if j > i { j + 1 } else { i + 1 }
+            continue
+        }
+        if !is_ws(ch) && ch != ',' {
+            // A word: the first is the media kind and must be screen or all;
+            // "and" and "only" stand for nothing here, "not" and any other
+            // kind of media are skipped.
+            let j = i
+            while j < n && !is_ws(c.byte(j)) && c.byte(j) != '(' && c.byte(j) != ',' { j += 1 }
+            let w = c[i..j].clone()
+            i = j
+            if w == "and" || w == "only" { continue }
+            if w == "not" { return false }
+            if !typed {
+                if w != "screen" && w != "all" { return false }
+                continue
+            }
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A whole number of pixels, or none when the value is not one.
+priv fn parse_px(v: str) -> Option<u64> {
+    let t = v.trim()
+    let i: u64 = 0
+    let acc: u64 = 0
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        acc = acc * 10 + (t.byte(i) - 48).to_u64()
+        if acc > 1000000 { acc = 1000000 }
+        i += 1
+    }
+    if i == 0 { return .None }
+    .Some(acc)
+}
+
+// ---------------------------------------------------------------- matching
+
+/// True when one step matches the element `tag`, `class`, `id`.
+priv fn step_matches(st: Step, tag: str, class: str, id: str) -> bool {
+    (st.star || st.tag.len() == 0 || st.tag == tag)
+        && (st.cls.len() == 0 || class_has(class, st.cls))
+        && (st.id.len() == 0 || st.id == id)
+}
+
+/// True when `sel` matches the element, walking `anc` -- the open elements
+/// from the outermost in, each (tag, class, id) -- for the steps before the
+/// last one.
+pub fn sel_matches(sel: Sel, tag: str, class: str, id: str, anc: [(str, str, str)]) -> bool {
+    if sel.steps.len() == 0 { return false }
+    let si = sel.steps.len().to_i64() - 1
+    if !step_matches(sel.steps[si.to_u64()], tag, class, id) { return false }
+    si -= 1
+    let ai = anc.len().to_i64() - 1
+    while si >= 0 {
+        let st = sel.steps[si.to_u64()]
+        if st.child {
+            if ai < 0 { return false }
+            let (at, ac, aid) = anc[ai.to_u64()]
+            if !step_matches(st, at, ac, aid) { return false }
+            ai -= 1
+            si -= 1
+            continue
+        }
+        let found = false
+        while ai >= 0 {
+            let (at, ac, aid) = anc[ai.to_u64()]
+            if step_matches(st, at, ac, aid) { found = true; break }
+            ai -= 1
+        }
+        if !found { return false }
+        ai -= 1
+        si -= 1
+    }
+    true
+}
+
+/// One declaration in cascade order: its selector's specificity, where the
+/// rule, the selector and the declaration sit in the sheet, and the value.
+priv struct Cand {
+    ids: u64,
+    cls: u64,
+    tags: u64,
+    order: u64,
+    decl: Decl,
+}
+
+/// The declarations that apply to the element `tag.class#id` inside the
+/// elements `anc` (outermost first), weakest first: the cascade order, so the
+/// caller reads them in order and the last word on a property wins.
+/// `budget` is the match work left; what is spent comes back with the
+/// declarations, and matching stops when it runs out.
+pub fn decls_for(sheet: Sheet, tag: str, class: str, id: str, anc: [(str, str, str)], budget: i64) -> (Vec<Decl>, i64) {
+    let out: Vec<Decl> = Vec.new()
+    let left = budget
+    if left <= 0 { return (out, left) }
+    // The fast path: an element no index can reach matches nothing, and a
+    // page of thousands of plain elements takes no allocations at all.
+    let reachable = sheet.by_star.len() > 0 || index_has(sheet.by_tag, tag) || index_has(sheet.by_id, id)
+    let ci0: u64 = 0
+    let ci = ci0
+    while !reachable && ci < class.len() {
+        while ci < class.len() && is_ws(class.byte(ci)) { ci += 1 }
+        let start = ci
+        while ci < class.len() && !is_ws(class.byte(ci)) { ci += 1 }
+        if start < ci && index_has(sheet.by_cls, class[start..ci].clone()) { reachable = true }
+    }
+    if !reachable { return (out, left) }
+    // Candidate rules: those whose last step can match by tag, class or id.
+    let cand: Vec<u64> = Vec.new()
+    collect_index(sheet.by_tag, tag, mut cand)
+    let n = class.len()
+    let ci: u64 = 0
+    while ci < n {
+        while ci < n && is_ws(class.byte(ci)) { ci += 1 }
+        let start = ci
+        while ci < n && !is_ws(class.byte(ci)) { ci += 1 }
+        collect_index(sheet.by_cls, class[start..ci].clone(), mut cand)
+    }
+    if id.len() > 0 { collect_index(sheet.by_id, id, mut cand) }
+    for si in sheet.by_star { cand.push(si) }
+    let cands: Vec<Cand> = Vec.new()
+    let ri: u64 = 0
+    while ri < cand.len() {
+        let ridx = cand[ri]
+        ri += 1
+        if ridx >= sheet.rules.len() { continue }
+        let rule = sheet.rules[ridx]
+        let so: u64 = 0
+        for sel in rule.sels {
+            so += 1
+            left -= 1
+            if left <= 0 { return (out, left) }
+            if !sel_matches(sel, tag, class, id, anc) { continue }
+            let (ids, cls, tags) = specificity(sel)
+            let di: u64 = 0
+            for d in rule.decls {
+                di += 1
+                // The order weighs the rule, then the selector, then the
+                // declaration, so a later declaration of one selector wins.
+                cands.push(Cand {
+                    ids: ids,
+                    cls: cls,
+                    tags: tags,
+                    order: ridx * 1000000 + so * 1000 + di,
+                    decl: d.clone(),
+                })
+            }
+        }
+    }
+    // Weakest first; equal specificity keeps sheet order.
+    let sorted = cands
+    sorted.sort_by { a, b =>
+        if a.ids != b.ids { if a.ids < b.ids { Ordering.Less } else { Ordering.Greater } }
+        else if a.cls != b.cls { if a.cls < b.cls { Ordering.Less } else { Ordering.Greater } }
+        else if a.tags != b.tags { if a.tags < b.tags { Ordering.Less } else { Ordering.Greater } }
+        else if a.order < b.order { Ordering.Less } else if a.order > b.order { Ordering.Greater } else { Ordering.Equal }
+    }
+    for c in sorted { out.push(c.decl.clone()) }
+    (out, left)
+}
+
+/// Pushes every index in the list for `key` onto `cand`.
+priv fn collect_index(m: std.Map<str, Vec<u64>>, key: str, mut cand: Vec<u64>) {
+    let v = try { m.get(key)? } catch { _ => Vec.new() }
+    for i in v { cand.push(i) }
+}
+
+// ---------------------------------------------------------------- colours
+
+/// The "no colour here" sentinel: every real colour fits in 0xRRGGBB, so
+/// black stays a colour of its own and not the absence of one.
+pub const NO_COLOR: u32 = 0xFF00_0000
+
+/// A colour as 0xRRGGBB, channels clamped to 0..255.
+pub fn rgb(r: u64, g: u64, b: u64) -> u32 {
+    let r = if r > 255 { 255 } else { r }
+    let g = if g > 255 { 255 } else { g }
+    let b = if b > 255 { 255 } else { b }
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+/// Parses a colour: a name, `#rgb`, `#rrggbb` or `rgb(r, g, b)`. 0 when the
+/// value is not a colour.
+pub fn color_of(v: str) -> Option<u32> {
+    let t = v.trim()
+    let n = t.len()
+    if n == 0 { return .None }
+    // light-dark(light, dark): the light scheme is what the window has, so
+    // the first value stands.
+    if lower(t).starts_with("light-dark(") {
+        let close = t.find(")") ?? 0
+        if close > 11 {
+            let inner = t[11..close].clone()
+            let comma = inner.find(",") ?? 0
+            if comma > 0 { return color_of(inner[0..comma].clone()) }
+        }
+        return .None
+    }
+    if t.byte(0) == '#' {
+        if n == 4 {
+            let r = hex_val(t.byte(1))
+            let g = hex_val(t.byte(2))
+            let b = hex_val(t.byte(3))
+            if r < 0 || g < 0 || b < 0 { return .None }
+            return .Some(rgb(r.to_u64() * 17, g.to_u64() * 17, b.to_u64() * 17))
+        }
+        if n == 7 {
+            let acc: u64 = 0
+            for i in 1..7 {
+                let d = hex_val(t.byte(i))
+                if d < 0 { return .None }
+                acc = acc * 16 + d.to_u64()
+            }
+            return .Some(acc.to_u32())
+        }
+        return .None
+    }
+    if t.starts_with("rgb(") {
+        let close = t.find(")") ?? 0
+        if close <= 3 { return .None }
+        let inner = t[4..close].clone()
+        let parts = inner.split(",")
+        if parts.len() != 3 { return .None }
+        let nums: Vec<u64> = Vec.new()
+        for part in parts {
+            let x = part.trim()
+            if x.len() == 0 || x.len() > 4 { return .None }
+            let acc: u64 = 0
+            for i in 0..x.len() {
+                let c = x.byte(i)
+                if c < '0' || c > '9' { return .None }
+                acc = acc * 10 + (c - 48).to_u64()
+            }
+            if acc > 255 { acc = 255 }
+            nums.push(acc)
+        }
+        return .Some(rgb(nums[0], nums[1], nums[2]))
+    }
+    let named = match lower(t) {
+        "black" => 0x000000,
+        "silver" => 0xC0C0C0,
+        "gray" | "grey" => 0x808080,
+        "white" => 0xFFFFFF,
+        "maroon" => 0x800000,
+        "red" => 0xFF0000,
+        "purple" => 0x800080,
+        "fuchsia" => 0xFF00FF,
+        "green" => 0x008000,
+        "lime" => 0x00FF00,
+        "olive" => 0x808000,
+        "yellow" => 0xFFFF00,
+        "navy" => 0x000080,
+        "blue" => 0x0000FF,
+        "teal" => 0x008080,
+        "aqua" | "cyan" => 0x00FFFF,
+        "orange" => 0xFFA500,
+        "darkgray" | "darkgrey" => 0xA9A9A9,
+        "lightgray" | "lightgrey" => 0xD3D3D3,
+        "brown" => 0xA52A2A,
+        "pink" => 0xFFC0CB,
+        "darkblue" => 0x00008B,
+        "darkred" => 0x8B0000,
+        "darkgreen" => 0x006400,
+        _ => NO_COLOR,
+    }
+    if named == NO_COLOR { .None } else { .Some(named) }
+}
+
+// ---------------------------------------------------------------- lengths
+
+/// Parses a length or percentage against its bases: `px` as written, `em`
+/// times the parent font size, `rem` times the root, `%` times `containing`
+/// (the caller passes the containing block for widths and the parent font
+/// size for the rest), and `pt` at four thirds of a pixel. A plain number is
+/// pixels. The result is clamped to +-100000; -1 when the value is not a
+/// length.
+pub fn length_of(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> i64 {
+    let t = v.trim()
+    let n = t.len()
+    if n == 0 { return -1 }
+    let neg = t.byte(0) == '-'
+    let i: u64 = if neg || t.byte(0) == '+' { 1 } else { 0 }
+    let whole: i64 = 0
+    let seen = false
+    while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        whole = whole * 10 + (t.byte(i) - 48).to_i64()
+        if whole > 1000000 { whole = 1000000 }
+        seen = true
+        i += 1
+    }
+    let frac: i64 = 0
+    let dd: i64 = 1
+    if i < n && t.byte(i) == '.' {
+        i += 1
+        let d: i64 = 1
+        while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            if frac < 100000 { frac = frac * 10 + (t.byte(i) - 48).to_i64() }
+            if d < 100000 { d *= 10 }
+            i += 1
+        }
+        dd = d
+    }
+    if !seen { return -1 }
+    let unit = t[i..n].clone()
+    let pt = unit == "pt"
+    let base: i64 = if unit == "px" || unit == "" { 1 }
+        else if unit == "em" { parent_px.to_i64() }
+        else if unit == "rem" { root_px.to_i64() }
+        else if unit == "%" { containing.to_i64() }
+        else if unit == "vw" { vw }
+        else if unit == "vh" { vh }
+        // A "ch" is the width of a zero: about half an em without a face.
+        else if unit == "ch" { parent_px.to_i64() / 2 }
+        else if pt { 4 }
+        else { return -1 }
+    // The digits after the point stand for frac/dd of one; a percentage is
+    // a share of the base, not a multiple of it.
+    let v = if unit == "%" { ((whole * dd + frac) * containing.to_i64()) / (dd * 100) }
+        else { whole * base + (frac * base) / dd }
+    // A hundredth of the viewport: the times-hundred above divides back out.
+    if unit == "vw" || unit == "vh" { v = v / 100 }
+    if pt { v = v / 3 }
+    if neg { v = -v }
+    if v > 100000 { 100000 } else if v < -100000 { -100000 } else { v }
+}
+
+/// A non-negative length in pixels, or 0 when the value is not one; the
+/// caller reads 0 as "not set".
+pub fn size_of(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> u64 {
+    let x = length_of(v, parent_px, root_px, containing, vw, vh)
+    if x < 0 { 0 } else { std.num.min(x.to_u64(), 1000000) }
+}
+
+/// True when `v` is a font weight that means bold: `bold`, `bolder`, or a
+/// number of 600 and up.
+pub fn weight_bold(v: str) -> bool {
+    let t = lower(v.trim())
+    if t == "bold" || t == "bolder" { return true }
+    if t == "normal" || t == "lighter" { return false }
+    let acc: i64 = 0
+    let seen = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return false }
+        acc = acc * 10 + (c - 48).to_i64()
+        seen = true
+    }
+    seen && acc >= 600
+}
+// ---------------------------------------------------------------- computed style
+
+/// The style one element computes: the inherited properties of its parent,
+/// then every declaration that matches it in cascade order. 0, false and -1
+/// mean "not set", and the renderer draws its own default then.
+@derive(Copy)
+pub struct Computed {
+    /// Text colour, 0 when not set.
+    color: u32 = 0,
+    /// True when a colour declaration set it, here or above: the readability
+    /// guard needs to know whether the page chose it or the renderer did.
+    color_set: bool = false,
+    /// Background colour, NO_COLOR when not set. Not inherited.
+    bg: u32 = NO_COLOR,
+    /// True when a background declaration set it here or above.
+    bg_set: bool = false,
+    /// Font size in pixels, 0 when not set: the renderer's default then.
+    font_px: u64 = 0,
+    bold: bool = false,
+    italic: bool = false,
+    /// The monospace family; serif and sans stand for the same face here.
+    mono: bool = false,
+    /// 0 left, 1 centre, 2 right.
+    align: u64 = 0,
+    underline: bool = false,
+    /// 0 auto, 1 none, 2 block, 3 inline.
+    display: u64 = 0,
+    /// True when a left or right margin is auto: the renderer centres the
+    /// block in what is left.
+    ml_auto: bool = false,
+    mr_auto: bool = false,
+    /// Margins in pixels; -1 when not set, so the renderer's own default
+    /// stands. Not inherited.
+    mt: i64 = -1,
+    mr: i64 = -1,
+    mb: i64 = -1,
+    ml: i64 = -1,
+    /// Paddings in pixels; 0 when not set. Not inherited.
+    pt_: i64 = 0,
+    pr: i64 = 0,
+    pb: i64 = 0,
+    pl: i64 = 0,
+    /// A solid border of this width and colour; width 0 means none.
+    border_w: u64 = 0,
+    border_col: u32 = NO_COLOR,
+    /// Set width and max width in pixels; 0 when not set.
+    width: u64 = 0,
+    max_width: u64 = 0,
+    /// line-height as a percentage of the font's own line, 0 for normal.
+    line_pct: u64 = 0,
+    pre: bool = false,
+    nowrap: bool = false,
+    /// The bullet of a list item: 0 disc, 1 circle, 2 square, 3 none.
+    bullet: u64 = 0,
+}
+
+/// One value of a shorthand: a length, or "auto" as zero.
+priv fn shorthand_len(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> i64 {
+    let t = v.trim()
+    if t == "auto" { return 0 }
+    length_of(t, parent_px, root_px, containing, vw, vh)
+}
+
+/// The style of one element: `decls` in cascade order, weakest first, over
+/// the style `parent` computed for the element before it. The inherited
+/// properties carry over; the rest start fresh, as CSS says.
+/// True when `t` is only digits and at most one point: 12, 1.6, .625.
+priv fn is_number(t: str) -> bool {
+    let n = t.len()
+    if n == 0 || n > 8 { return false }
+    let seen_dot = false
+    let digits = 0u64
+    let i = 0u64
+    while i < n {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { digits += 1 }
+        else if c == '.' && !seen_dot { seen_dot = true }
+        else { return false }
+        i += 1
+    }
+    digits > 0
+}
+
+/// A unitless multiple as a percentage: 1.6 is 160, 1.25 is 125, 2 is 200.
+priv fn multi_pct(t: str) -> u64 {
+    let acc: i64 = 0
+    let places = 0u64
+    let seen_dot = false
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' && !seen_dot { seen_dot = true }
+        else if c >= '0' && c <= '9' {
+            acc = acc * 10 + (c - 48).to_i64()
+            if acc > 100000 { acc = 100000 }
+            if seen_dot { places += 1 }
+        }
+        i += 1
+    }
+    // acc stands for the value times ten to the places: 1.6 came in as 16.
+    let scale = 1i64
+    let k = 0u64
+    while k < places { scale *= 10; k += 1 }
+    let pct = acc * 100 / scale
+    if pct < 0 { 0 } else { std.num.min(pct.to_u64(), 1000) }
+}
+
+/// One margin of a shorthand: its pixels, and whether it is auto.
+priv fn margin_part(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> (i64, bool) {
+    let t = lower(v.trim())
+    let x = shorthand_len(v, parent_px, root_px, containing, vw, vh)
+    (x, t == "auto")
+}
+
+pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64, vp_w: u64, vp_h: u64) -> Computed {
+    let c = Computed {
+        color: parent.color,
+        color_set: parent.color_set,
+        bg: NO_COLOR,
+        bg_set: parent.bg_set,
+        font_px: parent.font_px,
+        bold: parent.bold,
+        italic: parent.italic,
+        mono: parent.mono,
+        align: parent.align,
+        underline: parent.underline,
+        display: 0,
+        mt: -1,
+        mr: -1,
+        mb: -1,
+        ml: -1,
+        pt_: 0,
+        pr: 0,
+        pb: 0,
+        pl: 0,
+        border_w: 0,
+        border_col: 0,
+        width: 0,
+        max_width: 0,
+        line_pct: parent.line_pct,
+        pre: parent.pre,
+        nowrap: parent.nowrap,
+        bullet: parent.bullet,
+    }
+    let root: u64 = 16
+    // The viewport itself: vw and vh take a hundredth of it, after the
+    // multiply, so 25vh of 480 is 120 and not 100.
+    let vw: i64 = vp_w.to_i64()
+    let vh: i64 = vp_h.to_i64()
+    let ppx = if parent_px > 0 { parent_px } else { if parent.font_px > 0 { parent.font_px } else { 16 } }
+    for d in decls {
+        let v = d.value
+        match d.prop {
+            "color" => {
+                let x = color_of(v)
+                if x is .Some(y) { c.color = y; c.color_set = true }
+            }
+            "background" | "background-color" => {
+                let x = color_of(v)
+                if x is .Some(y) { c.bg = y; c.bg_set = true }
+            }
+            "font" => {
+                // The shorthand: a size (with an optional /line-height), a
+                // weight, a style and a family, in any order but that one.
+                for part in v.split(" ") {
+                    let t = lower(part.trim())
+                    if t.len() == 0 { continue }
+                    if t == "normal" { continue }
+                    if t == "bold" || t == "bolder" { c.bold = true; continue }
+                    if t.contains("italic") || t.contains("oblique") { c.italic = true; continue }
+                    if t.ends_with("serif") || t.ends_with("sans") { c.mono = false; continue }
+                    if t.ends_with("mono") || t.ends_with("courier") || t.ends_with("typewriter") { c.mono = true; continue }
+                    let slash = t.find("/") ?? 0
+                    if slash > 0 {
+                        let sz = size_of(t[0..slash].clone(), ppx, root, ppx, vw, vh)
+                        if sz > 0 { c.font_px = sz }
+                        let lh = t[slash + 1..t.len()].clone()
+                        if is_number(lh) { c.line_pct = std.num.min(multi_pct(lh), 1000) }
+                        else if lh.ends_with("%") { c.line_pct = std.num.min(size_of(lh[0..lh.len() - 1].clone(), ppx, root, ppx, vw, vh), 1000) }
+                        continue
+                    }
+                    if is_number(t) || t.ends_with("px") || t.ends_with("em") || t.ends_with("rem") || t.ends_with("pt") {
+                        let sz = size_of(t, ppx, root, ppx, vw, vh)
+                        if sz > 0 { c.font_px = sz }
+                    }
+                }
+            }
+            "font-size" => { let x = size_of(v, ppx, root, ppx, vw, vh); if x > 0 { c.font_px = x } }
+            "font-weight" => { c.bold = weight_bold(v) }
+            "font-style" => {
+                let t = lower(v)
+                if t.contains("italic") || t.contains("oblique") { c.italic = true }
+                if t == "normal" { c.italic = false }
+            }
+            "font-family" => {
+                let t = lower(v)
+                c.mono = t.contains("mono") || t.contains("courier")
+            }
+            "text-align" => {
+                let t = lower(v)
+                c.align = if t.starts_with("center") { 1 } else if t.starts_with("right") { 2 } else { 0 }
+            }
+            "text-decoration" => { c.underline = (v.contains("underline")) }
+            "display" => {
+                let t = lower(v)
+                c.display = if t == "none" { 1 } else if t == "block" { 2 } else if t == "inline" { 3 } else { 0 }
+            }
+            // The renderer has no room for an invisible box that still takes
+            // its place, so hidden shows nothing, as it always has.
+            "visibility" => { if lower(v) == "hidden" { c.display = 1 } }
+            "margin" => {
+                let parts = v.split(" ")
+                let n = parts.len()
+                let a = margin_part(parts[0], ppx, root, containing, vw, vh)
+                if a.0 >= 0 && n >= 1 {
+                    let b = if n >= 2 { margin_part(parts[1], ppx, root, containing, vw, vh) } else { a }
+                    let cc = if n >= 3 { margin_part(parts[2], ppx, root, containing, vw, vh) } else { if n == 1 { a } else { b } }
+                    let d2 = if n >= 4 { margin_part(parts[3], ppx, root, containing, vw, vh) } else { b }
+                    if a.0 >= 0 { c.mt = a.0 }
+                    if b.0 >= 0 { c.mr = b.0 }
+                    if b.1 { c.mr_auto = true }
+                    if cc.0 >= 0 { c.mb = cc.0 }
+                    if d2.0 >= 0 { c.ml = d2.0 }
+                    if d2.1 { c.ml_auto = true }
+                }
+            }
+            "margin-top" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mt = x } }
+            "margin-bottom" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mb = x } }
+            "margin-left" => {
+                if lower(v.trim()) == "auto" { c.ml_auto = true }
+                let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.ml = x }
+            }
+            "margin-right" => {
+                if lower(v.trim()) == "auto" { c.mr_auto = true }
+                let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mr = x }
+            }
+            "padding" => {
+                let parts = v.split(" ")
+                let n = parts.len()
+                let a = shorthand_len(parts[0], ppx, root, containing, vw, vh)
+                if a >= 0 && n >= 1 {
+                    let b = if n >= 2 { shorthand_len(parts[1], ppx, root, containing, vw, vh) } else { a }
+                    let cc = if n >= 3 { shorthand_len(parts[2], ppx, root, containing, vw, vh) } else { if n == 1 { a } else { b } }
+                    let d2 = if n >= 4 { shorthand_len(parts[3], ppx, root, containing, vw, vh) } else { b }
+                    if a >= 0 { c.pt_ = a }
+                    if b >= 0 { c.pr = b }
+                    if cc >= 0 { c.pb = cc }
+                    if d2 >= 0 { c.pl = d2 }
+                }
+            }
+            "padding-top" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pt_ = x } }
+            "padding-bottom" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pb = x } }
+            "padding-left" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pl = x } }
+            "padding-right" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pr = x } }
+            "border" => {
+                // A solid border: a width, the word solid, and a colour, in
+                // any order; without "solid" there is no border.
+                let w: i64 = -1
+                let col: Option<u32> = .None
+                let solid = false
+                for part in v.split(" ") {
+                    let t = lower(part.trim())
+                    if t.len() == 0 { continue }
+                    if t == "solid" { solid = true; continue }
+                    if t == "none" || t == "hidden" || t == "dashed" || t == "dotted" { solid = false; continue }
+                    let x = length_of(t, ppx, root, containing, vw, vh)
+                    if x >= 0 && w < 0 { w = x }
+                    let cc2 = color_of(t)
+                    if cc2 is .Some(z) && col is .None { col = .Some(z) }
+                }
+                if solid && w >= 0 {
+                    c.border_w = std.num.min(w.to_u64(), 24)
+                    if col is .Some(x) { c.border_col = x } else { c.border_col = NO_COLOR }
+                }
+            }
+            "border-width" => { let x = length_of(v, ppx, root, containing, vw, vh); if x > 0 { c.border_w = std.num.min(x.to_u64(), 24) } }
+            "border-color" => { let x = color_of(v); if x is .Some(y) { c.border_col = y } }
+            "width" => {
+                let t = lower(v)
+                if t != "auto" { let x = size_of(v, ppx, root, containing, vw, vh); if x > 0 { c.width = x } }
+            }
+            "max-width" => {
+                let t = lower(v)
+                if t != "none" && t != "auto" { let x = size_of(v, ppx, root, containing, vw, vh); if x > 0 { c.max_width = x } }
+            }
+            "line-height" => {
+                let t = v.trim()
+                if t == "normal" { c.line_pct = 0 }
+                else if t.ends_with("%") {
+                    let x = size_of(t[0..t.len() - 1].clone(), ppx, root, ppx, vw, vh)
+                    c.line_pct = std.num.min(x, 1000)
+                } else if is_number(t) {
+                    // A unitless line-height is a multiple: 1.6 is 160 per cent.
+                    c.line_pct = std.num.min(multi_pct(t), 1000)
+                } else {
+                    let px = length_of(t, ppx, root, ppx, vw, vh)
+                    if px > 0 {
+                        let f = if c.font_px > 0 { c.font_px.to_i64() } else { ppx.to_i64() }
+                        c.line_pct = std.num.min((px * 100 / f).to_u64(), 1000)
+                    } else { c.line_pct = 0 }
+                }
+            }
+            "white-space" => {
+                let t = lower(v)
+                c.pre = t.starts_with("pre")
+                c.nowrap = t == "nowrap"
+            }
+            "list-style" | "list-style-type" => {
+                let t = lower(v)
+                c.bullet = if t.contains("circle") { 1 } else if t.contains("square") { 2 } else if t.contains("none") { 3 } else { 0 }
+            }
+            _ => {}
+        }
+    }
+    // Readability: when the page chose only one side of the contrast, the
+    // other stays the renderer's own -- black ink on white paper -- and a
+    // colour close to it would swallow the text. Then the default stands.
+    let eff_bg = if c.bg_set { c.bg } else { 0xFFFFFF }
+    let eff_col = if c.color_set { c.color } else { 0x000000 }
+    if luma_diff(eff_col, eff_bg) < 48 {
+        if c.color_set && !c.bg_set { c.color = 0 }
+        if c.bg_set && !c.color_set { c.bg = NO_COLOR }
+    }
+    // A border without a colour takes the text colour, as the standard says.
+    if c.border_w > 0 && c.border_col == NO_COLOR {
+        c.border_col = if c.color_set { c.color } else { 0x000000 }
+    }
+    c
+}
+
+/// How far apart two 0xRRGGBB colours look, on the 0..255 scale a screen
+/// shows: the weights the eye gives red, green and blue.
+priv fn luma_diff(a: u32, b: u32) -> i64 {
+    let la = (((a >> 16 & 255) * 299 + (a >> 8 & 255) * 587 + (a & 255) * 114) / 1000).to_i64()
+    let lb = (((b >> 16 & 255) * 299 + (b >> 8 & 255) * 587 + (b & 255) * 114) / 1000).to_i64()
+    if la > lb { la - lb } else { lb - la }
+}
+
+/// The root style: nothing set, so every renderer default stands.
+pub fn Computed.base() -> Computed {
+    Computed { }
+}

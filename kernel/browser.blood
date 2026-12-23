@@ -633,6 +633,27 @@ pub struct Browser {
     post: str = "",
     /// True while Reload waits to be pressed twice to send a form again.
     ask_post: bool = false,
+    /// The TrueType faces of the window and its page, loaded from the kernel's
+    /// font blob on the first idle frame; with none, the pixel font stands.
+    fonts: bloodos.html.Fonts = bloodos.html.Fonts { sans: .None, mono: .None },
+    /// The window rect of the last layout, for the re-layout the faces ask
+    /// for when they arrive.
+    last_rect: bloodos.gfx.Rect = bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 },
+}
+
+/// Loads the TrueType faces into the window, once, and lays the page out with
+/// them. The desktop calls this through `picture_report` and
+/// `note_picture_pause` on frames no page is loading; a window in the tests
+/// never gets faces and keeps the pixel font.
+priv fn load_fonts(mut b: Browser) -> () needs { bloodos.hw.Hw } {
+    if b.fonts.on() { return }
+    match bloodos.type.family() { .Some(f) => b.fonts.sans = .Some(f), .None => {} }
+    match bloodos.type.mono() { .Some(f) => b.fonts.mono = .Some(f), .None => {} }
+    if !b.fonts.on() { return }
+    if b.last_rect.w > 0 {
+        let r = b.last_rect.clone()
+        relayout(mut b, r)
+    }
 }
 
 /// One picture of the page on screen: where it came from and what it is.
@@ -652,8 +673,9 @@ pub fn Browser.new() -> Browser {
 /// Lays the page out for the window's width, with the sizes of the pictures
 /// that have arrived, and keeps the scroll in range.
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
+    b.last_rect = r
     let w = page_width(r)
-    b.page = bloodos.html.render_with(std.bytes.of_str(b.html), w, b.sizes.clone())
+    b.page = bloodos.html.render_fonts(std.bytes.of_str(b.html), w, b.sizes.clone(), b.fonts.clone(), r.h)
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
     // The boxes moved; what the reader typed stays, and so does the cursor.
@@ -1208,7 +1230,10 @@ pub fn open(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
 
 /// Re-lays the page out when the window's width changed, and keeps the scroll
 /// in range. The desktop calls this after a resize.
-pub fn refit(mut b: Browser, r: bloodos.gfx.Rect) {
+pub fn refit(mut b: Browser, r: bloodos.gfx.Rect) needs { bloodos.hw.Hw } {
+    // The desktop refits every mapped window every frame, so this is where
+    // the TrueType faces come in, once, and the page is laid out again.
+    load_fonts(mut b)
     if page_width(r) != b.laid_width { relayout(mut b, r) }
     else { b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r)) }
 }
@@ -1938,50 +1963,201 @@ pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect,
     draw_status(mut c, f, r, b)
 }
 
-/// One toolbar button, its label centred.
-priv fn button(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, br: bloodos.gfx.Rect, label: str, enabled: bool) {
+/// The width of `text` in the face window text is drawn with: the TrueType
+/// width, or eight pixels a character with the pixel font.
+priv fn ui_width(fonts: bloodos.html.Fonts, text: str, size: u64, mono: bool) -> i64 {
+    if !fonts.on() { return bloodos.html.char_count(text).to_i64() * 8 }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .Some(fc) => bloodos.type.width(fc, text, size).to_i64(),
+        .None => bloodos.html.char_count(text).to_i64() * 8,
+    }
+}
+
+/// The baseline of text of `size` pixels centred in a box of height `h` whose
+/// top is at `top`: the pixel font's own top-left placement when it stands.
+priv fn ui_baseline(fonts: bloodos.html.Fonts, top: i64, h: i64, size: u64, mono: bool) -> i64 {
+    if !fonts.on() { return top + 2 }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .Some(fc) => { let m = bloodos.type.metrics(fc, size); top + (h + m.ascent) / 2 }
+        .None => top + 2,
+    }
+}
+
+/// Draws window text: the TrueType face when the window has faces, clipped to
+/// `clip`, or the pixel font when it has none.
+priv fn ui_text(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, fonts: bloodos.html.Fonts,
+                x: i64, baseline: i64, text: str, size: u64, mono: bool, color: u32,
+                clip: bloodos.gfx.Rect) -> i64 {
+    if !fonts.on() {
+        let gs = glyphs_of(text)
+        let _ = c.text_glyphs(f, x, baseline, gs.view_of(), color, 1)
+        return x + bloodos.html.char_count(text).to_i64() * 8
+    }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .Some(fc) => bloodos.type.draw(mut c, mut fc, x, baseline, text, size, color, clip),
+        .None => { let gs = glyphs_of(text); let _ = c.text_glyphs(f, x, baseline - 2, gs.view_of(), color, 1); x },
+    }
+}
+
+/// Scrolls `text` so the caret at byte `caret` is inside `room` pixels: the
+/// byte to draw from, and how far the caret sits from that byte.
+priv fn caret_scroll(fonts: bloodos.html.Fonts, text: str, caret: u64, room: i64, size: u64, mono: bool) -> (u64, i64) {
+    let cut = text.floor_char_boundary(std.num.min(caret, text.len()))
+    if !fonts.on() {
+        let maxc = std.num.max(room / 8, 1).to_u64()
+        let caretc = bloodos.html.char_count(text[0..cut].clone())
+        let total = bloodos.html.char_count(text)
+        if total <= maxc { return (0, caretc.to_i64() * 8) }
+        let from = std.num.min(caretc, total - maxc)
+        let bi = byte_at_char(text, from)
+        return (bi, (caretc - from).to_i64() * 8)
+    }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .None => (0, 0),
+        .Some(fc) => {
+            let caretw = bloodos.type.width(fc, text[0..cut].clone(), size).to_i64()
+            let total = bloodos.type.width(fc, text, size).to_i64()
+            if total <= room { return (0, caretw) }
+            // The last byte whose text before the caret still fits the room.
+            let want = caretw - room + 8
+            let acc = 0i64
+            let i = 0u64
+            while i < cut {
+                let (cp, nb) = bloodos.type.decode(text, i)
+                let adv = bloodos.type.advance_cp(fc, cp, size).to_i64()
+                if acc + adv > want { break }
+                acc += adv
+                i += nb
+            }
+            (i, caretw - acc)
+        }
+    }
+}
+
+/// Wraps `text` to `room` pixels, breaking at newlines and, when a line is
+/// longer than the room, splitting it by width: a text area is pre-wrap.
+priv fn wrap_text_px(fonts: bloodos.html.Fonts, text: str, size: u64, room: i64, mono: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !fonts.on() { return wrap_text(text, std.num.max(room / 8, 1)) }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .None => wrap_text(text, std.num.max(room / 8, 1)),
+        .Some(fc) => {
+            let n = text.len()
+            let i = 0u64
+            let line_start = 0u64
+            let acc = 0i64
+            while i <= n {
+                if i == n || text.byte(i) == '\n' {
+                    out.push(text[line_start..i].clone())
+                    if out.len() > 4000 { break }
+                    i += 1
+                    line_start = i
+                    acc = 0
+                    continue
+                }
+                let (cp, nb) = bloodos.type.decode(text, i)
+                let adv = bloodos.type.advance_cp(fc, cp, size).to_i64()
+                if acc + adv > room && i > line_start {
+                    out.push(text[line_start..i].clone())
+                    if out.len() > 4000 { break }
+                    line_start = i
+                    acc = 0
+                }
+                acc += adv
+                i += nb
+            }
+            out
+        },
+    }
+}
+
+/// The row of a wrapped text area the caret sits in, and its x within the row.
+priv fn caret_row_col_px(fonts: bloodos.html.Fonts, text: str, caret: u64, room: i64, size: u64, mono: bool) -> (i64, i64) {
+    let cut = text.floor_char_boundary(std.num.min(caret, text.len()))
+    if !fonts.on() {
+        let (row, col) = caret_line_col(text, std.num.max(room / 8, 1), cut)
+        return (row, col * 8)
+    }
+    match bloodos.html.Fonts.face(fonts, mono) {
+        .None => (0, 0),
+        .Some(fc) => {
+            let row = 0i64
+            let line_start = 0u64
+            let acc = 0i64
+            let i = 0u64
+            while i <= text.len() {
+                if i == text.len() || text.byte(i) == '\n' {
+                    if cut <= i && cut >= line_start { return (row, acc + bloodos.type.width(fc, text[line_start..cut].clone(), size).to_i64()) }
+                    row += 1
+                    i += 1
+                    line_start = i
+                    acc = 0
+                    continue
+                }
+                let (cp, nb) = bloodos.type.decode(text, i)
+                let adv = bloodos.type.advance_cp(fc, cp, size).to_i64()
+                if acc + adv > room && i > line_start {
+                    if cut >= line_start && cut <= i { return (row, acc) }
+                    row += 1
+                    line_start = i
+                    acc = 0
+                }
+                acc += adv
+                i += nb
+            }
+            (std.num.max(row, 0), acc)
+        },
+    }
+}
+
+/// One toolbar button, its label centred with the face the window has.
+priv fn button(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, fonts: bloodos.html.Fonts, br: bloodos.gfx.Rect, label: str, enabled: bool) {
     c.round(br, 4, if enabled { BUTTON } else { BUTTON_OFF })
     let ink = if enabled { INK } else { BUTTON_INK_OFF }
-    let lx = br.x + (br.w - label.len().to_i64() * 8) / 2
-    let _ = c.text(f, lx, br.y + 2, label, ink)
+    let size: u64 = 13
+    let w = ui_width(fonts, label, size, false)
+    let lx = br.x + std.num.max((br.w - w) / 2, 2)
+    let bl = ui_baseline(fonts, br.y, br.h, size, false)
+    let _ = ui_text(mut c, f, fonts, lx, bl, label, size, false, ink, br)
 }
 
 /// The toolbar: Back, Forward, Reload (Stop while a page is on its way in) and
 /// the address field.
 priv fn draw_toolbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+    let fonts = b.fonts.clone()
     let t = toolbar_rect(r)
     c.fill(t, BAR)
     let (bk, fw, rl) = button_rects(r)
-    button(mut c, f, bk, "Back", b.hist.can_back())
-    button(mut c, f, fw, "Fwd", b.hist.can_forward())
-    button(mut c, f, rl, if b.loading { "Stop" } else { "Reload" }, true)
+    button(mut c, f, fonts, bk, "Back", b.hist.can_back())
+    button(mut c, f, fonts, fw, "Fwd", b.hist.can_forward())
+    button(mut c, f, fonts, rl, if b.loading { "Stop" } else { "Reload" }, true)
     let a = address_rect(r)
     if a.w <= 0 { return }
     c.round(a, 3, FIELD)
     c.frame(a, FIELD_EDGE)
-    let max_ch = (a.w - 10) / 8
-    if max_ch <= 0 { return }
+    let size: u64 = 15
+    let room = a.w - 10
+    if room <= 0 { return }
     // A window around the caret: a long address shows the caret, not the start.
-    let maxu = max_ch.to_u64()
-    let nch = bloodos.html.char_count(b.address)
-    let caret_ch = bloodos.html.char_count(b.address[0..b.caret].clone())
-    let from_ch = if nch > maxu { std.num.min(caret_ch, nch - maxu) } else { 0 }
-    let to_ch = std.num.min(nch, from_ch + maxu)
-    let bi = byte_at_char(b.address, from_ch)
-    let bj = byte_at_char(b.address, to_ch)
-    let shown = b.address[bi..bj].clone()
-    if b.sel && bj > bi {
-        c.fill(bloodos.gfx.Rect { x: a.x + 4, y: a.y + 2, w: (bj - bi).to_i64() * 8, h: 16 }, SEL_BG)
+    let (bi, caret_x) = caret_scroll(fonts, b.address, b.caret, room, size, false)
+    let shown = b.address[bi..].clone()
+    let bl = ui_baseline(fonts, a.y, a.h, size, false)
+    if b.sel && shown.len() > 0 {
+        let sw = ui_width(fonts, shown, size, false)
+        c.fill(bloodos.gfx.Rect { x: a.x + 4, y: a.y + 2, w: sw, h: a.h - 4 }, SEL_BG)
     }
-    let _ = c.text(f, a.x + 5, a.y + 2, shown, INK)
+    c.set_clip(a)
+    let _ = ui_text(mut c, f, fonts, a.x + 5, bl, shown, size, false, INK, a)
     if b.editing && !b.sel {
-        let cx = a.x + 5 + (b.caret - bi).to_i64() * 8
-        c.fill(bloodos.gfx.Rect { x: cx, y: a.y + 3, w: 2, h: 14 }, INK)
+        let cx = a.x + 5 + caret_x
+        c.fill(bloodos.gfx.Rect { x: cx, y: a.y + 3, w: 2, h: a.h - 6 }, INK)
     }
+    c.set_clip(bloodos.gfx.Rect { x: t.x, y: t.y, w: t.w, h: t.h })
 }
 
-/// The page area: rules, then the text items crossing the viewport, then the
-/// scroll bar over them.
+/// The page area: the CSS boxes of the page, the form fields, the pictures,
+/// the rules, then the text items crossing the viewport, and the scroll bar
+/// over them.
 priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
     let p = page_rect(r)
     if p.w <= 0 || p.h <= 0 { return }
@@ -1989,10 +2165,42 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     c.set_clip(p)
     let top = b.scroll
     let x0 = p.x + PAGE_PAD
+    let fonts = b.fonts.clone()
     let bf = bloodos.gfx.bold_font(f)
+    // The background html or body asked for fills the whole page area, the
+    // viewport at the very least, as a real browser paints its canvas.
+    if b.page.page_bg != bloodos.css.NO_COLOR {
+        let hh = if b.page.height > p.h { b.page.height } else { p.h }
+        c.fill(bloodos.gfx.Rect { x: p.x, y: p.y - top, w: p.w, h: hh }, b.page.page_bg)
+    }
+    // The boxes the page's CSS asked for: backgrounds first, then solid
+    // borders, under every item of text.
+    for bd in b.page.boxes {
+        if bd.w <= 0 || bd.h <= 0 { continue }
+        if bd.y + bd.h <= top || bd.y >= top + p.h { continue }
+        let rx = bloodos.gfx.Rect { x: x0 + bd.x, y: p.y + bd.y - top, w: bd.w, h: bd.h }
+        if bd.bg != bloodos.css.NO_COLOR { c.fill(rx, bd.bg) }
+        if bd.border_w > 0 {
+            let k = 0u64
+            while k < bd.border_w {
+                let inset = k.to_i64()
+                let rr = bloodos.gfx.Rect { x: rx.x + inset, y: rx.y + inset, w: rx.w - 2 * inset, h: rx.h - 2 * inset }
+                if rr.w <= 0 || rr.h <= 0 { break }
+                c.frame(rr, bd.border_col)
+                k += 1
+            }
+        }
+    }
     // The form fields: their boxes, what they hold, and the caret in the one the
     // cursor is in. The focused field is marked with a thick frame, so the
     // reader can see where the next key goes.
+    let fsize: u64 = 15
+    let flh = if fonts.on() {
+        match bloodos.html.Fonts.face(fonts, true) {
+            .Some(fc) => { let m = bloodos.type.metrics(fc, fsize); m.ascent + m.descent + 2 }
+            .None => FIELD_LINE_H,
+        }
+    } else { FIELD_LINE_H }
     for fi in 0..b.page.fields.len() {
         let fd = b.page.fields[fi]
         if fd.w <= 0 || fd.h <= 0 { continue }
@@ -2011,36 +2219,60 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         }
         c.fill(bx, FIELD)
         c.frame(bx, if marked { INK } else { FIELD_EDGE })
+        // Text is drawn only inside its box: a very long value, a password or
+        // a wide button label never draws over the rest of the page.
+        c.set_clip(bloodos.gfx.Rect.intersect(bx, p))
         if fd.kind == bloodos.html.FieldKind.Submit || bloodos.html.FieldKind.Button == fd.kind {
-            // A button shows its label, centred.
-            let w = bloodos.html.char_count(held).to_i64() * 8
+            // A button shows its label, centred, and cut to the box.
+            let w = ui_width(fonts, held, fsize, false)
             let lx = bx.x + std.num.max((bx.w - w) / 2, 2)
-            let gs = glyphs_of(held)
-            let _ = c.text_glyphs(f, lx, bx.y + 1, gs.view_of(), if fd.usable { INK } else { RULE_COL }, 1)
+            let bl = ui_baseline(fonts, bx.y, bx.h, fsize, false)
+            let _ = ui_text(mut c, f, fonts, lx, bl, held, fsize, false, if fd.usable { INK } else { RULE_COL }, bx)
+            c.set_clip(p)
             continue
         }
         // A text field, a text area or a `<select>`: what it holds, wrapped to
         // the box and scrolled so the caret is on screen.
         let shown = if fd.kind == bloodos.html.FieldKind.Select { select_shown(b, fi) } else { field_text(fd.kind, held.clone()) }
-        let room = std.num.max((fd.w - 8) / 8, 1)
-        let lines = if fd.kind == bloodos.html.FieldKind.TextArea { wrap_text(shown, room) } else { vec_one(shown) }
-        let vrows = std.num.max((fd.h - 4) / FIELD_LINE_H, 1)
-        let (row, col): (i64, i64) = if marked { caret_line_col(held, room, b.fcaret) } else { (0, 0) }
+        let marked2 = marked && fd.kind != bloodos.html.FieldKind.Select
+        if fd.kind != bloodos.html.FieldKind.TextArea {
+            // One line: a value wider than the box scrolls so the caret stays
+            // visible, the way an input field does.
+            let room = std.num.max(fd.w - 8, 1)
+            let (bi2, caret_x) = caret_scroll(fonts, shown, if marked2 { b.fcaret } else { 0 }, room, fsize, false)
+            let fbl = ui_baseline(fonts, bx.y, flh, fsize, false)
+            let _ = ui_text(mut c, f, fonts, bx.x + 4, fbl, shown[bi2..].clone(), fsize, false, INK, bx)
+            if marked2 {
+                let cx = bx.x + 4 + caret_x
+                c.fill(bloodos.gfx.Rect { x: cx, y: bx.y + 2, w: 2, h: bx.h - 4 }, INK)
+            }
+            c.set_clip(p)
+            continue
+        }
+        let lines = wrap_text_px(fonts, shown, fsize, std.num.max(fd.w - 8, 1), true)
+        let vrows = std.num.max((fd.h - 4) / flh, 1)
+        let f_asc = 12i64
+        match bloodos.html.Fonts.face(fonts, true) {
+            .Some(fc) => { let m = bloodos.type.metrics(fc, fsize); f_asc = m.ascent }
+            .None => {}
+        }
+        let (row, colx): (i64, i64) = if marked { caret_row_col_px(fonts, held, b.fcaret, std.num.max(fd.w - 8, 1), fsize, true) } else { (0, 0) }
         let last = lines.len().to_i64() - vrows
         let first = if last > 0 { std.num.min(row, last) } else { 0 }
         let ly = bx.y + 2
-        for k in 0..vrows {
-            let idx = first + k
+        for k2 in 0..vrows {
+            let idx = first + k2
             if idx < 0 || idx.to_u64() >= lines.len() { break }
             let text = lines[idx.to_u64()].clone()
-            let gs = glyphs_of(text)
-            let _ = c.text_glyphs(f, bx.x + 4, ly, gs.view_of(), INK, 1)
+            let row_bl = ly + (flh + f_asc) / 2
+            let _ = ui_text(mut c, f, fonts, bx.x + 4, row_bl, text, fsize, true, INK, bx)
             if marked && idx == row {
-                let cx = bx.x + 4 + std.num.min(col, bloodos.html.char_count(text).to_i64()) * 8
-                c.fill(bloodos.gfx.Rect { x: cx, y: ly, w: 2, h: 16 }, INK)
+                let cx = bx.x + 4 + colx
+                c.fill(bloodos.gfx.Rect { x: cx, y: ly, w: 2, h: flh - 2 }, INK)
             }
-            ly += FIELD_LINE_H
+            ly += flh
         }
+        c.set_clip(p)
     }
     // The pictures the page placed, under the text and over the paper.
     for pi in 0..b.page.images.len() {
@@ -2062,12 +2294,39 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     let span_y: i64 = -1
     let span_h: i64 = 0
     for it in b.page.items {
-        let h = 16 * it.scale.to_i64()
+        let h = if it.h > 0 { it.h } else { 16 * it.scale.to_i64() }
         if it.y + h <= top || it.y >= top + p.h { continue }
         let sx = x0 + it.x
         let sy = p.y + it.y - top
-        let w = bloodos.html.char_count(it.text).to_i64() * 8 * it.scale.to_i64()
         let is_link = it.style == .Link
+        if it.size > 0 {
+            // A TrueType run: its own size, face, weight, slant, colour and
+            // measured width, drawn on the baseline the line agreed on.
+            match bloodos.html.Fonts.face(fonts, it.mono) {
+                .None => {}
+                .Some(fc) => {
+                    if it.style == .Code {
+                        let cw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
+                        c.fill(bloodos.gfx.Rect { x: sx - 2, y: sy - 2, w: cw + 4, h: h + 4 }, CODE_BG)
+                    } else if it.bg != bloodos.css.NO_COLOR {
+                        // The run's own background, exactly its measured box:
+                        // bands of neighbouring lines tile, never overlap.
+                        let bw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
+                        c.fill(bloodos.gfx.Rect { x: sx, y: sy, w: bw, h: h }, it.bg)
+                    }
+                    let sty = if it.bold { bloodos.type.Style.Bold } else { if it.italic { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } }
+                    let col = if it.color != 0 { it.color } else { if is_link { LINK } else { INK } }
+                    let bl = p.y + it.base - top
+                    let _ = bloodos.type.draw_style(mut c, mut fc, sty, sx, bl, it.text, it.size, col, p)
+                    if it.underline || is_link {
+                        let uw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
+                        c.fill(bloodos.gfx.Rect { x: sx, y: bl + 2, w: uw, h: 1 }, col)
+                    }
+                }
+            }
+            continue
+        }
+        let w = bloodos.html.char_count(it.text).to_i64() * 8 * it.scale.to_i64()
         if !is_link && span_x >= 0 {
             c.fill(bloodos.gfx.Rect { x: x0 + span_x, y: p.y + span_y - top + span_h - 1, w: span_w, h: 1 }, LINK)
             span_x = -1
@@ -2107,6 +2366,16 @@ priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.g
     let s = status_rect(r)
     if s.h <= 0 || b.status.len() == 0 { return }
     c.fill(s, STATUS_BG)
+    let fonts = b.fonts.clone()
+    let size: u64 = 13
+    c.set_clip(s)
+    if fonts.on() {
+        // The whole status in the smooth face, cut to the bar at its left.
+        let bl = ui_baseline(fonts, s.y, s.h, size, false)
+        let _ = ui_text(mut c, f, fonts, s.x + 6, bl, b.status.clone(), size, false, STATUS_INK, s)
+        c.set_clip(bloodos.gfx.Rect { x: 0, y: 0, w: r.w, h: r.h })
+        return
+    }
     let max_ch = (s.w - 12) / 8
     if max_ch <= 0 { return }
     let raw = if b.status.len().to_i64() > max_ch { b.status.len() - max_ch.to_u64() } else { 0 }
