@@ -271,19 +271,30 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         if loading == 0 {
             let id = first_waiting(slots)
             if id != 0 {
-                let url = waiting_url(slots, id)
-                sys.online.begin(url)
-                loading = id
-                event = true
+                let url = next_url(mut slots, wm, id)
+                if url.len() > 0 {
+                    sys.online.begin(url)
+                    loading = id
+                    event = true
+                }
             }
         } else {
             tls2 = sys.online.step(move tls2)
             let st = sys.online.stage()
             if st is .Done | .Failed {
                 let id = loading
+                let was_pic = is_pic_slot(slots, id)
+                let src = sys.online.wanted()
+                let mark = sys.online.mark()
                 match sys.online.take() {
                     .Some(answer) => {
-                        put_answer(mut slots, wm, id, answer)
+                        // A picture is decoded and the page laid out again with
+                        // its real size; the pause is measured, not guessed.
+                        put_answer(mut slots, wm, id, answer, was_pic)
+                        if was_pic {
+                            let us = sys.online.paused(mark, src.clone())
+                            note_picture(mut slots, id, src.clone(), us)
+                        }
                         event = true
                     }
                     .None => {},
@@ -296,6 +307,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             }
         }
         tls = tls2
+        if loading == 0 && picture_report(mut slots) { event = true }
         // Browser pages re-lay out when their window was resized.
         for s in mut slots {
             if s.kind == .Browser {
@@ -335,20 +347,55 @@ priv fn still_loading(slots: Vec<Slot>, id: u64, wanted: str) -> bool {
     false
 }
 
-/// The window that has been waiting longest for a page, or 0 when none has.
+/// The window that has been waiting longest for something: a page of its own,
+/// or the next picture of the page it shows.
 priv fn first_waiting(slots: Vec<Slot>) -> u64 {
     for s in slots {
-        if s.kind == .Browser && bloodos.browser.is_loading(s.browser) { return s.id }
+        if s.kind == .Browser && bloodos.browser.is_busy(s.browser) { return s.id }
     }
     0
 }
 
-/// The address window `id` is waiting for.
-priv fn waiting_url(slots: Vec<Slot>, id: u64) -> str {
-    for s in slots {
-        if s.id == id && s.kind == .Browser { return bloodos.browser.want_url(s.browser) }
+/// The address window `id` wants next: the page it asked for, or the next
+/// picture of the page on screen, which this starts.
+priv fn next_url(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> str {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.browser.want_url(s.browser).len() > 0 { return bloodos.browser.want_url(s.browser) }
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) { return bloodos.browser.take_picture(mut s.browser, win.rect) }
+            return ""
+        }
     }
     ""
+}
+
+/// Tells the window how long its picture took.
+priv fn note_picture(mut slots: Vec<Slot>, id: u64, src: str, us: u64) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser { bloodos.browser.note_picture_pause(mut s.browser, src, us) }
+    }
+}
+
+/// True when what window `id` has on its way in is a picture.
+priv fn is_pic_slot(slots: Vec<Slot>, id: u64) -> bool {
+    for s in slots {
+        if s.id == id && s.kind == .Browser { return bloodos.browser.is_pic(s.browser) }
+    }
+    false
+}
+
+/// The window's page needs no more pictures: say what they cost, once.
+priv fn picture_report(mut slots: Vec<Slot>) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    for s in mut slots {
+        if s.kind != .Browser { continue }
+        let line = bloodos.browser.picture_report(s.browser)
+        if line.len() == 0 { continue }
+        let scr = bloodos.screen.Screen { serial: true }
+        scr.println(line)
+        s.browser.reported = true
+        return true
+    }
+    false
 }
 
 /// Writes what the load is doing into the window's status line; true when the
@@ -364,11 +411,15 @@ priv fn set_status(mut slots: Vec<Slot>, id: u64, text: str) -> bool {
     false
 }
 
-/// Puts an answer in the window it was fetched for.
-priv fn put_answer(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer) -> () {
+/// Puts an answer in the window it was fetched for: a page, or the picture of
+/// the page it already shows.
+priv fn put_answer(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer, was_pic: bool) -> () {
     for s in mut slots {
         if s.id == id && s.kind == .Browser {
-            if bloodos.wm.WM.window(wm, id) is .Some(win) { bloodos.browser.finish(mut s.browser, a, win.rect) }
+            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                if was_pic { bloodos.browser.pic_answer(mut s.browser, a, win.rect) }
+                else { bloodos.browser.finish(mut s.browser, a, win.rect) }
+            }
         }
     }
 }

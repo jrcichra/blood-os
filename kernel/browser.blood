@@ -292,7 +292,10 @@ pub fn fetch(url: str, fs: bloodos.fs.Fs) -> Result<str, str> {
     if u.starts_with("about:home") { return .Ok(home_page()) }
     if u.starts_with("about:test") { return .Ok(test_page()) }
     if u.starts_with("file://") {
-        let path = u[7..u.len()].clone()
+        // A "#part" is a place in the page, not a part of its name.
+        let whole = u[7..u.len()].clone()
+        let cut = fragment_cut(whole)
+        let path = if cut >= 0 { whole[0..cut.to_u64()].clone() } else { whole }
         if !path.starts_with("/") { path = "/$path" }
         let clean = bloodos.fs.resolve("/", path)
         return try { .Ok(fs.read(clean)?) } catch { e => .Err(file_error(e, clean)) }
@@ -571,6 +574,37 @@ pub struct Browser {
     /// Whether the page on its way in is a new visit: back, forward and reload
     /// keep the history position instead.
     record: bool = true,
+    /// True when what is on its way in is a picture of the page on screen,
+    /// rather than a page.
+    pic: bool = false,
+    /// The pictures of the page on screen that have arrived, with their pixels
+    /// at the size the page was laid out with. All of them go when the page goes.
+    pics: Vec<Pic> = Vec.new(),
+    /// The sources of the pictures the page still needs, in the order the page
+    /// shows them.
+    todo: Vec<str> = Vec.new(),
+    /// The sizes the page is laid out with: (source, width, height) of every
+    /// picture that has arrived.
+    sizes: Vec<(str, u64, u64)> = Vec.new(),
+    /// The pixels decoded for this page, so its budget is kept.
+    decoded: u64 = 0,
+    /// The longest pause a picture has taken, in microseconds, and the source
+    /// that took it.
+    pause_us: u64 = 0,
+    pause_src: str = "",
+    /// True once the page's picture report has been written out.
+    reported: bool = true,
+    /// The status line the page itself earned, which comes back when its
+    /// pictures are all in.
+    page_status: str = "",
+    /// Where the reader was on each page they left, so Back puts them back.
+    left_at: Vec<(str, i64)> = Vec.new(),
+}
+
+/// One picture of the page on screen: where it came from and what it is.
+pub struct Pic {
+    src: str,
+    img: bloodos.image.Image,
 }
 
 /// A browser with nothing loaded yet.
@@ -581,10 +615,11 @@ pub fn Browser.new() -> Browser {
     }
 }
 
-/// Lays the page out for the window's width and keeps the scroll in range.
+/// Lays the page out for the window's width, with the sizes of the pictures
+/// that have arrived, and keeps the scroll in range.
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     let w = page_width(r)
-    b.page = bloodos.html.render(std.bytes.of_str(b.html), w)
+    b.page = bloodos.html.render_with(std.bytes.of_str(b.html), w, b.sizes.clone())
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
 }
@@ -606,9 +641,11 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
             b.sel = false
             b.html = html
             if record { b.hist.visit(url) }
-            b.scroll = 0
-            relayout(mut b, r)
+            new_page(mut b, r)
+            b.scroll = start_scroll(b, url)
+            b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
             b.status = if b.page.title.len() > 0 { b.page.title.clone() } else { url.clone() }
+            b.page_status = b.status.clone()
         }
         .Err(msg) => {
             b.url = url.clone()
@@ -618,8 +655,9 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
             b.html = error_page(url, msg)
             // The failed visit still enters the history: Back recovers from it.
             b.hist.visit(url)
-            b.scroll = 0
-            relayout(mut b, r)
+            new_page(mut b, r)
+            b.scroll = start_scroll(b, url)
+            b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
             b.status = "error: $msg"
         }
     }
@@ -630,6 +668,7 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
 /// once. Either way a load already under way is dropped, and the page on
 /// screen stays until the new one is there.
 priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    remember_scroll(mut b)
     let sch = scheme_of(url)
     if sch == "http" || sch == "https" {
         begin_load(mut b, url, true)
@@ -654,6 +693,7 @@ priv fn begin_load(mut b: Browser, url: str, record: bool) {
 
 /// Loads a page the history handed back: the position stays where it is.
 priv fn navigate_without_history(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    remember_scroll(mut b)
     let sch = scheme_of(url)
     if sch == "http" || sch == "https" {
         begin_load(mut b, url, false)
@@ -673,14 +713,408 @@ pub fn is_editing(b: Browser) -> bool { b.editing }
 /// The address of the page on its way in; "" when nothing is loading.
 pub fn want_url(b: Browser) -> str { b.want.clone() }
 
-/// Gives up on the page on its way in. The old page stays and the status line
-/// says so.
+/// Gives up on the page on its way in, and on the pictures of the page on
+/// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
+    b.todo = Vec.new()
     if !b.loading { return }
     b.want = ""
     b.loading = false
+    b.pic = false
     b.status = "stopped"
 }
+
+/// Frees the pictures of the page that goes, lays the new one out and starts
+/// the list of pictures it needs.
+priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
+    b.pics = Vec.new()
+    b.sizes = Vec.new()
+    b.decoded = 0
+    b.pause_us = 0
+    b.pause_src = ""
+    b.reported = false
+    relayout(mut b, r)
+    b.todo = pictures_todo(b)
+}
+
+// ---------------------------------------------------------------- the scroll
+
+/// The part of an address after its "#": the anchor to scroll to.
+pub fn fragment_of(url: str) -> str {
+    for i in 0..url.len() {
+        if url.byte(i) == '#' { return url[(i + 1)..url.len()].clone() }
+    }
+    ""
+}
+
+/// True when two addresses are the same page, whatever fragments they carry.
+pub fn same_page(a: str, b: str) -> bool {
+    let cut_a = fragment_cut(a)
+    let cut_b = fragment_cut(b)
+    let x = if cut_a >= 0 { a[0..cut_a.to_u64()].clone() } else { a.clone() }
+    let y = if cut_b >= 0 { b[0..cut_b.to_u64()].clone() } else { b.clone() }
+    x == y
+}
+
+/// Where an address's "#" is, or -1.
+priv fn fragment_cut(url: str) -> i64 {
+    for i in 0..url.len() { if url.byte(i) == '#' { return i.to_i64() } }
+    -1
+}
+
+/// Remembers where the reader was on the page they are leaving.
+priv fn remember_scroll(mut b: Browser) {
+    if b.url.len() == 0 { return }
+    let url = b.url.clone()
+    let kept: Vec<(str, i64)> = Vec.new()
+    let old = std.mem.replace<Vec<(str, i64)>>(mut b.left_at, Vec.new())
+    for e in move old { if e.0 != url { kept.push(e) } }
+    kept.push((url, b.scroll))
+    b.left_at = if kept.len() > HIST_MAX { kept.slice(kept.len() - HIST_MAX, kept.len()) } else { kept }
+}
+
+/// The scroll a page starts at: the anchor in its address if it has one, then
+/// where the reader left it, then the top.
+priv fn start_scroll(b: Browser, url: str) -> i64 {
+    let part = fragment_of(url)
+    if part.len() > 0 {
+        let y = bloodos.html.Page.anchor_y(b.page, part)
+        if y >= 0 { return y }
+    }
+    for e in b.left_at { if e.0 == url { return e.1 } }
+    0
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// The most pictures one page fetches.
+const PICS_MAX: u64 = 40
+/// The most bytes one picture may be, however long it runs.
+const PIC_BYTES_MAX: u64 = 4 * 1024 * 1024
+/// The most pixels one page keeps decoded: 16 MiB of them at four bytes each.
+const PIC_PIXELS_MAX: u64 = 4 * 1024 * 1024
+
+/// Decodes picture bytes. The format is found in the bytes and never in the
+/// name: PNG and JPEG are decoded, and anything else is refused, so the page
+/// keeps the [alt] text where the picture would have been. This is the one place
+/// a format is added: one more `if` with its decoder.
+pub fn decode_picture(data: [u8]) -> Result<bloodos.image.Image, str> {
+    if data.len() > 3 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
+        return bloodos.image.decode(data)
+    }
+    if data.len() > 2 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return bloodos.jpeg.decode(data)
+    }
+    .Err("this browser cannot decode that picture")
+}
+
+/// True when two picture sources name the same picture.
+pub fn same_picture(a: str, b: str) -> bool {
+    let x = a.trim()
+    let y = b.trim()
+    if x == y { return true }
+    if x.len() == 0 || y.len() == 0 || x.len() < y.len() { return false }
+    let k = x.len() - y.len()
+    let tail = x[k..x.len()].clone() == y
+    if !tail { return false }
+    x.byte(k) == '/' || (k > 0 && x.byte(k - 1) == '/')
+}
+
+/// The address of a picture: a `data:` URL stands as it is, an absolute one too
+/// when an https page may take it, and anything else is resolved against the
+/// page — so an https page only ever takes https pictures. "" when the page
+/// cannot give one an address.
+pub fn picture_url(page: str, src: str) -> str {
+    let t = src.trim()
+    if t.len() == 0 { return "" }
+    if t.starts_with("data:") { return t.clone() }
+    let secure = scheme_of(page) == "https"
+    if bloodos.http.parse_url(t) is .Some(_) {
+        if secure {
+            let check = bloodos.http.parse_url(t)
+            if check is .Some(p) { if !p.0 { return "" } }
+        }
+        return t.clone()
+    }
+    let base = bloodos.http.parse_url(page)
+    if base is .None { return local_picture(page, t) }
+    match base {
+        .Some(bt) => {
+            let loc = bloodos.http.resolve_location((bt.0, bt.1.clone(), bt.2, bt.3.clone()), t)
+            match loc {
+                .Some(u) => {
+                    if secure {
+                        let check = bloodos.http.parse_url(u)
+                        if check is .Some(p) { if !p.0 { return "" } }
+                    }
+                    u
+                }
+                .None => "",
+            }
+        }
+        .None => "",
+    }
+}
+
+/// The address of a picture on a page that is not http: a rooted src is a path
+/// of its own, and anything else sits next to the page.
+priv fn local_picture(page: str, src: str) -> str {
+    let t = src.trim()
+    if t.starts_with("/") { return "file://$t" }
+    // The page's own path, whatever scheme it came from.
+    let path = if page.starts_with("file://") { page[7..page.len()].clone() } else { page.clone() }
+    let cut: i64 = -1
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i.to_i64() } }
+    let dir = if cut >= 0 { path[0..(cut.to_u64() + 1)].clone() } else { "/" }
+    "file://$dir$t"
+}
+
+/// True when the window has this picture already.
+priv fn have_picture(b: Browser, src: str) -> bool {
+    for p in b.pics { if same_picture(p.src, src) { return true } }
+    false
+}
+
+/// The sources of the pictures the page shows and the window has not, in the
+/// order the page shows them, and no more than PICS_MAX of them.
+priv fn pictures_todo(b: Browser) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for im in b.page.images {
+        if out.len() >= PICS_MAX { break }
+        if have_picture(b, im.src) { continue }
+        let dup = false
+        for s in out { if same_picture(s, im.src) { dup = true } }
+        if !dup { out.push(im.src.clone()) }
+    }
+    out
+}
+
+/// The size the layout gave a picture, or (0, 0) when it has none.
+priv fn picture_box(b: Browser, src: str) -> (u64, u64) {
+    for im in b.page.images {
+        if same_picture(im.src, src) { return (im.w.to_u64(), im.h.to_u64()) }
+    }
+    (0, 0)
+}
+
+/// Where the picture with this source is, or -1 when there is none.
+priv fn picture_index(b: Browser, src: str) -> i64 {
+    for i in 0..b.pics.len() { if same_picture(b.pics[i].src, src) { return i.to_i64() } }
+    -1
+}
+
+/// Draws a picture at the size the layout gave it. The pixels are already that
+/// size, so a pixel is one pixel; a see-through pixel shows the paper.
+priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, im: bloodos.html.Picture, img: bloodos.image.Image) {
+    let iw = img.width
+    let ih = img.height
+    if iw == 0 || ih == 0 { return }
+    let w: i64 = if im.w.to_u64() < iw { im.w } else { iw.to_i64() }
+    let h: i64 = if im.h.to_u64() < ih { im.h } else { ih.to_i64() }
+    for y in 0..h {
+        for x in 0..w {
+            let col = img.pixels[((y * iw.to_i64() + x)).to_u64()]
+            let a = ((col >> 24) & 0xFF).to_u64()
+            if a == 0 { continue }
+            if a == 255 {
+                c.pixel(x0 + x, y0 + y, col)
+                continue
+            }
+            let r = ((col >> 16) & 0xFF).to_u64()
+            let g = ((col >> 8) & 0xFF).to_u64()
+            let bl = (col & 0xFF).to_u64()
+            // Over the white paper, by how much of it shows through.
+            let rr = (r * a + 255 * (255 - a)) / 255
+            let gg = (g * a + 255 * (255 - a)) / 255
+            let bb = (bl * a + 255 * (255 - a)) / 255
+            let out = ((rr << 24) | (gg << 16) | (bb << 8) | 255).to_u32()
+            c.pixel(x0 + x, y0 + y, out)
+        }
+    }
+}
+
+/// True when what is on its way in is a picture of the page on screen.
+pub fn is_pic(b: Browser) -> bool { b.pic }
+
+/// True when the window is waiting for something: a page, a picture, or one of
+/// either on its way in.
+pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 }
+
+/// The next thing the window wants: the address of the picture it takes next,
+/// which starts that picture's load. A `data:` picture is decoded on the spot
+/// and the next one is taken; "" when the window wants no picture.
+pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
+    while b.todo.len() > 0 {
+        let src = b.todo[0].clone()
+        b.todo = b.todo.slice(1, b.todo.len())
+        if have_picture(b, src) { continue }
+        if src.trim().starts_with("data:") {
+            inline_picture(mut b, src, r)
+            continue
+        }
+        let url = picture_url(b.url, src)
+        if url.len() == 0 { continue }
+        b.want = url.clone()
+        b.pic = true
+        b.loading = true
+        b.status = "fetching a picture"
+        return url
+    }
+    // Nothing left to fetch: the status line goes back to what the page earned.
+    b.status = b.page_status.clone()
+    ""
+}
+
+/// Puts a picture in the page from a `data:` URL, which needs no network: the
+/// bytes are the payload, in base64.
+priv fn inline_picture(mut b: Browser, src: str, r: bloodos.gfx.Rect) {
+    let t = src.trim()
+    let comma = t.find(",") ?? 0
+    // No comma, no payload: slicing from 5 up to 0 would halt the machine.
+    if comma < 5 || comma + 1 >= t.len() { return }
+    let head = t[5..comma].clone()
+    // `image/png;base64,` and nothing else will do.
+    if !head.ends_with(";base64") { return }
+    let payload = t[comma + 1..t.len()].clone()
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)? } catch { _ => return }
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "image",
+        body: bytes,
+        url: src.clone(),
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    store_picture(mut b, a, r)
+}
+
+/// Puts an answer in the window as the picture it is: decoded, scaled to the
+/// size the layout gave it, and the page laid out again with its real size,
+/// keeping the scroll on the same text. A picture that cannot be decoded leaves
+/// the page as it was, and the [alt] text stands where it would have been.
+pub fn pic_answer(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
+    b.loading = false
+    b.pic = false
+    b.want = ""
+    store_picture(mut b, a, r)
+    // The last picture in: the status line goes back to what the page earned.
+    if b.todo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
+}
+
+/// The work behind `pic_answer` and `inline_picture`: the bytes in, the pixels
+/// on the page.
+priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
+    let src = a.url.clone()
+    if !a.ok { return }
+    if a.body.len() == 0 || a.body.len() > PIC_BYTES_MAX { return }
+    let img = match decode_picture(a.body.view_of()) {
+        .Ok(i) => i,
+        .Err(_) => return,
+    }
+    if img.width == 0 || img.height == 0 { return }
+    let px = img.width * img.height
+    if px > PIC_PIXELS_MAX || px > PIC_PIXELS_MAX - b.decoded { return }
+    b.decoded += px
+    let iw = img.width
+    let ih = img.height
+    b.pics.push(Pic { src: src.clone(), img: img })
+    b.sizes.push((src.clone(), iw, ih))
+    // The page is laid out again with the real size, and the scroll stays on
+    // the text the reader was looking at.
+    let mark = top_mark(b, r)
+    relayout(mut b, r)
+    scale_pictures(mut b, r)
+    b.scroll = scroll_for_mark(b, mark, r)
+}
+
+/// Scales every picture that arrived to the size the layout gave it, so the
+/// page draws them without stretching.
+priv fn scale_pictures(mut b: Browser, r: bloodos.gfx.Rect) {
+    for i in 0..b.pics.len() {
+        let (w, h) = picture_box(b, b.pics[i].src)
+        if w == 0 || h == 0 { continue }
+        if b.pics[i].img.width == w && b.pics[i].img.height == h { continue }
+        let held = std.mem.replace<bloodos.image.Image>(mut b.pics[i].img, empty_picture())
+        match bloodos.image.scale(held, w, h) {
+            .Ok(scaled) => b.pics[i].img = scaled,
+            .Err(_) => b.pics[i].img = held,
+        }
+    }
+}
+
+/// An empty picture, to leave in place of one that is moved out.
+priv fn empty_picture() -> bloodos.image.Image {
+    bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() }
+}
+
+/// What the reader sees at the top of the page: the text of the first line and
+/// where it sat, so a re-layout can put the same text back at the top.
+priv fn top_mark(b: Browser, r: bloodos.gfx.Rect) -> (str, u64) {
+    let top = b.scroll
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < b.page.items.len() {
+        let it = b.page.items[i]
+        let h = 16 * it.scale.to_i64()
+        if it.text.len() > 0 && it.y + h > top { return (it.text.clone(), i) }
+        i += 1
+    }
+    ("", 0)
+}
+
+/// The scroll that puts the marked text at the top again, after a re-layout
+/// moved it. The new layout is searched where the old one put it, proportionally.
+priv fn scroll_for_mark(b: Browser, mark: (str, u64), r: bloodos.gfx.Rect) -> i64 {
+    let text = mark.0
+    if text.len() == 0 { return b.scroll }
+    let n = b.page.items.len()
+    if n == 0 { return 0 }
+    let at = mark.1
+    if at >= n { at = n - 1 }
+    let i = at
+    let steps: u64 = 0
+    while i < n && steps < 400 {
+        if b.page.items[i].text == text { return b.page.items[i].y }
+        i += 1
+        steps += 1
+    }
+    b.scroll
+}
+
+/// The picture report of the page: how many pictures arrived, the longest pause
+/// one of them took and which source took it. "" when there is nothing to say.
+pub fn picture_report(b: Browser) -> str {
+    if b.pics.len() == 0 || b.reported || b.loading || b.todo.len() > 0 { return "" }
+    let n = std.bytes.Bytes.new()
+    n.push_u64(b.pics.len())
+    let us = std.bytes.Bytes.new()
+    us.push_u64(b.pause_us)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[pics] ")
+    out.push_bytes(n.view_of())
+    out.push_str(" pictures, longest pause ")
+    out.push_bytes(us.view_of())
+    out.push_str(" us")
+    if b.pause_src.len() > 0 {
+        out.push_str(" (")
+        out.push_str(b.pause_src)
+        out.push_str(")")
+    }
+    out.to_str() ?? ""
+}
+
+/// Notes how long a picture took, in microseconds, keeping the longest.
+pub fn note_picture_pause(mut b: Browser, src: str, us: u64) {
+    if us > b.pause_us { b.pause_us = us; b.pause_src = src.clone() }
+}
+
+/// Forgets the report so the next page's pictures are reported once.
+pub fn reset_picture_report(mut b: Browser) { b.reported = false; b.pause_us = 0; b.pause_src = "" }
+
+/// The pictures the window has, for the drawing.
+pub fn picture_count(b: Browser) -> u64 { b.pics.len() }
 
 /// Puts an answer in the window: the page, the address bar and the status line.
 /// The visit goes into the history, and the address is the one the answer
@@ -698,17 +1132,20 @@ pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
         b.html = answer_page(a.status, a.ctype, a.body.view_of())
         // a new visit goes into the history; back, forward and reload keep it
         if record { b.hist.visit(a.url.clone()) }
-        b.scroll = 0
-        relayout(mut b, r)
+        new_page(mut b, r)
+        b.scroll = start_scroll(b, a.url)
+        b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
         let https = scheme_of(a.url) == "https"
         b.status = answer_status(a.status, b.page.title.clone(), https, a.certified)
+        b.page_status = b.status.clone()
         return
     }
     b.html = if a.blocked { cert_error_page(a.url.clone(), a.reason.clone()) } else { error_page(a.url.clone(), a.reason.clone()) }
     // The failed visit still enters the history: Back recovers from it.
     if record { b.hist.visit(a.url.clone()) }
-    b.scroll = 0
-    relayout(mut b, r)
+    new_page(mut b, r)
+    b.scroll = start_scroll(b, a.url)
+    b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
     b.status = "error: ${a.reason}"
 }
 
@@ -854,8 +1291,30 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             let p = page_rect(r)
             let lx = x - (p.x + PAGE_PAD)
             let ly = y - p.y + b.scroll
+            // A picture with a link is that link.
+            if bloodos.html.Page.image_at(b.page, lx, ly) is .Some(at) {
+                let im = b.page.images[at]
+                if im.link >= 0 {
+                    let href = b.page.links[im.link.to_u64()]
+                    let want = bloodos.html.join_url(b.url, href)
+                    if want.len() > 0 { navigate(mut b, fs, want, r) }
+                    return
+                }
+            }
             if bloodos.html.Page.link_at(b.page, lx, ly) is .Some(href) {
                 let want = bloodos.html.join_url(b.url, href)
+                // A link to the page's own #part scrolls to it and reloads nothing.
+                if same_page(want, b.url) {
+                    let part = fragment_of(want)
+                    let y = bloodos.html.Page.anchor_y(b.page, part)
+                    if y >= 0 {
+                        remember_scroll(mut b)
+                        b.url = want.clone()
+                        b.address = want
+                        b.scroll = clamp_scroll(y, b.page.height, view_height(r))
+                        return
+                    }
+                }
                 let sch = scheme_of(b.url)
                 if (sch == "http" || sch == "https") && want.starts_with("file:") {
                     // An http page never opens the local file system.
@@ -960,6 +1419,15 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     let top = b.scroll
     let x0 = p.x + PAGE_PAD
     let bf = bloodos.gfx.bold_font(f)
+    // The pictures the page placed, under the text and over the paper.
+    for pi in 0..b.page.images.len() {
+        let im = b.page.images[pi]
+        if im.y + im.h <= top || im.y >= top + p.h { continue }
+        let idx = picture_index(b, im.src)
+        if idx < 0 { continue }
+        let img = b.pics[idx.to_u64()].img
+        draw_pixels(mut c, p.x + im.x, p.y + im.y - top, im, img)
+    }
     for ru in b.page.rules {
         if ru.y + 1 < top || ru.y > top + p.h { continue }
         c.fill(bloodos.gfx.Rect { x: x0 + ru.x, y: p.y + ru.y - top, w: ru.w, h: 1 }, RULE_COL)

@@ -65,3 +65,16 @@ test "the parser says how the body is framed" {
     assert r.framing() is .UntilClose
     assert r.peer_closed() is .Done
 }
+test "a plain http body that ends early is cut short, not complete" {
+    // The bug: an early FIN made a counted body look whole.
+    let counted = bloodos.http.Framing.Bytes
+    assert body_end(bloodos.http.Feed.More, counted, false, false, true) is .Broken { reason: "the connection ended before the response was complete" }
+    let chunks = bloodos.http.Framing.Chunked
+    assert body_end(bloodos.http.Feed.More, chunks, false, false, true) is .Broken { reason: "the connection ended before the response was complete" }
+    // A body that runs to the end of the connection is whole.
+    assert body_end(bloodos.http.Feed.More, bloodos.http.Framing.UntilClose, false, false, true) is .Complete
+    // And while the connection is open the body goes on.
+    assert body_end(bloodos.http.Feed.More, counted, false, false, false) is .More
+    // A parser that has already seen the whole body wins whatever the transport did.
+    assert body_end(bloodos.http.Feed.Done, counted, false, false, true) is .Complete
+}

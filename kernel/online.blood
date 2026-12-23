@@ -16,8 +16,12 @@ const DNS_TIMEOUT: u64 = 8000
 const PING_TIMEOUT: u64 = 5000
 /// How long a connection may take to open.
 const CONNECT_TIMEOUT: u64 = 12000
-/// How long one request/response exchange may take.
+/// How long the answer may go without a byte. The clock starts again with every
+/// byte, so a big page on a slow line is not cut off for being big.
 const GET_TIMEOUT: u64 = 15000
+/// The most one exchange may take from end to end, however slowly the bytes
+/// arrive: two minutes, which no honest server needs.
+const GET_TOTAL: u64 = 120000
 /// How long a TLS handshake may take.
 const TLS_TIMEOUT: u64 = 15000
 /// The most redirects one load follows.
@@ -60,6 +64,8 @@ pub struct Load {
     port: u16 = 80
     path: str = "/"
     stage: Stage = .Idle
+    /// When the whole exchange must be over, however slowly the bytes come.
+    total_at: u64 = 0
     /// True while the address itself is still being asked for.
     dhcp: bool = false
     id: u64 = 0
@@ -150,6 +156,10 @@ pub struct Online {
     /// taken during a TLS handshake.
     worst_step_us: u64 = 0
     worst_tls_us: u64 = 0
+    /// The longest pause taken between steps, in microseconds, and what caused
+    /// it: decoding a picture, say.
+    worst_pause_us: u64 = 0
+    worst_pause_what: str = ""
 }
 
 /// An Online with no card yet; `open` looks for one.
@@ -334,26 +344,30 @@ pub fn redirect_target(https: bool, host: str, port: u16, path: str, location: s
 
 /// Decides how a body ends. `event` is what the parser last saw, `fr` how the
 /// body is framed, `https` whether the answer is sealed, `tls_closed` a proper
-/// TLS close (close_notify) and `tcp_end` the transport ending. A body that
-/// ends with the connection is complete once the peer closes the way the
-/// transport allows: a FIN on plain http, a close_notify on https. A bare TCP
-/// close under TLS is truncated, and so is a TLS close that arrives before a
-/// counted or chunked body is whole.
+/// TLS close (close_notify) and `tcp_end` the transport ending.
+///
+/// A body that runs to the end of the connection is whole once the peer closes
+/// it the way the transport allows: a FIN on plain http, a close_notify on
+/// https. A body with a length or in chunks is cut short by any early end, and
+/// a bare TCP close under TLS is truncated whatever the framing says.
 pub fn body_end(event: bloodos.http.Feed, fr: bloodos.http.Framing, https: bool, tls_closed: bool, tcp_end: bool) -> Turn {
     if event is .Done { return .Complete }
     if event is .TooBig { return .Broken { reason: "response too big" } }
     if event is .Bad { return .Broken { reason: "malformed response" } }
-    if !https {
-        // on plain http the FIN is the polite end
-        if tcp_end { return .Complete }
+    if https {
+        if tls_closed {
+            if fr is .UntilClose { return .Complete }
+            return .Broken { reason: "the TLS session closed before the response was complete" }
+        }
+        if tcp_end { return .Broken { reason: "the connection ended without a TLS close" } }
         return .More
     }
-    if tls_closed {
-        if fr is .UntilClose { return .Complete }
-        return .Broken { reason: "the TLS session closed before the response was complete" }
-    }
-    if tcp_end { return .Broken { reason: "the connection ended without a TLS close" } }
-    return .More
+    // On plain http the FIN is the polite end, and only a body that runs to the
+    // end of the connection is whole when it comes: a counted body or a chunked
+    // one that stops early was cut short.
+    if !tcp_end { return .More }
+    if fr is .UntilClose { return .Complete }
+    .Broken { reason: "the connection ended before the response was complete" }
 }
 
 /// Starts loading `url`, dropping whatever load was under way. Nothing is
@@ -413,6 +427,21 @@ pub fn Online.state_text(o: Online) -> str {
 /// The longest one step has taken, in microseconds, and the longest of those
 /// taken during a TLS handshake.
 pub fn Online.worst_step(o: Online) -> (u64, u64) { (o.worst_step_us, o.worst_tls_us) }
+
+/// Begins a pause: the stamp to hand to `paused` when the work is done. The
+/// picture decoding is the pause that matters: it happens between steps.
+pub fn Online.mark(o: Online) -> u64 needs { bloodos.hw.Hw } { bloodos.hw.Hw.tsc() }
+
+/// Notes the pause that began at `mark` and answers with how long it was, in
+/// microseconds. The longest one is kept, with what caused it.
+pub fn Online.paused(mut o: Online, mark: u64, what: str) -> u64 needs { bloodos.hw.Hw } {
+    let us = o.since_us(mark)
+    if us > o.worst_pause_us { o.worst_pause_us = us; o.worst_pause_what = what.clone() }
+    us
+}
+
+/// The longest pause outside a step, in microseconds, and what caused it.
+pub fn Online.worst_pause(o: Online) -> (u64, str) { (o.worst_pause_us, o.worst_pause_what.clone()) }
 
 /// Gives up on the load under way, and wipes whatever session the driver is
 /// holding. Its answer is never delivered, so whatever page was already there
@@ -492,6 +521,7 @@ priv fn Online.restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } 
     o.load.blocked = false
     o.load.certified = false
     o.load.stage = .Resolving
+    o.load.total_at = 0
     let now = o.now_ms()
     if !o.net.ready() {
         o.load.dhcp = true
@@ -654,6 +684,7 @@ priv fn Online.send_request(mut o: Online, move held: Option<bloodos.secure.Clie
         o.net.send(o.load.id, req.view_of(), o.now_ms())
         o.load.stage = .Waiting
         o.load.deadline = o.now_ms() + GET_TIMEOUT
+        o.load.total_at = o.now_ms() + GET_TOTAL
         return .None
     }
     let id = o.load.id
@@ -669,6 +700,7 @@ priv fn Online.send_request(mut o: Online, move held: Option<bloodos.secure.Clie
     }
     o.load.stage = .Waiting
     o.load.deadline = o.now_ms() + GET_TIMEOUT
+    o.load.total_at = o.now_ms() + GET_TOTAL
     out
 }
 
@@ -733,7 +765,11 @@ priv fn Online.body_sealed(mut o: Online, move held: Option<bloodos.secure.Clien
 /// The rest of one turn of the body: the parser fed, redirects followed, the end
 /// looked for and the state moved from waiting to receiving.
 priv fn Online.body_after(mut o: Online, plain: std.bytes.Bytes, dead: bool, tls_closed: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if plain.len() > 0 { let _ = bloodos.http.Parser.feed(mut o.load.parser, plain.view_of()) }
+    if plain.len() > 0 {
+        let _ = bloodos.http.Parser.feed(mut o.load.parser, plain.view_of())
+        // The timeout counts from the last byte, not from the request.
+        o.load.deadline = o.now_ms() + GET_TIMEOUT
+    }
     o.load.received = bloodos.http.Parser.body_len(o.load.parser)
     // act on a redirect as soon as its head is in
     if is_redirect(bloodos.http.Parser.status(o.load.parser)) {
@@ -768,7 +804,9 @@ priv fn Online.body_after(mut o: Online, plain: std.bytes.Bytes, dead: bool, tls
     }
     // the state follows the body
     if bloodos.http.Parser.event(o.load.parser) is .Headers { o.load.stage = .Receiving } else { o.load.stage = .Waiting }
-    if o.now_ms() >= o.load.deadline { o.fail("timeout") }
+    let now = o.now_ms()
+    if o.load.total_at > 0 && now >= o.load.total_at { o.fail("the answer took too long") }
+    if now >= o.load.deadline { o.fail("no answer for a long time") }
 }
 
 /// Follows a redirect: the address changes, the connection is dropped and the new

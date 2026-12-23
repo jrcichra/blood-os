@@ -1065,18 +1065,22 @@ test "pictures take their loaded size, else attributes, else alt" {
     let sizes: Vec<(str, u64, u64)> = Vec.new()
     sizes.push(("/a.png".clone(), 100, 50))
     let p = render_with(html.view_of(), 700, sizes)
-    // The loaded picture: its size, scaled to the page, in the line.
-    assert p.images.len() == 2
+    // The loaded picture and the attribute one are placed; the unknown one is
+    // recorded with no room, so the window knows to fetch it.
+    assert p.images.len() == 3
     assert p.images[0].src == "/a.png"
     assert p.images[0].w == 100
     assert p.images[0].h == 50
     // The attribute picture next to it.
     assert p.images[1].src == "/b.png"
     assert p.images[1].w == 40
-    // The unknown one keeps its alt text between brackets.
+    // The unknown one keeps its alt text between brackets and takes no room.
     let alt: u64 = 0
     for it in p.items { if it.text == "[unknown]" { alt = 1 } }
     assert alt == 1
+    assert p.images[2].src == "/c.png"
+    assert p.images[2].w == 0
+    assert p.images[2].h == 0
     // A picture wider than half the page pushes text below it.
     let sizes2: Vec<(str, u64, u64)> = Vec.new()
     sizes2.push(("wide.png".clone(), 2000, 100))
@@ -1187,4 +1191,201 @@ test "a run of missing glyphs is one question mark" {
     for _ in 0..2u64 { html2.push_bytes([0xD8, 0xA7]) }
     let p2 = render(html2.view_of(), 160)
     assert p2.items[0].text == "??"
+}
+
+/// The words of a page with their places: a line marker is not a word.
+priv fn words(p: Page) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = Vec.new()
+    for it in p.items { if it.text.len() > 0 { out.push((it.text.clone(), it.x, it.y)) } }
+    out
+}
+
+test "a word that does not fit moves whole to the next line" {
+    // The text after a link, with no white space before it, used to be cut at
+    // the right edge. It moves whole instead.
+    let w = words(render(b("<p>aaaaa <a href=\"/x\">bbbbb</a>wwwwwwwwwwwwwwwwwwwwwww</p>"), 200))
+    assert w.len() == 3
+    assert w[0] == ("aaaaa", 0, 0)
+    assert w[1] == ("bbbbb", 48, 0)
+    assert w[2] == ("wwwwwwwwwwwwwwwwwwwwwww", 0, 20)
+    // With white space before it, the same holds.
+    let w2 = words(render(b("<p>aaaaa bbbbb wwwwwwwwwwwwwwwwwwwwwww</p>"), 200))
+    assert w2.len() == 3
+    assert w2[2] == ("wwwwwwwwwwwwwwwwwwwwwww", 0, 20)
+    // A word that fits stays where it is.
+    let w3 = words(render(b("<p>aaaaa <a href=\"/x\">bbbbb</a>ccccc</p>"), 200))
+    assert w3.len() == 3
+    assert w3[2] == ("ccccc", 88, 0)
+}
+
+test "only a word wider than a whole line is split" {
+    // 30 characters in a 160 pixel window: the word is cut, and only there.
+    let word = std.bytes.Bytes.new()
+    for _ in 0..30u64 { word.push_byte('x') }
+    let html = std.bytes.Bytes.new()
+    html.push_str("<p><a href=\"/x\">a</a>")
+    html.push_bytes(word.view_of())
+    html.push_str("</p>")
+    let w = words(render(html.view_of(), 160))
+    assert w.len() == 3
+    assert w[0] == ("a", 0, 0)
+    assert w[1].0.len() + w[2].0.len() == 30
+    // The second chunk starts the next line.
+    assert w[2].1 == 0
+    assert w[2].2 > 0
+}
+
+test "two links with no white space between are two words" {
+    // A page's bold name and its first link meet without white space, as
+    // Hacker News does: they must not read as one word.
+    let w = words(render(b("<b><a href=\"news\">Hacker News</a></b><a href=\"newest\">new</a>"), 200))
+    assert w.len() == 3
+    assert w[0] == ("Hacker", 0, 0)
+    assert w[1] == ("News", 56, 0)
+    // one space between them
+    assert w[2] == ("new", 96, 0)
+    // The same inside a table cell, which is where a page's header sits.
+    let w2 = words(render(b("<table><tr><td><b><a href=\"news\">Hacker News</a></b><a href=\"newest\">new</a></td></tr></table>"), 200))
+    let at: i64 = -1
+    for t in w2 { if t.0 == "new" { at = t.1 } }
+    assert at == 96
+    // Running text still runs together, as its source says.
+    let w3 = words(render(b("<p>a<b>b</b>c</p>"), 200))
+    assert w3[1].1 == 8
+    assert w3[2].1 == 16
+    // Plain text right after a link still runs together, as its source says.
+    let w4 = words(render(b("<p><a href=\"u\">aa</a>bb</p>"), 200))
+    assert w4.len() == 2
+    assert w4[1] == ("bb", 16, 0)
+}
+
+/// The y of the first item whose text starts with `word`, or -1.
+priv fn y_of(p: Page, word: str) -> i64 {
+    for it in p.items { if it.text.starts_with(word) { return it.y } }
+    -1
+}
+
+test "the menus at the front of a page move to the end" {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><main>")
+    h.push_str("<h1>Blood</h1>")
+    // A box of links and a list between the heading and the first paragraph.
+    h.push_str("<div class=\"tools\"><div class=\"heading\">Tools</div><ul><li><a href=\"/read\">Read</a></li><li><a href=\"/edit\">Edit</a></li></ul></div>")
+    h.push_str("<div class=\"body\"><p>")
+    for _ in 0..6u64 { h.push_str("Plasma is the yellowish liquid part of Blood, mostly water with proteins in it. ") }
+    h.push_str("</p><p><a href=\"/after\">Zebra link list after the paragraph</a></p></div>")
+    h.push_str("</main></body></html>")
+    let p = render(h.view_of(), 400)
+    assert y_of(p, "Blood") == 0
+    // The first paragraph is on the first screen: nothing but the title above it.
+    let first = y_of(p, "Plasma")
+    assert first >= 0
+    assert first < 200
+    // The menus went to the end, under "Menus".
+    let menus = y_of(p, "Menus")
+    assert menus >= 0
+    assert y_of(p, "Tools") > menus
+    assert y_of(p, "Read") > menus
+    // A list after the first paragraph stays where the page put it.
+    let after = y_of(p, "Zebra")
+    assert after >= 0
+    assert after < menus
+}
+
+test "a page with no menus keeps its order" {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><main><h1>Title</h1><p>")
+    for _ in 0..6u64 { h.push_str("Sentences long enough to count as the first paragraph of a page like this. ") }
+    h.push_str("</p><ul><li><a href=\"/x\">Yak link list after the paragraph</a></li></ul></main></body></html>")
+    let p = render(h.view_of(), 400)
+    assert y_of(p, "Title") == 0
+    let first = y_of(p, "Sentences")
+    assert first > 0
+    let list = y_of(p, "Yak")
+    assert list > first
+    assert y_of(p, "Menus") < 0
+}
+
+test "the front menus of a real page shape go to the end" {
+    // The shape Wikipedia gives its page: a language list, a toolbar of small
+    // menus, then the article. Only the menus go to the end.
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><main>")
+    // Wikipedia's shape: the heading sits in a header with the language list,
+    // and the toolbar of small menus follows the header.
+    h.push_str("<header class=\"mw-body-header\"><h1>Blood</h1>")
+    h.push_str("<div id=\"p-lang-btn\" class=\"vector-dropdown\"><input type=\"checkbox\" id=\"lang\"><label for=\"lang\">211 languages</label>")
+    h.push_str("<div class=\"vector-menu-content\"><ul class=\"vector-menu-content-list\">")
+    for lang in ["Afrikaans", "Alemannisch", "Amharic", "Aragonese", "Asturianu"] {
+        h.push_str("<li class=\"interlanguage-link\"><a href=\"/\"><span>")
+        h.push_str(lang)
+        h.push_str("</span></a></li>")
+    }
+    h.push_str("</ul></div></div>")
+    h.push_str("</header>")
+    h.push_str("<div class=\"vector-page-toolbar\"><div id=\"left-navigation\"><nav aria-label=\"Namespaces\"><div class=\"vector-menu\"><div class=\"vector-menu-heading\">Namespaces</div><div class=\"vector-menu-content\"><ul><li><a href=\"/a\">Article</a></li><li><a href=\"/t\">Talk</a></li></ul></div></div></nav></div>")
+    h.push_str("<div id=\"right-navigation\"><nav><div class=\"vector-menu\"><div class=\"vector-menu-content\"><ul><li><a href=\"/r\">Read</a></li><li><a href=\"/s\">View source</a></li></ul></div></div></nav></div></div>")
+    h.push_str("<div class=\"vector-column-end\"><nav class=\"vector-appearance-landmark\"><div class=\"vector-appearance\"><div class=\"vector-pinnable-header-label\">Appearance</div></div></nav></div>")
+    h.push_str("<div id=\"bodyContent\"><div class=\"mw-parser-output\">")
+    h.push_str("<div id=\"siteSub\">From Wikipedia, the free encyclopedia</div>")
+    for _ in 0..6u64 { h.push_str("<p>Plasma is the yellowish liquid part of Blood, mostly water with proteins in it. ") }
+    h.push_str("</p></div></div>")
+    h.push_str("</main></body></html>")
+    let p = render(h.view_of(), 400)
+    let menus = y_of(p, "Menus")
+    assert menus >= 0
+    // the article's own text is first
+    assert y_of(p, "Blood") == 0
+    assert y_of(p, "Plasma") < menus
+    // and every menu is after it
+    assert y_of(p, "Afrikaans") > menus
+    assert y_of(p, "Article") > menus
+    assert y_of(p, "Read") > menus
+    assert y_of(p, "Namespaces") > menus
+    // the page's own label stays with the article
+    assert y_of(p, "From Wikipedia") < menus
+}
+
+test "a word in a table cell moves whole to the next line" {
+    // A page's comments sit in a table, and the same rule holds there: a word
+    // that does not fit moves whole, and only a wider one is split.
+    let long = std.bytes.Bytes.new()
+    for _ in 0..20u64 { long.push_byte('w') }
+    let word = long.to_str() ?? ""
+    let html = std.bytes.Bytes.new()
+    html.push_str("<table><tr><td>aa bb ")
+    html.push_bytes(long.view_of())
+    html.push_str(" cc dd</td></tr></table>")
+    let p = render(html.view_of(), 200)
+    // the word sits on a line of its own, whole
+    let whole = false
+    for it in p.items { if it.text == word { whole = true } }
+    assert whole
+    // Outside a table it does the same, which the browser's own page shows.
+    let html2 = std.bytes.Bytes.new()
+    html2.push_str("<p>aa bb ")
+    html2.push_bytes(long.view_of())
+    html2.push_str(" cc dd</p>")
+    let p2 = render(html2.view_of(), 200)
+    let whole2 = false
+    for it in p2.items { if it.text == word { whole2 = true } }
+    assert whole2
+}
+
+test "a small article inside a page is not the page" {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><h1>One</h1><div><section><article><p>A small article of its own.</p></article></section></div><p>")
+    for _ in 0..40u64 { h.push_str("The page itself, much longer than any article inside it. ") }
+    h.push_str("</p></body></html>")
+    let p = render(h.view_of(), 400)
+    // The page keeps its own order: no Menus part for a nested article.
+    assert y_of(p, "One") == 0
+    assert y_of(p, "Menus") < 0
+    // A page whose article is most of it is the page.
+    let h2 = std.bytes.Bytes.new()
+    h2.push_str("<html><body><article><h1>Main</h1><p>")
+    for _ in 0..40u64 { h2.push_str("The article, most of the page. ") }
+    h2.push_str("</p></article><footer><nav><a href=\"/a\">a link</a></nav></footer></body></html>")
+    let p2 = render(h2.view_of(), 400)
+    assert y_of(p2, "Main") == 0
 }

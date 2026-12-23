@@ -569,6 +569,10 @@ priv struct St {
     cells_in_row: u64,
     ever_content: bool,
     line_has_text: bool,
+    /// The link of the last run placed on the line, -1 when it was not a link.
+    /// Two links that follow each other with no white space between are two
+    /// words, not one: a page's bold name and its first link meet that way.
+    last_link: i64,
     fresh: bool,
     last_bottom: u64,
     pending_space: bool,
@@ -769,7 +773,9 @@ priv fn note_content(mut s: St, takes_line: bool) {
 /// Pushes one item if under the cap, and updates the flow state.
 priv fn push_item(mut s: St, x: i64, y: i64, move text: str, style: Style, scale: u64, link: i64) {
     if s.items.len() >= MAX_ITEMS { return }
+    let blank = text.len() == 0
     s.items.push(Item { x, y, text, style, scale, link })
+    if !blank { s.last_link = link }
     note_content(mut s, true)
     s.line_h = 16 * scale + 4
 }
@@ -858,9 +864,10 @@ priv fn emit_word(mut s: St, word: str, space_before: bool) {
             s.x += char_w
         }
     }
-    // Wrap when the word does not fit in the rest of the line: only where the
-    // HTML had white space between it and the previous word.
-    if space_before && s.line_has_text && !bad_start && s.x + wlen * char_w > right {
+    // Wrap when the word does not fit in the rest of the line: the word moves
+    // whole to the next line, whatever came before it. Only a word wider than a
+    // whole line is ever split, in the placing loop below.
+    if s.line_has_text && !bad_start && s.x + wlen * char_w > right {
         wrap_line(mut s, scale)
     }
     // Place the word, splitting it when it is wider than the whole line.
@@ -889,6 +896,10 @@ priv fn flush_text(mut s: St, text: str) {
     let i: u64 = 0
     let space_run = false
     let first_word = true
+    // Two different links that follow each other with no white space between
+    // keep one space: <b><a>Hacker News</a></b><a>new</a> must not read as one
+    // word. Running text still runs together, as its source says.
+    let link_break = s.line_has_text && s.last_link >= 0 && s.link_idx >= 0 && s.last_link != s.link_idx
     while i < n {
         if is_ws(text.byte(i)) {
             space_run = true
@@ -897,7 +908,7 @@ priv fn flush_text(mut s: St, text: str) {
             let start = i
             while i < n && !is_ws(text.byte(i)) { i += 1 }
             let word = text[start..i].clone()
-            let sb = if first_word { space_run || s.pending_space } else { true }
+            let sb = if first_word { space_run || s.pending_space || link_break } else { true }
             emit_word(mut s, word, sb)
             first_word = false
         }
@@ -1063,12 +1074,17 @@ priv fn push_row(mut s: St) {
 priv fn line_toks(line: CellLine) -> Vec<Tok> {
     let toks: Vec<Tok> = Vec.new()
     let pending = false
+    // As outside a table: two different links with no white space between them
+    // keep one space.
+    let placed = false
+    let last_link: i64 = -1
     for seg in line.segs {
         if seg.text.len() == 0 { continue }
         let n = seg.text.len()
         let i: u64 = 0
         let space_run = pending
         let first = true
+        let link_break = placed && last_link >= 0 && seg.link >= 0 && last_link != seg.link
         while i < n {
             if is_ws(seg.text.byte(i)) {
                 space_run = true
@@ -1076,9 +1092,11 @@ priv fn line_toks(line: CellLine) -> Vec<Tok> {
             } else {
                 let start = i
                 while i < n && !is_ws(seg.text.byte(i)) { i += 1 }
-                let sb = if first { space_run } else { true }
+                let sb = if first { space_run || link_break } else { true }
                 toks.push(Tok { text: seg.text[start..i].clone(), style: seg.style, link: seg.link, sb })
                 first = false
+                placed = true
+                last_link = seg.link
             }
         }
         pending = is_ws(seg.text.byte(n - 1))
@@ -1123,6 +1141,15 @@ priv fn put_toks(mut s: St, toks: Vec<Tok>, x0: i64, y0: i64, right: i64) -> (i6
                 }
             } else {
                 x += cw
+            }
+        }
+        // The word moves whole to the next line when it does not fit, as outside
+        // a table; only a word wider than the whole column is split.
+        if x > x0 && !bad_start && x + wchars * cw > right {
+            y += line_h
+            x = x0
+            if tk.style == .Link && s.items.len() < MAX_ITEMS {
+                s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
             }
         }
         // Place the word, splitting it when it is wider than the column.
@@ -1940,14 +1967,27 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
                 if sh > MAX_DIM { sh = MAX_DIM }
                 if sw == 1 && sh == 1 {
                     // A tracking pixel: nothing at all.
+                } else if a.src.len() > 0 && sw == 0 && s.images.len() < MAX_PICS {
+                    // No size yet: the alt text stands where the picture would
+                    // be, and the picture is recorded with no room, so the
+                    // window knows to fetch it and lay the page out again.
+                    if label.len() > 0 {
+                        let nb = std.bytes.Bytes.new()
+                        nb.push_str("[")
+                        nb.push_str(label)
+                        nb.push_str("]")
+                        flush_run(mut s, nb.to_str() ?? "")
+                    }
+                    s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.x, y: s.y, w: 0, h: 0, link: s.link_idx })
                 } else if sw > 0 && sh > 0 && s.images.len() < MAX_PICS {
                     // Scaled down to the page width, proportions kept.
                     let avail = s.width - s.indent.to_i64() - RIGHT_MARGIN
                     let pw: i64 = if sw.to_i64() > avail { avail } else { sw.to_i64() }
                     let ph: i64 = if sw.to_i64() > avail { (sh.to_i64() * avail) / sw.to_i64() } else { sh.to_i64() }
                     let (pw, ph) = if ph > MAX_PIC_H { ((pw * MAX_PIC_H) / ph, MAX_PIC_H) } else { (pw, ph) }
-                    if pw > avail / 2 {
-                        // Wider than half the page: text continues below it.
+                    if pw > avail / 2 || ph > 4 * 20 {
+                        // Wider than half the page, or taller than a few lines:
+                        // the text continues below it, not over it.
                         if s.line_has_text { s.y += s.line_h.to_i64(); s.line_has_text = false }
                         s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.indent.to_i64(), y: s.y, w: pw, h: ph, link: s.link_idx })
                         s.y += ph + 8
@@ -2275,6 +2315,7 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         fresh: true,
         last_bottom: 0,
         pending_space: false,
+        last_link: -1,
         in_title: false,
         title_done: false,
         title_buf: "",
@@ -2421,6 +2462,220 @@ priv fn menu_list_qualifies(html: [u8], a: u64, b: u64) -> bool {
         j += 1
     }
     true
+}
+
+/// The elements that can stand as a menu box at the front of a page.
+priv fn is_box_name(name: str) -> bool {
+    name == "ul" || name == "ol" || name == "nav" || name == "aside" || name == "form" || name == "div" || name == "section"
+}
+
+/// The most text a menu box may carry outside its links and buttons: the short
+/// labels a menu has, like "Tools" or "211 languages".
+const MENU_LABEL_MAX: u64 = 200
+/// The longest run of text outside a link or a button in a menu box.
+const MENU_RUN_MAX: u64 = 60
+/// The shortest paragraph that counts as the page's first real one.
+const FIRST_PARAGRAPH: u64 = 80
+
+/// What a scan of a range found: how much text it carries and how much of it
+/// sits outside the links and buttons, and the longest run of that text.
+priv struct Plain {
+    /// Characters of text, white space left out.
+    total: u64 = 0,
+    /// The longest run of text between two tags.
+    worst: u64 = 0,
+    /// Links and buttons in the range.
+    links: u64 = 0,
+    /// Whether a link or a button was open around the text counted.
+    inside: u64 = 0,
+}
+
+/// Scans html[a..b) and counts its text, links and buttons. The content of a
+/// script or a style is not text, and text inside a link or a button belongs
+/// to the link.
+priv fn scan_plain(html: [u8], a: u64, b: u64) -> Plain {
+    let n = if b < html.len() { b } else { html.len() }
+    let end = if a < n { a } else { n }
+    let out = Plain { total: 0, worst: 0, links: 0, inside: 0 }
+    let i = end
+    let run: u64 = 0
+    let hiding: u64 = 0
+    while i + 1 < n {
+        if html[i] != '<' {
+            if hiding == 0 && out.inside == 0 {
+                if is_ws(html[i]) {
+                    if run > out.worst { out.worst = run }
+                    run = 0
+                } else {
+                    run += 1
+                    out.total += 1
+                    if run > out.worst { out.worst = run }
+                }
+            }
+            i += 1
+            continue
+        }
+        if run > out.worst { out.worst = run }
+        run = 0
+        if html[i + 1] == '!' {
+            // a comment: nothing in it is text
+            let j = i + 4
+            while j + 2 < n {
+                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { j += 3; break }
+                j += 1
+            }
+            i = if j > i { j } else { skip_to_gt(html, i, n) }
+            continue
+        }
+        let closing = html[i + 1] == '/'
+        let from = if closing { i + 2 } else { i + 1 }
+        let stop = from
+        while stop < n {
+            let c = html[stop]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            stop += 1
+        }
+        let name = lower_slice(html, from, stop)
+        if closing {
+            if (name == "a" || name == "button") && out.inside > 0 { out.inside -= 1 }
+            if (name == "script" || name == "style") && hiding > 0 { hiding -= 1 }
+        } else if name == "a" || name == "button" {
+            out.inside += 1
+            if name == "a" { out.links += 1 }
+        } else if name == "script" || name == "style" {
+            hiding += 1
+        }
+        i = skip_to_gt(html, i, n)
+    }
+    out
+}
+
+/// True when the range holds nothing but links and buttons: at least one of
+/// them, and no prose of its own beyond the short labels a menu carries.
+priv fn box_is_menu(html: [u8], a: u64, b: u64) -> bool {
+    let p = scan_plain(html, a, b)
+    if p.links == 0 { return false }
+    if p.total > MENU_LABEL_MAX { return false }
+    p.worst <= MENU_RUN_MAX
+}
+
+/// The region between the page's `<h1>` and its first real paragraph, a `<p>`
+/// with more than 80 characters of text; (-1, -1) when the page has no such
+/// pair, and then nothing at the front of the page is a menu.
+priv fn front_region(html: [u8], end: u64) -> (i64, i64) {
+    let n = if end < html.len() { end } else { html.len() }
+    let h1 = find_tag_start(html, 0, n, "h1")
+    if h1 < 0 { return (-1, -1) }
+    let close = matching_close(html, h1.to_u64(), n, "h1")
+    if close < 0 { return (-1, -1) }
+    let a = close.to_u64()
+    let i = a
+    while i + 1 < n {
+        let p = find_tag_start(html, i, n, "p")
+        if p < 0 { return (-1, -1) }
+        let stop = matching_close(html, p.to_u64(), n, "p")
+        let to = if stop >= 0 { stop.to_u64() } else { n }
+        let text = scan_plain(html, skip_to_gt(html, p.to_u64(), n), to)
+        if text.total > FIRST_PARAGRAPH { return (a.to_i64(), p) }
+        i = to
+    }
+    (-1, -1)
+}
+
+/// The ranges of the boxes and lists at the front of the page: the elements
+/// between the `<h1>` and the first real paragraph that hold nothing but links
+/// and buttons. Wikipedia's language list and its Tools, Actions and
+/// Print/export menus are what this catches; the article's own text is not.
+priv fn front_menus(html: [u8], end: u64) -> Vec<(u64, u64)> {
+    let n = if end < html.len() { end } else { html.len() }
+    let span = front_region(html, n)
+    if span.0 < 0 || span.1 < 0 { return Vec.new() }
+    let a = span.0.to_u64()
+    let b = span.1.to_u64()
+    if b <= a { return Vec.new() }
+    let found: Vec<(u64, u64)> = Vec.new()
+    // The names of the elements open inside the region, innermost last.
+    let stack: Vec<str> = Vec.new()
+    let i = a
+    while i + 1 < b {
+        if html[i] != '<' { i += 1; continue }
+        if i + 3 < b && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+            let j = i + 4
+            while j + 2 < b {
+                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { j += 3; break }
+                j += 1
+            }
+            i = j
+            continue
+        }
+        if html[i + 1] == '/' {
+            // A close tag: pop to the element it closes.
+            let from = i + 2
+            let stop = from
+            while stop < b {
+                let c = html[stop]
+                if is_ws(c) || c == '>' || c == '/' { break }
+                stop += 1
+            }
+            let name = lower_slice(html, from, stop)
+            // A close tag with nothing open is the end of an element the
+            // region began inside: the region starts after the heading, so
+            // that is normal, and it is passed over.
+            while stack.len() > 0 {
+                let last = stack[stack.len() - 1].clone()
+                stack.truncate(stack.len() - 1)
+                if last == name { break }
+            }
+            i = skip_to_gt(html, i, b)
+            continue
+        }
+        let from = i + 1
+        let stop = from
+        while stop < b {
+            let c = html[stop]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            stop += 1
+        }
+        let name = lower_slice(html, from, stop)
+        if name.len() == 0 || is_void_name(name) { i = skip_to_gt(html, i, b); continue }
+        if stack.len() == 0 && is_box_name(name) {
+            // A box at the front of the page: a menu when it holds nothing but
+            // links and buttons, and either way it is passed over whole.
+            let close = matching_close(html, i, b, name.clone())
+            let to = if close >= 0 { close.to_u64() } else { b }
+            if box_is_menu(html, i, to) { found.push((i, to)) }
+            i = to
+            continue
+        }
+        stack.push(name)
+        i = skip_to_gt(html, i, b)
+    }
+    found
+}
+
+/// The menu ranges of a page in source order, and without overlap: the boxes
+/// at the front of the page, and the page's navigation lists that are not
+/// inside one of them.
+priv fn all_menus(html: [u8], end: u64) -> Vec<(u64, u64)> {
+    let front = front_menus(html, end)
+    let lists = menu_ranges(html, end)
+    let out: Vec<(u64, u64)> = Vec.new()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < front.len() || j < lists.len() {
+        if j >= lists.len() || (i < front.len() && front[i].0 <= lists[j].0) {
+            out.push(front[i])
+            i += 1
+        } else {
+            let l = lists[j]
+            // a list inside a front box travels with that box
+            let inside = false
+            for f in front { if l.0 >= f.0 && l.1 <= f.1 { inside = true } }
+            if !inside { out.push(l) }
+            j += 1
+        }
+    }
+    out
 }
 
 /// The ranges of the page's menu lists, sorted and outermost only: a <ul> or
@@ -2610,18 +2865,27 @@ priv fn main_range(html: [u8], end: u64) -> (i64, i64) {
         }
         k += 1
     }
+    // A lone <article> is the page's main content only when it holds a good
+    // share of it: a small article inside a page is not the page.
     let first = find_tag_start(html, 0, n, "article")
     if first >= 0 && find_tag_start(html, (first + 1).to_u64(), n, "article") < 0 {
         let close = matching_close(html, first.to_u64(), n, "article")
-        if close >= 0 { return (first, close) }
+        if close >= 0 {
+            // A fifth of the page at least, in per cent.
+            if (close - first) * 5 > n.to_i64() { return (first, close) }
+        }
     }
     (-1, -1)
 }
 
 /// Puts the main content of the page first and everything that came before it
-/// after, under a rule and a small bold "Menus".
-priv fn combine(p1: Page, p2: Page, width: i64) -> Page {
+/// after, under a rule and a small bold "Menus". A page with nothing outside
+/// its main content keeps no Menus part at all.
+priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     let title = if p2.title.len() > 0 { p2.title.clone() } else { p1.title.clone() }
+    if p2.items.len() == 0 && p2.rules.len() == 0 && p2.images.len() == 0 {
+        return Page { title, items: p1.items, rules: p1.rules, links: p1.links, images: p1.images, anchors: p1.anchors, height: p1.height }
+    }
     let nl = p1.links.len().to_i64()
     let rule_y = p1.height + 16
     let menus_y = rule_y + 10
@@ -2679,7 +2943,7 @@ pub fn render_with(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>) -> Page 
         let in_main = fa >= ra && fa < rb
         // Menu lists inside the main content belong to the Menus part at the
         // end, not to the page itself.
-        let menus = menu_ranges(html, end)
+        let menus = all_menus(html, end)
         let ra64 = ra.to_u64()
         let rb64 = rb.to_u64()
         let p1b = std.bytes.Bytes.new()
@@ -2731,6 +2995,12 @@ pub fn Page.link_at(p: Page, x: i64, y: i64) -> Option<str> {
         return .Some(p.links[it.link.to_u64()].clone())
     }
     .None
+}
+
+/// The y of the anchor called `name`, or -1 when the page has no such anchor.
+pub fn Page.anchor_y(p: Page, name: str) -> i64 {
+    for a in p.anchors { if a.0 == name { return a.1 } }
+    -1
 }
 
 /// True when `s[i]` can be part of a URL scheme.
