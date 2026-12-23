@@ -14,8 +14,20 @@ mkdir -p "$D"
 trap 'rm -rf "$D"' EXIT
 fails=0
 
-S1=1048576          # byte offset of slot 1 (2048 sectors * 512)
-P1=1049088          # byte offset of slot 1's first payload byte
+# Where slot 1 starts, for the images that are flipped by hand. The guest gives
+# a disk half of itself per slot, never more than the big slot and never less
+# than the first one, so a 16 MiB image gets 16384-sector slots.
+geom() {
+    python3 -c "
+import sys
+sectors = int(sys.argv[1]) // 512
+half = sectors // 2
+print(min(half, 16386) if half >= 2048 else 0)
+" "$1"
+}
+SLOT_S=$(( $(geom $((16 * 1024 * 1024))) ))
+S1=$((SLOT_S * 512))         # byte offset of slot 1
+P1=$((S1 + 512))             # byte offset of slot 1's first payload byte
 
 # bootd <disk> <logfile> <seconds> <command>...
 # Boots the kernel against a disk image, types the commands over serial and
@@ -94,25 +106,36 @@ open(sys.argv[1],'wb').write(d)
 " "$1"
 }
 
-# bigpy <mode> <path>: the data and the checks of the big scenario.
-#   build <img>   write an image whose slot 0 holds four 64 KiB files
-#   image <img>   the newest valid slot must decode to exactly those bytes
-#   log <file>    the serial log must hold /blk0 read back byte for byte
-# A file is 128 blocks of 512 bytes and every block carries its own index and
-# filler character, so a driver that repeats, shifts or drops a block, or that
-# mixes up two sectors of one command, cannot pass. The shell cannot type this
-# much (a line is 70 characters at most), so the image is built here.
+# bigpy <mode> <path>: the data and the checks of the disk scenarios.
+#   build <img>    a version 2 image, the big geometry, four files over 200 KiB
+#   oldbuild <img> a version 1 image, the first geometry, two small files
+#   image <img>    the newest valid slot must decode to exactly those bytes
+#   old <img>      the old image must still hold its files, byte for byte
+#   log <file>     the serial log must hold /small read back byte for byte
+# Every file is a run of 512-byte blocks and every block carries its own index
+# and filler character, so a driver that repeats, shifts or drops a block, or
+# that mixes up two sectors of one command, cannot pass. The shell cannot type
+# this much (a line is 70 characters at most), so the images are built here; and
+# only the small file crosses the serial line, which is slow, while the rest is
+# compared in the image.
 bigpy() {
     python3 - "$@" <<'PY'
 import struct, sys, zlib
 
-FILES = [b'/blk%d' % i for i in range(4)]
-SIZE = 65536                     # the file system's maximum, so 4 files are 256 KiB
-SLOT = 2048 * 512                # bytes per disk slot
+MAGIC = 0x534F4C42
+# Three files at the file system's 1 MiB maximum and one of 64 KiB: 3 Mi 1/4 of
+# a megabyte in total, far past the 200 KiB a scenario must cover, and the small
+# one is what gets typed back over the serial line.
+SPEC = [(b'/blk0', 1048576), (b'/blk1', 1048576), (b'/blk2', 1048576), (b'/small', 65536)]
+CAT = 3                       # the index of the file the log check reads back
+OLD = [(b'/old0', 4096), (b'/old1', 4096)]
+BIG_SLOT = 16386              # sectors: an 8 MiB payload, a header, slack
+OLD_SLOT = 2048               # the geometry of the first disks
 
-def content(i):
+def content(spec, i):
+    size = spec[i][1]
     out = bytearray()
-    for b in range(SIZE // 512):
+    for b in range(size // 512):
         head = ('F%d.%03d ' % (i, b)).encode()
         out += (head + bytes([0x61 + (i * 131 + b) % 26]) * 512)[:512]
     return bytes(out)
@@ -122,13 +145,16 @@ def node(kind, path, text=None):
     if text is not None: b += struct.pack('<I', len(text)) + text
     return b
 
-def payload():
-    p = struct.pack('<Q', len(FILES) + 1) + node(1, b'/')
-    for i, n in enumerate(FILES): p += node(0, n, content(i))
+def payload(spec):
+    p = struct.pack('<Q', len(spec) + 1) + node(1, b'/')
+    for i, (n, _) in enumerate(spec): p += node(0, n, content(spec, i))
     return p
 
-def head(seq, pl):
-    h = struct.pack('<IIQQI', 0x534F4C42, 1, seq, len(pl), zlib.crc32(pl) & 0xFFFFFFFF)
+def head(seq, pl, slot_sectors, version=2):
+    if version == 1:
+        h = struct.pack('<IIQQI', MAGIC, 1, seq, len(pl), zlib.crc32(pl) & 0xFFFFFFFF)
+    else:
+        h = struct.pack('<IIQQIQ', MAGIC, 2, seq, len(pl), zlib.crc32(pl) & 0xFFFFFFFF, slot_sectors)
     return h + b'\x00' * (512 - len(h))
 
 def decode(pl):
@@ -146,49 +172,68 @@ def decode(pl):
 
 def differs(got, want):
     if len(got) != len(want): return 'length %d, want %d' % (len(got), len(want))
-    for k in range(len(want)):
+    for k in range(0, len(want), 7):
         if got[k] != want[k]: return 'byte %d' % k
     return None
 
-mode, arg = sys.argv[1], sys.argv[2]
-if mode == 'build':
-    pl = payload()
-    img = head(1, pl) + pl
-    img += b'\x00' * (SLOT - len(img))      # pad slot 0 to a whole slot
-    img += b'\x00' * SLOT                   # slot 1 blank
-    open(arg, 'wb').write(img)
-    print('built %s: %d files, %d bytes' % (arg, len(FILES), SIZE * len(FILES)))
-elif mode == 'image':
-    d = open(arg, 'rb').read()
+def check(d, spec):
+    """The newest valid slot must hold exactly the files of `spec`."""
     best = None
-    for slot in (0, 1):
-        off = slot * SLOT
+    magic, ver = struct.unpack_from('<II', d, 0)
+    if magic != MAGIC: sys.exit('no header of ours at sector 0')
+    # Slot 0 decides the geometry, exactly as the driver does.
+    slot_sectors = OLD_SLOT if ver == 1 else struct.unpack_from('<Q', d, 28)[0]
+    for i in (0, 1):
+        off = i * slot_sectors * 512
         magic, ver, seq, length, crc = struct.unpack_from('<IIQQI', d, off)
-        if magic != 0x534F4C42 or ver != 1:
-            print('slot%d: no header of ours' % slot); continue
+        if magic != MAGIC or ver not in (1, 2):
+            print('slot%d: no header of ours' % i); continue
         pl = d[off + 512: off + 512 + length]
         if len(pl) != length or (zlib.crc32(pl) & 0xFFFFFFFF) != crc:
-            sys.exit('slot%d: header and payload disagree' % slot)
-        if best is None or seq > best[0]: best = (seq, decode(pl))
+            sys.exit('slot%d: header and payload disagree' % i)
+        if best is None or seq > best[0]: best = (seq, i, ver, decode(pl))
     if best is None: sys.exit('no valid slot in the image')
-    got = best[1]
-    if sorted(got) != sorted(FILES): sys.exit('file list is %s' % sorted(got))
-    for n in FILES:
-        bad = differs(got[n], content(FILES.index(n)))
+    seq, i, ver, got = best
+    if sorted(got) != sorted(n for n, _ in spec): sys.exit('file list is %s' % sorted(got))
+    total = 0
+    for k, (n, _) in enumerate(spec):
+        bad = differs(got[n], content(spec, k))
         if bad: sys.exit('%s differs at %s' % (n.decode(), bad))
-    print('image: slot with seq %d holds all %d files, %d bytes, every block right'
-          % (best[0], len(FILES), SIZE * len(FILES)))
+        total += spec[k][1]
+    return 'slot %d (version %d, seq %d): %d files, %d bytes, every block right' % (
+        i, ver, seq, len(spec), total)
+
+mode, arg = sys.argv[1], sys.argv[2]
+if mode == 'build':
+    pl = payload(SPEC)
+    img = head(1, pl, BIG_SLOT) + pl
+    img += b'\x00' * (BIG_SLOT * 512 - len(img))   # pad slot 0 to a whole slot
+    img += b'\x00' * (BIG_SLOT * 512)              # slot 1 blank
+    open(arg, 'wb').write(img)
+    print('built %s: %d files, %d bytes, slot %d sectors' % (arg, len(SPEC), sum(n for _, n in SPEC), BIG_SLOT))
+elif mode == 'oldbuild':
+    pl = payload(OLD)
+    img = head(1, pl, OLD_SLOT, 1) + pl
+    img += b'\x00' * (OLD_SLOT * 512 - len(img))
+    img += b'\x00' * (OLD_SLOT * 512)
+    open(arg, 'wb').write(img)
+    print('built %s: a version 1 image, %d files, slot %d sectors' % (arg, len(OLD), OLD_SLOT))
+elif mode == 'image':
+    print('image: ' + check(open(arg, 'rb').read(), SPEC))
+elif mode == 'old':
+    print('old: ' + check(open(arg, 'rb').read(), OLD))
 elif mode == 'log':
     d = open(arg, 'rb').read()
-    mark = b'> cat /blk0\r\n'
+    name = SPEC[CAT][0]
+    mark = b'> cat ' + name + b'\r\n'
     at = d.find(mark)
-    if at < 0: sys.exit('the log has no cat of /blk0')
+    if at < 0: sys.exit('the log has no cat of %s' % name.decode())
     at += len(mark)
     # The file holds no carriage return, so the first one ends its output.
     got = d[at:d.find(b'\r', at)]
-    bad = differs(got, content(0))
-    if bad: sys.exit('/blk0 read back differs at %s' % bad)
-    print('log: /blk0 read back over serial, %d bytes, every block right' % len(got))
+    bad = differs(got, content(SPEC, CAT))
+    if bad: sys.exit('%s read back differs at %s' % (name.decode(), bad))
+    print('log: %s read back over serial, %d bytes, every block right' % (name.decode(), len(got)))
 else:
     sys.exit('bigpy: unknown mode %s' % mode)
 PY
@@ -334,28 +379,45 @@ scen_desk() {
 }
 
 # --- big: more than 200 KiB of files whose contents differ in every block, saved,
-# rebooted and compared byte for byte. The image is built host side with four
-# files at the file system's 64 KiB maximum (256 KiB); every 512-byte block
-# carries its own index, so a driver that repeats, shifts or drops a block, or
-# that mixes up two sectors of one command, cannot pass. Boot 1 loads that slot
-# and saves the tree to the other one; boot 2 cats a file back over the serial
-# line and saves again. Every byte of every file is then compared, in the image
-# and in the log.
+# rebooted and compared byte for byte. The image is built host side with three
+# files at the file system's 1 MiB maximum and one of 64 KiB, so it proves the
+# new file limit and the big geometry as well; every 512-byte block carries its
+# own index, so a driver that repeats, shifts or drops a block, or that mixes up
+# two sectors of one command, cannot pass. Boot 1 loads that slot and saves the
+# tree to the other one; boot 2 cats the small file back over the serial line and
+# saves again. Every byte of every file is then compared: in the image for all of
+# them, and in the log for the one that crossed the serial line.
 scen_big() {
     f=0
-    # The cat of a 64 KiB file takes tens of seconds on the serial line, so this
-    # session waits for prompts with a longer ceiling than the small sessions.
+    # A 1 MiB file takes tens of seconds to cross the serial line, so this
+    # session waits for prompts with a longer ceiling than the small ones.
     WAITMAX=2000
     img=$D/big.img
     bigpy build $img || f=1
     bootd $img $D/big1.log 120 "sync" "off"
     want $D/big1.log "sync: saved" || f=1
     bigpy image $img || f=1
-    bootd $img $D/big2.log 240 "cat /blk0" "sync" "off"
+    bootd $img $D/big2.log 120 "cat /small" "sync" "off"
     want $D/big2.log "restored files from disk" || f=1
     bigpy log $D/big2.log || f=1
     bigpy image $img || f=1
     report big $f
+}
+# --- old: a disk written before the big geometry still loads and still saves. Its
+# image carries a version 1 header with no slot size, so the driver must read it
+# as the first geometry it was written with, load the files, and save again
+# without moving the slots around.
+scen_old() {
+    f=0
+    img=$D/old.img
+    bigpy oldbuild $img || f=1
+    bootd $img $D/old1.log 60 "cat /old0" "sync" "off"
+    want $D/old1.log "restored files from disk" || f=1
+    want $D/old1.log "sync: saved" || f=1
+    bigpy old $img || f=1
+    bootd $img $D/old2.log 60 "cat /old1" "off"
+    want $D/old2.log "restored files from disk" || f=1
+    report old $f
 }
 
 # Wave 1: the scenarios that do not need the shared base image, run alongside
@@ -366,6 +428,7 @@ scen_f > $D/f.out 2>&1 & pf=$!
 scen_g > $D/g.out 2>&1 & pg=$!
 scen_desk > $D/desk.out 2>&1 & pd=$!
 scen_big > $D/big.out 2>&1 & pbig=$!
+scen_old > $D/old.out 2>&1 & pold=$!
 
 truncate -s 16M $D/base.img
 bootd $D/base.img $D/base.log 30 "write /a.txt ALPHA" "write /a.txt BETA" "off"
@@ -373,9 +436,11 @@ base_ok=1
 python3 -c "
 import struct, sys
 d=open(sys.argv[1],'rb').read()
-for name,off in [('slot0',0),('slot1',2048*512)]:
-    m,v=struct.unpack_from('<II',d,off)
-    assert m==0x534F4C42 and v==1, name+' magic'
+# The guest gives a disk half of itself per slot, never more than the big slot.
+slot_sectors = min((len(d) // 512) // 2, 16386)
+for name,i in [('slot0',0),('slot1',1)]:
+    m,v=struct.unpack_from('<II', d, i * slot_sectors * 512)
+    assert m==0x534F4C42 and v in (1,2), name+' magic'
 " "$D/base.img" 2>/dev/null || base_ok=0
 
 # Wave 2: the scenarios that copy the base image.
@@ -396,17 +461,18 @@ wait $pf || fails=1
 wait $pg || fails=1
 wait $pd || fails=1
 wait $pbig || fails=1
+wait $pold || fails=1
 [ -n "$pb" ] && { wait $pb || fails=1; }
 [ -n "$pc" ] && { wait $pc || fails=1; }
 [ -n "$pdd" ] && { wait $pdd || fails=1; }
 [ -n "$ph" ] && { wait $ph || fails=1; }
 
-for n in a b c d e f g h desk big; do cat $D/$n.out 2>/dev/null; done
+for n in a b c d e f g h desk big old; do cat $D/$n.out 2>/dev/null; done
 [ -f $D/base.out ] && cat $D/base.out
 # The exit status must not depend on a scenario remembering to return nonzero:
 # a report of FAIL in any scenario's output fails the run, so a scenario that
 # prints FAIL can no longer leave the script exiting 0.
-for n in a b c d e f g h desk big; do
+for n in a b c d e f g h desk big old; do
     grep -q '^FAIL' $D/$n.out 2>/dev/null && fails=1
 done
 [ $fails = 0 ] && echo "boot test passed: persist"

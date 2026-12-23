@@ -15,3 +15,17 @@ test "a stale error bit does not block the next command" {
     assert ready_for_command(0x71) // DRDY | DF | stale ERR
     assert ready_for_command(0x21) // stale DF | stale ERR, idle
 }
+test "the geometry follows the disk, and never goes below the first one" {
+    // Two slots must fit, so a disk of 4096 sectors gives the old 2048-sector
+    // slots and nothing smaller is usable at all.
+    assert geometry(4096) == bloodos.store.SLOT_SECTORS
+    assert geometry(4095) == 0
+    assert geometry(0) == 0
+    // A bigger disk uses more of itself, but never past the big slot.
+    assert geometry(8192) == 4096
+    assert geometry(32768) == 16384 // half of the disk, just under the big slot
+    assert geometry(32772) == bloodos.store.BIG_SLOT_SECTORS
+    assert geometry(1_000_000) == bloodos.store.BIG_SLOT_SECTORS
+    // The big slot holds an 8 MiB tree: eight 1 MiB files plus their records.
+    assert bloodos.store.payload_max(bloodos.store.BIG_SLOT_SECTORS) >= 8 * 1048576
+}

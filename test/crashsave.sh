@@ -29,9 +29,12 @@ if [ -n "$kvm" ]; then ACC="-accel kvm -cpu host"; else ACC="-accel tcg"; fi
 D=build/crashsave
 rm -rf "$D"
 mkdir -p "$D"
-trap 'rm -rf "$D"' EXIT
 QEMU="qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot -display none -monitor none"
-BIG=716800   # bytes of payload: a save of the tree runs over a second under KVM,
+BIG=4194304  # bytes of payload, four 1 MiB files: a save of this tree
+             # takes tens of milliseconds, which is the window a kill aims at.
+SLOT=8320     # sectors per slot in the image: enough for the payload plus a
+             # header. The driver takes the geometry from the header, so it does
+             # not have to be the biggest one the machine offers.
              # a wide kill window. Spread over many files, because one file of
              # that size would be refused.
 
@@ -61,17 +64,17 @@ wait_prompt_after() {
     return 1
 }
 # Builds a disk image holding one valid slot: / (dir), /marker ("gen0"), then as
-# many payload files as BIG needs, with sequence 1; the second slot is blank.
-# The payload files are named /z.. so that /marker sorts first: its text then
-# sits in the very first payload sector, which is what the kill loop watches to
-# see a save begin. The payload is many files because the file system refuses a
-# single file larger than its own maximum, and because a payload of this size
-# makes the save long enough that a kill lands inside it.
+# many payload files as BIG needs, in the geometry SLOT says, with sequence 1;
+# the second slot is blank. The payload files are named /z.. so that /marker
+# sorts first: its text then sits in the very first payload sector, which is what
+# the kill loop watches to see a save begin. The header is version 2, so it says
+# which geometry the disk uses, and the payload is spread over many files because
+# the file system refuses a single file larger than its own maximum.
 make_image() {
     python3 -c "
 import struct, sys, zlib
-path, total = sys.argv[1], int(sys.argv[2])
-chunk = 65536
+path, total, slot_sectors = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+chunk = 1048576
 def node(kind, p, text=None):
     b = struct.pack('<BI', kind, len(p)) + p
     if text is not None: b += struct.pack('<I', len(text)) + text
@@ -85,71 +88,52 @@ while left > 0:
     i += 1
 payload = struct.pack('<Q', len(nodes))
 for n in nodes: payload += n
-head = struct.pack('<IIQQI', 0x534F4C42, 1, 1, len(payload), zlib.crc32(payload) & 0xFFFFFFFF)
+head = struct.pack('<IIQQIQ', 0x534F4C42, 2, 1, len(payload), zlib.crc32(payload) & 0xFFFFFFFF, slot_sectors)
 head += b'\x00' * (512 - len(head))
+assert len(payload) <= (slot_sectors - 1) * 512, 'the payload does not fit the slot'
 slot = head + payload
-slot += b'\x00' * ((2048 * 512) - len(slot))
-img = slot + b'\x00' * ((2 * 2048 * 512) - len(slot))
+slot += b'\x00' * ((slot_sectors * 512) - len(slot))
+img = slot + b'\x00' * ((2 * slot_sectors * 512) - len(slot))
 open(path, 'wb').write(img)
-" "$1" "$BIG"
+" "$1" "$BIG" "$SLOT"
 }
+# The slot geometry of the image, in bytes, for the watchers below.
+SLOT_BYTES=$((SLOT * 512))
 # first_probe <image> <snapshot>: remembers the first payload sector of both
 # slots, the bytes a save rewrites first (the marker sorts into them).
 first_probe() {
     python3 -c "
 import sys
-img, snap = sys.argv[1], sys.argv[2]
-SLOT = 2048 * 512
+img, snap, slot_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
 with open(img, 'rb') as fh:
     out = b''
     for slot in (0, 1):
-        fh.seek(slot * SLOT + 512)
+        fh.seek(slot * slot_bytes + 512)
         out += fh.read(512)
 open(snap, 'wb').write(out)
-" "$1" "$2"
+" "$1" "$2" "$SLOT_BYTES"
 }
 # first_change <image> <snapshot> <limit_seconds>: waits until one of those two
 # sectors differs from the snapshot, i.e. until the first byte of a save reaches
 # the image. Exits 0 when it changed, 1 when the limit passed without a change.
+# A save now takes only tens of milliseconds, so this must already be running
+# when the write is sent: starting it after would spend the whole window.
 first_change() {
     python3 -c "
 import sys, time
-img, snap, limit = sys.argv[1], sys.argv[2], float(sys.argv[3])
-SLOT = 2048 * 512
+img, snap, limit, slot_bytes = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
 want = open(snap, 'rb').read()
 start = time.time()
 while time.time() - start < limit:
     with open(img, 'rb') as fh:
         now = b''
         for slot in (0, 1):
-            fh.seek(slot * SLOT + 512)
+            fh.seek(slot * slot_bytes + 512)
             now += fh.read(512)
     if now != want: sys.exit(0)
-    time.sleep(0.002)
+    time.sleep(0.001)
 sys.exit(1)
-" "$1" "$2" "$3"
-}
-# measure_save <worker>: one boot that writes and is allowed to finish, printing
-# how many milliseconds the save took from its first byte on the disk to the
-# prompt after it. The loop aims its kills at a span of that length.
-measure_save() {
-    m_w=$1; m_img=$2; m_log=$D/w$m_w.measure.log
-    m_snap=$D/w$m_w.snap
-    rm -f $m_log
-    timeout 60 $QEMU -serial stdio -drive file=$m_img,format=raw,if=ide,index=0,media=disk $ACC <$fifo >$m_log 2>&1 &
-    m_pid=$!
-    wait_prompt $m_log 400
-    first_probe $m_img $m_snap
-    m_at=$(wc -c <"$m_log" 2>/dev/null || echo 0)
-    printf 'write /marker measure\r' >&3
-    m_t0=$(now_ms)
-    first_change $m_img $m_snap 30
-    m_t1=$(now_ms)
-    wait_prompt_after $m_log "$m_at" 400
-    m_t2=$(now_ms)
-    printf 'off\r' >&3
-    wait $m_pid 2>/dev/null
-    echo $((m_t2 - m_t1))
+" "$1" "$2" "$3" "$SLOT_BYTES"
 }
 
 worker() {
@@ -159,24 +143,23 @@ worker() {
     snap=$D/w$w.snap
     mkfifo $fifo
     exec 3<>$fifo
-    make_image $img
-    truncate -s 4M $img
+    if ! make_image $img; then echo "worker $w: could not build the image" > $D/w$w.out; return 1; fi
     f=0; moments=0; olds=0; news=0
     n_before=0; n_during=0; n_after=0
-    # How long one save of this tree takes, measured with the same load as the
-    # loop below. Kills are aimed at a fraction of it.
-    save_ms=$(measure_save $w $img)
-    case $save_ms in ''|*[!0-9]*) save_ms=1000 ;; esac
+    # How long one save of this tree takes, until the loop measures its own.
+    save_ms=1000
     i=1
     while [ $i -le $PER ]; do
         gen=$(( (w - 1) * PER + i ))
         new="gen$gen"
         log1=$D/w$w-$i.a.log
         log2=$D/w$w-$i.b.log
-        # Boot 1: read the old marker, then start a write (its autosave writes
-        # the big tree) and kill -9 while that save is in flight. No timeout
-        # wrapper here: $! must be QEMU's own pid so the kill below lands on
-        # QEMU (a timeout child would be orphaned).
+        # Boot 1: read the old marker, time one save of the tree, then start a
+        # second and kill -9 while that one is in flight. The timing happens
+        # here rather than once at the start because the span changes with the
+        # load on the machine, and a stale number aims the kill past the end.
+        # No timeout wrapper on QEMU: $! must be its own pid so the kill lands
+        # on QEMU (a timeout child would be orphaned).
         rm -f $log1
         $QEMU -serial stdio -drive file=$img,format=raw,if=ide,index=0,media=disk $ACC <$fifo >$log1 2>&1 &
         qpid=$!
@@ -185,17 +168,42 @@ worker() {
         at=$(wc -c <"$log1" 2>/dev/null || echo 0)
         wait_prompt_after $log1 "$at" 200
         old=$(tr -d '\r' <"$log1" | grep -a '^gen[0-9]' | head -1)
-        # Watch the first payload sectors, send the write, and wait for the
-        # first byte of the save to reach the image before aiming the kill.
+        # Time a save without touching the marker: a scratch file, watched from
+        # its first byte on the disk to the prompt that follows it.
+        first_probe $img $snap
+        at_time=$(wc -c <"$log1" 2>/dev/null || echo 0)
+        first_change $img $snap 30 >$D/fc$w.out 2>&1 &
+        fc_pid=$!
+        printf 'write /probe %s\r' "$gen" >&3
+        wait $fc_pid
+        m_t1=$(now_ms)
+        wait_prompt_after $log1 "$at_time" 400
+        timed=$(( $(now_ms) - m_t1 ))
+        [ $timed -gt 0 ] && save_ms=$timed
+        # Watch the first payload sectors again, write the marker, and aim the
+        # kill inside the span just measured. The watcher starts before the
+        # write: the save lasts only tens of milliseconds, and starting the
+        # watcher after would spend the window on the watcher.
         first_probe $img $snap
         at_send=$(wc -c <"$log1" 2>/dev/null || echo 0)
+        first_change $img $snap 30 >$D/fc$w.out 2>&1 &
+        fc_pid=$!
         printf 'write /marker %s\r' "$new" >&3
-        if first_change $img $snap 30; then
+        wait $fc_pid
+        if [ $? = 0 ]; then
             changed=1
-            # Every fourth kill aims at the very end of the save, where the
-            # header is written; the rest land somewhere in the payload.
-            if [ $((i % 4)) = 0 ]; then pct=$(( 93 + $(rand 8) )); else pct=$(rand 76); fi
-            sleep_ms $(( save_ms * pct / 100 ))
+            # Every fourth kill aims at the very end of the save, a few
+            # milliseconds before it ends, where the header goes; the rest land
+            # somewhere in the payload. The aim is in milliseconds because the
+            # slop of watching and of sleeping is a few milliseconds, not a
+            # percentage of the save.
+            if [ $((i % 4)) = 0 ]; then
+                delay=$(( save_ms - 2 - $(rand 7) ))
+                [ $delay -lt 0 ] && delay=0
+            else
+                delay=$(( save_ms * $(rand 76) / 100 ))
+            fi
+            sleep_ms $delay
         else
             changed=0
         fi

@@ -45,13 +45,13 @@ test "a tree round trips through bytes" {
 test "a packed slot round trips through head and payload" {
     let f = sample()
     let payload = encode(f)?
-    let slot = pack(7, payload.view_of())?
+    let slot = pack(7, payload.view_of(), SLOT_SECTORS)?
     assert slot.len() == SLOT_BYTES
     let head_b = slot.view_of()[0..SECTOR]
     let pl = slot.view_of()[SECTOR..SECTOR + payload.len()]
     let g = unpack(head_b, pl)?
     assert g.read("/a/b.txt")? == "hello"
-    let head = head_parse(head_b) ?? Head { seq: 0, length: 0, crc: 0 }
+    let head = head_parse(head_b) ?? Head { seq: 0, length: 0, crc: 0, slot: 0 }
     assert head.seq == 7
     assert head.length == payload.len()
 }
@@ -77,7 +77,7 @@ test "every flipped payload byte is handled, never a trap" {
 
 test "a damaged header is refused" {
     let payload = encode(sample())?
-    let head_b = head_pack(3, payload.len(), crc32(payload))
+    let head_b = head_pack(3, payload.len(), crc32(payload), SLOT_SECTORS)
     // Wrong magic.
     let bad = head_b.clone()
     bad[0] = bad[0] ^ 0xFF
@@ -92,8 +92,8 @@ test "a damaged header is refused" {
 
 test "both slots damaged picks nothing" {
     let payload = encode(sample())?
-    let h0 = head_pack(1, payload.len(), 0xAAAA_AAAA) // crc will not match
-    let h1 = head_pack(2, payload.len(), 0xBBBB_BBBB)
+    let h0 = head_pack(1, payload.len(), 0xAAAA_AAAA, SLOT_SECTORS) // crc will not match
+    let h1 = head_pack(2, payload.len(), 0xBBBB_BBBB, SLOT_SECTORS)
     let empty = Vec.new<u8>()
     assert pick_index(h0.view_of(), empty.view_of(), h1.view_of(), empty.view_of()) is .None
     // Also when the headers themselves are garbage.
@@ -103,26 +103,26 @@ test "both slots damaged picks nothing" {
 
 test "the older slot wins when the newer is broken" {
     let p0 = encode(sample())?
-    let h0 = head_pack(5, p0.len(), crc32(p0)) // slot 0: valid, seq 5
+    let h0 = head_pack(5, p0.len(), crc32(p0), SLOT_SECTORS) // slot 0: valid, seq 5
     let p1 = p0.clone()
     p1[0] = p1[0] ^ 0xFF // slot 1 payload damaged
-    let h1 = head_pack(7, p1.len(), crc32(p0)) // header claims seq 7 but crc of the old bytes
+    let h1 = head_pack(7, p1.len(), crc32(p0), SLOT_SECTORS) // header claims seq 7 but crc of the old bytes
     assert pick_index(h0.view_of(), p0.view_of(), h1.view_of(), p1.view_of()) is .Some(0)
     // Repair slot 1 and the newer one must win.
-    let h1_ok = head_pack(7, p1.len(), crc32(p1))
+    let h1_ok = head_pack(7, p1.len(), crc32(p1), SLOT_SECTORS)
     assert pick_index(h0.view_of(), p0.view_of(), h1_ok.view_of(), p1.view_of()) is .Some(1)
 }
 
 test "a tree too large for a slot is refused" {
     let big = bloodos.fs.Fs.new()
     for i in 0..20u64 {
-        big.write("/big${i}", std.text.repeat("a", 65536))?
+        big.write("/big${i}", std.text.repeat("a", 1048576))?
     }
     let r = try { encode(big)? }
     match r { .Err(e) => assert e == .TooBig, .Ok(_) => assert false }
     let huge = std.bytes.Bytes.new()
     for _ in 0..MAX_PAYLOAD + 1 { huge.push_byte(0) }
-    let r2 = try { pack(1, huge.view_of())? }
+    let r2 = try { pack(1, huge.view_of(), SLOT_SECTORS)? }
     match r2 { .Err(e) => assert e == .TooBig, .Ok(_) => assert false }
 }
 
@@ -138,16 +138,16 @@ test "a header with a sequence above 2^63 is invalid" {
     // halted the machine. Sequences in the top half of the range are now
     // refused; the largest accepted one still parses and one more is safe.
     let payload = encode(sample())?
-    let top = head_pack(0x8000_0000_0000_0000, payload.len(), crc32(payload))
+    let top = head_pack(0x8000_0000_0000_0000, payload.len(), crc32(payload), SLOT_SECTORS)
     assert head_parse(top.view_of()) is .None
-    let max = head_pack(0xFFFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload))
+    let max = head_pack(0xFFFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload), SLOT_SECTORS)
     assert head_parse(max.view_of()) is .None
-    let ok = head_pack(0x7FFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload))
-    let h = head_parse(ok.view_of()) ?? Head { seq: 0, length: 0, crc: 0 }
+    let ok = head_pack(0x7FFF_FFFF_FFFF_FFFF, payload.len(), crc32(payload), SLOT_SECTORS)
+    let h = head_parse(ok.view_of()) ?? Head { seq: 0, length: 0, crc: 0, slot: 0 }
     assert h.seq == 0x7FFF_FFFF_FFFF_FFFF
     // A slot carrying the huge sequence never wins a pick, whatever the other.
     let p0 = encode(sample())?
-    let h_good = head_pack(2, p0.len(), crc32(p0))
+    let h_good = head_pack(2, p0.len(), crc32(p0), SLOT_SECTORS)
     let empty = Vec.new<u8>()
     assert pick_index(h_good.view_of(), p0.view_of(), max.view_of(), empty.view_of()) is .Some(0)
 }
@@ -168,4 +168,45 @@ test "a deeply nested tree round trips (explicit-stack walk)" {
     let g = decode(bytes.view_of())?
     assert g.is_dir("/${path}")
     assert g.list("/")?.len() == 1
+}
+
+test "a version 1 header still loads and means the small geometry" {
+    // Old disks carry a 28-byte header with no slot size. It must still parse,
+    // and its slot must be the small one it was written with, so the second
+    // slot is looked for at the old offset.
+    let payload = encode(sample())?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(1)
+    b.push_u64_le(4)
+    b.push_u64_le(payload.len())
+    b.push_u32_le(crc32(payload))
+    while b.len() < SECTOR { b.push_byte(0) }
+    let old = b.clone().into_vec()
+    let h = head_parse(old.view_of()) ?? Head { seq: 0, length: 0, crc: 0, slot: 0 }
+    assert h.seq == 4
+    assert h.slot == SLOT_SECTORS
+    assert h.length == payload.len()
+    // A version nobody knows is refused, and so is a slot size we never write.
+    let f2 = std.bytes.Bytes.new()
+    f2.push_u32_le(MAGIC)
+    f2.push_u32_le(3)
+    f2.push_u64_le(4)
+    f2.push_u64_le(payload.len())
+    f2.push_u32_le(crc32(payload))
+    while f2.len() < SECTOR { f2.push_byte(0) }
+    assert head_parse(f2.into_vec().view_of()) is .None
+    let huge = head_pack(1, payload.len(), crc32(payload), bloodos.store.BIG_SLOT_SECTORS + 1)
+    assert head_parse(huge.view_of()) is .None
+}
+
+test "the big geometry holds a tree of eight 1 MiB files" {
+    let f = bloodos.fs.Fs.new()
+    for i in 0..8u64 { f.write("/big${i}", std.text.repeat("a", 1048576))? }
+    let payload = encode(f)?
+    assert payload.len() <= payload_max(BIG_SLOT_SECTORS)
+    let head = head_pack(9, payload.len(), crc32(payload), BIG_SLOT_SECTORS)
+    let h = head_parse(head.view_of()) ?? Head { seq: 0, length: 0, crc: 0, slot: 0 }
+    assert h.slot == BIG_SLOT_SECTORS
+    assert unpack(head.view_of(), payload.view_of())?.list("/")?.len() == 8
 }

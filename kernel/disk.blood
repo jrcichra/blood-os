@@ -1,10 +1,12 @@
-/// A thin ATA PIO driver for the primary master disk: IDENTIFY to find it and
-/// learn its size, 28-bit LBA reads and writes of 512-byte sectors in runs of
-/// up to MAX_RUN sectors per command, and a cache flush. Every sector's data
-/// moves with one `rep insl` / `rep outsl` after waiting for DRQ, so a sector
-/// costs one instruction instead of 256 port writes. Every wait has a timeout
-/// and checks BSY/DRQ/ERR/DF, so a missing, foreign or wedged disk never hangs
-/// the machine and is never written over.
+/// A thin ATA driver for the primary master disk: IDENTIFY to find it and learn
+/// its size, 28-bit LBA reads and writes of 512-byte sectors in runs, and a
+/// cache flush. Sectors move by bus master DMA when the machine's IDE controller
+/// has one, and over port I/O when it has not: one `rep insl` / `rep outsl` per
+/// sector after waiting for DRQ. Port I/O is slow under a hypervisor, where every
+/// port access is a VM exit and a hypervisor does not batch string out, so DMA
+/// is preferred and port I/O is the fallback. Every wait has a timeout and
+/// checks BSY/DRQ/ERR/DF, so a missing, foreign or wedged disk never hangs the
+/// machine and is never written over.
 namespace bloodos.disk
 
 /// What the disk turned out to be, decided once when it is probed.
@@ -39,6 +41,18 @@ pub struct State {
     pub slot: u64 = 1
     /// The verdict from probing; NoDisk until a disk is found.
     pub status: Status = .NoDisk
+    /// Sectors per slot, the geometry in use: from the first header that parses,
+    /// or from the disk's size when it holds none of ours yet.
+    pub slot_sectors: u64 = bloodos.store.SLOT_SECTORS
+}
+
+/// The geometry a disk of `sectors` sectors gets: as much of it as two slots
+/// need, never more than the big slot, and never less than the first geometry.
+/// 0 means the disk is too small for two slots at all.
+pub fn geometry(sectors: u64) -> u64 {
+    let half = sectors / 2
+    let slot = if half > bloodos.store.BIG_SLOT_SECTORS { bloodos.store.BIG_SLOT_SECTORS } else { half }
+    if slot < bloodos.store.SLOT_SECTORS { 0 } else { slot }
 }
 
 // Primary bus ports.
@@ -64,6 +78,9 @@ const BAD: u8 = ERR | DF
 const CMD_IDENTIFY: u8 = 0xEC
 const CMD_READ: u8 = 0x20
 const CMD_WRITE: u8 = 0x30
+/// The DMA forms of the two: the bus master engine only answers these.
+const CMD_READ_DMA: u8 = 0xC8
+const CMD_WRITE_DMA: u8 = 0xCA
 const CMD_FLUSH: u8 = 0xE7
 
 /// A generous wait for a real command, in timer ticks (100 Hz): two seconds.
@@ -143,6 +160,143 @@ priv fn wait_drq(start: u64) -> bool needs { bloodos.hw.Hw } {
     }
 }
 
+
+// --- bus master DMA ----------------------------------------------------------
+/// BAR4 of the IDE controller; its low bits only say what kind of bar it is.
+const BAR4: u64 = 0x20
+/// Bits 0 and 2 of the PCI command register: I/O space and bus mastering.
+const PCI_IO_MASTER: u32 = 0x05
+/// The bus master command register: bit 0 starts the engine and bit 3 says the
+/// controller writes to memory, which is a disk read. Either bit alone does
+/// nothing, which is why a wrong value here looks like a dead controller.
+const BM_START: u8 = 0x01
+const BM_TO_MEM: u8 = 0x08
+/// The status register: writing bits 1 and 2 clears error and interrupt.
+const BM_CLEAR: u8 = 0x06
+const BM_ERR: u8 = 0x02
+const BM_DONE: u8 = 0x04
+/// Where the descriptor table and the buffer live: low memory nothing else uses
+/// after boot, the way the network card's rings do. Both are aligned to their
+/// own size, so neither crosses a 64 KiB boundary, and the table's address is
+/// 4-byte aligned as the controller asks.
+const DMA_BUF: u64 = 0x80000
+const DMA_PRD: u64 = 0x88000
+/// Sectors one descriptor carries: 32 KiB, so the byte count fits a word.
+const DMA_SECTORS: u64 = 64
+/// The last descriptor's flags: bit 31 of its second dword, the word that comes
+/// after the byte count, marks the end of the table.
+const BM_LAST: u32 = 0x8000_0000
+
+/// The base of this machine's IDE bus master region, or 0 when it has no
+/// controller that can do it: a device of class 01 01 whose program interface is
+/// PCI native, with its base in an I/O bar. Also gives it I/O space and bus
+/// mastering in the PCI command register; asking twice is harmless.
+pub fn dma_base() -> u64 needs { bloodos.hw.Hw } {
+    for slot in 0..8u64 {
+        for func in 0..8u64 {
+            if bloodos.hw.pci_read_fn(slot, func, 0) == 0xFFFF_FFFF { continue }
+            let cls = bloodos.hw.pci_read_fn(slot, func, 8)
+            let is_ide = ((cls >> 24) & 0xFF) == 1 && ((cls >> 16) & 0xFF) == 1 && (cls >> 8) & 0x80 != 0
+            if !is_ide { continue }
+            let bar = bloodos.hw.pci_read_fn(slot, func, BAR4)
+            if bar == 0 || bar == 0xFFFF_FFFF || (bar & 1) == 0 { continue }
+            let cmd = bloodos.hw.pci_read_fn(slot, func, 4)
+            if cmd != 0xFFFF_FFFF && (cmd & PCI_IO_MASTER) != PCI_IO_MASTER {
+                bloodos.hw.pci_write_fn(slot, func, 4, cmd | PCI_IO_MASTER)
+            }
+            return (bar & 0xFFFC).to_u64()
+        }
+    }
+    0
+}
+
+/// One bus master command: `cmd` (a DMA read or a DMA write) for `sectors`
+/// sectors at `lba`, moved between the disk and the buffer. The controller is
+/// stopped, told where the descriptor table is and cleared, given its direction,
+/// then the ATA command, and only then started. The wait ends on the engine's
+/// interrupt bit, or on its error bit or the timeout, and afterwards the disk's
+/// own status is checked the way a port command's is. False on any of that, so
+/// the caller falls back to port I/O.
+priv fn dma_xfer(base: u64, cmd: u8, dir: u8, lba: u64, sectors: u64) -> bool needs { bloodos.hw.Hw } {
+    let t0 = bloodos.hw.Hw.ticks()
+    if !wait_bsy(t0) { return false }
+    bloodos.hw.Hw.outb(base.to_u16(), 0)
+    bloodos.hw.Hw.outl((base + 4).to_u16(), DMA_PRD.to_u32())
+    bloodos.hw.Hw.outb((base + 2).to_u16(), BM_CLEAR)
+    bloodos.hw.Hw.outb(base.to_u16(), dir)
+    // One descriptor: the buffer, the byte count (zero there would mean 64 KiB)
+    // and the end-of-table flag in the word after the count.
+    bloodos.hw.Hw.store(DMA_PRD, DMA_BUF.to_u32())
+    bloodos.hw.Hw.store(DMA_PRD + 4, (sectors * bloodos.store.SECTOR).to_u32() | BM_LAST)
+    issue(cmd, lba, sectors)
+    bloodos.hw.Hw.outb(base.to_u16(), dir | BM_START)
+    let t1 = bloodos.hw.Hw.ticks()
+    while true {
+        let st = bloodos.hw.Hw.inb((base + 2).to_u16())
+        if st & BM_ERR != 0 { return false }
+        if st & BM_DONE != 0 { break }
+        if bloodos.hw.Hw.ticks() - t1 > TIMEOUT { return false }
+    }
+    bloodos.hw.Hw.outb(base.to_u16(), 0)
+    bloodos.hw.Hw.outb((base + 2).to_u16(), BM_CLEAR)
+    let t2 = bloodos.hw.Hw.ticks()
+    while true {
+        let st = bloodos.hw.Hw.inb(STAT_CMD)
+        if st == 0xFF { return false }
+        if st & BAD != 0 { return false }
+        if st & BSY == 0 { break }
+        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
+    }
+    true
+}
+
+/// Reads `count` sectors from `lba` into `out` by bus master DMA. False when the
+/// machine has no controller or anything fails; a failed run may leave part of
+/// itself appended to `out`.
+priv fn dma_read(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
+    let base = dma_base()
+    if base == 0 { return false }
+    let at = lba
+    let left = count
+    while left > 0 {
+        let n = if left > DMA_SECTORS { DMA_SECTORS } else { left }
+        if !dma_xfer(base, CMD_READ_DMA, BM_TO_MEM, at, n) { return false }
+        // The controller left the run in the buffer; take it, four bytes at a time.
+        for i in 0..n * bloodos.store.SECTOR / 4 {
+            let w = bloodos.hw.Hw.load(DMA_BUF + i * 4)
+            for k in 0..4u64 { out.push(((w >> (k * 8).to_u32()) & 0xFF).to_u8()) }
+        }
+        at += n
+        left -= n
+    }
+    true
+}
+
+/// Writes `count` sectors at `lba` from `data` (exactly count * 512 bytes) by
+/// bus master DMA. The controller moves data out of the buffer, so every run is
+/// copied there first. False when the machine has no controller or anything
+/// fails.
+priv fn dma_write(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
+    let base = dma_base()
+    if base == 0 { return false }
+    let at = lba
+    let left = count
+    let sent: u64 = 0
+    while left > 0 {
+        let n = if left > DMA_SECTORS { DMA_SECTORS } else { left }
+        let from = sent * bloodos.store.SECTOR
+        for i in 0..n * bloodos.store.SECTOR / 4 {
+            let j = from + i * 4
+            let w = data[j].to_u32() | (data[j + 1].to_u32() << 8) | (data[j + 2].to_u32() << 16) | (data[j + 3].to_u32() << 24)
+            bloodos.hw.Hw.store(DMA_BUF + i * 4, w)
+        }
+        if !dma_xfer(base, CMD_WRITE_DMA, 0, at, n) { return false }
+        sent += n
+        at += n
+        left -= n
+    }
+    true
+}
 /// Sets up an LBA command for `count` sectors at `lba`. Call only once BSY is
 /// clear.
 priv fn issue(cmd: u8, lba: u64, count: u64) -> () needs { bloodos.hw.Hw } {
@@ -154,11 +308,25 @@ priv fn issue(cmd: u8, lba: u64, count: u64) -> () needs { bloodos.hw.Hw } {
     bloodos.hw.Hw.outb(STAT_CMD, cmd)
 }
 
+/// Reads `count` sectors from `lba`, appending their bytes to `out`, by bus
+/// master DMA when the machine has a controller and over port I/O otherwise.
+/// Refuses runs that reach past the end of the disk.
+pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
+    if count == 0 { return true }
+    if lba >= limit || count > limit - lba { return false }
+    let was = out.len()
+    if dma_read(lba, count, limit, mut out) { return true }
+    // A DMA run that failed may have appended part of itself: give it back
+    // before the port path reads the same sectors again.
+    out.truncate(was)
+    pio_read(lba, count, limit, mut out)
+}
+
 /// Reads `count` sectors from `lba`, appending their bytes to `out` over port
 /// I/O. The run is split into commands of at most MAX_RUN sectors; before every
 /// sector the driver waits for DRQ and then moves the 512 bytes with one
 /// `rep insl`. Refuses runs that reach past the end of the disk.
-pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
+priv fn pio_read(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
     if count == 0 { return true }
     if lba >= limit || count > limit - lba { return false }
     let scratch: Vec<u8> = Vec.with_capacity(bloodos.store.SECTOR)
@@ -190,10 +358,21 @@ pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool need
 }
 
 /// Writes `count` sectors starting at `lba` from `data` (exactly
+/// count * 512 bytes) by bus master DMA when the machine has a controller and
+/// over port I/O otherwise. Refuses runs past the end of the disk.
+pub fn write_run(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
+    if count == 0 { return true }
+    if lba >= limit || count > limit - lba { return false }
+    if data.len() != count * bloodos.store.SECTOR { return false }
+    if dma_write(lba, count, limit, data) { return true }
+    pio_write(lba, count, limit, data)
+}
+
+/// Writes `count` sectors starting at `lba` from `data` (exactly
 /// count * 512 bytes) over port I/O. The run is split into commands of at most
 /// MAX_RUN sectors; before every sector the driver waits for DRQ and then moves
 /// the 512 bytes with one `rep outsl`. Refuses runs past the end of the disk.
-pub fn write_run(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
+priv fn pio_write(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
     if count == 0 { return true }
     if lba >= limit || count > limit - lba { return false }
     if data.len() != count * bloodos.store.SECTOR { return false }
@@ -251,16 +430,22 @@ pub fn flush() -> bool needs { bloodos.hw.Hw } {
     true
 }
 
-/// True when every sector of both slots is zero, i.e. the disk is blank.
-/// Reads with an early exit, so a foreign disk is rejected after one sector.
-priv fn is_blank(limit: u64) -> bool needs { bloodos.hw.Hw } {
-    let total = 2 * bloodos.store.SLOT_SECTORS
-    let buf: Vec<u8> = Vec.new()
-    for lba in 0..total {
-        if lba >= limit { return false }
+/// True when every sector of both slots is zero, i.e. the disk is blank. Reads
+/// in runs of MAX_RUN sectors, so a big geometry costs a handful of commands,
+/// and stops at the first non-zero byte, so a foreign disk is rejected at once.
+priv fn is_blank(st: State) -> bool needs { bloodos.hw.Hw } {
+    let limit = st.sectors
+    if limit < 2 * st.slot_sectors { return false }
+    let total = 2 * st.slot_sectors
+    let buf: Vec<u8> = Vec.with_capacity(MAX_RUN * bloodos.store.SECTOR)
+    let lba: u64 = 0
+    while lba < total {
+        let n = if total - lba > MAX_RUN { MAX_RUN } else { total - lba }
         buf.clear()
-        if !read_sector(lba, limit, mut buf) { return false }
-        for b in buf.view_of() { if b != 0 { return false } }
+        if !read_run(lba, n, limit, mut buf) { return false }
+        let have = if buf.len() > n * bloodos.store.SECTOR { n * bloodos.store.SECTOR } else { buf.len() }
+        for i in 0..have { if buf[i] != 0 { return false } }
+        lba += n
     }
     true
 }
@@ -269,17 +454,24 @@ priv fn is_blank(limit: u64) -> bool needs { bloodos.hw.Hw } {
 /// header last (the commit point), then a flush. Never touches the other slot.
 priv fn write_tree(mut st: State, target: u64, seq: u64, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
     let limit = st.sectors
-    if limit < 2 * bloodos.store.SLOT_SECTORS { return false }
+    if limit < 2 * st.slot_sectors { return false }
     let payload = try { bloodos.store.encode(f)? } catch { _ => return false }
     let length = payload.len()
-    let base = target * bloodos.store.SLOT_SECTORS
-    let data_sectors = (length + bloodos.store.SECTOR - 1) / bloodos.store.SECTOR
-    // One padded buffer for the whole payload, then runs of sectors per command.
-    let padded = std.bytes.Bytes.with_capacity(data_sectors * bloodos.store.SECTOR)
-    padded.push_bytes(payload)
-    while padded.len() < data_sectors * bloodos.store.SECTOR { padded.push_byte(0) }
-    if !write_run(base + 1, data_sectors, limit, padded.view_of()) { return false }
-    let head = bloodos.store.head_pack(seq, length, bloodos.store.crc32(payload))
+    if length > bloodos.store.payload_max(st.slot_sectors) { return false }
+    let base = target * st.slot_sectors
+    // Whole sectors go straight from the encoded tree, so a big save does not
+    // need a second copy of it; only the last, partly filled sector is padded.
+    let whole = length / bloodos.store.SECTOR
+    if whole > 0 {
+        if !write_run(base + 1, whole, limit, payload[0..whole * bloodos.store.SECTOR]) { return false }
+    }
+    if length % bloodos.store.SECTOR != 0 {
+        let tail = std.bytes.Bytes.with_capacity(bloodos.store.SECTOR)
+        tail.push_bytes(payload[whole * bloodos.store.SECTOR..length])
+        while tail.len() < bloodos.store.SECTOR { tail.push_byte(0) }
+        if !write_sector(base + 1 + whole, limit, tail.view_of()) { return false }
+    }
+    let head = bloodos.store.head_pack(seq, length, bloodos.store.crc32(payload), st.slot_sectors)
     if !write_sector(base, limit, head.view_of()) { return false }
     flush()
 }
@@ -289,12 +481,19 @@ priv fn write_tree(mut st: State, target: u64, seq: u64, f: bloodos.fs.Fs) -> bo
 /// and `st.slot`. A blank disk is Empty; foreign and damaged disks are left be.
 pub fn load(mut st: State) -> Option<bloodos.fs.Fs> needs { bloodos.hw.Hw } {
     let limit = st.sectors
-    if limit < 2 * bloodos.store.SLOT_SECTORS { st.status = .TooSmall; return .None }
+    st.slot_sectors = geometry(limit)
+    if st.slot_sectors == 0 { st.status = .TooSmall; return .None }
+    // Slot 0 sits at sector 0 whatever the geometry, so its header decides it:
+    // a disk written with the small slots keeps them, even on a big disk.
+    let first: Vec<u8> = Vec.new()
+    if read_sector(0, limit, mut first) {
+        if bloodos.store.head_parse(first.view_of()) is .Some(h) { st.slot_sectors = h.slot }
+    }
     let heads: Vec<Vec<u8>> = Vec.new()
     let payloads: Vec<Vec<u8>> = Vec.new()
     let any_ours = false
     for slot in 0..2u64 {
-        let base = slot * bloodos.store.SLOT_SECTORS
+        let base = slot * st.slot_sectors
         let head_b: Vec<u8> = Vec.new()
         if !read_sector(base, limit, mut head_b) { heads.push(Vec.new()); payloads.push(Vec.new()); continue }
         let head = match bloodos.store.head_parse(head_b.view_of()) { .Some(h) => h, .None => { heads.push(head_b); payloads.push(Vec.new()); continue } }
@@ -320,7 +519,7 @@ pub fn load(mut st: State) -> Option<bloodos.fs.Fs> needs { bloodos.hw.Hw } {
         return .Some(tree)
     }
     // Neither slot is ours: blank, or someone else's data.
-    if is_blank(limit) { st.status = .Empty; return .None }
+    if is_blank(st) { st.status = .Empty; return .None }
     st.status = .Foreign
     .None
 }
@@ -342,7 +541,8 @@ pub fn save(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
 /// header so an old slot can never win a pick again. Bypasses the Empty or
 /// Foreign verdict on purpose.
 pub fn format(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
-    if st.sectors < 2 * bloodos.store.SLOT_SECTORS { return false }
+    st.slot_sectors = geometry(st.sectors)
+    if st.slot_sectors == 0 { return false }
     // A header that does not parse can never win, so only parseable headers
     // count; the new sequence sits above all of them (saturated, so a
     // garbage header claiming the maximum cannot trap the arithmetic).
@@ -353,7 +553,7 @@ pub fn format(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
     // without it an old slot with a higher sequence would come back.
     let blank: Vec<u8> = Vec.new()
     for _ in 0..bloodos.store.SECTOR { blank.push(0) }
-    if !write_sector(bloodos.store.SLOT_SECTORS, st.sectors, blank.view_of()) { return false }
+    if !write_sector(st.slot_sectors, st.sectors, blank.view_of()) { return false }
     st.status = .Ready
     st.seq = seq
     st.slot = 0
@@ -367,7 +567,7 @@ priv fn top_seq(st: State) -> u64 needs { bloodos.hw.Hw } {
     let top: u64 = 0
     for slot in 0..2u64 {
         let b: Vec<u8> = Vec.new()
-        if read_sector(slot * bloodos.store.SLOT_SECTORS, limit, mut b) {
+        if read_sector(slot * st.slot_sectors, limit, mut b) {
             if bloodos.store.head_parse(b.view_of()) is .Some(h) {
                 if h.seq > top { top = h.seq }
             }
