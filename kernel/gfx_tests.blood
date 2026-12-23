@@ -1,0 +1,429 @@
+namespace bloodos.gfx
+
+const RED: u32 = 0xFF0000
+const GREEN: u32 = 0x00FF00
+const BLUE: u32 = 0x0000FF
+const WHITE: u32 = 0xFFFFFF
+const BLACK: u32 = 0x000000
+
+fn rect(x: i64, y: i64, w: i64, h: i64) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+/// Every glyph is a single pixel in its top-left corner: row 0 is 0b10000000, the rest empty.
+fn dot_font() -> Font {
+    Font.new(font_with(0x80))
+}
+
+/// 256 glyphs where row 0 is `r0` and the remaining 15 rows are zero.
+fn font_with(r0: u8) -> Vec<u8> {
+    let g: Vec<u8> = Vec.new()
+    for _ in 0..256u64 {
+        g.push(r0)
+        for _ in 0..15u64 { g.push(0) }
+    }
+    g
+}
+
+test "rect: contains respects boundaries" {
+    let r = rect(2, 3, 4, 5)
+    assert !r.contains(1, 3)
+    assert r.contains(2, 3)
+    assert r.contains(5, 7)
+    assert !r.contains(6, 3)
+    assert !r.contains(2, 2)
+    assert !r.contains(2, 8)
+    assert !rect(0, 0, 0, 5).contains(0, 0)
+    assert !rect(0, 0, 4, 0).contains(0, 0)
+    assert !rect(0, 0, -3, 5).contains(-1, 0)
+}
+
+test "rect: contains clamps absurd coordinates without trapping" {
+    let r = rect(0, 0, 10, 10)
+    assert !r.contains(std.i64.MIN, 0)
+    assert !r.contains(std.i64.MAX, 0)
+    assert !r.contains(1000000000000, 0)
+    let big = rect(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX)
+    assert big.contains(-50000, -50000)
+    let _ = big.contains(0, 0)
+}
+
+test "rect: intersect" {
+    let a = rect(0, 0, 10, 10)
+    assert a.intersect(rect(5, 5, 10, 10)) == rect(5, 5, 5, 5)
+    assert a.intersect(rect(20, 0, 5, 5)) == rect(20, 0, 0, 0)
+    assert a.intersect(rect(10, 0, 5, 5)) == rect(10, 0, 0, 0)
+    assert a.intersect(rect(-5, -5, 10, 10)) == rect(0, 0, 5, 5)
+    assert a.intersect(rect(-100, -100, 200, 200)) == rect(0, 0, 10, 10)
+    assert a.intersect(rect(0, 0, 0, 0)) == rect(0, 0, 0, 0)
+    let _ = a.intersect(rect(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX))
+}
+
+test "rect: inset" {
+    let r = rect(0, 0, 10, 10)
+    assert r.inset(2) == rect(2, 2, 6, 6)
+    assert r.inset(5) == rect(5, 5, 0, 0)
+    assert r.inset(100) == rect(100, 100, 0, 0)
+    assert r.inset(-2) == rect(-2, -2, 14, 14)
+    assert rect(0, 0, 1, 1).inset(1) == rect(1, 1, 0, 0)
+    let _ = r.inset(std.i64.MAX)
+    let _ = r.inset(std.i64.MIN)
+}
+
+test "font: pads, cuts and keeps content" {
+    let empty = Font.new(Vec.new())
+    assert empty.glyphs.len() == 4096
+    assert empty.glyphs[0] == 0 && empty.glyphs[4095] == 0
+    let big: Vec<u8> = Vec.new()
+    for i in 0..5000u64 { big.push(i.to_u8()) }
+    let f = Font.new(big)
+    assert f.glyphs.len() == 4096
+    assert f.glyphs[0] == 0 && f.glyphs[255] == 255 && f.glyphs[256] == 0
+    let exact: Vec<u8> = Vec.new()
+    for i in 0..4096u64 { exact.push(1) }
+    assert Font.new(exact).glyphs.len() == 4096
+}
+
+test "canvas: new is black, the clip is the whole canvas, dimensions capped" {
+    let c = Canvas.new(10, 8)
+    assert c.w == 10 && c.h == 8
+    assert c.get(0, 0) == 0 && c.get(9, 7) == 0
+    assert c.clip == rect(0, 0, 10, 8)
+    c.fill(rect(0, 0, 10, 8), RED)
+    assert c.get(0, 0) == RED && c.get(9, 7) == RED
+    let big = Canvas.new(5000, 2)
+    assert big.w == 4096 && big.h == 2
+    big.fill(rect(0, 0, 5000, 2), RED)
+    assert big.get(4095, 0) == RED
+    assert big.get(4096, 0) == 0
+}
+
+test "canvas: zero sized canvases never trap" {
+    let c = Canvas.new(0, 0)
+    assert c.get(0, 0) == 0
+    c.pixel(0, 0, RED)
+    c.fill(rect(0, 0, 10, 10), RED)
+    c.line(0, 0, 5, 5, RED)
+    assert c.get(0, 0) == 0
+    let d = Canvas.new(0, 5)
+    let e = Canvas.new(5, 0)
+    assert d.get(0, 0) == 0 && e.get(0, 0) == 0
+}
+
+test "canvas: pixel and get" {
+    let c = Canvas.new(10, 10)
+    c.pixel(3, 4, RED)
+    assert c.get(3, 4) == RED
+    assert c.get(2, 4) == 0
+    c.pixel(-1, 0, RED)
+    c.pixel(10, 0, RED)
+    c.pixel(0, -1, RED)
+    c.pixel(std.i64.MAX, std.i64.MAX, RED)
+    c.pixel(std.i64.MIN, std.i64.MIN, RED)
+    assert c.get(-1, 0) == 0
+    assert c.get(10, 9) == 0
+    assert c.get(0, 10) == 0
+    assert c.get(std.i64.MAX, 0) == 0
+    assert c.get(0, std.i64.MIN) == 0
+    assert c.get(3, 4) == RED
+}
+
+test "canvas: clip restricts drawing" {
+    let c = Canvas.new(10, 10)
+    c.set_clip(rect(2, 2, 4, 4))
+    c.fill(rect(0, 0, 10, 10), RED)
+    assert c.get(2, 2) == RED && c.get(5, 5) == RED
+    assert c.get(1, 2) == 0 && c.get(6, 2) == 0 && c.get(2, 6) == 0
+    c.pixel(1, 1, BLUE)
+    assert c.get(1, 1) == 0
+    c.pixel(2, 2, BLUE)
+    assert c.get(2, 2) == BLUE
+    c.reset_clip()
+    c.fill(rect(0, 0, 10, 10), GREEN)
+    assert c.get(0, 0) == GREEN && c.get(9, 9) == GREEN
+}
+
+test "canvas: set_clip intersects with the canvas" {
+    let c = Canvas.new(10, 10)
+    c.set_clip(rect(8, 8, 100, 100))
+    c.fill(rect(0, 0, 10, 10), RED)
+    assert c.get(8, 8) == RED && c.get(9, 9) == RED
+    assert c.get(7, 8) == 0 && c.get(8, 7) == 0
+    c.set_clip(rect(-5, -5, 20, 20))
+    c.fill(rect(0, 0, 10, 10), GREEN)
+    assert c.get(0, 0) == GREEN && c.get(9, 9) == GREEN
+    c.set_clip(rect(100, 100, 5, 5))
+    c.fill(rect(0, 0, 10, 10), BLUE)
+    assert c.get(0, 0) == GREEN
+    c.set_clip(rect(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX))
+    c.reset_clip()
+    assert c.clip == rect(0, 0, 10, 10)
+}
+
+test "canvas: fill" {
+    let c = Canvas.new(10, 10)
+    c.fill(rect(2, 2, 3, 3), RED)
+    assert c.get(2, 2) == RED && c.get(4, 4) == RED
+    assert c.get(1, 2) == 0 && c.get(5, 2) == 0 && c.get(2, 1) == 0 && c.get(2, 5) == 0
+    c.fill(rect(-100, -100, 5, 5), BLUE)
+    c.fill(rect(50, 50, 5, 5), BLUE)
+    c.fill(rect(3, 3, 0, 5), BLUE)
+    c.fill(rect(3, 3, -2, 5), BLUE)
+    c.fill(rect(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX), BLUE)
+    assert c.get(2, 2) == RED
+    let d = Canvas.new(4, 3)
+    d.fill(rect(-1, -1, 100, 100), GREEN)
+    assert d.get(0, 0) == GREEN && d.get(3, 2) == GREEN
+    let e = Canvas.new(10, 10)
+    e.fill(rect(-3, 0, 5, 2), RED)
+    assert e.get(0, 0) == RED && e.get(1, 1) == RED
+    assert e.get(2, 0) == 0 && e.get(0, 2) == 0
+}
+
+test "canvas: frame is a 1 pixel outline" {
+    let c = Canvas.new(10, 10)
+    c.frame(rect(2, 2, 4, 4), RED)
+    assert c.get(2, 2) == RED && c.get(5, 5) == RED
+    assert c.get(3, 2) == RED && c.get(2, 4) == RED
+    assert c.get(3, 3) == 0 && c.get(4, 4) == 0
+    let d = Canvas.new(10, 10)
+    d.frame(rect(5, 5, 1, 1), RED)
+    assert d.get(5, 5) == RED && d.get(4, 5) == 0 && d.get(6, 5) == 0
+    c.frame(rect(500, 500, 10, 10), BLUE)
+    c.frame(rect(-5, -5, 0, 3), BLUE)
+    c.frame(rect(std.i64.MAX, std.i64.MAX, std.i64.MAX, std.i64.MAX), BLUE)
+    assert c.get(2, 2) == RED
+}
+
+test "canvas: gradient runs top to bottom" {
+    let c = Canvas.new(8, 20)
+    c.gradient(rect(0, 0, 8, 20), BLACK, WHITE)
+    assert c.get(0, 0) == BLACK
+    assert c.get(7, 19) == WHITE
+    assert c.get(3, 10) == 0x868686u32
+    let prev = c.get(3, 0)
+    for y in 1..20u64 {
+        let v = c.get(3, y.to_i64())
+        assert v >= prev
+        prev = v
+    }
+    let d = Canvas.new(4, 4)
+    d.gradient(rect(1, 1, 2, 1), RED, BLUE)
+    assert d.get(1, 1) == RED && d.get(2, 2) == 0
+    let e = Canvas.new(4, 4)
+    e.gradient(rect(0, -10, 4, 100), BLACK, WHITE)
+    assert e.get(0, 0) == 0x191919u32
+    assert e.get(0, 3) == 0x212121u32
+}
+
+test "canvas: round cuts corners and clamps the radius" {
+    let c = Canvas.new(10, 10)
+    c.round(rect(0, 0, 10, 10), 2, RED)
+    assert c.get(0, 0) == 0 && c.get(1, 0) == 0 && c.get(9, 0) == 0
+    assert c.get(2, 0) == RED && c.get(8, 0) == RED
+    assert c.get(1, 0 + 1) == RED && c.get(0, 1) == 0
+    assert c.get(0, 5) == RED && c.get(9, 5) == RED
+    assert c.get(0, 9) == 0 && c.get(9, 9) == 0 && c.get(2, 9) == RED
+    assert c.get(0, 8) == 0 && c.get(1, 8) == RED
+    let d = Canvas.new(10, 10)
+    d.round(rect(0, 0, 10, 10), 0, RED)
+    assert d.get(0, 0) == RED && d.get(9, 9) == RED
+    let e = Canvas.new(10, 10)
+    e.round(rect(0, 0, 10, 10), 100, RED)
+    let f = Canvas.new(10, 10)
+    f.round(rect(0, 0, 10, 10), 5, RED)
+    for y in 0..10u64 {
+        for x in 0..10u64 {
+            assert e.get(x.to_i64(), y.to_i64()) == f.get(x.to_i64(), y.to_i64())
+        }
+    }
+    let g = Canvas.new(10, 10)
+    g.round(rect(0, 0, 10, 10), -4, RED)
+    assert g.get(0, 0) == RED
+}
+
+test "canvas: line axes, diagonals, single point" {
+    let c = Canvas.new(10, 10)
+    c.line(0, 0, 9, 0, RED)
+    for x in 0..10u64 { assert c.get(x.to_i64(), 0) == RED }
+    assert c.get(0, 1) == 0
+    let d = Canvas.new(10, 10)
+    d.line(3, 0, 3, 9, BLUE)
+    for y in 0..10u64 { assert d.get(3, y.to_i64()) == BLUE }
+    let e = Canvas.new(10, 10)
+    e.line(0, 0, 9, 9, RED)
+    for i in 0..10u64 { assert e.get(i.to_i64(), i.to_i64()) == RED }
+    assert e.get(1, 0) == 0
+    let f = Canvas.new(10, 10)
+    f.line(9, 9, 0, 0, RED)
+    for i in 0..10u64 { assert f.get(i.to_i64(), i.to_i64()) == RED }
+    let g = Canvas.new(10, 10)
+    g.line(0, 9, 9, 0, GREEN)
+    for i in 0..10u64 { assert g.get(i.to_i64(), (9 - i).to_i64()) == GREEN }
+    let h = Canvas.new(10, 10)
+    h.line(4, 4, 4, 4, RED)
+    assert h.get(4, 4) == RED && h.get(3, 4) == 0 && h.get(5, 4) == 0
+}
+
+test "canvas: line stays fast and correct for far-off endpoints" {
+    let c = Canvas.new(10, 10)
+    c.line(-100000, -100000, 100000, 100000, RED)
+    for i in 0..10u64 { assert c.get(i.to_i64(), i.to_i64()) == RED }
+    assert c.get(1, 0) == 0
+    let d = Canvas.new(10, 10)
+    d.line(-99991, 100000, 99991, -99982, GREEN)
+    for i in 0..10u64 { assert d.get(i.to_i64(), (9 - i).to_i64()) == GREEN }
+    let e = Canvas.new(10, 10)
+    e.line(500, 500, 600, 600, RED)
+    assert e.get(0, 0) == 0
+    e.line(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX, RED)
+    assert e.get(0, 0) == RED
+    let f = Canvas.new(10, 10)
+    f.set_clip(rect(0, 0, 5, 5))
+    f.line(0, 0, 9, 9, RED)
+    assert f.get(4, 4) == RED && f.get(5, 5) == 0
+}
+
+test "canvas: blend" {
+    let c = Canvas.new(4, 4)
+    c.fill(rect(0, 0, 4, 4), 0x102030u32)
+    c.blend(rect(1, 1, 2, 2), RED, 128)
+    // (255*128 + 16*127 + 127)/255 = 136, (0 + 32*127 + 127)/255 = 16, (0 + 48*127 + 127)/255 = 24
+    assert c.get(1, 1) == 0x881018u32
+    assert c.get(2, 2) == 0x881018u32
+    assert c.get(0, 0) == 0x102030u32
+    let d = Canvas.new(2, 2)
+    d.fill(rect(0, 0, 2, 2), 0x102030u32)
+    d.blend(rect(0, 0, 2, 2), BLUE, 0)
+    assert d.get(0, 0) == 0x102030u32
+    d.blend(rect(0, 0, 2, 2), BLUE, 255)
+    assert d.get(0, 0) == BLUE
+    d.blend(rect(0, 0, 2, 2), GREEN, 1000)
+    assert d.get(0, 0) == GREEN
+    d.blend(rect(50, 50, 2, 2), RED, 128)
+    assert d.get(0, 0) == GREEN
+    let e = Canvas.new(1, 1)
+    e.fill(rect(0, 0, 1, 1), BLACK)
+    e.blend(rect(0, 0, 1, 1), WHITE, 128)
+    assert e.get(0, 0) == 0x808080u32
+    e.blend(rect(std.i64.MIN, 0, std.i64.MAX, 1), RED, 128)
+    assert e.get(0, 0) == 0x808080u32
+}
+
+test "canvas: text draws glyphs with a transparent background" {
+    let c = Canvas.new(40, 20)
+    let f = dot_font()
+    let end = c.text(f, 2, 2, "AB", RED)
+    assert end == 18
+    assert c.get(2, 2) == RED
+    assert c.get(3, 2) == 0
+    assert c.get(2, 3) == 0
+    assert c.get(10, 2) == RED
+    assert c.get(11, 2) == 0
+    let d = Canvas.new(40, 20)
+    d.pixel(3, 2, GREEN)
+    d.text(f, 2, 2, "AB", RED)
+    assert d.get(3, 2) == GREEN
+    assert d.get(2, 2) == RED
+    assert c.text(f, 5, 5, "", RED) == 5
+}
+
+test "canvas: text_scaled blocks and clamped scale" {
+    let f = dot_font()
+    let c = Canvas.new(80, 40)
+    let end = c.text_scaled(f, 0, 0, "A", RED, 2)
+    assert end == 16
+    assert c.get(0, 0) == RED && c.get(1, 0) == RED && c.get(0, 1) == RED && c.get(1, 1) == RED
+    assert c.get(2, 0) == 0 && c.get(0, 2) == 0
+    let d = Canvas.new(20, 20)
+    assert d.text_scaled(f, 0, 0, "A", RED, 0) == 8
+    assert d.get(0, 0) == RED && d.get(1, 0) == 0
+    let e = Canvas.new(80, 80)
+    assert e.text_scaled(f, 4, 0, "AB", RED, 100) == 4 + 2 * 64
+    assert e.get(4, 0) == RED && e.get(7, 7) == RED && e.get(12, 0) == 0
+    assert e.get(68, 0) == RED
+}
+
+test "canvas: text clips and survives absurd coordinates" {
+    let f = dot_font()
+    let c = Canvas.new(10, 10)
+    c.set_clip(rect(0, 0, 4, 4))
+    c.text(f, 0, 0, "AB", RED)
+    assert c.get(0, 0) == RED
+    assert c.get(8, 0) == 0
+    c.reset_clip()
+    c.text(f, -5, 0, "AB", RED)
+    assert c.get(3, 0) == RED
+    c.text(f, std.i64.MAX, std.i64.MAX, "AB", RED)
+    c.text(f, std.i64.MIN, 0, "", RED)
+    assert c.get(3, 0) == RED
+}
+
+test "canvas: blit copies and clips" {
+    let src = Canvas.new(4, 2)
+    src.pixel(0, 0, RED)
+    src.pixel(1, 0, GREEN)
+    src.pixel(2, 0, BLUE)
+       src.pixel(3, 0, WHITE)
+    src.pixel(0, 1, 0x123456u32)
+    let dst = Canvas.new(10, 10)
+    dst.blit(src, 2, 3)
+    assert dst.get(2, 3) == RED
+    assert dst.get(5, 3) == WHITE
+    assert dst.get(2, 4) == 0x123456u32
+    assert dst.get(3, 4) == 0
+    assert dst.get(2, 5) == 0
+    let d2 = Canvas.new(10, 10)
+    d2.blit(src, -2, 0)
+    assert d2.get(0, 0) == BLUE
+    assert d2.get(1, 0) == WHITE
+    assert d2.get(2, 0) == 0
+    let d3 = Canvas.new(4, 3)
+    d3.blit(src, 0, 2)
+    assert d3.get(0, 2) == RED
+    assert d3.get(0, 3) == 0
+    let d4 = Canvas.new(10, 10)
+    d4.blit(src, 50, 50)
+    d4.blit(src, -50, -50)
+    d4.blit(src, std.i64.MAX, std.i64.MAX)
+    assert d4.get(0, 0) == 0
+    let d5 = Canvas.new(10, 10)
+    d5.set_clip(rect(0, 0, 2, 1))
+    d5.blit(src, 0, 0)
+    assert d5.get(0, 0) == RED && d5.get(1, 0) == GREEN && d5.get(2, 0) == 0
+}
+
+test "canvas: no trap for any input combination" {
+    let extremes: Vec<i64> = Vec.new()
+    for v in [std.i64.MIN, std.i64.MAX, -1000000000000000000, 1000000000000000000, -7, 0, 7] {
+        extremes.push(v)
+    }
+    let f = dot_font()
+    for x in extremes {
+        for y in extremes {
+            let c = Canvas.new(8, 8)
+            c.pixel(x, y, RED)
+            let _ = c.get(x, y)
+            c.fill(rect(x, y, 5, 5), RED)
+            c.fill(rect(x, y, -5, -5), RED)
+            c.frame(rect(x, y, 5, 5), RED)
+            c.gradient(rect(x, y, 5, 5), RED, BLUE)
+            c.round(rect(x, y, 5, 5), 3, RED)
+            c.round(rect(x, y, 5, 5), std.i64.MAX, RED)
+            c.line(x, y, x, y, RED)
+            c.line(x, y, y, x, RED)
+            c.blend(rect(x, y, 5, 5), RED, 128)
+            c.blend(rect(x, y, 5, 5), RED, 0)
+            c.text(f, x, y, "AB", RED)
+            c.text_scaled(f, x, y, "AB", RED, 3)
+            c.blit(Canvas.new(4, 4), x, y)
+            c.set_clip(rect(x, y, 5, 5))
+            c.reset_clip()
+        }
+    }
+    let c = Canvas.new(8, 8)
+    c.fill(rect(0, 0, 8, 8), RED)
+    assert c.get(0, 0) == RED
+}
+
+
