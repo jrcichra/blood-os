@@ -212,28 +212,40 @@ test "pre keeps white space and does not wrap" {
     assert p.items[0].text.len() == 40
 }
 
-test "table cells share one line, separated by two spaces" {
+test "table cells line up in columns when the table fits" {
     let p = render(b("<table><tr><td>a</td><th>b</th><td>c</td></tr></table>"), 160)
-    assert p.items.len() == 5
+    // One row, three columns of one character each, two spaces of gap.
+    assert p.items.len() == 3
     assert p.items[0].text == "a"
     assert p.items[0].x == 0
     assert p.items[0].y == 0
-    assert p.items[1].text == "  "
-    assert p.items[1].x == 8
+    assert p.items[1].text == "b"
+    assert p.items[1].style == .Bold
+    assert p.items[1].x == 24
     assert p.items[1].y == 0
-    assert p.items[2].text == "b"
-    assert p.items[2].x == 24
-    assert p.items[3].text == "  "
-    assert p.items[3].x == 32
-    assert p.items[4].text == "c"
-    assert p.items[4].x == 48
-    assert p.items[4].y == 0
+    assert p.items[2].text == "c"
+    assert p.items[2].x == 48
+    assert p.items[2].y == 0
     // Rows start on a new line; th content is bold.
     let p = render(b("<table><tr><th>H</th></tr><tr><td>v</td></tr></table>"), 160)
+    assert p.items.len() == 2
     assert p.items[0].text == "H"
     assert p.items[0].style == .Bold
     assert p.items[1].text == "v"
     assert p.items[1].y == 20
+    // Columns take the widest cell of each column, and wide cells wrap.
+    let p = render(b("<table><tr><td>ab</td><td>c</td></tr><tr><td>d</td><td>efgh</td></tr></table>"), 160)
+    // nat = [2, 4], gap 2: column 1 starts at (2 + 2) * 8 = 32.
+    assert p.items.len() == 4
+    assert p.items[0].text == "ab"
+    assert p.items[0].x == 0
+    assert p.items[1].text == "c"
+    assert p.items[1].x == 32
+    assert p.items[2].text == "d"
+    assert p.items[2].y == 20
+    assert p.items[3].text == "efgh"
+    assert p.items[3].x == 32
+    assert p.items[3].y == 20
 }
 
 test "img shows its alt text" {
@@ -638,12 +650,12 @@ test "review 2: implied closing keeps the stack shallow" {
     assert p4.items[1].text == "b"
     assert p4.items[2].text == "c"
     let p5 = render(b("<table><tr><td>a<td>b<tr><td>c</table>"), 160)
-    assert p5.items.len() == 4
+    assert p5.items.len() == 3
     assert p5.items[0].text == "a"
-    assert p5.items[1].text == "  "
-    assert p5.items[2].text == "b"
-    assert p5.items[3].text == "c"
-    assert p5.items[3].y == 20
+    assert p5.items[1].text == "b"
+    assert p5.items[1].x == 24
+    assert p5.items[2].text == "c"
+    assert p5.items[2].y == 20
 }
 
 test "review 3: body or a visible element ends an unclosed head" {
@@ -709,17 +721,19 @@ test "review 6: each tr starts its cell count at zero" {
     assert p.items[0].text == "a"
     assert p.items[0].x == 0
     assert p.items[1].text == "b"
-    assert p.items[1].x == 0 // no leading separator in the second row
+    assert p.items[1].x == 0 // one column: the second row lines up under it
     assert p.items[1].y == 20
-    // A nested table starts its own rows at zero: "b" is the first cell of its row.
+    // A nested table becomes lines of the enclosing cell: "b" is the second
+    // line of the first cell, and "c" starts the second column.
     let p = render(b("<table><tr><td>a<table><tr><td>b</td></tr></table><td>c</td></tr></table>"), 160)
-    assert p.items.len() == 4
+    assert p.items.len() == 3
     assert p.items[0].text == "a"
     assert p.items[1].text == "b"
     assert p.items[1].x == 0
     assert p.items[1].y == 20
-    assert p.items[2].text == "  "
-    assert p.items[3].text == "c"
+    assert p.items[2].text == "c"
+    assert p.items[2].x == 24
+    assert p.items[2].y == 0
 }
 
 test "review 7: link_at uses the full scaled height" {
@@ -754,15 +768,223 @@ test "review: a realistic page keeps order and lines" {
     let html = "<!DOCTYPE html>\n<html>\n<head>\n<title>My Page</title>\n<style>p{color:blue}</style>\n</head>\n<body>\n<div>\n<h1>Title</h1>\n<p>one<b>two</b>\n<p>three\n<div>\n<ul>\n<li>alpha\n<li>beta<ul><li>gamma</li></ul>\n</ul>\n</div>\n<table>\n<tr><th>Name</th><td>value</td></tr>\n<tr><td>x</td><td>y</td></tr>\n</table>\n<pre>code\n  ind</pre>\n<p>end <code>c</code>.\n</div>\n</body>\n</html>\n"
     let p = render(b(html), 160)
     assert p.title == "My Page"
-    assert p.items.len() == 21
+    assert p.items.len() == 19
     // The text in order, with the line (y) each sits on.
     let want_text = ["Title", "one", "two", "three", "*", "alpha", "*", "beta", "*", "gamma",
-        "Name", "  ", "value", "x", "  ", "y", "code", "  ind", "end", "c", "."]
+        "Name", "value", "x", "y", "code", "  ind", "end", "c", "."]
     let want_y = [0i64, 68, 68, 104, 140, 140, 160, 160, 180, 180,
-        200, 200, 200, 220, 220, 220, 240, 260, 296, 296, 296]
-    for i in 0..21u64 {
+        200, 200, 220, 220, 240, 260, 296, 296, 296]
+    for i in 0..19u64 {
         assert p.items[i].text == want_text[i]
         assert p.items[i].y == want_y[i]
     }
+    // The table's columns line up: "value" and "y" share an x.
+    assert p.items[11].x == 48
+    assert p.items[13].x == 48
     assert p.height == 316
+}
+
+test "widths count characters, not bytes" {
+    // "café" is four characters in six bytes: the next word starts after four.
+    let html = std.bytes.Bytes.new()
+    html.push_str("<p>caf")
+    html.push_byte(0xC3)
+    html.push_byte(0xA9)
+    html.push_str(" caf")
+    html.push_byte(0xC3)
+    html.push_byte(0xA9)
+    html.push_str("</p>")
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "café"
+    assert p.items[0].x == 0
+    assert p.items[1].x == 40 // four characters plus a space, 8px each
+    // Wrapping counts characters too: five accented words, four per line.
+    let h2 = std.bytes.Bytes.new()
+    for i in 0..5u64 {
+        h2.push_str("caf")
+        h2.push_byte(0xC3)
+        h2.push_byte(0xA9)
+        if i < 4 { h2.push_byte(' ') }
+    }
+    let p2 = render(h2.view_of(), 160)
+    assert p2.items.len() == 5
+    assert p2.items[3].x == 120
+    assert p2.items[3].y == 0
+    assert p2.items[4].x == 0
+    assert p2.items[4].y == 20
+}
+
+test "arrows, euro and Latin marks get a sensible form" {
+    // U+2192, U+20AC, U+00B0, U+00BC, U+2026, U+2190
+    let html = std.bytes.Bytes.new()
+    html.push_str("a")
+    html.push_bytes([0xE2, 0x86, 0x92])
+    html.push_str("b")
+    html.push_bytes([0xE2, 0x82, 0xAC])
+    html.push_str("c")
+    html.push_bytes([0xC2, 0xB0])
+    html.push_str("d")
+    html.push_bytes([0xC2, 0xBC])
+    html.push_str("e")
+    html.push_bytes([0xE2, 0x80, 0xA6])
+    html.push_str("f")
+    html.push_bytes([0xE2, 0x86, 0x90])
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    // Degree and one quarter keep their code page 437 glyph as UTF-8.
+    assert p.items[0].text == "a->bEURc\u{00B0}d\u{00BC}e...f<-"
+    // One "?" per character, never one per byte.
+    let p2 = render(std.bytes.of_str("\u{1F600}\u{1F601}"), 160)
+    assert p2.items[0].text == "??"
+}
+
+test "hidden elements and display:none show nothing" {
+    let p = render(b("<div hidden>x</div><p style=\"display:none\">y</p><p style=\"DISPLAY: NONE\">z</p><input type=hidden><p>ok</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "ok"
+    // A hidden block skips its content; its end tag still matches.
+    let p2 = render(b("<div style=\"display:none\"><p>inner</p></div><p>after</p>"), 160)
+    assert p2.items.len() == 1
+    assert p2.items[0].text == "after"
+    // A visible style does not hide.
+    let p3 = render(b("<p style=\"color: red\">shown</p>"), 160)
+    assert p3.items.len() == 1
+    assert p3.items[0].text == "shown"
+}
+
+test "input fields and buttons" {
+    let p = render(b("<form><input name=q></form>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "[______]"
+    // The size attribute sets the width of the box.
+    let p2 = render(b("<input size=4>"), 160)
+    assert p2.items[0].text == "[____]"
+    // A button shows its text between brackets.
+    let p3 = render(b("<button>Go now</button>"), 160)
+    assert p3.items.len() == 4
+    assert p3.items[0].text == "["
+    assert p3.items[1].text == "Go"
+    assert p3.items[2].text == "now"
+    assert p3.items[3].text == "]"
+    // An empty button is just the brackets.
+    let p4 = render(b("<button></button>"), 160)
+    assert p4.items.len() == 2
+    assert p4.items[0].text == "["
+    assert p4.items[1].text == "]"
+}
+
+test "nav lists of single links share one line" {
+    let p = render(b("<nav><ul><li><a href=\"/a\">Home</a></li><li><a href=\"/b\">Test</a></li></ul></nav>"), 160)
+    // "Home | Test" on one line; the links keep their targets.
+    assert p.items.len() == 3
+    assert p.items[0].text == "Home"
+    assert p.items[0].style == .Link
+    assert p.items[0].link == 0
+    assert p.items[1].text == "|"
+    assert p.items[1].link == -1
+    assert p.items[2].text == "Test"
+    assert p.items[2].y == 0
+    assert p.items[2].link == 1
+    // A link with other text stays a bulleted item.
+    let p2 = render(b("<nav><ul><li><a href=\"/a\">Home</a> (main)</li></ul></nav>"), 160)
+    assert p2.items[0].text == "*"
+    assert p2.items[1].text == "Home"
+    assert p2.items[2].text == "(main)"
+    // Two navs do not share a line.
+    let p3 = render(b("<nav><ul><li><a href=\"/a\">One</a></li></ul></nav><nav><ul><li><a href=\"/b\">Two</a></li></ul></nav>"), 160)
+    assert p3.items.len() == 2
+    assert p3.items[0].text == "One"
+    assert p3.items[0].y == 0
+    assert p3.items[1].text == "Two"
+    assert p3.items[1].y == 20
+    // An li in a header collapses too.
+    let p4 = render(b("<header><a href=\"/a\">Top</a></header>"), 160)
+    assert p4.items.len() == 1
+    assert p4.items[0].text == "Top"
+}
+
+test "iso-8859-1 and windows-1252 pages" {
+    // Latin-1: 0xE9 is é, which the code page 437 font has.
+    let html = std.bytes.Bytes.new()
+    html.push_str("<meta charset=iso-8859-1><p>caf")
+    html.push_byte(0xE9)
+    html.push_str("s")
+    let p = render(html.view_of(), 160)
+    assert p.items[0].text == "cafés"
+    // windows-1252: 0x92 is a right single quote, 0xA0 is a no-break space.
+    let h2 = std.bytes.Bytes.new()
+    h2.push_str("<meta charset=\"windows-1252\"><p>a")
+    h2.push_byte(0x92)
+    h2.push_str("b")
+    h2.push_byte(0xA0)
+    h2.push_str("c")
+    let p2 = render(h2.view_of(), 160)
+    assert p2.items.len() == 2
+    assert p2.items[0].text == "a'b"
+    assert p2.items[1].text == "c"
+    // Em dash from windows-1252 0x97.
+    let h3 = std.bytes.Bytes.new()
+    h3.push_str("<meta charset=windows-1252><p>x")
+    h3.push_byte(0x97)
+    h3.push_str("y")
+    let p3 = render(h3.view_of(), 160)
+    assert p3.items[0].text == "x-y"
+    // Without a declaration the page is UTF-8.
+    let p4 = render(b("<p>caf\u{00E9}s</p>"), 160)
+    assert p4.items[0].text == "cafés"
+}
+
+test "a table too wide falls back to one cell after another" {
+    let wide = std.bytes.Bytes.new()
+    for _ in 0..24u64 { wide.push_byte('a') }
+    let html = std.bytes.Bytes.new()
+    html.push_str("<table><tr><td>")
+    html.push_bytes(wide.view_of())
+    html.push_str("<td>bb</table>")
+    let p = render(html.view_of(), 160)
+    // 24 + 2 + the gap is more than the 19 characters that fit: no columns.
+    assert p.items[0].text.len() == 19
+    assert p.items[0].y == 0
+    assert p.items[1].text.len() == 5
+    assert p.items[1].y == 20
+    // The second cell follows two spaces on the first cell's last line.
+    assert p.items[2].text == "bb"
+    assert p.items[2].x == 56
+    assert p.items[2].y == 20
+}
+
+test "a table nested deeper than three falls back without trapping" {
+    let p = render(b("<table><tr><td><table><tr><td><table><tr><td><table><tr><td>x</table></table></table></table>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "x"
+}
+
+test "a 1 MiB page lays out in under 300 ms" {
+    // A page of the shape the big sites use: paragraphs, lists, links and
+    // nested tables, about a megabyte of markup.
+    let html = std.bytes.Bytes.new()
+    html.push_str("<html><head><title>Big</title></head><body>")
+    for i in 0..5000u64 {
+        html.push_str("<p>Paragraph ")
+        html.push_u64(i)
+        html.push_str(" with <a href=\"/x\">a link</a>, <b>bold</b> and some longer text that wraps over the line now and then.</p>")
+        if i % 50 == 0 {
+            html.push_str("<table><tr><td><table><tr><td>cell ")
+            html.push_u64(i)
+            html.push_str("<td>another cell with a bit more text in it</table><td>third</table>")
+        }
+    }
+    for _ in 0..8000u64 { html.push_str("<ul><li>list item with a few words in it</li></ul>") }
+    html.push_str("</body></html>")
+    let v = html.view_of()
+    let size = v.len()
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let p = render(v, 700)
+        let dt = std.sys.Clock.now() - t0
+        assert size > 900000 && size < 1150000
+        assert p.items.len() > 1000
+        assert dt < 300000000
+    }
 }

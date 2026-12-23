@@ -70,7 +70,10 @@ priv fn named_entity(name: str) -> str {
         "quot" => "\""
         "apos" => "'"
         "nbsp" => " "
+        "shy" => "-"
         "copy" => "(c)"
+        "reg" => "(r)"
+        "trade" => "(TM)"
         "mdash" => "--"
         "ndash" => "-"
         "hellip" => "..."
@@ -78,8 +81,21 @@ priv fn named_entity(name: str) -> str {
         "rsquo" => "'"
         "ldquo" => "\""
         "rdquo" => "\""
+        "laquo" => "<<"
+        "raquo" => ">>"
         "bull" => "*"
         "plus" => "+"
+        "euro" => "EUR"
+        "times" => "x"
+        "divide" => "/"
+        "minus" => "-"
+        "larr" => "<-"
+        "uarr" => "^"
+        "rarr" => "->"
+        "darr" => "v"
+        "harr" => "<->"
+        "dagger" => "*"
+        "permil" => "%"
         _ => ""
     }
 }
@@ -95,6 +111,14 @@ pub fn cp437_of(cp: u64) -> i64 {
         0xEB => 0x89, 0xEC => 0x8D, 0xED => 0xA1, 0xEE => 0x8C, 0xEF => 0x8B,
         0xF1 => 0xA4, 0xF2 => 0x95, 0xF3 => 0xA2, 0xF4 => 0x93, 0xF6 => 0x94,
         0xF9 => 0x97, 0xFA => 0xA3, 0xFB => 0x96, 0xFC => 0x81, 0xFF => 0x98,
+        // Latin-1 punctuation the code page 437 font has: currency, ordinal
+        // indicators, negation, and the whole 0xB0..0xBF line, which cp437
+        // shares with Latin-1 glyph for glyph.
+        0xA2 => 0x9B, 0xA3 => 0x9C, 0xA5 => 0x9D, 0xAA => 0xA6, 0xAC => 0xAA,
+        0xB0 => 0xB0, 0xB1 => 0xB1, 0xB2 => 0xB2, 0xB3 => 0xB3, 0xB4 => 0xB4,
+        0xB5 => 0xB5, 0xB6 => 0xB6, 0xB7 => 0xB7, 0xB8 => 0xB8, 0xB9 => 0xB9,
+        0xBA => 0xBA, 0xBB => 0xBB, 0xBC => 0xBC, 0xBD => 0xBD, 0xBE => 0xBE,
+        0xBF => 0xBF,
         _ => -1
     }
 }
@@ -120,9 +144,13 @@ priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
         return
     }
     if cp == 0xA0 { out.push_str(" "); return }
-    // A Latin-1 letter the code page 437 font has is kept as UTF-8; the
+    if cp == 0xAE { out.push_str("(r)"); return }
+    if cp == 0xAD || cp == 0xAF { out.push_str("-"); return }
+    if cp == 0xD7 { out.push_str("x"); return }
+    if cp == 0xF7 { out.push_str("/"); return }
+    // A Latin-1 letter or mark the code page 437 font has is kept as UTF-8; the
     // drawing side turns it into the font glyph.
-    if cp >= 0xC0 && cp <= 0xFF {
+    if cp >= 0xA1 && cp <= 0xFF {
         let g = cp437_of(cp)
         if g >= 0 {
             out.push_byte((0xC0 | (cp >> 6)).to_u8())
@@ -134,8 +162,36 @@ priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
     if cp == 0x2013 || cp == 0x2014 { out.push_str("-"); return }
     if cp == 0x2018 || cp == 0x2019 { out.push_str("'"); return }
     if cp == 0x201C || cp == 0x201D { out.push_str("\""); return }
+    if cp == 0x201A || cp == 0x201E { out.push_str(",,"); return }
+    if cp == 0x2020 { out.push_str("*"); return }
+    if cp == 0x2021 { out.push_str("**"); return }
     if cp == 0x2022 { out.push_str("*"); return }
     if cp == 0x2026 { out.push_str("..."); return }
+    if cp == 0x2030 { out.push_str("%"); return }
+    if cp == 0x2039 { out.push_str("<"); return }
+    if cp == 0x203A { out.push_str(">"); return }
+    if cp == 0x20AC { out.push_str("EUR"); return }
+    if cp == 0x2116 { out.push_str("No."); return }
+    if cp == 0x2122 { out.push_str("(TM)"); return }
+    if cp == 0x0192 { out.push_str("f"); return }
+    if cp == 0x02C6 { out.push_str("^"); return }
+    if cp == 0x02DC { out.push_str("~"); return }
+    if cp == 0x0160 || cp == 0x0161 { out.push_str("S"); return }
+    if cp == 0x017D || cp == 0x017E { out.push_str("Z"); return }
+    // Arrows get a sensible ASCII form.
+    if cp == 0x2190 { out.push_str("<-"); return }
+    if cp == 0x2191 { out.push_str("^"); return }
+    if cp == 0x2192 { out.push_str("->"); return }
+    if cp == 0x2193 { out.push_str("v"); return }
+    if cp == 0x2194 { out.push_str("<->"); return }
+    if cp == 0x2196 || cp == 0x2197 { out.push_str("^"); return }
+    if cp == 0x2198 || cp == 0x2199 { out.push_str("v"); return }
+    if cp == 0x21D0 { out.push_str("<="); return }
+    if cp == 0x21D1 { out.push_str("^"); return }
+    if cp == 0x21D2 { out.push_str("=>"); return }
+    if cp == 0x21D3 { out.push_str("v"); return }
+    if cp == 0x2610 { out.push_str("[ ]"); return }
+    if cp == 0x2611 || cp == 0x2612 { out.push_str("[x]"); return }
     // Common Latin-1 accents become the plain letter.
     let upper = if cp >= 0xC0 && cp <= 0xC5 { "A" }
         else if cp == 0xC7 { "C" }
@@ -170,7 +226,8 @@ priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
         else if cp == 0x152 || cp == 0x153 { "OE" }
         else if cp == 0x168 || cp == 0x169 || cp == 0x170 || cp == 0x171 { "U" }
         else if cp == 0x178 { "Y" }
-        else if cp >= 0x179 && cp <= 0x17E { "Z" }
+        else if cp >= 0x179 && cp <= 0x17A { "Z" }
+        else if cp >= 0x17B && cp <= 0x17E { "z" }
         else { "" }
     if ext.len() > 0 { out.push_str(ext); return }
     out.push_str("?")
@@ -265,9 +322,92 @@ priv fn decode_entity(html: [u8], start: u64, end: u64, mut out: std.bytes.Bytes
     j + 1
 }
 
-/// Decodes raw HTML text bytes: character entities, UTF-8 sequences and control
-/// characters. The result is pure ASCII, so every slice of it is boundary safe.
-priv fn decode_run(html: [u8], start: u64, end: u64) -> str {
+/// The code point a windows-1252 byte stands for. Bytes 0x80..0x9F are the
+/// printable cp1252 punctuation; 0x81, 0x8D, 0x8F, 0x90 and 0x9D are undefined
+/// and give 0, which maps to "?". 0xA0..0xFF are plain Latin-1.
+priv fn cp1252_of(b: u8) -> u64 {
+    match b {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E, 0x85 => 0x2026,
+        0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6, 0x89 => 0x2030, 0x8A => 0x0160,
+        0x8B => 0x2039, 0x8C => 0x0152, 0x8E => 0x017D,
+        0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C, 0x94 => 0x201D, 0x95 => 0x2022,
+        0x96 => 0x2013, 0x97 => 0x2014, 0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161,
+        0x9B => 0x203A, 0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        _ => b.to_u64()
+    }
+}
+
+/// True when `c` can be part of a character set name.
+priv fn cs_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+/// Scans `html[start..end]` for a `<meta ... charset=...>` and answers 1 when
+/// it names ISO-8859-1 or windows-1252 and 0 for UTF-8 or anything unknown.
+/// Only the first declaration counts; a page without one is UTF-8.
+pub fn charset_scan(html: [u8], end: u64) -> u64 {
+    let n = if end < html.len() { end } else { html.len() }
+    let i: u64 = 0
+    while i + 5 <= n {
+        if html[i] == '<' && tag_name_is(html, i + 1, n, "meta") {
+            let stop = skip_to_gt(html, i + 1, n)
+            let k = i + 6
+            while k + 7 < stop {
+                // A "charset" attribute name, ended by a boundary byte.
+                let ok = true
+                for m in 0..7u64 {
+                    let c = html[k + m]
+                    let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                    if lc != "charset".byte(m) { ok = false; break }
+                }
+                if ok {
+                    let e = k + 7
+                    if e >= stop || !is_ws(html[e]) && html[e] != '=' {
+                        k += 1
+                        continue
+                    }
+                    let j = e
+                    while j < stop && is_ws(html[j]) { j += 1 }
+                    if j < stop && html[j] == '=' {
+                        j += 1
+                        while j < stop && is_ws(html[j]) { j += 1 }
+                        let quoted = j < stop && (html[j] == 34 || html[j] == 39)
+                        if quoted { j += 1 }
+                        let vstart = j
+                        while j < stop && html[j] != '>' {
+                            if quoted {
+                                if html[j] == 34 || html[j] == 39 { break }
+                            } else if !cs_char(html[j]) { break }
+                            j += 1
+                        }
+                        // The name, lowercased and compared.
+                        let nb = std.bytes.Bytes.new()
+                        for m in vstart..std.num.min(j, vstart + 24) {
+                            let c = html[m]
+                            nb.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+                        }
+                        let name = nb.to_str() ?? ""
+                        if name.starts_with("utf-8") || name.starts_with("utf8") { return 0 }
+                        if name.starts_with("iso-8859") || name.starts_with("latin") || name == "windows-1252" || name == "cp1252" {
+                            return 1
+                        }
+                        return 0
+                    }
+                }
+                k += 1
+            }
+            i = stop
+            continue
+        }
+        i += 1
+    }
+    0
+}
+
+/// Decodes raw HTML text bytes: character entities, UTF-8 sequences (or
+/// windows-1252 single bytes when `cs` is 1) and control characters. The result
+/// is text `map_codepoint` accepts, so every slice of it is boundary safe.
+priv fn decode_run(html: [u8], start: u64, end: u64, cs: u64) -> str {
     let b = std.bytes.Bytes.new()
     let i = start
     while i < end {
@@ -276,6 +416,9 @@ priv fn decode_run(html: [u8], start: u64, end: u64) -> str {
             i = decode_entity(html, i, end, mut b)
         } else if c < 0x80 {
             if c >= 32 || c == 9 || c == 10 || c == 13 { b.push_byte(c) }
+            i += 1
+        } else if cs == 1 {
+            map_codepoint(mut b, cp1252_of(c))
             i += 1
         } else {
             let (cp, used) = utf8_at(html, i)
@@ -287,6 +430,49 @@ priv fn decode_run(html: [u8], start: u64, end: u64) -> str {
 }
 
 // ---------------------------------------------------------------- parser state
+
+/// Sentinel for "this element owns no buffered table" in `Ctx.tbl_tag`.
+const NO_TBL: u64 = 0xFFFFFFFFFFFFFFFF
+/// A table nested deeper than this many levels falls back to one cell after
+/// another instead of lining its columns up.
+const MAX_TABLE_DEPTH: u64 = 3
+/// The gap between two table columns, in characters.
+const TABLE_GAP: u64 = 2
+
+/// One styled run of text inside a table cell.
+priv struct Seg {
+    text: str,
+    style: Style,
+    link: i64,
+}
+
+/// One line of a table cell: styled runs in order.
+priv struct CellLine {
+    segs: Vec<Seg>,
+}
+
+/// One cell of a buffered table: its lines and its colspan.
+priv struct TCell {
+    span: u64,
+    lines: Vec<CellLine>,
+}
+
+/// A buffered table: rows of cells waiting to be laid out once the whole table
+/// is known. A cell being filled is the last cell of the current row.
+priv struct TBuf {
+    base_x: i64,
+    base_y: i64,
+    rows: Vec<Vec<TCell>>,
+    row: Vec<TCell>,
+}
+
+/// One word to place inside a table cell, with the space it carries.
+priv struct Tok {
+    text: str,
+    style: Style,
+    link: i64,
+    sb: bool,
+}
 
 /// One open element on the stack.
 priv struct Ctx {
@@ -306,6 +492,10 @@ priv struct Ctx {
     fresh: bool,           // no content emitted since this element opened
     list_count: u64,       // ol item counter
     prev_cells: u64,       // table row cell count before this element
+    compact: bool,         // li inside nav/header/footer: one short link, one line
+    cl_link: bool,         // a link counted by the open compact li
+    tbl_tag: u64,          // index into St.tbls when this is a buffered table
+    is_button: bool,
 }
 
 /// Parser and layout state. One struct so the parse loop and the flow stay in step.
@@ -342,6 +532,23 @@ priv struct St {
     // Pre-scanned `<li>` count per `<ol>`, and how many `<ol>` have opened.
     ol_counts: Vec<u64>,
     ol_next: u64,
+    // 0 for UTF-8, 1 for ISO-8859-1 / windows-1252, from `<meta charset>`.
+    charset: u64,
+    // Buffered tables, innermost last; empty outside any table.
+    tbls: Vec<TBuf>,
+    // Compact-li state: an <li> in nav/header/footer holding one short link
+    // goes on one line with its neighbours, separated by " | ".
+    cl_active: bool,
+    cl_text: std.bytes.Bytes,
+    cl_links: u64,
+    cl_link_idx: i64,
+    cl_in_link: u64,       // links open inside the compact li
+    cl_in_text: u64,       // non-white-space characters inside a link
+    cl_out_text: u64,      // non-white-space characters outside any link
+    cl_items: u64,         // compact items already placed on the line
+    // Button buffering: <button> shows its text as [ Text ].
+    btn_depth: u64,
+    btn_buf: std.bytes.Bytes,
 }
 
 /// The style a run gets from the current heading level.
@@ -516,12 +723,13 @@ priv fn current_style(s: St) -> Style {
 
 /// Lays out one word: adds the separating space when the source had one, wraps
 /// when the word does not fit, and splits words wider than the whole line.
+/// Widths count characters, so an accented letter takes one slot, not two bytes.
 priv fn emit_word(mut s: St, word: str, space_before: bool) {
     if word.len() == 0 { return }
     let scale = heading_scale(s.heading)
     let char_w: i64 = (8 * scale).to_i64()
     let right: i64 = s.width - RIGHT_MARGIN
-    let wlen: i64 = word.len().to_i64()
+    let wlen: i64 = char_count(word).to_i64()
     // Separate from the previous word, wrapping first when even the space does not fit.
     if s.line_has_text && space_before {
         if s.x + char_w > right {
@@ -540,17 +748,24 @@ priv fn emit_word(mut s: St, word: str, space_before: bool) {
         s.line_has_text = false
     }
     // Place the word, splitting it when it is wider than the whole line.
-    let pos: u64 = 0
-    let wlen_u = word.len()
-    while pos < wlen_u {
+    let pos: i64 = 0
+    let b: u64 = 0
+    let wn = word.len()
+    while pos < wlen {
         let room = (right - s.x) / char_w
-        let remaining = (wlen_u - pos).to_i64()
-        let take: u64 = if room < 1 { wlen_u - pos } else if room >= remaining { wlen_u - pos } else { room.to_u64() }
-        let chunk = word[pos..pos + take].clone()
+        let take: i64 = if room < 1 { 1 } else if room >= wlen - pos { wlen - pos } else { room }
+        // The byte end of the next `take` characters.
+        let e = b
+        for _ in 0..take.to_u64() {
+            e += 1
+            while e < wn && !word.is_char_boundary(e) { e += 1 }
+        }
+        let chunk = word[b..e].clone()
         push_item(mut s, s.x, s.y, chunk, current_style(s), scale, s.link_idx)
-        s.x += take.to_i64() * char_w
+        s.x += take * char_w
+        b = e
         pos += take
-        if pos < wlen_u && s.x + char_w > right {
+        if pos < wlen && s.x + char_w > right {
             s.y += s.line_h.to_i64()
             s.x = s.indent.to_i64()
         }
@@ -584,7 +799,7 @@ priv fn flush_text(mut s: St, text: str) {
 /// right only, so runs separated by inline markup stay on the same line.
 priv fn emit_pre_text(mut s: St, move text: str) {
     if text.len() == 0 { return }
-    let w = text.len().to_i64() * (8 * heading_scale(s.heading)).to_i64()
+    let w = char_count(text).to_i64() * (8 * heading_scale(s.heading)).to_i64()
     push_item(mut s, s.x, s.y, text, current_style(s), heading_scale(s.heading), s.link_idx)
     s.x += w
 }
@@ -608,6 +823,31 @@ priv fn flush_run(mut s: St, text: str) {
         return
     }
     if s.skip_depth > 0 { return }
+    // Inside a buffered table the text joins the cell being filled; markup
+    // between cells is dropped, as in a browser.
+    if s.tbls.len() > 0 {
+        if s.tbls[s.tbls.len() - 1].row.len() > 0 { cell_append(mut s, text) }
+        return
+    }
+    // A <button> shows its text as [ Text ], so its content is buffered.
+    if s.btn_depth > 0 {
+        s.btn_buf.push_str(text)
+        return
+    }
+    // A compact <li> buffers its text until it is known to be one short link.
+    if s.cl_active {
+        let n = text.len()
+        let i: u64 = 0
+        let in_link = s.cl_in_link > 0
+        while i < n {
+            if !is_ws(text.byte(i)) {
+                if in_link { s.cl_in_text += 1 } else { s.cl_out_text += 1 }
+            }
+            i += 1
+        }
+        s.cl_text.push_str(text)
+        return
+    }
     if s.pre_depth > 0 {
         // Break lines only at newlines; the one directly after <pre> is dropped.
         let n = text.len()
@@ -651,6 +891,7 @@ priv fn open_block(mut s: St, top: u64, bottom: u64, indent_delta: u64) {
     s.x = s.indent.to_i64()
     s.fresh = true
     s.pending_space = false
+    s.cl_items = 0
 }
 
 /// Ends the current block: finishes its line and remembers its bottom margin.
@@ -659,6 +900,389 @@ priv fn close_block(mut s: St) {
         s.y += s.line_h.to_i64()
         s.line_has_text = false
     }
+}
+
+// ---------------------------------------------------------------- table layout
+
+/// Starts a new cell in the current row of the top buffered table.
+priv fn cell_start(mut s: St, span: u64) {
+    if s.tbls.len() == 0 { return }
+    let ti = s.tbls.len() - 1
+    let sp = std.num.min(std.num.max(span, 1), 8)
+    s.tbls[ti].row.push(TCell { span: sp, lines: Vec.new() })
+}
+
+/// Appends decoded text to the cell being filled: the last cell of the current
+/// row. Text outside a cell is dropped, as markup between rows is.
+priv fn cell_append(mut s: St, text: str) {
+    if text.len() == 0 { return }
+    if s.tbls.len() == 0 { return }
+    let ti = s.tbls.len() - 1
+    if s.tbls[ti].row.len() == 0 { return }
+    let ri = s.tbls[ti].row.len() - 1
+    if s.tbls[ti].row[ri].lines.len() == 0 {
+        s.tbls[ti].row[ri].lines.push(CellLine { segs: Vec.new() })
+    }
+    let li = s.tbls[ti].row[ri].lines.len() - 1
+    s.tbls[ti].row[ri].lines[li].segs.push(Seg { text: text.clone(), style: current_style(s), link: s.link_idx })
+}
+
+/// Files the current row of the top buffered table, unless it is empty.
+priv fn push_row(mut s: St) {
+    if s.tbls.len() == 0 { return }
+    let ti = s.tbls.len() - 1
+    if s.tbls[ti].row.len() == 0 { return }
+    s.tbls[ti].rows.push(s.tbls[ti].row.clone())
+    s.tbls[ti].row.clear()
+}
+
+/// Tokenizes one cell line into words with their spaces and styles.
+priv fn line_toks(line: CellLine) -> Vec<Tok> {
+    let toks: Vec<Tok> = Vec.new()
+    let pending = false
+    for seg in line.segs {
+        if seg.text.len() == 0 { continue }
+        let n = seg.text.len()
+        let i: u64 = 0
+        let space_run = pending
+        let first = true
+        while i < n {
+            if is_ws(seg.text.byte(i)) {
+                space_run = true
+                i += 1
+            } else {
+                let start = i
+                while i < n && !is_ws(seg.text.byte(i)) { i += 1 }
+                let sb = if first { space_run } else { true }
+                toks.push(Tok { text: seg.text[start..i].clone(), style: seg.style, link: seg.link, sb })
+                first = false
+            }
+        }
+        pending = is_ws(seg.text.byte(n - 1))
+    }
+    toks
+}
+
+/// The width of one cell line in characters, white space collapsed.
+priv fn line_chars(line: CellLine) -> u64 {
+    let toks = line_toks(line)
+    let w: u64 = 0
+    for tk in toks {
+        if tk.sb { w += 1 }
+        w += char_count(tk.text)
+    }
+    w
+}
+
+/// Places table tokens from (x0, y0), wrapping at `right` and splitting words
+/// wider than the column. Returns the y and x after the last token.
+priv fn put_toks(mut s: St, toks: Vec<Tok>, x0: i64, y0: i64, right: i64) -> (i64, i64) {
+    let line_h: i64 = 20
+    let cw: i64 = 8
+    let x = x0
+    let y = y0
+    let ntok = toks.len()
+    let ti: u64 = 0
+    while ti < ntok {
+        if s.items.len() >= MAX_ITEMS { return (y, x) }
+        let tk = toks[ti]
+        ti += 1
+        let wchars = char_count(tk.text).to_i64()
+        // The space between words, wrapped first when even it does not fit.
+        if tk.sb && x > x0 {
+            if x + cw > right {
+                y += line_h
+                x = x0
+            } else {
+                x += cw
+            }
+        }
+        // Place the word, splitting it when it is wider than the column.
+        let pos: i64 = 0
+        let b: u64 = 0
+        let tn = tk.text.len()
+        while pos < wchars {
+            let room = (right - x) / cw
+            let take: i64 = if room < 1 { 1 } else if room >= wchars - pos { wchars - pos } else { room }
+            let e = b
+            for _ in 0..take.to_u64() {
+                e += 1
+                while e < tn && !tk.text.is_char_boundary(e) { e += 1 }
+            }
+            s.items.push(Item { x, y, text: tk.text[b..e].clone(), style: tk.style, scale: 1, link: tk.link })
+            note_content(mut s, true)
+            x += take * cw
+            b = e
+            pos += take
+            if pos < wchars {
+                y += line_h
+                x = x0
+            }
+        }
+    }
+    (y, x)
+}
+
+/// Lays out the top buffered table: its columns line up when the table fits the
+/// width, and one cell after another when it does not. A table nested inside
+/// another table's cell becomes lines of that cell instead.
+priv fn finish_table(mut s: St) {
+    let empty = TBuf { base_x: 0, base_y: 0, rows: Vec.new(), row: Vec.new() }
+    let t = s.tbls.pop() ?? empty
+    // The row still open at the end tag, or at the end of the page, is the last.
+    if t.row.len() > 0 {
+        t.rows.push(t.row.clone())
+        t.row.clear()
+    }
+    // A nested table joins the enclosing cell as lines of its own.
+    if s.tbls.len() > 0 {
+        let ti = s.tbls.len() - 1
+        if s.tbls[ti].row.len() > 0 {
+            let ri = s.tbls[ti].row.len() - 1
+            for row in t.rows {
+                if row.len() == 0 { continue }
+                // One line per row: the cells, separated by the table gap.
+                let segs: Vec<Seg> = Vec.new()
+                let first = true
+                for cell in row {
+                    if !first { segs.push(Seg { text: "  ", style: .Normal, link: -1 }) }
+                    first = false
+                    for line in cell.lines {
+                        for seg in line.segs {
+                            segs.push(Seg { text: seg.text.clone(), style: seg.style, link: seg.link })
+                        }
+                    }
+                }
+                if segs.len() > 0 { s.tbls[ti].row[ri].lines.push(CellLine { segs }) }
+            }
+            return
+        }
+        // No cell open: the nested cells join the current row.
+        for row in t.rows {
+            for cell in row {
+                s.tbls[ti].row.push(TCell { span: cell.span, lines: cell.lines.clone() })
+            }
+        }
+        return
+    }
+    // The widest single-column cell of each column decides its width.
+    let ncols: u64 = 0
+    for row in t.rows {
+        let cols: u64 = 0
+        for cell in row { cols += cell.span }
+        if cols > ncols { ncols = cols }
+    }
+    if ncols == 0 { return }
+    // The last cell of a short row reaches the right edge, as a colspan would.
+    let nr = t.rows.len()
+    let ridx: u64 = 0
+    while ridx < nr {
+        let ncells = t.rows[ridx].len()
+        if ncells > 0 {
+            let cols: u64 = 0
+            for cell in t.rows[ridx] { cols += cell.span }
+            if cols < ncols { t.rows[ridx][ncells - 1].span += ncols - cols }
+        }
+        ridx += 1
+    }
+    let nat: Vec<u64> = Vec.new()
+    for _ in 0..ncols { nat.push(0) }
+    for row in t.rows {
+        let c: u64 = 0
+        for cell in row {
+            if c < ncols {
+                if cell.span == 1 {
+                    let w: u64 = 0
+                    for line in cell.lines {
+                        let lw = line_chars(line)
+                        if lw > w { w = lw }
+                    }
+                    if w > nat[c] { nat[c] = w }
+                }
+                c += cell.span
+            }
+        }
+    }
+    let total: u64 = 2 * (ncols - 1)
+    for i in 0..ncols { total += nat[i] }
+
+    let avail: i64 = (s.width - t.base_x - RIGHT_MARGIN) / 8
+    if total.to_i64() <= avail {
+        // Column positions in pixels from the table's left edge.
+        let col_x: Vec<i64> = Vec.new()
+        let x: i64 = 0
+        for i in 0..ncols {
+            col_x.push(x)
+            x += nat[i].to_i64() * 8 + 16
+        }
+        let right_all = s.width - RIGHT_MARGIN
+        let y = t.base_y
+        for row in t.rows {
+            if row.len() == 0 { continue }
+            let row_lines: u64 = 0
+            let c: u64 = 0
+            for cell in row {
+                if c >= ncols { break }
+                let span = std.num.min(cell.span, ncols - c)
+                let x0 = t.base_x + col_x[c]
+                let x_end = if c + span >= ncols { right_all } else { t.base_x + col_x[c + span] }
+                let cy = y
+                let cell_lines: u64 = 0
+                for line in cell.lines {
+                    let toks = line_toks(line)
+                    if toks.len() == 0 {
+                        // A blank line inside the cell still takes a row.
+                        cy += 20
+                        cell_lines += 1
+                        continue
+                    }
+                    let y_before = cy
+                    cy = put_toks(mut s, toks, x0, cy, x_end).0
+                    cell_lines += ((cy - y_before) / 20).to_u64() + 1
+                    cy += 20
+                }
+                if cell_lines > row_lines { row_lines = cell_lines }
+                c += span
+            }
+            if row_lines > 0 { y += row_lines.to_i64() * 20 }
+        }
+        s.y = y
+        s.x = t.base_x
+        s.line_has_text = false
+        s.pending_space = false
+        return
+    }
+    // Too wide: one cell after another, two spaces between them.
+    let right = s.width - RIGHT_MARGIN
+    let x = t.base_x
+    let y = t.base_y
+    for row in t.rows {
+        if row.len() == 0 { continue }
+        // Every row starts at the table's left edge.
+        x = t.base_x
+        let placed = false
+        let first = true
+        for cell in row {
+            if !first {
+                if x + 16 > right { y += 20; x = t.base_x }
+                x += 16
+            }
+            first = false
+            let row_idx: u64 = 0
+            for line in cell.lines {
+                // Each line of a cell starts below the one before it.
+                if row_idx > 0 {
+                    y += 20
+                    x = t.base_x
+                }
+                row_idx += 1
+                let toks = line_toks(line)
+                if toks.len() == 0 { continue }
+                let r = put_toks(mut s, toks, x, y, right)
+                y = r.0
+                x = r.1
+                placed = true
+            }
+        }
+        // A row that placed something is followed by a break; an empty one is not.
+        if placed { y += 20 }
+    }
+    s.y = y
+    s.x = t.base_x
+    s.line_has_text = false
+    s.pending_space = false
+}
+
+// ---------------------------------------------------------------- compact lists
+
+/// The bullet or number for a new <li>, and where it goes; the list's counter
+/// advances. Returns the bullet and its x.
+priv fn next_bullet(mut s: St) -> (str, i64) {
+    let bullet = "*"
+    let list_found = false
+    for k in 0..s.stack.len() {
+        let j = s.stack.len() - 1 - k
+        let c = s.stack[j]
+        if c.name == "ul" || c.name == "ol" {
+            list_found = true
+            if c.name == "ol" {
+                let nb = std.bytes.Bytes.new()
+                nb.push_u64(c.list_count + 1)
+                nb.push_str(".")
+                bullet = nb.to_str() ?? "?"
+                s.stack[j].list_count += 1
+            }
+            break
+        }
+    }
+    if !list_found && s.indent < 24 { s.indent += 24 }
+    let blen = char_count(bullet).to_i64()
+    let bx: i64 = if list_found && blen > 1 {
+        // A number: right-aligned, eight pixels before the text.
+        let left = s.indent.to_i64() - 8 - blen * 8
+        if left < 0 { 0 } else { left }
+    } else if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
+    (bullet, bx)
+}
+
+/// Puts the bullet of an ordinary list item at the current position.
+priv fn push_bullet(mut s: St, style: Style) {
+    let (bullet, bx) = next_bullet(mut s)
+    s.x = s.indent.to_i64()
+    if s.items.len() < MAX_ITEMS {
+        s.items.push(Item { x: bx, y: s.y, text: bullet, style, scale: 1, link: -1 })
+        note_content(mut s, true)
+    }
+}
+
+/// Ends the open compact-li candidacy: the bullet and the buffered text go out
+/// as an ordinary list item.
+priv fn cancel_compact(mut s: St) {
+    let t = s.cl_text.to_str() ?? ""
+    s.cl_active = false
+    s.cl_text.clear()
+    s.cl_items = 0
+    if s.line_has_text {
+        s.y += s.line_h.to_i64()
+        s.line_has_text = false
+    }
+    push_bullet(mut s, .Normal)
+    flush_text(mut s, t)
+}
+
+/// Decides the open compact <li>: one short link and nothing else goes on one
+/// line with its neighbours; anything else is an ordinary bulleted item.
+priv fn evaluate_compact(mut s: St) {
+    let ok = s.cl_links == 1 && s.cl_in_link == 0 && s.cl_out_text == 0
+        && s.cl_in_text > 0 && s.cl_in_text <= 32
+    let t = s.cl_text.to_str() ?? ""
+    let t = t.trim()
+    s.cl_active = false
+    s.cl_text.clear()
+    if ok {
+        // A line that already holds other content starts fresh.
+        if s.line_has_text && s.cl_items == 0 {
+            s.y += s.line_h.to_i64()
+            s.line_has_text = false
+            s.x = s.indent.to_i64()
+        }
+        // The separator is plain text; only the link keeps its style.
+        if s.cl_items > 0 { emit_word(mut s, "|", true) }
+        let saved = s.link_idx
+        s.link_idx = s.cl_link_idx
+        emit_word(mut s, t.clone(), s.line_has_text)
+        s.link_idx = saved
+        s.cl_items += 1
+        return
+    }
+    // Not one short link: an ordinary item on a line of its own.
+    if s.line_has_text {
+        s.y += s.line_h.to_i64()
+        s.line_has_text = false
+    }
+    s.cl_items = 0
+    push_bullet(mut s, .Normal)
+    flush_text(mut s, t)
 }
 
 // ---------------------------------------------------------------- parser
@@ -704,9 +1328,61 @@ priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
     end
 }
 
-/// Parses one attribute of an open tag and returns the position after it.
-/// Only `href` and `alt` are kept; the first occurrence of each wins.
-priv fn parse_attr(html: [u8], from: u64, end: u64, mut href: Option<str>, mut alt: Option<str>) -> u64 {
+/// What the parser keeps from a tag's attributes.
+priv struct Attrs {
+    href: str,
+    has_href: bool,
+    alt: str,
+    has_alt: bool,
+    hidden: bool,
+    style_hidden: bool,
+    colspan: u64,
+    size: u64,
+    type_name: str,
+}
+
+/// True when a `style` value hides the element with `display:none`.
+priv fn style_hides(style: str) -> bool {
+    let n = std.num.min(style.len(), 200)
+    let i: u64 = 0
+    while i + 7 <= n {
+        let ok = true
+        for k in 0..7u64 {
+            let c = style.byte(i + k)
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if lc != "display".byte(k) { ok = false; break }
+        }
+        if ok {
+            let p = i + 7
+            while p < n && is_ws(style.byte(p)) { p += 1 }
+            if p < n && style.byte(p) == ':' {
+                p += 1
+                while p < n && is_ws(style.byte(p)) { p += 1 }
+                if p + 4 <= n {
+                    let ok2 = true
+                    for k in 0..4u64 {
+                        let c = style.byte(p + k)
+                        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                        if lc != "none".byte(k) { ok2 = false; break }
+                    }
+                    if ok2 { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// A decimal attribute value clamped to lo..hi; 0 when it is not one.
+priv fn attr_num(value: str, lo: u64, hi: u64) -> u64 {
+    let n = try { std.num.parse_u64(value)? } catch { _ => 0 }
+    if n < lo { lo } else { if n > hi { hi } else { n } }
+}
+
+/// Parses one attribute of an open tag into `a` and returns the position after
+/// it. The first occurrence of each attribute wins.
+priv fn parse_attr(html: [u8], from: u64, end: u64, mut a: Attrs, cs: u64) -> u64 {
     let i = from
     // Attribute name.
     let start = i
@@ -732,16 +1408,29 @@ priv fn parse_attr(html: [u8], from: u64, end: u64, mut href: Option<str>, mut a
             j += 1
             let vstart = j
             while j < end && html[j] != quote { j += 1 }
-            value = decode_run(html, vstart, j)
+            value = decode_run(html, vstart, j, cs)
             if j < end { j += 1 }
         } else {
             let vstart = j
             while j < end && !is_ws(html[j]) && html[j] != '>' { j += 1 }
-            value = decode_run(html, vstart, j)
+            value = decode_run(html, vstart, j, cs)
         }
     }
-    if aname == "href" && href.is_none() { href = .Some(value.clone()) }
-    if aname == "alt" && alt.is_none() { alt = .Some(value.clone()) }
+    if aname == "href" && !a.has_href { a.href = value.clone(); a.has_href = true }
+    if aname == "alt" && !a.has_alt { a.alt = value.clone(); a.has_alt = true }
+    if aname == "hidden" { a.hidden = true }
+    if aname == "style" && !a.style_hidden { a.style_hidden = style_hides(value) }
+    if aname == "colspan" { a.colspan = attr_num(value, 1, 8) }
+    if aname == "size" { a.size = attr_num(value, 0, 40) }
+    if aname == "type" {
+        // Lowercased, for comparing with "hidden" and friends.
+        let nb = std.bytes.Bytes.new()
+        for k in 0..std.num.min(value.len(), 12) {
+            let c = value.byte(k)
+            nb.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        a.type_name = nb.to_str() ?? ""
+    }
     i = j
     i
 }
@@ -761,6 +1450,8 @@ priv fn close_element(mut s: St, name: str) {
     let popped_bottom: u64 = 0
     let popped_line_break = false
     let n_pop = s.stack.len() - idx
+    let table_seen = false
+    let table_tag: u64 = NO_TBL
     for k in 0..n_pop {
         let j = s.stack.len() - 1 - k
         if s.stack[j].line_break { close_block(mut s); popped_line_break = true }
@@ -778,8 +1469,32 @@ priv fn close_element(mut s: St, name: str) {
         }
         if s.stack[j].name == "head" { s.in_head = false }
         if s.stack[j].name == "tr" { s.cells_in_row = s.stack[j].prev_cells }
+        // Compact-li bookkeeping: a counted link stops being counted.
+        if s.stack[j].cl_link && s.cl_in_link > 0 { s.cl_in_link -= 1 }
+        // A closed <button> shows its buffered text as [ Text ].
+        if s.stack[j].is_button {
+            s.btn_depth -= 1
+            if s.btn_depth == 0 {
+                let bt = s.btn_buf.to_str() ?? ""
+                s.btn_buf.clear()
+                flush_run(mut s, "[ ${bt.trim()} ]")
+            }
+        }
+        // Buffered tables: a row is filed when it ends, and the innermost table
+        // that closes is laid out once everything above it is undone.
+        if s.stack[j].name == "tr" && s.tbls.len() > 0 { push_row(mut s) }
+        if s.stack[j].name == "table" {
+            if !table_seen { table_seen = true; table_tag = s.stack[j].tbl_tag }
+            if s.tbls.len() > 0 { push_row(mut s) }
+        }
+        // The compact <li> decides its fate when it closes.
+        if s.stack[j].compact && s.cl_active { evaluate_compact(mut s) }
     }
     s.stack.truncate(idx)
+    // The table that closed is laid out, unless it was never buffered.
+    if table_seen && table_tag != NO_TBL {
+        while s.tbls.len() > 0 && s.tbls.len() - 1 >= table_tag { finish_table(mut s) }
+    }
     // Collapsed margins: keep the larger of the new and the still-pending bottom.
     s.last_bottom = std.num.max(popped_bottom, s.last_bottom)
     s.indent = if s.stack.len() > 0 { s.stack[s.stack.len() - 1].indent } else { 0 }
@@ -798,41 +1513,61 @@ priv fn close_element(mut s: St, name: str) {
 priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str) -> u64 {
     let i = from
     // Attributes.
-    let href: Option<str> = .None
-    let alt: Option<str> = .None
+    let a = Attrs { href: "", has_href: false, alt: "", has_alt: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "" }
     while i < end {
         // Skip white space and '/'.
         while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
         if i >= end || html[i] == '>' { i += 1; break }
         let before = i
-        i = parse_attr(html, i, end, mut href, mut alt)
+        i = parse_attr(html, i, end, mut a, s.charset)
         if i == before { i = before + 1 }
     }
+    // The hidden attribute, display:none, and hidden inputs show nothing.
+    let hidden = a.hidden || a.style_hidden || (name == "input" && a.type_name == "hidden")
     // Void elements never open.
     if is_void_name(name) {
-        if name == "br" {
-            // Every br ends a line, so two br's leave a blank one.
-            s.y += s.line_h.to_i64()
-            s.line_has_text = false
-            s.x = s.indent.to_i64()
-            s.pending_space = false
-        } else if name == "hr" {
-            open_block(mut s, 8, 8, 0)
-            if s.rules.len() < MAX_RULES {
-                let w = s.width - s.indent.to_i64() - RIGHT_MARGIN
-                if w < 0 { w = 0 }
-                s.rules.push(Rule { x: s.indent.to_i64(), y: s.y + 8, w })
-                note_content(mut s, false)
-            }
-            s.y += 20
-            s.x = s.indent.to_i64()
-            s.pending_space = false
-        } else if name == "img" {
-            let label = match alt { .Some(a) => a, .None => "" }
-            if label.len() > 0 {
-                flush_run(mut s, "[")
-                flush_run(mut s, label)
-                flush_run(mut s, "]")
+        if !hidden {
+            if name == "br" {
+                if s.tbls.len() > 0 && s.tbls[s.tbls.len() - 1].row.len() > 0 {
+                    // A break inside a buffered table starts a new line in the cell.
+                    let ti = s.tbls.len() - 1
+                    let ri = s.tbls[ti].row.len() - 1
+                    s.tbls[ti].row[ri].lines.push(CellLine { segs: Vec.new() })
+                } else {
+                    // Every br ends a line, so two br's leave a blank one.
+                    s.y += s.line_h.to_i64()
+                    s.line_has_text = false
+                    s.x = s.indent.to_i64()
+                }
+                s.cl_items = 0
+                s.pending_space = false
+            } else if name == "hr" {
+                open_block(mut s, 8, 8, 0)
+                if s.rules.len() < MAX_RULES && s.tbls.len() == 0 {
+                    let w = s.width - s.indent.to_i64() - RIGHT_MARGIN
+                    if w < 0 { w = 0 }
+                    s.rules.push(Rule { x: s.indent.to_i64(), y: s.y + 8, w })
+                    note_content(mut s, false)
+                }
+                s.y += 20
+                s.x = s.indent.to_i64()
+                s.cl_items = 0
+                s.pending_space = false
+            } else if name == "img" {
+                let label = a.alt
+                if label.len() > 0 {
+                    flush_run(mut s, "[")
+                    flush_run(mut s, label)
+                    flush_run(mut s, "]")
+                }
+            } else if name == "input" {
+                // A field is a box of underscores, as wide as its size attribute.
+                let w = if a.size > 0 { a.size } else { 6 }
+                let nb = std.bytes.Bytes.new()
+                nb.push_str("[")
+                for _ in 0..w { nb.push_byte('_') }
+                nb.push_str("]")
+                flush_run(mut s, nb.to_str() ?? "")
             }
         }
         return i
@@ -846,6 +1581,9 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     }
     // An unclosed head ends when body or any visible element starts.
     if s.in_head && name != "head" && !is_head_element(name) { close_element(mut s, "head") }
+    // A block inside a compact-li candidate ends the candidacy: the buffered
+    // text becomes an ordinary list item's content.
+    if s.cl_active && is_block_name(name) { cancel_compact(mut s) }
     // Implied closing: missing end tags are normal HTML. A new block closes an
     // open p; li, dt/dd, tr and td/th close their siblings. The search scans
     // from the top and never crosses an enclosing boundary.
@@ -902,7 +1640,7 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     // Nesting cap: tags past the limit are ignored, their content still flows.
     if s.stack.len() >= MAX_DEPTH { return i }
     // Content skipping for head, svg, noscript, template (title is still kept).
-    let skip = is_skip_name(name)
+    let skip = is_skip_name(name) || hidden
     let block = is_block_name(name)
     let inline_cell = name == "td" || name == "th"
     let pre = name == "pre"
@@ -917,42 +1655,46 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
         s.ol_next += 1
         8 * (digits(cnt) + 1) + 8
     } else { indent_delta }
-    if block && !inline_cell { open_block(mut s, top, bottom, indent_delta) }
-    if name == "li" {
-        // Bullet or number, right-aligned in the list's indent.
-        let bullet = "*"
-        let list_found = false
+    // A compact-li candidate must not break the line its neighbours share.
+    let li_nav = false
+    if name == "li" && s.tbls.len() == 0 && s.skip_depth == 0 && !hidden {
         for k in 0..s.stack.len() {
             let j = s.stack.len() - 1 - k
-            let c = s.stack[j]
-            if c.name == "ul" || c.name == "ol" {
-                list_found = true
-                if c.name == "ol" {
-                    let nb = std.bytes.Bytes.new()
-                    nb.push_u64(c.list_count + 1)
-                    nb.push_str(".")
-                    bullet = nb.to_str() ?? "?"
-                    s.stack[j].list_count += 1
-                }
-                break
-            }
+            let bn = s.stack[j].name
+            if bn == "nav" || bn == "header" || bn == "footer" { li_nav = true; break }
         }
-        if !list_found && s.indent < 24 { s.indent += 24 }
-        let blen = bullet.len()
-        let bx: i64 = if list_found && blen > 1 {
-            // A number: right-aligned, eight pixels before the text.
-            let left = s.indent.to_i64() - 8 - blen.to_i64() * 8
-            if left < 0 { 0 } else { left }
-        } else if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
-        if s.items.len() < MAX_ITEMS {
-            s.items.push(Item { x: bx, y: s.y, text: bullet, style: current_style(s), scale: heading_scale(s.heading), link: s.link_idx })
-            note_content(mut s, true)
+    }
+    if block && !inline_cell && !li_nav { open_block(mut s, top, bottom, indent_delta) }
+    // A table at most MAX_TABLE_DEPTH levels deep buffers its rows.
+    let pushed_tbl = name == "table" && s.tbls.len() < MAX_TABLE_DEPTH
+    if pushed_tbl {
+        s.tbls.push(TBuf { base_x: s.indent.to_i64(), base_y: s.y, rows: Vec.new(), row: Vec.new() })
+    }
+    if name == "li" {
+        if s.tbls.len() > 0 {
+            // A list inside a table cell: the bullet joins the cell's text.
+            if s.tbls[s.tbls.len() - 1].row.len() > 0 { cell_append(mut s, "* ") }
+        } else if li_nav {
+            // Candidacy: an li in nav, header or footer holding one short link
+            // goes on one line with its neighbours.
+            s.cl_active = true
+            s.cl_text.clear()
+            s.cl_links = 0
+            s.cl_link_idx = -1
+            s.cl_in_link = 0
+            s.cl_in_text = 0
+            s.cl_out_text = 0
+        } else {
+            push_bullet(mut s, current_style(s))
+            s.cl_items = 0
+            s.x = s.indent.to_i64()
         }
-        s.x = s.indent.to_i64()
         s.pending_space = false
     }
     if name == "td" || name == "th" {
-        if s.cells_in_row > 0 && s.items.len() < MAX_ITEMS {
+        if s.tbls.len() > 0 {
+            cell_start(mut s, a.colspan)
+        } else if s.cells_in_row > 0 && s.items.len() < MAX_ITEMS {
             s.items.push(Item { x: s.x, y: s.y, text: "  ", style: .Normal, scale: 1, link: -1 })
             note_content(mut s, true)
             s.x += 16
@@ -963,21 +1705,36 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     // Push the context.
     let link_idx: i64 = -1
     if name == "a" {
-        let h = match href { .Some(h) => h, .None => "" }
+        let h = a.href
         if h.len() > 0 && s.links.len() < MAX_LINKS {
             s.links.push(h)
             link_idx = s.links.len().to_i64() - 1
         }
+        if link_idx >= 0 && s.cl_active {
+            // The one link a compact li may hold.
+            s.cl_links += 1
+            s.cl_link_idx = link_idx
+            s.cl_in_link += 1
+        }
     }
     let bold = name == "b" || name == "strong" || name == "th"
     let code = name == "code" || name == "kbd" || name == "tt"
+    let is_button = name == "button"
+    if is_button {
+        if s.btn_depth == 0 { s.btn_buf.clear() }
+        s.btn_depth += 1
+    }
     let prev_cells = if name == "tr" { s.cells_in_row } else { 0 }
     let opens_head = name == "head"
     if name == "tr" { s.cells_in_row = 0 }
+    let tbl_tag = if pushed_tbl { s.tbls.len() - 1 } else { NO_TBL }
+    let compact = name == "li" && s.cl_active
+    // A compact-li candidate shares its line with its neighbours.
+    let line_break = block && !inline_cell && !(name == "li" && li_nav)
     s.stack.push(Ctx {
         name,
         is_block: block,
-        line_break: block && !inline_cell,
+        line_break,
         is_skip: skip,
         is_pre: pre,
         heading,
@@ -991,6 +1748,10 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
         fresh: true,
         list_count: 0,
         prev_cells,
+        compact,
+        cl_link: link_idx >= 0 && s.cl_active,
+        tbl_tag,
+        is_button,
     })
     if opens_head { s.in_head = true }
     if title {
@@ -1066,6 +1827,7 @@ priv fn parse_tag(mut s: St, html: [u8], i: u64, end: u64) -> u64 {
 pub fn render(html: [u8], width: i64) -> Page {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
+    let cs = charset_scan(html, end)
     let s = St {
         width: w,
         stack: Vec.new(),
@@ -1095,6 +1857,18 @@ pub fn render(html: [u8], width: i64) -> Page {
         pre_fresh: false,
         ol_counts: ol_counts(html, end),
         ol_next: 0,
+        charset: cs,
+        tbls: Vec.new(),
+        cl_active: false,
+        cl_text: std.bytes.Bytes.new(),
+        cl_links: 0,
+        cl_link_idx: -1,
+        cl_in_link: 0,
+        cl_in_text: 0,
+        cl_out_text: 0,
+        cl_items: 0,
+        btn_depth: 0,
+        btn_buf: std.bytes.Bytes.new(),
     }
     let i: u64 = 0
     let text_start: u64 = 0
@@ -1102,7 +1876,7 @@ pub fn render(html: [u8], width: i64) -> Page {
     while i < end {
         if html[i] == '<' {
             if in_text {
-                flush_run(mut s, decode_run(html, text_start, i))
+                flush_run(mut s, decode_run(html, text_start, i, cs))
                 in_text = false
             }
             let next = parse_tag(mut s, html, i, end)
@@ -1120,7 +1894,21 @@ pub fn render(html: [u8], width: i64) -> Page {
             i += 1
         }
     }
-    if in_text { flush_run(mut s, decode_run(html, text_start, end)) }
+    if in_text { flush_run(mut s, decode_run(html, text_start, end, cs)) }
+    // End tags nobody wrote: an open button, compact li and table still close.
+    if s.btn_depth > 0 {
+        let bt = s.btn_buf.to_str() ?? ""
+        s.btn_depth = 0
+        s.btn_buf.clear()
+        flush_run(mut s, "[ ${bt.trim()} ]")
+    }
+    if s.cl_active {
+        let t = s.cl_text.to_str() ?? ""
+        s.cl_active = false
+        s.cl_text.clear()
+        flush_text(mut s, t)
+    }
+    while s.tbls.len() > 0 { finish_table(mut s) }
     // Finish the last line.
     if s.line_has_text { s.y += s.line_h.to_i64() }
     Page {
@@ -1140,7 +1928,7 @@ pub fn Page.link_at(p: Page, x: i64, y: i64) -> Option<str> {
         if x < it.x || y < it.y { continue }
         let cw: i64 = (8 * it.scale).to_i64()
         let ch: i64 = 16 * it.scale.to_i64()
-        if x >= it.x + it.text.len().to_i64() * cw { continue }
+        if x >= it.x + char_count(it.text).to_i64() * cw { continue }
         if y >= it.y + ch { continue }
         if it.link.to_u64() >= p.links.len() { continue }
         return .Some(p.links[it.link.to_u64()].clone())
