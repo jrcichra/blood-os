@@ -1,0 +1,661 @@
+/// A small web browser window for the desktop: Back, Forward, Reload, an address
+/// bar, a status line and a scrollable page. Pure logic: history, address
+/// handling, scroll math and hit testing are plain functions, and drawing goes
+/// through the gfx canvas, so the tests never touch hardware. Page content is
+/// untrusted: every entry point clamps its inputs, only what is inside the
+/// viewport is drawn, and a URL that cannot be loaded shows a clear error page.
+/// Loading lives in one function, `fetch`, so the network stack can plug in later.
+namespace bloodos.browser
+
+const TOOLBAR_H: i64 = 30
+const STATUS_H: i64 = 18
+const SCROLL_W: i64 = 12
+const PAGE_PAD: i64 = 4
+/// The address bar holds at most this many bytes.
+const ADDR_MAX: u64 = 500
+/// History keeps at most this many URLs.
+const HIST_MAX: u64 = 100
+
+// The palette: black on white, blue underlined links, grey code, light chrome.
+const PAPER: u32 = 0xFFFFFF
+const INK: u32 = 0x000000
+const LINK: u32 = 0x0000CC
+const CODE_BG: u32 = 0xDDDDDD
+const RULE_COL: u32 = 0x999999
+const BAR: u32 = 0xE8E8E8
+const BUTTON: u32 = 0xC9C9C9
+const BUTTON_OFF: u32 = 0xE0E0E0
+const BUTTON_INK_OFF: u32 = 0x9A9A9A
+const FIELD: u32 = 0xFFFFFF
+const FIELD_EDGE: u32 = 0x8A8A8A
+const STATUS_BG: u32 = 0xE0E0E0
+const STATUS_INK: u32 = 0x444444
+const TRACK: u32 = 0xF0F0F0
+const THUMB: u32 = 0xB4B4B4
+
+// ---------------------------------------------------------------- history
+
+/// Visited URLs, oldest first, with a position: back steps down, forward up.
+pub struct History {
+    urls: Vec<str>,
+    at: i64 = -1,
+}
+
+pub fn History.new() -> History { History { urls: Vec.new(), at: -1 } }
+
+/// Records a visit: entries ahead of the position are dropped, and the oldest
+/// are forgotten beyond HIST_MAX.
+pub fn History.visit(mut h: History, url: str) {
+    if h.at >= 0 && h.at + 1 < h.urls.len().to_i64() { h.urls = h.urls.slice(0, h.at.to_u64() + 1) }
+    h.urls.push(url.clone())
+    if h.urls.len() > HIST_MAX { h.urls = h.urls.slice(1, h.urls.len()) }
+    h.at = h.urls.len().to_i64() - 1
+}
+
+/// True when there is somewhere to go back to.
+pub fn History.can_back(h: History) -> bool { h.at > 0 }
+
+/// True when there is somewhere to go forward to.
+pub fn History.can_forward(h: History) -> bool { h.at + 1 < h.urls.len().to_i64() }
+
+/// Steps back, answering with the URL to load.
+pub fn History.back(mut h: History) -> Option<str> {
+    if !History.can_back(h) { return .None }
+    h.at -= 1
+    .Some(h.urls[h.at.to_u64()].clone())
+}
+
+/// Steps forward, answering with the URL to load.
+pub fn History.forward(mut h: History) -> Option<str> {
+    if !History.can_forward(h) { return .None }
+    h.at += 1
+    .Some(h.urls[h.at.to_u64()].clone())
+}
+
+/// The current URL, or none when nothing was visited.
+pub fn History.current(h: History) -> Option<str> {
+    if h.at < 0 { return .None }
+    .Some(h.urls[h.at.to_u64()].clone())
+}
+
+/// How many URLs are recorded.
+pub fn History.count(h: History) -> u64 { h.urls.len() }
+
+// ---------------------------------------------------------------- addresses
+
+/// True when `c` can be part of a URL scheme.
+priv fn scheme_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+/// True when `s` starts with its own scheme, like `http:` or `file:`.
+priv fn has_scheme(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let c0 = s.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return true }
+        if c == '/' || c == '?' || c == '#' { return false }
+        if !scheme_char(c) { return false }
+    }
+    false
+}
+
+/// What the user typed in the address bar, as a URL: trimmed; `about:` and
+/// anything that already has a scheme stay as typed; a leading `/` becomes a
+/// file URL; anything else becomes http. Empty means the current page.
+pub fn address_url(input: str, base: str) -> str {
+    let t = input.trim()
+    if t.len() == 0 { return base.clone() }
+    if t.starts_with("about:") { return t.clone() }
+    if has_scheme(t) { return t.clone() }
+    if t.starts_with("/") { return "file://$t" }
+    "http://$t"
+}
+
+// ---------------------------------------------------------------- loading
+
+/// The start page: a short list of plain-http sites and the built-in pages.
+pub fn home_page() -> str {
+    """
+<html><head><title>BloodOS Browser</title></head><body>
+<h1>BloodOS Browser</h1>
+<p>Type an address in the bar above, or pick one of these plain-http sites:</p>
+<ul>
+<li><a href="http://example.com/">Example</a> &mdash; reserved for documentation</li>
+<li><a href="http://example.org/">Example Org</a></li>
+<li><a href="http://example.net/">Example Net</a></li>
+<li><a href="http://info.cern.ch/">info.cern.ch</a> &mdash; the first website</li>
+</ul>
+<p>Or look at <a href="about:test">about:test</a>, a page that uses every
+supported element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
+<p>Plain http pages need the network stack; until it arrives they answer
+"no network yet".</p>
+</body></html>
+"""
+}
+
+/// Escapes `&`, `<` and `>` so user text can never become markup.
+pub fn escape_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '&' => b.push_str("&amp;"),
+            '<' => b.push_str("&lt;"),
+            '>' => b.push_str("&gt;"),
+            c => b.push_byte(c),
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// The error page shown when a URL cannot be loaded, with the reason.
+pub fn error_page(url: str, msg: str) -> str {
+    """
+<html><head><title>Could not load page</title></head><body>
+<h1>Could not load page</h1>
+<p>The address <b>${escape_text(url)}</b> could not be loaded.</p>
+<p>${escape_text(msg)}</p>
+<p><a href="about:home">Back to about:home</a></p>
+</body></html>
+"""
+}
+
+/// Why a file could not be read, as plain text.
+priv fn file_error(e: bloodos.fs.FsError, path: str) -> str {
+    let why = match e {
+        .NotFound => "no such file or directory",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory is not empty",
+        .BadName => "bad name",
+        .TooBig => "file too big",
+    }
+    "cannot read $path: $why"
+}
+
+/// Loads `url` into page HTML. The one place the browser gets its pages: the
+/// network stack will plug in here. For now: about:home, about:test and
+/// file:///PATH from the file system; everything else says there is no network.
+pub fn fetch(url: str, fs: bloodos.fs.Fs) -> Result<str, str> {
+    let u = url.trim()
+    if u.starts_with("about:home") { return .Ok(home_page()) }
+    if u.starts_with("about:test") { return .Ok(test_page()) }
+    if u.starts_with("file://") {
+        let path = u[7..u.len()].clone()
+        if !path.starts_with("/") { path = "/$path" }
+        let clean = bloodos.fs.resolve("/", path)
+        return try { .Ok(fs.read(clean)?) } catch { e => .Err(file_error(e, clean)) }
+    }
+    if has_scheme(u) { return .Err("no network yet") }
+    .Err("not a web address: $u")
+}
+
+/// A long page that uses every element html.blood supports, for trying the
+/// browser out: headings, lists, tables, forms, formatting, entities, UTF-8,
+/// comments, skipped script and style, and 400 list items to scroll through.
+pub fn test_page() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+<html><head><title>Test page</title>
+<script>var hidden = "never shown";</script>
+<style>p { color: blue }</style>
+</head><body>
+<!-- a comment, never drawn -->
+<h1>Heading one</h1>
+<p>This page uses every element the renderer supports. Links:
+<a href="about:home">about:home</a>,
+<a href="/test-relative">a relative link</a>, and
+<a href="http://example.com/">an absolute one</a>.</p>
+""")
+    b.push_str("""
+<ul><li>First bullet</li><li>Second bullet</li><li>Third bullet</li></ul>
+<ol><li>First numbered</li><li>Second numbered</li></ol>
+""")
+    b.push_str("""
+<p>Formatting: <b>bold</b>, <strong>strong</strong>, <code>code</code>,
+<kbd>kbd</kbd>, <tt>teletype</tt>, and <img src="/x.png" alt="an image">.</p>
+<p>Entities: &amp; &lt; &gt; &quot; &apos; &nbsp; &copy; &mdash; &ndash;
+&hellip; &bull; &plus; &lsquo;quoted&rsquo; &ldquo;double&rdquo; &#65; &#x42;.</p>
+""")
+    b.push_str("<p>UTF-8: caf")
+    b.push_bytes([0xC3u8, 0xA9])
+    b.push_str("s, stra")
+    b.push_bytes([0xC3u8, 0x9F])
+    b.push_str("e, and na")
+    b.push_bytes([0xC3u8, 0xAF])
+    b.push_str("ve.</p>")
+    b.push_str("""
+<h2>Heading two</h2>
+<h3>Heading three</h3>
+<h4>Heading four</h4>
+<h5>Heading five</h5>
+<h6>Heading six</h6>
+<dl><dt>A term</dt><dd>Its definition.</dd><dt>Another term</dt><dd>Another definition.</dd></dl>
+<blockquote>A quotation that is long enough to wrap over more than one line
+of the window, so the wrapping can be seen.</blockquote>
+<pre>fn main() {
+    println!("hello");
+}</pre>
+<h3>A table</h3>
+<table><tr><th>Name</th><th>Value</th></tr>
+<tr><td>alpha</td><td>1</td></tr>
+<tr><td>beta</td><td>2</td></tr></table>
+<hr>
+<div><section><article>
+<header>Header region</header>
+<nav><a href="about:home">Home</a> | <a href="about:test">Test</a></nav>
+<p>Nested blocks: div, section, article.</p>
+</article></section></div>
+<form><p>A form element with an input:</p><input name="q"> </form>
+<p>Line one.<br>Line two after a break.<br>Line three.</p>
+<h2>A long list</h2>
+<ol>
+""")
+    for i in 1..=400u64 {
+        let item = std.bytes.Bytes.new()
+        item.push_str("<li>Item ")
+        item.push_u64(i)
+        item.push_str(" of four hundred</li>")
+        b.push_bytes(item.view_of())
+    }
+    b.push_str("""
+</ol>
+<footer>Footer text, at the very bottom of a long page.</footer>
+</body></html>
+""")
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- scrolling
+
+/// The most a page can be scrolled: its height less the viewport, never below 0.
+pub fn max_scroll(page_h: i64, view_h: i64) -> i64 {
+    let m = page_h - view_h
+    if m > 0 { m } else { 0 }
+}
+
+/// Keeps a scroll offset inside 0..=max_scroll.
+pub fn clamp_scroll(scroll: i64, page_h: i64, view_h: i64) -> i64 {
+    let m = max_scroll(page_h, view_h)
+    if scroll < 0 { 0 } else { if scroll > m { m } else { scroll } }
+}
+
+/// The thumb height for a track: proportional to the viewport, never below 20
+/// pixels, never taller than the track.
+priv fn thumb_h(track_h: i64, page_h: i64, view_h: i64) -> i64 {
+    if page_h <= view_h || view_h <= 0 || track_h <= 0 { return if track_h > 0 { track_h } else { 0 } }
+    let th = view_h * track_h / page_h
+    let th = if th < 20 { 20 } else { th }
+    if th > track_h { track_h } else { th }
+}
+
+/// The scroll bar thumb for a page of height `page_h` in a viewport of
+/// `view_h`, scrolled to `scroll`.
+pub fn thumb_rect(r: bloodos.gfx.Rect, page_h: i64, view_h: i64, scroll: i64) -> bloodos.gfx.Rect {
+    let track = scrollbar_rect(r)
+    let scroll = clamp_scroll(scroll, page_h, view_h)
+    let th = thumb_h(track.h, page_h, view_h)
+    if th >= track.h { return track }
+    let m = max_scroll(page_h, view_h)
+    let ty = track.y + if m > 0 { scroll * (track.h - th) / m } else { 0 }
+    bloodos.gfx.Rect { x: track.x, y: ty, w: track.w, h: th }
+}
+
+/// The scroll offset a thumb drag means: the pointer at `y`, having grabbed
+/// the thumb `off` pixels into it.
+pub fn scroll_from_thumb(y: i64, r: bloodos.gfx.Rect, page_h: i64, view_h: i64, off: i64) -> i64 {
+    let track = scrollbar_rect(r)
+    let m = max_scroll(page_h, view_h)
+    if m <= 0 || track.h <= 0 { return 0 }
+    let th = thumb_h(track.h, page_h, view_h)
+    let denom = track.h - th
+    if denom <= 0 { return 0 }
+    let s = (y - off - track.y) * m / denom
+    clamp_scroll(s, page_h, view_h)
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// The window body below the title bar, as the desktop clips it.
+pub fn body_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
+}
+
+/// The toolbar: buttons and the address bar.
+pub fn toolbar_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x, y: b.y, w: b.w, h: TOOLBAR_H }
+}
+
+/// The Back, Forward and Reload buttons, left to right.
+pub fn button_rects(r: bloodos.gfx.Rect) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let t = toolbar_rect(r)
+    (
+        bloodos.gfx.Rect { x: t.x + 6, y: t.y + 5, w: 44, h: 20 },
+        bloodos.gfx.Rect { x: t.x + 54, y: t.y + 5, w: 40, h: 20 },
+        bloodos.gfx.Rect { x: t.x + 98, y: t.y + 5, w: 56, h: 20 },
+    )
+}
+
+/// The address field, right of the buttons.
+pub fn address_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let t = toolbar_rect(r)
+    bloodos.gfx.Rect { x: t.x + 162, y: t.y + 5, w: if t.w > 168 { t.w - 168 } else { 0 }, h: 20 }
+}
+
+/// The status line at the bottom of the body.
+pub fn status_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x, y: b.y + b.h - STATUS_H, w: b.w, h: STATUS_H }
+}
+
+/// The page area between toolbar and status line.
+pub fn page_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    let h = if b.h > TOOLBAR_H + STATUS_H { b.h - TOOLBAR_H - STATUS_H } else { 0 }
+    bloodos.gfx.Rect { x: b.x, y: b.y + TOOLBAR_H, w: b.w, h: h }
+}
+
+/// The scroll bar, at the right of the page area.
+pub fn scrollbar_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let p = page_rect(r)
+    bloodos.gfx.Rect { x: p.x + p.w - SCROLL_W, y: p.y, w: SCROLL_W, h: p.h }
+}
+
+/// The width page HTML is laid out for: the page area less the scroll bar and
+/// the margins on both sides.
+pub fn page_width(r: bloodos.gfx.Rect) -> i64 {
+    let p = page_rect(r)
+    let w = p.w - SCROLL_W - PAGE_PAD - PAGE_PAD
+    if w < 160 { 160 } else { w }
+}
+
+/// The viewport height of the page area.
+pub fn view_height(r: bloodos.gfx.Rect) -> i64 { page_rect(r).h }
+
+/// What a click inside a browser window means.
+@derive(Copy, Eq, Show)
+pub enum Hit { None, Back, Forward, Reload, Address, Page, Scrollbar }
+
+/// What a click at (x, y) in a window of rect `r` means.
+pub fn hit(r: bloodos.gfx.Rect, x: i64, y: i64) -> Hit {
+    let (bk, fw, rl) = button_rects(r)
+    if bk.contains(x, y) { return .Back }
+    if fw.contains(x, y) { return .Forward }
+    if rl.contains(x, y) { return .Reload }
+    if address_rect(r).contains(x, y) { return .Address }
+    if scrollbar_rect(r).contains(x, y) { return .Scrollbar }
+    if page_rect(r).contains(x, y) { return .Page }
+    .None
+}
+
+// ---------------------------------------------------------------- state
+
+/// One browser window: history, the current page and its layout, the address
+/// bar, the scroll offset and the status line.
+pub struct Browser {
+    hist: History,
+    url: str = "",
+    address: str = "",
+    editing: bool = false,
+    html: str = "",
+    page: bloodos.html.Page,
+    laid_width: i64 = 0,
+    scroll: i64 = 0,
+    status: str = "",
+    dragging: bool = false,
+    drag_off: i64 = 0,
+}
+
+/// A browser with nothing loaded yet.
+pub fn Browser.new() -> Browser {
+    Browser {
+        hist: History.new(),
+        page: bloodos.html.render(std.bytes.of_str(""), 160),
+    }
+}
+
+/// Lays the page out for the window's width and keeps the scroll in range.
+priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
+    let w = page_width(r)
+    b.page = bloodos.html.render(std.bytes.of_str(b.html), w)
+    b.laid_width = w
+    b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
+}
+
+/// Loads `url` into the window: on success the page replaces the old one; on
+/// failure a clear error page is shown. `record` says whether the visit goes
+/// into the history: new pages do, back, forward and reload do not.
+priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
+    match fetch(url, fs) {
+        .Ok(html) => {
+            b.url = url.clone()
+            b.address = url.clone()
+            b.html = html
+            if record { b.hist.visit(url) }
+            b.scroll = 0
+            relayout(mut b, r)
+            b.status = if b.page.title.len() > 0 { b.page.title.clone() } else { url.clone() }
+        }
+        .Err(msg) => {
+            b.url = url.clone()
+            b.address = url.clone()
+            b.html = error_page(url, msg)
+            b.scroll = 0
+            relayout(mut b, r)
+            b.status = "error: $msg"
+        }
+    }
+}
+
+/// Loads `url` as a new visit: the history gains an entry.
+priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    load(mut b, fs, url, r, true)
+}
+
+/// Starts a browser on `url`, laid out for a window of rect `r`.
+pub fn open(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    navigate(mut b, fs, url, r)
+}
+
+/// Re-lays the page out when the window's width changed, and keeps the scroll
+/// in range. The desktop calls this after a resize.
+pub fn refit(mut b: Browser, r: bloodos.gfx.Rect) {
+    if page_width(r) != b.laid_width { relayout(mut b, r) }
+    else { b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r)) }
+}
+
+/// Moves the scroll by `dy`, keeping it inside the page.
+priv fn scroll_step(mut b: Browser, r: bloodos.gfx.Rect, dy: i64) {
+    b.scroll = clamp_scroll(b.scroll + dy, b.page.height, view_height(r))
+}
+
+/// One key press. In the address bar: typing, backspace, Enter to go, Escape
+/// to cancel. Otherwise: the arrow keys and the page keys scroll the page.
+pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
+    if b.editing {
+        match k {
+            .Char(c) => {
+                if b.address.len() < ADDR_MAX {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(b.address)
+                    nb.push_byte(c)
+                    b.address = nb.to_str() ?? ""
+                }
+            }
+            .Backspace => {
+                if b.address.len() > 0 {
+                    // Drop the whole last character, even when it is several bytes.
+                    let cut = b.address.floor_char_boundary(b.address.len() - 1)
+                    b.address = b.address[0..cut].clone()
+                }
+            }
+            .Enter => {
+                let want = address_url(b.address, b.url)
+                b.editing = false
+                if want.len() > 0 { navigate(mut b, fs, want, r) }
+            }
+            .Escape => { b.address = b.url.clone(); b.editing = false }
+            _ => {}
+        }
+        return
+    }
+    let step = view_height(r)
+    match k {
+        .Up => scroll_step(mut b, r, -20)
+        .Down => scroll_step(mut b, r, 20)
+        .PageUp => scroll_step(mut b, r, -step)
+        .PageDown => scroll_step(mut b, r, step)
+        _ => {}
+    }
+}
+
+/// One click at (x, y) in a window of rect `r`: the buttons, the address bar,
+/// a link under the pointer, or the scroll bar, which starts a drag.
+pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs.Fs) {
+    match hit(r, x, y) {
+        .Back => { if b.hist.back() is .Some(url) { load(mut b, fs, url, r, false) } }
+        .Forward => { if b.hist.forward() is .Some(url) { load(mut b, fs, url, r, false) } }
+        .Reload => load(mut b, fs, b.url.clone(), r, false)
+        // The field starts empty, so typing replaces whatever was there.
+        .Address => { b.editing = true; b.address = "" }
+        .Page => {
+            b.editing = false
+            let p = page_rect(r)
+            let lx = x - (p.x + PAGE_PAD)
+            let ly = y - p.y + b.scroll
+            if bloodos.html.Page.link_at(b.page, lx, ly) is .Some(href) {
+                navigate(mut b, fs, bloodos.html.join_url(b.url, href), r)
+            }
+        }
+        .Scrollbar => {
+            b.editing = false
+            let th = thumb_rect(r, b.page.height, view_height(r), b.scroll)
+            b.dragging = true
+            if th.contains(x, y) {
+                b.drag_off = y - th.y
+            } else {
+                // A click in the track jumps a viewport towards the click.
+                scroll_step(mut b, r, if y < th.y { -view_height(r) } else { view_height(r) })
+                b.drag_off = thumb_rect(r, b.page.height, view_height(r), b.scroll).h / 2
+            }
+        }
+        .None => {}
+    }
+}
+
+/// While the scroll bar is held, the thumb follows the pointer.
+pub fn pointer_move(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64) {
+    if !b.dragging { return }
+    b.scroll = scroll_from_thumb(y, r, b.page.height, view_height(r), b.drag_off)
+}
+
+/// Lets go of the scroll bar.
+pub fn pointer_up(mut b: Browser) {
+    b.dragging = false
+    b.drag_off = 0
+}
+
+/// True while the scroll bar is being dragged.
+pub fn is_dragging(b: Browser) -> bool { b.dragging }
+
+// ---------------------------------------------------------------- drawing
+
+/// Draws the window: toolbar, page, scroll bar and status line. Only the items
+/// inside the viewport are drawn, so a huge page stays smooth.
+pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+    let body = body_rect(r)
+    c.fill(body, PAPER)
+    draw_toolbar(mut c, f, r, b)
+    draw_page(mut c, f, r, b)
+    draw_status(mut c, f, r, b)
+}
+
+/// One toolbar button, its label centred.
+priv fn button(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, br: bloodos.gfx.Rect, label: str, enabled: bool) {
+    c.round(br, 4, if enabled { BUTTON } else { BUTTON_OFF })
+    let ink = if enabled { INK } else { BUTTON_INK_OFF }
+    let lx = br.x + (br.w - label.len().to_i64() * 8) / 2
+    let _ = c.text(f, lx, br.y + 2, label, ink)
+}
+
+/// The toolbar: Back, Forward, Reload and the address field.
+priv fn draw_toolbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+    let t = toolbar_rect(r)
+    c.fill(t, BAR)
+    let (bk, fw, rl) = button_rects(r)
+    button(mut c, f, bk, "Back", b.hist.can_back())
+    button(mut c, f, fw, "Fwd", b.hist.can_forward())
+    button(mut c, f, rl, "Reload", true)
+    let a = address_rect(r)
+    if a.w <= 0 { return }
+    c.round(a, 3, FIELD)
+    c.frame(a, FIELD_EDGE)
+    let max_ch = (a.w - 10) / 8
+    if max_ch <= 0 { return }
+    // Show the end of a long address, and the caret after it while editing.
+    let raw = if b.address.len().to_i64() > max_ch { b.address.len() - max_ch.to_u64() } else { 0 }
+    let from = b.address.floor_char_boundary(raw)
+    let shown = b.address[from..b.address.len()].clone()
+    let _ = c.text(f, a.x + 5, a.y + 2, shown, INK)
+    if b.editing {
+        let cx = a.x + 5 + shown.len().to_i64() * 8
+        c.fill(bloodos.gfx.Rect { x: cx, y: a.y + 3, w: 2, h: 14 }, INK)
+    }
+}
+
+/// The page area: rules, then the text items crossing the viewport, then the
+/// scroll bar over them.
+priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+    let p = page_rect(r)
+    if p.w <= 0 || p.h <= 0 { return }
+    c.fill(p, PAPER)
+    c.set_clip(p)
+    let top = b.scroll
+    let x0 = p.x + PAGE_PAD
+    for ru in b.page.rules {
+        if ru.y + 1 < top || ru.y > top + p.h { continue }
+        c.fill(bloodos.gfx.Rect { x: x0 + ru.x, y: p.y + ru.y - top, w: ru.w, h: 1 }, RULE_COL)
+    }
+    for it in b.page.items {
+        let h = 16 * it.scale.to_i64()
+        if it.y + h <= top || it.y >= top + p.h { continue }
+        let sx = x0 + it.x
+        let sy = p.y + it.y - top
+        let w = it.text.len().to_i64() * 8 * it.scale.to_i64()
+        if it.style == .Code {
+            c.fill(bloodos.gfx.Rect { x: sx - 2, y: sy - 2, w: w + 4, h: h + 4 }, CODE_BG)
+        }
+        if it.style == .Bold {
+            // Bold is drawn by striking the text twice, one pixel over.
+            let _ = c.text(f, sx, sy, it.text, INK)
+            let _ = c.text(f, sx + 1, sy, it.text, INK)
+        } else {
+            let col = if it.style == .Link { LINK } else { INK }
+            let _ = c.text(f, sx, sy, it.text, col)
+        }
+        if it.style == .Link {
+            c.fill(bloodos.gfx.Rect { x: sx, y: sy + h - 1, w: w, h: 1 }, LINK)
+        }
+    }
+    c.reset_clip()
+    let sb = scrollbar_rect(r)
+    c.fill(sb, TRACK)
+    let th = thumb_rect(r, b.page.height, view_height(r), b.scroll)
+    c.round(th, 3, THUMB)
+}
+
+/// The status line.
+priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+    let s = status_rect(r)
+    if s.h <= 0 || b.status.len() == 0 { return }
+    c.fill(s, STATUS_BG)
+    let max_ch = (s.w - 12) / 8
+    if max_ch <= 0 { return }
+    let raw = if b.status.len().to_i64() > max_ch { b.status.len() - max_ch.to_u64() } else { 0 }
+    let from = b.status.floor_char_boundary(raw)
+    let _ = c.text(f, s.x + 6, s.y + 1, b.status[from..b.status.len()].clone(), STATUS_INK)
+}

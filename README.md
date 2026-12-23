@@ -17,6 +17,8 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | ![The BloodOS shell listing its commands and files](docs/shell.png) | ![Snake running in text mode](docs/snake.png) |
 | Desktop | Editor |
 | ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
+| Browser |
+| ![The browser window on about:test, with a heading, links and lists](docs/browser.png) |
 
 ## How it's made
 

@@ -24,7 +24,7 @@ const DIR_COL: u32 = 0x9db8d9
 
 /// What a window is running.
 @derive(Copy, Eq)
-enum Kind { Terminal, Files, Editor, About }
+enum Kind { Terminal, Files, Editor, About, Browser }
 
 struct Term {
     lines: Vec<str>,
@@ -64,6 +64,7 @@ struct Slot {
     files: Files,
     editor: Editor,
     about: Vec<str> = [],
+    browser: bloodos.browser.Browser,
 }
 
 /// Runs the desktop until Restart or Power off is chosen: the text console does
@@ -156,7 +157,11 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                     }
                 }
             }
-            if !mouse.left { drag = .None; grip = .None }
+            if !mouse.left {
+                drag = .None
+                grip = .None
+                for s in mut slots { if s.kind == .Browser { bloodos.browser.pointer_up(mut s.browser) } }
+            }
             was_left = mouse.left
             if drag is .Some((id, ox, oy)) {
                 // The grab offset keeps the window under the pointer, edges too.
@@ -165,6 +170,15 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 if bloodos.wm.WM.window(wm, id) is .Some(win) {
                     let r = win.rect
                     bloodos.wm.WM.resize(mut wm, id, bloodos.gfx.Rect { x: r.x, y: r.y, w: mouse.x - r.x + 1, h: mouse.y - r.y + 1 })
+                }
+            } else if mouse.left {
+                // A held browser scroll bar follows the pointer.
+                for s in mut slots {
+                    if s.kind == .Browser && bloodos.browser.is_dragging(s.browser) {
+                        if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                            bloodos.browser.pointer_move(mut s.browser, win.rect, mouse.x, mouse.y)
+                        }
+                    }
                 }
             }
         }
@@ -193,6 +207,14 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 }
             } else { keys = false }
         }
+        // Browser pages re-lay out when their window was resized.
+        for s in mut slots {
+            if s.kind == .Browser {
+                if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                    bloodos.browser.refit(mut s.browser, win.rect)
+                }
+            }
+        }
         let t = bloodos.hw.Hw.ticks()
         if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ {
             let next = clock_str()
@@ -219,6 +241,7 @@ priv fn menu_items() -> Vec<str> {
     items.push("Terminal")
     items.push("Files")
     items.push("Editor")
+    items.push("Browser")
     items.push("About")
     items.push("Restart")
     items.push("Power off")
@@ -251,6 +274,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         "Terminal" => ("Terminal", 620i64, 380i64),
         "Files" => ("Files", 440i64, 420i64),
         "Editor" => ("Editor: $ep", 660i64, 440i64),
+        "Browser" => ("Browser", 720i64, 480i64),
         _ => ("About", 420i64, 260i64),
     }
     // Each app starts somewhere sensible; opening one more times cascades it.
@@ -258,6 +282,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         "Terminal" => (48i64, 24i64),
         "Files" => (430i64, 90i64),
         "Editor" => (180i64, 180i64),
+        "Browser" => (120i64, 60i64),
         _ => (620i64, 320i64),
     }
     let at = bloodos.gfx.Rect { x: bx + 28 * n, y: by + 22 * n, w: w, h: h }
@@ -268,6 +293,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             "Terminal" => Kind.Terminal,
             "Files" => Kind.Files,
             "Editor" => Kind.Editor,
+            "Browser" => Kind.Browser,
             _ => Kind.About,
         },
         term: {
@@ -288,6 +314,15 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             Editor { path: ep, buf: bloodos.edit.Buffer.from_text(text), msg: msg, loaded: loaded }
         },
         about: about_lines(sys),
+        browser: {
+            let nb = bloodos.browser.Browser.new()
+            if name == "Browser" {
+                if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                    bloodos.browser.open(mut nb, sys.files, "about:home", win.rect)
+                }
+            }
+            nb
+        },
     }
     slots.push(slot)
 }
@@ -413,6 +448,11 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                 refresh_title(mut wm, s.clone())
             }
             .About => {}
+            .Browser => {
+                if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                    bloodos.browser.key(mut s.browser, k, win.rect, sys.files)
+                }
+            }
         }
     }
     .None
@@ -606,6 +646,12 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             }
             break
         }
+        if s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                bloodos.browser.click(mut s.browser, win.rect, x, y, sys.files)
+            }
+            break
+        }
         break
     }
     if want_close { close_slot(mut slots, mut wm, id) }
@@ -670,11 +716,7 @@ priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, 
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
-        let content: Option<Slot> = .None
-        for s in slots {
-            if s.id == win.id { content = .Some(s.clone()); break }
-        }
-        draw_window(mut c, f, win, focused == .Some(win.id), content)
+        draw_window(mut c, f, win, focused == .Some(win.id), slots)
     }
     draw_taskbar(mut c, f, wm, menu_open, clock)
     if menu_open { draw_menu(mut c, f, wm, menu_sel) }
@@ -682,7 +724,9 @@ priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, 
 }
 
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.
-priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, focused: bool, content: Option<Slot>) needs { bloodos.hw.Hw } {
+/// The app state is looked up by id and borrowed, never cloned: a browser page
+/// can hold tens of thousands of items.
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
     let r = win.rect
     c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
     c.round(r, 6, WIN_EDGE)
@@ -697,7 +741,8 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos
     let mr = bloodos.wm.WM.min_rect(win)
     c.round(mr, 3, BAR_BTN)
     let _ = c.text(f, mr.x + 4, mr.y, "-", TEXT)
-    if content is .Some(s) {
+    for s in slots {
+        if s.id != win.id { continue }
         let body = bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
         c.set_clip(body)
         match s.kind {
@@ -705,8 +750,10 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos
             .Files => draw_files(mut c, f, body, s.files),
             .Editor => draw_editor(mut c, f, win, body, s.editor),
             .About => draw_about(mut c, f, body, s.about, uptime_str()),
+            .Browser => bloodos.browser.draw(mut c, f, win.rect, s.browser),
         }
         c.reset_clip()
+        break
     }
 }
 

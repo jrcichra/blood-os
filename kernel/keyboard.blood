@@ -2,7 +2,7 @@
 namespace bloodos.keyboard
 
 @derive(Copy, Eq, Show)
-pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right }
+pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown }
 
 pub struct Keyboard {
     shift: bool = false
@@ -25,6 +25,7 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
     if extended {
         return match code {
             0x48 => .Some(.Up), 0x50 => .Some(.Down), 0x4B => .Some(.Left), 0x4D => .Some(.Right),
+            0x49 => .Some(.PageUp), 0x51 => .Some(.PageDown),
             0x1C => .Some(.Enter), 0x35 => .Some(.Char('/')), _ => .None,
         }
     }
@@ -35,6 +36,8 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
         0x01 => .Some(.Escape),
         0x0E => .Some(.Backspace),
         0x1C => .Some(.Enter),
+        0x49 => .Some(.PageUp),
+        0x51 => .Some(.PageDown),
         0x0F | 0x1D | 0x38 => .None,
         _ => {
             if code.to_u64() >= PLAIN.len() { return .None }
@@ -51,8 +54,14 @@ pub fn Keyboard.serial(mut k: Keyboard, b: u8) -> Option<Key> {
     if k.escape == 1 && b == '[' { k.escape = 2; return .None }
     if k.escape == 2 {
         k.escape = 0
-        return match b { 'A' => .Some(.Up), 'B' => .Some(.Down), 'C' => .Some(.Right), 'D' => .Some(.Left), _ => .None }
+        return match b {
+            'A' => .Some(.Up), 'B' => .Some(.Down), 'C' => .Some(.Right), 'D' => .Some(.Left),
+            // Page up and page down are ESC [ 5 ~ and ESC [ 6 ~: the '~' is swallowed next.
+            '5' | '6' => { k.escape = 3; .None }
+            _ => .None
+        }
     }
+    if k.escape == 3 { k.escape = 0; return .None }
     k.escape = 0
     match b {
         27 => { k.escape = 1; k.quiet = 0; .None }

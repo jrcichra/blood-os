@@ -1,0 +1,441 @@
+/// Tests for the browser: history, addresses, loading, scrolling, hit testing
+/// and drawing. None of it touches hardware: the file system is the in-memory
+/// one, the canvas is a plain buffer and the font is a solid block per glyph.
+namespace bloodos.browser
+
+/// A window rectangle to lay tests out in.
+priv fn win() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 } }
+
+/// The x of the first drawn column of page text.
+priv fn text_x(r: bloodos.gfx.Rect) -> i64 { page_rect(r).x + 4 }
+
+test "history walks back and forward" {
+    let h = History.new()
+    assert !h.can_back()
+    assert !h.can_forward()
+    assert h.current() is .None
+    h.visit("http://a/")
+    h.visit("http://b/")
+    h.visit("http://c/")
+    assert h.current() is .Some("http://c/")
+    assert h.can_back()
+    assert !h.can_forward()
+    assert h.back() is .Some("http://b/")
+    assert h.back() is .Some("http://a/")
+    assert !h.can_back()
+    assert h.back() is .None
+    assert h.forward() is .Some("http://b/")
+    assert h.forward() is .Some("http://c/")
+    assert !h.can_forward()
+    assert h.forward() is .None
+}
+
+test "visiting after going back drops the forward entries" {
+    let h = History.new()
+    h.visit("a")
+    h.visit("b")
+    h.visit("c")
+    assert h.back() is .Some("b")
+    assert h.back() is .Some("a")
+    h.visit("d")
+    assert h.current() is .Some("d")
+    assert !h.can_forward()
+    assert h.back() is .Some("a")
+    assert h.back() is .None
+    h.visit("e")
+    h.visit("f")
+    assert h.current() is .Some("f")
+    assert !h.can_forward()
+    assert h.back() is .Some("e")
+    assert h.back() is .Some("a")
+    assert h.back() is .None
+}
+
+test "history is capped and forgets the oldest" {
+    let h = History.new()
+    for i in 0..150u64 {
+        let s = std.bytes.Bytes.new()
+        s.push_u64(i)
+        h.visit(s.to_str() ?? "")
+    }
+    assert History.count(h) == 100
+    assert h.current() is .Some("149")
+    let steps = 0u64
+    while h.can_back() {
+        if h.back() is .Some(_) { steps += 1 }
+    }
+    assert steps == 99
+    assert h.current() is .Some("50")
+}
+
+test "the address bar turns typing into URLs" {
+    assert address_url("example.com", "about:home") == "http://example.com"
+    assert address_url("  example.com  ", "about:home") == "http://example.com"
+    assert address_url("example.com/a?b#c", "") == "http://example.com/a?b#c"
+    assert address_url("/welcome.txt", "") == "file:///welcome.txt"
+    assert address_url("//host/x", "") == "file:////host/x"
+    assert address_url("about:test", "") == "about:test"
+    assert address_url("http://x.example/", "") == "http://x.example/"
+    assert address_url("file:///a/b", "") == "file:///a/b"
+    assert address_url("mailto:a@b.c", "") == "mailto:a@b.c"
+    assert address_url("", "http://base/") == "http://base/"
+    assert address_url("   ", "http://base/") == "http://base/"
+}
+
+test "escape_text keeps user text out of markup" {
+    assert escape_text("a <b> & c") == "a &lt;b&gt; &amp; c"
+    assert escape_text("<script>") == "&lt;script&gt;"
+    assert escape_text("") == ""
+}
+
+test "fetch serves the built-in pages" {
+    let fs = bloodos.fs.Fs.new()
+    let home = fetch("about:home", fs)
+    assert home.is_ok()
+    let h = home.ok() ?? ""
+    assert h.contains("<h1>")
+    assert h.contains("http://example.com/")
+    assert h.contains("http://info.cern.ch/")
+    let t = fetch("about:test", fs)
+    assert t.is_ok()
+    let page = t.ok() ?? ""
+    // Every element html.blood supports appears, and the page is long.
+    assert page.contains("<h1>")
+    assert page.contains("<h6>")
+    assert page.contains("<ul>")
+    assert page.contains("<ol>")
+    assert page.contains("<dl>")
+    assert page.contains("<table>")
+    assert page.contains("<pre>")
+    assert page.contains("<form>")
+    assert page.contains("<blockquote>")
+    assert page.contains("<hr>")
+    assert page.contains("Item 400 of four hundred")
+    assert page.len() > 4000
+}
+
+test "fetch reads files and reports errors clearly" {
+    let fs = bloodos.fs.Fs.new()
+    try {
+        fs.write("/a.txt", "<p>hello</p>")?
+        fs.mkdir("/dir")?
+    } catch { _ => {} }
+    assert (fetch("file:///a.txt", fs).ok() ?? "") == "<p>hello</p>"
+    assert (fetch("file://a.txt", fs).ok() ?? "") == "<p>hello</p>"
+    assert (fetch("file:///dir/../a.txt", fs).ok() ?? "") == "<p>hello</p>"
+    assert fetch("file:///missing.txt", fs).is_err()
+    let e1 = fetch("file:///missing.txt", fs).err() ?? ""
+    assert e1.contains("no such file or directory")
+    assert fetch("file:///", fs).is_err()
+    let e2 = fetch("file:///", fs).err() ?? ""
+    assert e2.contains("is a directory")
+    assert fetch("file:///dir", fs).is_err()
+    assert fetch("http://example.com/", fs).is_err()
+    let e3 = fetch("http://example.com/", fs).err() ?? ""
+    assert e3.contains("no network yet")
+    assert fetch("mailto:a@b.c", fs).is_err()
+    assert fetch("", fs).is_err()
+    assert fetch("not a url", fs).is_err()
+}
+
+test "the error page names the address and the reason" {
+    let page = error_page("http://x.example/<b>", "no network yet")
+    assert page.contains("Could not load page")
+    assert page.contains("no network yet")
+    // The address cannot become markup.
+    assert page.contains("x.example/&lt;b&gt;")
+    assert !page.contains("x.example/<b>")
+}
+
+test "scrolling stays inside the page" {
+    assert max_scroll(1000, 300) == 700
+    assert max_scroll(100, 300) == 0
+    assert max_scroll(100, 100) == 0
+    assert clamp_scroll(-5, 1000, 300) == 0
+    assert clamp_scroll(900, 1000, 300) == 700
+    assert clamp_scroll(300, 1000, 300) == 300
+    assert clamp_scroll(50, 100, 300) == 0
+}
+
+test "the scroll bar thumb follows the page" {
+    let r = win()
+    let sb = scrollbar_rect(r)
+    let vh = view_height(r)
+    // A page that fits: the thumb fills the track.
+    let th = thumb_rect(r, 100, vh, 0)
+    assert th.y == sb.y
+    assert th.h == sb.h
+    // A ten-viewport page: the thumb is about a tenth of the track.
+    let th = thumb_rect(r, vh * 10, vh, 0)
+    assert th.h * 10 <= sb.h + 1
+    // Dragging the thumb to the ends means the ends of the page.
+    let m = max_scroll(vh * 10, vh)
+    assert scroll_from_thumb(sb.y + sb.h, r, vh * 10, vh, th.h / 2) == m
+    assert scroll_from_thumb(sb.y - 100, r, vh * 10, vh, 0) == 0
+    assert scroll_from_thumb(sb.y + sb.h + 100, r, vh * 10, vh, 0) == m
+}
+
+test "hit regions cover the window" {
+    let r = bloodos.gfx.Rect { x: 100, y: 50, w: 720, h: 480 }
+    assert hit(r, r.x, r.y) == .None
+    assert hit(r, r.x - 5, r.y - 5) == .None
+    let (bk, fw, rl) = button_rects(r)
+    assert hit(r, bk.x + 2, bk.y + 2) == .Back
+    assert hit(r, fw.x + 2, fw.y + 2) == .Forward
+    assert hit(r, rl.x + 2, rl.y + 2) == .Reload
+    let a = address_rect(r)
+    assert hit(r, a.x + 5, a.y + 5) == .Address
+    let sb = scrollbar_rect(r)
+    assert hit(r, sb.x + 5, sb.y + 5) == .Scrollbar
+    let p = page_rect(r)
+    assert hit(r, p.x + 5, p.y + 5) == .Page
+    assert hit(r, status_rect(r).x + 5, status_rect(r).y + 5) == .None
+}
+
+test "arrow and page keys scroll, and the scroll stays in range" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:test", r)
+    let vh = view_height(r)
+    assert b.page.height > vh * 5
+    assert b.scroll == 0
+    key(mut b, .Down, r, fs)
+    assert b.scroll == 20
+    key(mut b, .Down, r, fs)
+    key(mut b, .Down, r, fs)
+    assert b.scroll == 60
+    key(mut b, .Up, r, fs)
+    assert b.scroll == 40
+    key(mut b, .PageDown, r, fs)
+    assert b.scroll == 40 + vh
+    key(mut b, .PageUp, r, fs)
+    assert b.scroll == 40
+    // Past either end the scroll stops.
+    for _ in 0..20u64 { key(mut b, .Up, r, fs) }
+    assert b.scroll == 0
+    for _ in 0..200u64 { key(mut b, .PageDown, r, fs) }
+    assert b.scroll == max_scroll(b.page.height, vh)
+}
+
+test "the address bar types, backs up and goes" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<h1>Doc</h1>")? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    assert b.url == "about:home"
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    assert b.editing
+    assert b.address == ""
+    let typed = "about:test"
+    for i in 0..typed.len() { key(mut b, .Char(typed.byte(i)), r, fs) }
+    assert b.address == "about:test"
+    key(mut b, .Char('x'), r, fs)
+    assert b.address == "about:testx"
+    key(mut b, .Backspace, r, fs)
+    assert b.address == "about:test"
+    key(mut b, .Enter, r, fs)
+    assert !b.editing
+    assert b.url == "about:test"
+    assert b.status == "Test page"
+    // Escape cancels an edit and restores the current address.
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    key(mut b, .Char('q'), r, fs)
+    key(mut b, .Escape, r, fs)
+    assert !b.editing
+    assert b.address == "about:test"
+    // The bar refuses to grow without end.
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    for _ in 0..600u64 { key(mut b, .Char('x'), r, fs) }
+    assert b.address.len() == 500
+}
+
+test "a bad address shows a clear error page" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let typed = "/missing.txt"
+    for i in 0..typed.len() { key(mut b, .Char(typed.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.url == "file:///missing.txt"
+    assert b.status.starts_with("error:")
+    assert b.page.title == "Could not load page"
+    assert b.html.contains("no such file or directory")
+    // The bad address did not enter the history; the error page offers a way home.
+    assert History.count(b.hist) == 1
+    let p = page_rect(r)
+    let at: Option<(i64, i64)> = .None
+    for it in b.page.items {
+        if it.link >= 0 { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
+    }
+    assert at is .Some(_)
+    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    assert b.url == "about:home"
+    assert b.status == "BloodOS Browser"
+}
+
+test "buttons go back, forward and reload" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let (bk, fw, rl) = button_rects(r)
+    open(mut b, fs, "about:test", r)
+    assert b.url == "about:test"
+    click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
+    assert b.url == "about:home"
+    assert b.status == "BloodOS Browser"
+    click(mut b, r, fw.x + fw.w / 2, fw.y + fw.h / 2, fs)
+    assert b.url == "about:test"
+    click(mut b, r, rl.x + rl.w / 2, rl.y + rl.h / 2, fs)
+    assert b.url == "about:test"
+    assert b.status == "Test page"
+    assert !b.hist.can_forward()
+}
+
+test "clicking a link follows it, relative ones too" {
+    let fs = bloodos.fs.Fs.new()
+    try {
+        fs.mkdir("/dir")?
+        fs.write("/dir/page.html", "<p>Go <a href=\"other.txt\">there</a>.</p>")?
+        fs.write("/dir/other.txt", "<html><head><title>Other</title></head><body><h1>Other</h1></body></html>")?
+    } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///dir/page.html", r)
+    assert b.status == "file:///dir/page.html"
+    let p = page_rect(r)
+    let at: Option<(i64, i64)> = .None
+    for it in b.page.items {
+        if it.link >= 0 { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
+    }
+    assert at is .Some(_)
+    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    assert b.url == "file:///dir/other.txt"
+    assert b.page.title == "Other"
+}
+
+test "http links answer that there is no network yet" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let p = page_rect(r)
+    let at: Option<(i64, i64)> = .None
+    for it in b.page.items {
+        if it.link >= 0 { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
+    }
+    assert at is .Some(_)
+    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    assert b.url == "http://example.com/"
+    assert b.status.starts_with("error:")
+    assert b.html.contains("no network yet")
+}
+
+test "the scroll bar can be dragged and clicked" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:test", r)
+    let sb = scrollbar_rect(r)
+    let th = thumb_rect(r, b.page.height, view_height(r), 0)
+    assert th.y == sb.y
+    // Grab the thumb and drag it to the bottom.
+    click(mut b, r, sb.x + sb.w / 2, th.y + th.h / 2, fs)
+    assert is_dragging(b)
+    pointer_move(mut b, r, sb.x + sb.w / 2, sb.y + sb.h)
+    assert b.scroll == max_scroll(b.page.height, view_height(r))
+    pointer_up(mut b)
+    assert !is_dragging(b)
+    // Moving without holding does nothing.
+    let at = b.scroll
+    pointer_move(mut b, r, sb.x, sb.y)
+    assert b.scroll == at
+    // A click in the track below the thumb jumps a viewport towards it.
+    key(mut b, .PageUp, r, fs)
+    key(mut b, .PageUp, r, fs)
+    let th2 = thumb_rect(r, b.page.height, view_height(r), b.scroll)
+    let before = b.scroll
+    click(mut b, r, sb.x + sb.w / 2, th2.y + th2.h + 30, fs)
+    assert b.scroll == clamp_scroll(before + view_height(r), b.page.height, view_height(r))
+    pointer_up(mut b)
+}
+
+test "a wider window re-lays the page out" {
+    let fs = bloodos.fs.Fs.new()
+    let r1 = bloodos.gfx.Rect { x: 0, y: 0, w: 400, h: 480 }
+    let r2 = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:test", r1)
+    let h1 = b.page.height
+    assert page_width(r2) != page_width(r1)
+    refit(mut b, r2)
+    // Wider means less wrapping, so a shorter page.
+    assert b.page.height < h1
+    assert b.laid_width == page_width(r2)
+}
+
+test "a huge page stays capped and scrollable" {
+    // 60000 list items: past the 1 MiB input cap and the 50000 item cap.
+    let src = std.bytes.Bytes.new()
+    src.push_str("<html><body><ol>")
+    for _ in 0..60000u64 { src.push_str("<li>item item item item item item item</li>") }
+    src.push_str("</ol></body></html>")
+    let html = src.to_str() ?? ""
+    assert html.len() > 1048576
+    let p = bloodos.html.render(std.bytes.of_str(html), 640)
+    assert p.items.len() <= 50000
+    assert p.items.len() > 10000
+    assert p.height > 100000
+    assert clamp_scroll(p.height + 1000, p.height, 400) == p.height - 400
+}
+
+test "drawing puts ink on the paper, links underlined" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<p>AAAA</p>")? } catch { _ => {} }
+    let r = win()
+    // A font where every glyph is a solid block, so ink is easy to see.
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    for row in 0..16u64 {
+        glyphs[0x41u64 * 16 + row] = 0xFF
+        glyphs[0x42u64 * 16 + row] = 0xFF
+    }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let p = page_rect(r)
+    // The first "AAAA" starts at the top left of the page area.
+    assert c.get(p.x + 4, p.y) == 0x000000
+    // Far from any text the paper is white, and the toolbar is chrome.
+    assert c.get(p.x + p.w - 40, p.y + p.h - 40) == 0xFFFFFF
+    assert c.get(toolbar_rect(r).x + 10, toolbar_rect(r).y + 10) != 0xFFFFFF
+    // Links are drawn with an underline.
+    let b2 = Browser.new()
+    open(mut b2, fs, "about:home", r)
+    draw(mut c, f, r, b2)
+    let found = false
+    for it in b2.page.items {
+        if it.link < 0 { continue }
+        let h = 16 * it.scale.to_i64()
+        assert c.get(text_x(r) + it.x + 2, p.y + it.y - b2.scroll + h - 1) == 0x0000CC
+        found = true
+        break
+    }
+    assert found
+    // A long page scrolls and still draws without trapping.
+    let b3 = Browser.new()
+    open(mut b3, fs, "about:test", r)
+    key(mut b3, .PageDown, r, fs)
+    key(mut b3, .PageDown, r, fs)
+    assert b3.scroll > 0
+    draw(mut c, f, r, b3)
+}
+
