@@ -1,0 +1,257 @@
+namespace bloodos.wm
+
+fn desk() -> WM { WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: 800, h: 600 }) }
+
+fn at(x: i64, y: i64, w: i64, h: i64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: x, y: y, w: w, h: h }
+}
+
+test "wm: open clamps the window inside the desktop area and grows it" {
+    let w = desk()
+    let id = WM.open(mut w, "a", at(700, 500, 300, 200))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.title == "a"
+    assert win.rect.x >= 0 && win.rect.y >= 0
+    assert win.rect.x + win.rect.w <= 800
+    assert win.rect.y + win.rect.h <= 600 - TASK_H
+    assert win.rect.w >= MIN_W && win.rect.h >= MIN_H
+    // Far outside the screen, and smaller than the minimum: still on screen, still big enough.
+    let j = WM.open(mut w, "b", at(100000, 100000, 10, 10))
+    let .Some(win2) = WM.window(w, j) else { assert false }
+    assert win2.rect.x + win2.rect.w <= 800 && win2.rect.y + win2.rect.h <= 600 - TASK_H
+    assert win2.rect.w >= MIN_W && win2.rect.h >= MIN_H
+    let k = WM.open(mut w, "c", at(-100000, -100000, 5, 5))
+    let .Some(win3) = WM.window(w, k) else { assert false }
+    assert win3.rect.x >= 0 && win3.rect.y >= 0
+    // The newest window is focused and on top.
+    assert WM.focused_id(w) == .Some(k)
+    assert WM.wins_view(w)[2].id == k
+    assert WM.count(w) == 3
+}
+
+test "wm: close removes the window and moves focus on" {
+    let w = desk()
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(0, 0, 300, 200))
+    assert WM.count(w) == 2 && WM.focused_id(w) == .Some(b)
+    WM.close(mut w, b)
+    assert WM.count(w) == 1
+    assert WM.focused_id(w) == .Some(a)
+    WM.close(mut w, a)
+    assert WM.count(w) == 0
+    assert WM.focused_id(w) == .None
+    // Unknown ids are ignored, not a trap.
+    WM.close(mut w, 999)
+    WM.drag(mut w, 999, 10, 10)
+    WM.resize(mut w, 999, at(0, 0, 10, 10))
+    assert WM.count(w) == 0
+    assert WM.window(w, 999) == .None
+}
+
+test "wm: focus raises a window to the top" {
+    let w = desk()
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(100, 50, 300, 200))
+    WM.focus(mut w, a)
+    assert WM.focused_id(w) == .Some(a)
+    assert WM.wins_view(w)[1].id == a
+    // In the overlap the raised window wins the click.
+    if WM.hit(w, 150, 100, false, 0) is .Focus(id) { assert id == a } else { assert false }
+    WM.focus(mut w, 999)
+    assert WM.focused_id(w) == .Some(a)
+}
+
+test "wm: drag keeps the window wholly on screen" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    WM.drag(mut w, id, -5000, -5000)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 0 && win.rect.y == 0
+    WM.drag(mut w, id, 100000, 100000)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x + win.rect.w == 800 && win.rect.y + win.rect.h == 600 - TASK_H
+    // Small deltas move exactly.
+    WM.drag(mut w, id, -37, -23)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 800 - 300 - 37 && win.rect.y == 600 - TASK_H - 200 - 23
+    // Absurd deltas clamp instead of trapping.
+    WM.drag(mut w, id, std.i64.MIN, std.i64.MIN)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 0 && win.rect.y == 0
+    WM.drag(mut w, id, std.i64.MAX, std.i64.MAX)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x + win.rect.w == 800 && win.rect.y + win.rect.h == 600 - TASK_H
+}
+
+test "wm: resize keeps the minimum size and stays on screen" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    WM.resize(mut w, id, at(100, 100, 10, 5))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w == MIN_W && win.rect.h == MIN_H
+    assert win.rect.x == 100 && win.rect.y == 100
+    WM.resize(mut w, id, at(100, 100, 100000, 100000))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x + win.rect.w == 800 && win.rect.y + win.rect.h == 600 - TASK_H
+    WM.resize(mut w, id, at(100, 100, std.i64.MIN, std.i64.MAX))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w == MIN_W && win.rect.h == 600 - TASK_H - 100
+    // Growing past the corner keeps the top-left put.
+    WM.resize(mut w, id, at(0, 0, 500, 400))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 100 && win.rect.y == 100
+}
+
+test "wm: hit test finds buttons, title, grip, body and nothing" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    let cr = WM.close_rect(win)
+    let mr = WM.min_rect(win)
+    let gr = WM.grip_rect(win)
+    // The buttons sit inside the title bar and do not overlap each other.
+    assert cr.x > mr.x + mr.w && cr.w == BTN && mr.w == BTN
+    assert WM.title_rect(win).contains(cr.x, cr.y) && WM.title_rect(win).contains(mr.x, mr.y)
+    assert WM.hit(w, cr.x + 1, cr.y + 1, false, 0) == .Close(id)
+    assert WM.hit(w, mr.x + 1, mr.y + 1, false, 0) == .Minimize(id)
+    assert WM.hit(w, 150, 100 + 10, false, 0) == .Drag(id)
+    assert WM.hit(w, gr.x + 1, gr.y + 1, false, 0) == .Resize(id)
+    assert WM.hit(w, 150, 150, false, 0) == .Focus(id)
+    assert WM.hit(w, 5, 5, false, 0) == .None
+    // Minimized windows are skipped by the hit test.
+    WM.minimize(mut w, id)
+    assert WM.hit(w, 150, 150, false, 0) == .None
+    WM.restore(mut w, id)
+    assert WM.hit(w, 150, 150, false, 0) == .Focus(id)
+    // Absurd coordinates never trap.
+    let _ = WM.hit(w, std.i64.MAX, std.i64.MIN, false, 0)
+    let _ = WM.hit(w, std.i64.MIN, std.i64.MAX, false, 0)
+}
+
+test "wm: taskbar has a menu button and a button per window" {
+    let w = desk()
+    let tb = WM.taskbar(w)
+    assert tb.y == 600 - TASK_H && tb.h == TASK_H && tb.x == 0 && tb.w == 800
+    let mr = WM.menu_rect(w)
+    assert WM.taskbar_hit(w, mr.x + 2, mr.y + 2) == .Menu
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(0, 0, 300, 200))
+    let ra = WM.task_button_rect(w, 0)
+    let rb = WM.task_button_rect(w, 1)
+    assert ra.x > mr.x + mr.w && rb.x > ra.x + ra.w
+    assert WM.taskbar_hit(w, ra.x + 2, ra.y + 2) == .TaskWindow(a)
+    assert WM.taskbar_hit(w, rb.x + 2, rb.y + 2) == .TaskWindow(b)
+    // Past the last button is the clock's corner: no action.
+    assert WM.taskbar_hit(w, tb.x + tb.w - 2, tb.y + 2) == .None
+    assert WM.taskbar_hit(w, 10, 10) == .None
+    // Clicks reach the task bar through WM.hit as well.
+    assert WM.hit(w, mr.x + 2, mr.y + 2, false, 0) == .Menu
+    // A huge index cannot overflow: it clamps to the last slot.
+    let _ = WM.task_button_rect(w, std.u64.MAX)
+}
+
+test "wm: minimize hides the window and moves focus on" {
+    let w = desk()
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(0, 0, 300, 200))
+    WM.minimize(mut w, b)
+    assert WM.is_minimized(w, b) && !WM.is_minimized(w, a)
+    assert WM.focused_id(w) == .Some(a)
+    assert WM.hit(w, 50, 50, false, 0) == .Focus(a)
+    WM.restore(mut w, b)
+    assert !WM.is_minimized(w, b)
+    assert WM.focused_id(w) == .Some(b)
+    // Restore raises: b is on top again.
+    assert WM.hit(w, 50, 50, false, 0) == .Focus(b)
+    assert WM.is_minimized(w, 999) == false
+}
+
+test "wm: escape toggles the menu, other keys do nothing" {
+    let w = desk()
+    assert WM.key(w, .Escape) == .Menu
+    assert WM.key(w, .Char('a')) == .None
+    assert WM.key(w, .Enter) == .None
+    assert WM.key(w, .Up) == .None
+    assert WM.key(w, .Backspace) == .None
+}
+
+test "wm: absurd screens and coordinates never trap" {
+    let w = WM.new(bloodos.gfx.Rect { x: std.i64.MIN, y: 0, w: std.i64.MAX, h: std.i64.MIN })
+    let id = WM.open(mut w, "z", at(std.i64.MAX, std.i64.MAX, std.i64.MIN, std.i64.MIN))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w >= MIN_W && win.rect.h >= MIN_H
+    WM.drag(mut w, id, std.i64.MAX, std.i64.MIN)
+    WM.resize(mut w, id, at(std.i64.MIN, std.i64.MAX, std.i64.MAX, std.i64.MIN))
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.w >= MIN_W && win.rect.h >= MIN_H
+    assert WM.hit(w, std.i64.MAX, std.i64.MIN, false, 0) == .None
+    let _ = WM.taskbar_hit(w, std.i64.MIN, std.i64.MAX)
+    let _ = WM.menu_rect(w)
+    let _ = WM.taskbar(w)
+    let _ = WM.area(w)
+    let _ = WM.wins_view(w)
+    let _ = WM.close_rect(win)
+    let _ = WM.min_rect(win)
+    let _ = WM.grip_rect(win)
+    let _ = WM.title_rect(win)
+}
+test "wm: the open menu wins over the windows below it" {
+    let w = desk()
+    // A window covering where the menu popup would be.
+    let pop = WM.menu_popup(w, 3)
+    let id = WM.open(mut w, "under", bloodos.gfx.Rect { x: pop.x, y: pop.y, w: 200, h: 80 })
+    assert WM.hit(w, pop.x + 20, pop.y + 10, true, 3) == .MenuItem(0)
+    assert WM.hit(w, pop.x + 20, pop.y + MENU_ROW + 10, true, 3) == .MenuItem(1)
+    // The menu button closes it again; a click anywhere else closes it.
+    let mr = WM.menu_rect(w)
+    assert WM.hit(w, mr.x + 2, mr.y + 2, true, 3) == .Menu
+    assert WM.hit(w, 5, 5, true, 3) == .None
+    // With the menu closed the window below takes the click.
+    assert WM.hit(w, pop.x + 20, pop.y + 10, false, 3) == .Focus(id)
+}
+
+test "wm: task bar buttons follow opening order and never cover the clock" {
+    let w = desk()
+    let a = WM.open(mut w, "a", at(0, 0, 300, 200))
+    let b = WM.open(mut w, "b", at(0, 0, 300, 200))
+    let c = WM.open(mut w, "c", at(0, 0, 300, 200))
+    WM.focus(mut w, a) // the z-order is now b, c, a
+    let order = WM.task_ids(w)
+    assert order[0] == a && order[1] == b && order[2] == c
+    let ra = WM.task_button_rect(w, 0)
+    assert WM.taskbar_hit(w, ra.x + 2, ra.y + 2) == .TaskWindow(a)
+    // Many windows: narrower buttons, still left of the clock's corner.
+    for _ in 0..10u64 { WM.open(mut w, "x", at(0, 0, 300, 200)) }
+    let tb = WM.taskbar(w)
+    let last = WM.task_button_rect(w, 12)
+    assert last.w < 140
+    assert last.x + last.w <= tb.x + tb.w - 90
+    let first = WM.task_button_rect(w, 0)
+    assert WM.taskbar_hit(w, first.x + 2, first.y + 2) == .TaskWindow(a)
+}
+
+test "wm: move_to clamps and drag goes through it" {
+    let w = desk()
+    let id = WM.open(mut w, "t", at(100, 100, 300, 200))
+    WM.move_to(mut w, id, -500, 900)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 0 && win.rect.y == 600 - TASK_H - 200
+    WM.move_to(mut w, id, std.i64.MAX, std.i64.MIN)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 800 - 300 && win.rect.y == 0
+    WM.move_to(mut w, 999, 0, 0)
+    WM.drag(mut w, id, 10, -20)
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.rect.x == 800 - 300 && win.rect.y == 0
+}
+
+test "wm: rename changes the title" {
+    let w = desk()
+    let id = WM.open(mut w, "old", at(0, 0, 300, 200))
+    WM.rename(mut w, id, "new")
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.title == "new"
+    WM.rename(mut w, 999, "x")
+    let .Some(win) = WM.window(w, id) else { assert false }
+    assert win.title == "new"
+}

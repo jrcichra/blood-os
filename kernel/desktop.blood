@@ -1,0 +1,901 @@
+/// The windowed desktop: an event loop over the window manager. Everything is drawn
+/// into one back-buffer canvas; only the rows that changed go to the display, and when
+/// nothing changed the loop sleeps with Hw.wait(). Dark theme, deep red accent.
+namespace bloodos.desktop
+
+const W: u64 = 1024
+const H: u64 = 768
+
+// The theme.
+const BG_TOP: u32 = 0x261b26
+const BG_BOT: u32 = 0x120d13
+const BAR: u32 = 0x1a141d
+const BAR_LINE: u32 = 0x4a2330
+const BAR_BTN: u32 = 0x241c28
+const WIN_BG: u32 = 0x211b26
+const WIN_EDGE: u32 = 0x4d4256
+const TITLE_OFF: u32 = 0x322a38
+const ACCENT: u32 = 0x8c2334
+const ACCENT_DARK: u32 = 0x5e1620
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+const POP: u32 = 0x241d29
+const DIR_COL: u32 = 0x9db8d9
+
+/// What a window is running.
+@derive(Copy, Eq)
+enum Kind { Terminal, Files, Editor, About }
+
+struct Term {
+    lines: Vec<str>,
+    input: str = "",
+    cwd: str = "/",
+    hist: Vec<str> = [],
+    /// Steps back from the newest command; 0 is a fresh input line.
+    hist_at: i64 = 0,
+    basic: bool = false,
+    prog: bloodos.basic.Basic,
+}
+
+struct Files {
+    dir: str = "/",
+    sel: u64 = 0,
+    /// First row shown when there are more rows than fit.
+    top: u64 = 0,
+    entries: Vec<bloodos.fs.Entry> = [],
+    msg: str = "",
+}
+
+struct Editor {
+    path: str,
+    buf: bloodos.edit.Buffer,
+    msg: str = "",
+    /// The ask-before-closing dialog is up.
+    confirm: bool = false,
+    /// The file could be read, so Save is allowed to write it.
+    loaded: bool = true,
+}
+
+/// A window and the app in it.
+struct Slot {
+    id: u64,
+    kind: Kind,
+    term: Term,
+    files: Files,
+    editor: Editor,
+    about: Vec<str> = [],
+}
+
+/// Runs the desktop until Restart or Power off is chosen: the text console does
+/// not come back once the adapter has been on, so those are the way out.
+pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    // The font comes out of text mode's glyph plane, so it must be read before
+    // the adapter turns that plane into the framebuffer.
+    let font = bloodos.gfx.Font.new(bloodos.display.font())
+    let .Some(at) = bloodos.display.open() else {
+        sys.screen.println("desktop: no graphics adapter")
+        return
+    }
+    bloodos.mouse.init()
+    let wm = bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() })
+    let canvas = bloodos.gfx.Canvas.new(W, H)
+    // What the display last showed, so changed rows can be found.
+    let prev: Vec<u32> = Vec.with_capacity(W * H)
+    for _ in 0..(W * H) { prev.push(0xFFFF_FFFFu32) }
+    let mouse = bloodos.mouse.Mouse {
+        x: (W / 2).to_i64(),
+        y: (H / 2).to_i64(),
+        max_x: (W - 1).to_i64(),
+        max_y: (H - 1).to_i64(),
+    }
+    let slots: Vec<Slot> = Vec.new()
+    let menu_open = false
+    let menu_sel: u64 = 0
+    // The window being dragged and the offset of the grab inside it.
+    let drag: Option<(u64, i64, i64)> = .None
+    // The window being resized from its corner.
+    let grip: Option<u64> = .None
+    let was_left = false
+    let clock: str = ""
+    let clock_at: u64 = 0
+
+    draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y)
+    let _ = flush(mut canvas, mut prev, at)
+    while true {
+        // Every packet in the ring counts: a press and a release that arrive
+        // between two frames must still be a click.
+        let moved = false
+        while bloodos.mouse.Mouse.poll(mut mouse) {
+            moved = true
+            if menu_open {
+                // The pointer hovers the entry under it.
+                let items = menu_items()
+                for i in 0..items.len() {
+                    if bloodos.wm.WM.menu_item_rect(wm, items.len(), i).contains(mouse.x, mouse.y) { menu_sel = i }
+                }
+            }
+            if mouse.left && !was_left {
+                let items = menu_items()
+                let act = bloodos.wm.WM.hit(wm, mouse.x, mouse.y, menu_open, items.len())
+                match act {
+                    .None => menu_open = false,
+                    .Menu => { menu_open = !menu_open; menu_sel = 0 }
+                    .MenuItem(i) => {
+                        menu_open = false
+                        let items = menu_items()
+                        if i < items.len() { choose_item(mut wm, mut slots, mut sys, items[i].clone()) }
+                    }
+                    .Focus(id) => {
+                        bloodos.wm.WM.focus(mut wm, id)
+                        menu_open = false
+                        relist(mut slots, mut sys, id)
+                        if click_app(mut sys, mut slots, mut wm, id, mouse.x, mouse.y) is .Some(open) {
+                            open_app(mut wm, mut slots, mut sys, open.0, open.1)
+                        }
+                    }
+                    .Close(id) => { ask_close(mut slots, mut wm, id); menu_open = false }
+                    .Minimize(id) => { bloodos.wm.WM.minimize(mut wm, id); menu_open = false }
+                    .Drag(id) => {
+                        bloodos.wm.WM.focus(mut wm, id)
+                        menu_open = false
+                        if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                            drag = .Some((id, mouse.x - win.rect.x, mouse.y - win.rect.y))
+                        }
+                    }
+                    .Resize(id) => {
+                        bloodos.wm.WM.focus(mut wm, id)
+                        grip = .Some(id)
+                        menu_open = false
+                    }
+                    .TaskWindow(id) => {
+                        if bloodos.wm.WM.is_minimized(wm, id) { bloodos.wm.WM.restore(mut wm, id) }
+                        else if bloodos.wm.WM.focused_id(wm) == .Some(id) { bloodos.wm.WM.minimize(mut wm, id) }
+                        else { bloodos.wm.WM.focus(mut wm, id) }
+                        if !bloodos.wm.WM.is_minimized(wm, id) { relist(mut slots, mut sys, id) }
+                        menu_open = false
+                    }
+                }
+            }
+            if !mouse.left { drag = .None; grip = .None }
+            was_left = mouse.left
+            if drag is .Some((id, ox, oy)) {
+                // The grab offset keeps the window under the pointer, edges too.
+                bloodos.wm.WM.move_to(mut wm, id, mouse.x - ox, mouse.y - oy)
+            } else if grip is .Some(id) {
+                if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                    let r = win.rect
+                    bloodos.wm.WM.resize(mut wm, id, bloodos.gfx.Rect { x: r.x, y: r.y, w: mouse.x - r.x + 1, h: mouse.y - r.y + 1 })
+                }
+            }
+        }
+        let event = moved
+        let keys = true
+        while keys {
+            if sys.keys.poll() is .Some(k) {
+                event = true
+                if menu_open {
+                    let items = menu_items()
+                    match k {
+                        .Up => { if menu_sel > 0 { menu_sel -= 1 } }
+                        .Down => { if menu_sel + 1 < items.len() { menu_sel += 1 } }
+                        .Enter => {
+                            menu_open = false
+                            if menu_sel < items.len() { choose_item(mut wm, mut slots, mut sys, items[menu_sel].clone()) }
+                        }
+                        .Escape => menu_open = false,
+                        _ => {}
+                    }
+                } else if bloodos.wm.WM.key(wm, k) == .Menu {
+                    menu_open = true
+                    menu_sel = 0
+                } else if route(mut sys, mut slots, mut wm, k) is .Some(open) {
+                    open_app(mut wm, mut slots, mut sys, open.0, open.1)
+                }
+            } else { keys = false }
+        }
+        let t = bloodos.hw.Hw.ticks()
+        if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ {
+            let next = clock_str()
+            if next != clock { clock = next; event = true }
+            clock_at = t
+        }
+        if event {
+            draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y)
+            let _ = flush(mut canvas, mut prev, at)
+        }
+        if !event { bloodos.hw.Hw.wait() }
+    }
+}
+
+/// The clock as HH:MM, from the battery-backed clock.
+priv fn clock_str() -> str needs { bloodos.hw.Hw } {
+    let s = bloodos.hw.now()
+    if s.len() >= 16 { s[11..16].clone() } else { s }
+}
+
+/// The menu, top to bottom.
+priv fn menu_items() -> Vec<str> {
+    let items: Vec<str> = Vec.new()
+    items.push("Terminal")
+    items.push("Files")
+    items.push("Editor")
+    items.push("About")
+    items.push("Restart")
+    items.push("Power off")
+    items
+}
+
+/// What a menu entry does. The text console cannot be restored once the adapter
+/// has been on, so the way out is a restart or a power off.
+priv fn choose_item(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, item: str) -> () needs { bloodos.hw.Hw } {
+    if item == "Restart" { bloodos.hw.reboot() }
+    else if item == "Power off" { bloodos.hw.poweroff() }
+    else { open_app(mut wm, mut slots, mut sys, item, "") }
+}
+
+/// One ASCII character as text.
+priv fn ch(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c)
+    b.to_str() ?? ""
+}
+
+// ---- windows and apps -------------------------------------------------------
+
+/// Opens a window for `name` and starts its app in it. `path` is the file an Editor
+/// window opens; empty means a scratch file.
+priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, name: str, path: str) -> () needs { bloodos.hw.Hw } {
+    let n = slots.len().to_i64() % 4
+    let ep = if path.len() > 0 { path.clone() } else { "/scratch.txt" }
+    let (title, w, h) = match name {
+        "Terminal" => ("Terminal", 620i64, 380i64),
+        "Files" => ("Files", 440i64, 420i64),
+        "Editor" => ("Editor: $ep", 660i64, 440i64),
+        _ => ("About", 420i64, 260i64),
+    }
+    // Each app starts somewhere sensible; opening one more times cascades it.
+    let (bx, by) = match name {
+        "Terminal" => (48i64, 24i64),
+        "Files" => (430i64, 90i64),
+        "Editor" => (180i64, 180i64),
+        _ => (620i64, 320i64),
+    }
+    let at = bloodos.gfx.Rect { x: bx + 28 * n, y: by + 22 * n, w: w, h: h }
+    let id = bloodos.wm.WM.open(mut wm, title, at)
+    let slot = Slot {
+        id: id,
+        kind: match name {
+            "Terminal" => Kind.Terminal,
+            "Files" => Kind.Files,
+            "Editor" => Kind.Editor,
+            _ => Kind.About,
+        },
+        term: {
+            let lines: Vec<str> = Vec.new()
+            lines.push("BloodOS terminal: help, ls, cd, cat, echo, basic, clear")
+            Term { lines: lines, cwd: sys.cwd.clone(), prog: bloodos.basic.Basic.new() }
+        },
+        files: {
+            let (entries, msg) = read_dir(sys, "/")
+            Files { entries: entries, msg: msg }
+        },
+        editor: {
+            // A missing file is a new one; anything else is not loaded, and Save
+            // must not overwrite what it could not read.
+            let (text, loaded, msg) = try { (sys.files.read(ep)?, true, "") } catch {
+                e => if e == .NotFound { ("", true, "") } else { ("", false, "cannot open: ${bloodos.shell.explain(e)}") }
+            }
+            Editor { path: ep, buf: bloodos.edit.Buffer.from_text(text), msg: msg, loaded: loaded }
+        },
+        about: about_lines(sys),
+    }
+    slots.push(slot)
+}
+
+/// Removes a window and its app.
+priv fn close_slot(mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64) {
+    let kept: Vec<Slot> = Vec.new()
+    for i in 0..slots.len() {
+        if slots[i].id != id { kept.push(slots[i].clone()) }
+    }
+    slots = kept
+    bloodos.wm.WM.close(mut wm, id)
+}
+
+/// The children of `dir`, and what went wrong if anything did.
+priv fn read_dir(sys: bloodos.shell.System, dir: str) -> (Vec<bloodos.fs.Entry>, str) {
+    try { (sys.files.list(dir)?, "") } catch { e => (Vec.new(), bloodos.shell.explain(e)) }
+}
+
+priv fn about_lines(sys: bloodos.shell.System) -> Vec<str> needs { bloodos.hw.Hw } {
+    let s = bloodos.hw.Hw.ticks() / bloodos.hw.HZ
+    let free = bloodos.hw.Hw.heap_free()
+    let lines: Vec<str> = Vec.new()
+    lines.push("BloodOS desktop")
+    lines.push("")
+    lines.push("CPU     ${bloodos.shell.cpu_name()}")
+    lines.push("Memory  ${free / 1024} KiB free of ${sys.heap / 1024} KiB")
+    lines.push("Uptime  ${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}")
+    lines.push("")
+    lines.push("Written in Blood.")
+    lines
+}
+
+/// `dir` and `name` as one absolute path.
+priv fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// The directory holding `dir`, as fs.blood does but here on our own strings.
+priv fn parent_of(dir: str) -> str {
+    if dir.len() <= 1 { return "/" }
+    let cut: u64 = 0
+    for i in 0..dir.len() {
+        if dir.byte(i) == '/' { cut = i }
+    }
+    if cut == 0 { "/" } else { dir[0..cut].clone() }
+}
+
+// ---- keys and clicks going into apps ---------------------------------------
+
+/// Sends one key to the focused window's app. Returns an app to open when the key
+/// asked for one (Files opening a file).
+priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, k: bloodos.keyboard.Key) -> Option<(str, str)> needs { bloodos.hw.Hw } {
+    let fid = bloodos.wm.WM.focused_id(wm)
+    if fid is .None { return .None }
+    let id = fid.unwrap_or(0)
+    for s in mut slots {
+        if s.id != id { continue }
+        match s.kind {
+            .Terminal => {
+                if s.term.basic {
+                    match k {
+                        .Char(c) => s.term.input = "${s.term.input}${ch(c)}",
+                        .Backspace => if s.term.input.len() > 0 { s.term.input = s.term.input[0..s.term.input.len() - 1].clone() },
+                        .Enter => {
+                            let line = s.term.input.trim().clone()
+                            if line == "bye" || line == "BYE" {
+                                s.term.basic = false
+                                push_text(mut s.term, "left BASIC", term_cols(wm, id))
+                            } else {
+                                let out = s.term.prog.enter(s.term.input.clone())
+                                push_text(mut s.term, out, term_cols(wm, id))
+                            }
+                            s.term.input = ""
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match k {
+                        .Char(c) => s.term.input = "${s.term.input}${ch(c)}",
+                        .Backspace => if s.term.input.len() > 0 { s.term.input = s.term.input[0..s.term.input.len() - 1].clone() },
+                        .Enter => {
+                            let line = s.term.input.clone()
+                            let cols = term_cols(wm, id)
+                            term_cmd(mut sys, mut s.term, line, cols)
+                            s.term.input = ""
+                        }
+                        .Up => {
+                            if s.term.hist_at < s.term.hist.len().to_i64() { s.term.hist_at += 1 }
+                            if s.term.hist_at > 0 { s.term.input = s.term.hist[(s.term.hist.len().to_i64() - s.term.hist_at).to_u64()].clone() }
+                            else { s.term.input = "" }
+                        }
+                        .Down => {
+                            if s.term.hist_at > 0 { s.term.hist_at -= 1 }
+                            if s.term.hist_at > 0 { s.term.input = s.term.hist[(s.term.hist.len().to_i64() - s.term.hist_at).to_u64()].clone() }
+                            else { s.term.input = "" }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Files => {
+                let up = if s.files.dir != "/" { 1 } else { 0 }
+                let n = up + s.files.entries.len()
+                match k {
+                    .Up => { if s.files.sel > 0 { s.files.sel -= 1 }; files_scroll(mut s, files_fit(wm, id)) }
+                    .Down => { if s.files.sel + 1 < n { s.files.sel += 1 }; files_scroll(mut s, files_fit(wm, id)) }
+                    .Enter => {
+                        let row = s.files.sel
+                        if row < up {
+                            cd(mut s, mut sys, parent_of(s.files.dir.clone()))
+                        } else if s.files.entries.get_cloned(row - up) is .Some(e) {
+                            let np = join(s.files.dir.clone(), e.name.clone())
+                            if e.dir { cd(mut s, mut sys, np) }
+                            else { return .Some(("Editor", np)) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Editor => {
+                s.editor.buf.key(k)
+                refresh_title(mut wm, s.clone())
+            }
+            .About => {}
+        }
+    }
+    .None
+}
+
+/// One terminal command line, run against the file system.
+priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i64) -> () needs { bloodos.hw.Hw } {
+    if line.trim().len() == 0 { return }
+    if t.hist.len() == 0 || t.hist[t.hist.len() - 1] != line { t.hist.push(line.clone()) }
+    if t.hist.len() > 50 { t.hist = t.hist.slice(1, t.hist.len()) }
+    t.hist_at = 0
+    let (cmd, rest) = bloodos.shell.split(line)
+    let path = bloodos.fs.resolve(t.cwd, rest)
+    match cmd {
+        "help" => {
+            push_text(mut t, "ls [DIR]  cd DIR  pwd  cat FILE  echo TEXT\nwrite FILE TEXT  rm PATH  mkdir DIR\nbasic [FILE]  date  uptime  mem  cpu  clear", cols)
+        }
+        "ls" => {
+            try {
+                for e in sys.files.list(path)? {
+                    if e.dir { push_text(mut t, "${e.name}/", cols) } else { push_text(mut t, "${e.name}  ${e.size}", cols) }
+                }
+            } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+        }
+        "cd" => {
+            if sys.files.is_dir(path) { t.cwd = path } else { push_text(mut t, "cd: no such directory", cols) }
+        }
+        "pwd" => push_text(mut t, t.cwd.clone(), cols),
+        "cat" => {
+            try { push_text(mut t, sys.files.read(path)?, cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+        }
+        "echo" => push_text(mut t, rest.clone(), cols),
+        "write" => {
+            let (name, text) = bloodos.shell.split(rest)
+            try { sys.files.write(bloodos.fs.resolve(t.cwd, name), "$text\n")? } catch { e => t.lines.push(bloodos.shell.explain(e)) }
+        }
+        "mkdir" => { try { sys.files.mkdir(path)? } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) } }
+        "rm" => { try { sys.files.remove(path)? } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) } }
+        "basic" => {
+            if rest.len() == 0 {
+                t.basic = true
+                t.prog = bloodos.basic.Basic.new()
+                push_text(mut t, "BASIC. BYE to leave.", cols)
+            } else {
+                try { push_text(mut t, bloodos.shell.run_basic(sys.files.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+            }
+        }
+        "date" => push_text(mut t, bloodos.hw.now(), cols),
+        "uptime" => {
+            let s = bloodos.hw.Hw.ticks() / bloodos.hw.HZ
+            push_text(mut t, "up ${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}", cols)
+        }
+        "mem" => {
+            let free = bloodos.hw.Hw.heap_free()
+            push_text(mut t, "${free / 1024} KiB free of ${sys.heap / 1024} KiB", cols)
+        }
+        "cpu" => push_text(mut t, bloodos.shell.cpu_name(), cols),
+        "clear" => t.lines.clear(),
+        _ => push_text(mut t, "unknown command: $cmd", cols),
+    }
+}
+
+/// Pushes text as wrapped lines into the terminal, capped at 400 lines.
+priv fn push_text(mut t: Term, text: str, cols: i64) {
+    let src = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    for line in src.lines() {
+        if line.len() == 0 { t.lines.push(""); continue }
+        let at: u64 = 0
+        while at < line.len() {
+            let want = if at + cols.to_u64() < line.len() { at + cols.to_u64() } else { line.len() }
+            let stop = line.floor_char_boundary(want)
+            t.lines.push(line[at..stop].clone())
+            at = stop
+        }
+    }
+    if t.lines.len() > 400 { t.lines = t.lines.slice(t.lines.len() - 400, t.lines.len()) }
+}
+
+/// Terminal columns from a window's width.
+priv fn term_cols(wm: bloodos.wm.WM, id: u64) -> i64 {
+    if bloodos.wm.WM.window(wm, id) is .Some(win) {
+        let c = (win.rect.w - 16) / 8
+        if c < 8 { 8 } else { c }
+    } else { 8 }
+}
+
+/// Moves a Files window to `dir`.
+priv fn cd(mut s: Slot, mut sys: bloodos.shell.System, dir: str) {
+    if !sys.files.is_dir(dir) { s.files.msg = "cd: no such directory"; return }
+    let (entries, msg) = read_dir(sys, dir)
+    s.files.dir = dir.clone()
+    s.files.entries = entries
+    s.files.msg = msg
+    s.files.sel = 0
+    s.files.top = 0
+}
+
+/// Lists a Files window's directory again, when it gains focus.
+priv fn relist(mut slots: Vec<Slot>, mut sys: bloodos.shell.System, id: u64) {
+    for s in mut slots {
+        if s.id == id && s.kind == .Files {
+            let (entries, msg) = read_dir(sys, s.files.dir.clone())
+            s.files.entries = entries
+            s.files.msg = msg
+        }
+    }
+}
+
+/// Closes a window; an editor with unsaved changes asks first.
+priv fn ask_close(mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64) {
+    for s in mut slots {
+        if s.id == id && s.kind == .Editor && s.editor.buf.modified && !s.editor.confirm {
+            s.editor.confirm = true
+            return
+        }
+    }
+    close_slot(mut slots, mut wm, id)
+}
+
+/// How many Files rows fit in a window's body.
+priv fn files_fit(wm: bloodos.wm.WM, id: u64) -> u64 {
+    if bloodos.wm.WM.window(wm, id) is .Some(win) {
+        let h = win.rect.h - bloodos.wm.TITLE_H - 22
+        let f = h / 18
+        if f < 1 { 1 } else { f.to_u64() }
+    } else { 1 }
+}
+
+/// Scrolls a Files window so the selection is visible.
+priv fn files_scroll(mut s: Slot, fit: u64) {
+    if s.files.sel < s.files.top { s.files.top = s.files.sel }
+    if s.files.sel >= s.files.top + fit { s.files.top = s.files.sel + 1 - fit }
+}
+
+/// Puts the file name and the unsaved mark in an editor window's title.
+priv fn refresh_title(mut wm: bloodos.wm.WM, s: Slot) {
+    let star = if s.editor.buf.modified { "*" } else { "" }
+    bloodos.wm.WM.rename(mut wm, s.id, "Editor: ${s.editor.path}$star")
+}
+
+/// What a click inside a window means for its app: the Editor's buttons, a Files
+/// row. Returns an app to open, if the click asked for one.
+priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64, x: i64, y: i64) -> Option<(str, str)> needs { bloodos.hw.Hw } {
+    let win = if bloodos.wm.WM.window(wm, id) is .Some(w) { w } else { return .None }
+    let want_close = false
+    let open: Option<(str, str)> = .None
+    for s in mut slots {
+        if s.id != id { continue }
+        if s.kind == .Editor {
+            if s.editor.confirm {
+                let (sv, dd, cc) = dialog_buttons(win)
+                if sv.contains(x, y) {
+                    save_editor(mut s, mut sys)
+                    refresh_title(mut wm, s.clone())
+                    s.editor.confirm = false
+                    want_close = true
+                } else if dd.contains(x, y) {
+                    want_close = true
+                } else if cc.contains(x, y) {
+                    s.editor.confirm = false
+                }
+                break
+            }
+            let sv = save_rect(win)
+            let cl = editor_close_rect(win)
+            if sv.contains(x, y) {
+                save_editor(mut s, mut sys)
+                refresh_title(mut wm, s.clone())
+            } else if cl.contains(x, y) {
+                if s.editor.buf.modified { s.editor.confirm = true } else { want_close = true }
+            }
+            break
+        }
+        if s.kind == .Files {
+            let body_y = win.rect.y + bloodos.wm.TITLE_H + 1 + 4
+            let rel = y - body_y
+            if rel >= 0 {
+                let up: i64 = if s.files.dir != "/" { 1 } else { 0 }
+                let row = s.files.top.to_i64() + rel / 18
+                if row < up + s.files.entries.len().to_i64() {
+                    s.files.sel = row.to_u64()
+                    files_scroll(mut s, files_fit(wm, id))
+                    if row < up {
+                        cd(mut s, mut sys, parent_of(s.files.dir.clone()))
+                    } else if s.files.entries.get_cloned((row - up).to_u64()) is .Some(e) {
+                        let np = join(s.files.dir.clone(), e.name.clone())
+                        if e.dir { cd(mut s, mut sys, np) }
+                        else { open = .Some(("Editor", np)) }
+                    }
+                }
+            }
+            break
+        }
+        break
+    }
+    if want_close { close_slot(mut slots, mut wm, id) }
+    open
+}
+
+/// Writes the editor's buffer to its file, unless it was never loaded.
+priv fn save_editor(mut s: Slot, mut sys: bloodos.shell.System) {
+    if !s.editor.loaded {
+        s.editor.msg = "save refused: ${s.editor.path} was not loaded"
+        return
+    }
+    let path = s.editor.path.clone()
+    let text = s.editor.buf.to_text()
+    try {
+        sys.files.write(path, text)?
+        s.editor.buf.modified = false
+        s.editor.msg = "saved $path"
+    } catch { e => s.editor.msg = "save failed: ${bloodos.shell.explain(e)}" }
+}
+
+/// The ask-before-closing dialog's Save, Discard and Cancel buttons.
+priv fn dialog_buttons(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let (_, sv, dd, cc) = dialog(win)
+    (sv, dd, cc)
+}
+
+/// The ask-before-closing dialog: its box and its three buttons.
+priv fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bw = if win.rect.w - 40 < 360 { win.rect.w - 40 } else { 360 }
+    let bw = if bw < 120 { 120 } else { bw }
+    let bh: i64 = 110
+    let bx = win.rect.x + (win.rect.w - bw) / 2
+    let by = win.rect.y + bloodos.wm.TITLE_H + (win.rect.h - bloodos.wm.TITLE_H - bh) / 2
+    if by < win.rect.y + bloodos.wm.TITLE_H + 4 { by = win.rect.y + bloodos.wm.TITLE_H + 4 }
+    let bwd = (bw - 24) / 3
+    let y = by + bh - 32
+    (
+        bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh },
+        bloodos.gfx.Rect { x: bx + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 20 + bwd, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 28 + 2 * bwd, y: y, w: bwd, h: 24 },
+    )
+}
+
+/// The Editor's Save button.
+priv fn save_rect(win: bloodos.wm.Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: win.rect.x + 8, y: win.rect.y + bloodos.wm.TITLE_H + 6, w: 70, h: 20 }
+}
+
+/// The Editor's Close button.
+priv fn editor_close_rect(win: bloodos.wm.Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: win.rect.x + 84, y: win.rect.y + bloodos.wm.TITLE_H + 6, w: 70, h: 20 }
+}
+
+// ---- drawing ----------------------------------------------------------------
+
+/// One frame of the desktop into the back-buffer canvas.
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64) needs { bloodos.hw.Hw } {
+    c.reset_clip()
+    c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, BG_TOP, BG_BOT)
+    let focused = bloodos.wm.WM.focused_id(wm)
+    for win in bloodos.wm.WM.wins_view(wm) {
+        if win.minimized { continue }
+        let content: Option<Slot> = .None
+        for s in slots {
+            if s.id == win.id { content = .Some(s.clone()); break }
+        }
+        draw_window(mut c, f, win, focused == .Some(win.id), content)
+    }
+    draw_taskbar(mut c, f, wm, menu_open, clock)
+    if menu_open { draw_menu(mut c, f, wm, menu_sel) }
+    pointer(mut c, mx, my)
+}
+
+/// One window: shadow, rounded body, rounded title bar, buttons and its content.
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, focused: bool, content: Option<Slot>) needs { bloodos.hw.Hw } {
+    let r = win.rect
+    c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
+    c.round(r, 6, WIN_EDGE)
+    c.round(r.inset(1), 5, WIN_BG)
+    let tc = if focused { ACCENT } else { TITLE_OFF }
+    c.round(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: bloodos.wm.TITLE_H - 1 }, 5, tc)
+    c.fill(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 7, w: r.w - 2, h: bloodos.wm.TITLE_H - 8 }, tc)
+    c.text(f, r.x + 10, r.y + 4, short(win.title, (r.w - 90) / 8), if focused { TEXT } else { DIM })
+    let cr = bloodos.wm.WM.close_rect(win)
+    c.round(cr, 3, if focused { ACCENT_DARK } else { BAR_BTN })
+    let _ = c.text(f, cr.x + 4, cr.y, "x", TEXT)
+    let mr = bloodos.wm.WM.min_rect(win)
+    c.round(mr, 3, BAR_BTN)
+    let _ = c.text(f, mr.x + 4, mr.y, "-", TEXT)
+    if content is .Some(s) {
+        let body = bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
+        c.set_clip(body)
+        match s.kind {
+            .Terminal => draw_term(mut c, f, body, s.term),
+            .Files => draw_files(mut c, f, body, s.files),
+            .Editor => draw_editor(mut c, f, win, body, s.editor),
+            .About => draw_about(mut c, f, body, s.about, uptime_str()),
+        }
+        c.reset_clip()
+    }
+}
+
+/// The terminal: output rows above, prompt and input below.
+priv fn draw_term(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, t: Term) {
+    let row: i64 = 16
+    let iy = body.y + body.h - row - 2
+    let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
+    let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    for i in start..t.lines.len().to_i64() {
+        let _ = c.text(f, body.x + 8, body.y + 4 + (i - start) * row, t.lines[i.to_u64()], TEXT)
+    }
+    let prompt = if t.basic { "BASIC> " } else { "> " }
+    let px = c.text(f, body.x + 8, iy, prompt, DIM)
+    let _ = c.text(f, px, iy, t.input, TEXT)
+    let cx = px + t.input.len().to_i64() * 8
+    c.fill(bloodos.gfx.Rect { x: cx + 1, y: iy + 2, w: 2, h: 12 }, ACCENT)
+}
+
+/// The file browser: ".." then the entries, the selection highlighted.
+priv fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, fi: Files) {
+    let row: i64 = 18
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    let n = up + fi.entries.len().to_i64()
+    let fit = (body.h - 20) / row
+    let shown = if n - fi.top.to_i64() < fit { n - fi.top.to_i64() } else { fit }
+    for i in 0..shown {
+        let at = fi.top.to_i64() + i
+        let rr = bloodos.gfx.Rect { x: body.x + 2, y: body.y + 4 + i * row, w: body.w - 4, h: row - 2 }
+        if at == fi.sel.to_i64() { c.round(rr, 3, ACCENT_DARK) }
+        let (label, col) = files_label(fi, at.to_u64())
+        let _ = c.text(f, rr.x + 6, rr.y + 1, label, col)
+    }
+    if fi.msg.len() > 0 {
+        let _ = c.text(f, body.x + 8, body.y + body.h - 18, fi.msg, DIM)
+    }
+}
+
+/// One Files row: its label and colour.
+priv fn files_label(fi: Files, i: u64) -> (str, u32) {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if i < up { return ("..", DIR_COL) }
+    if i - up < fi.entries.len() {
+        if fi.entries[i - up].dir { return ("${fi.entries[i - up].name}/", DIR_COL) }
+        return ("${fi.entries[i - up].name}  ${fi.entries[i - up].size}", TEXT)
+    }
+    ("?", DIM)
+}
+
+/// The editor: Save and Close buttons, then the text with its caret.
+priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
+    let sv = bloodos.gfx.Rect { x: body.x + 6, y: body.y + 4, w: 70, h: 20 }
+    let cl = bloodos.gfx.Rect { x: body.x + 82, y: body.y + 4, w: 70, h: 20 }
+    c.round(sv, 4, ACCENT)
+    let _ = c.text(f, sv.x + 10, sv.y + 2, "Save", TEXT)
+    c.round(cl, 4, BAR_BTN)
+    let _ = c.text(f, cl.x + 10, cl.y + 2, "Close", TEXT)
+    let row: i64 = 16
+    let ty = body.y + 32
+    let rows = if body.y + body.h - 20 - ty > row { (body.y + body.h - 20 - ty) / row } else { 0 }
+    let chars = ((body.w - 16) / 8).to_u64()
+    for i in 0..rows {
+        let li = ed.buf.top + i.to_u64()
+        if li >= ed.buf.lines.len() { break }
+        let line = ed.buf.lines[li]
+        let y = ty + i * row
+        let from = line.floor_char_boundary(ed.buf.left)
+        let to = line.floor_char_boundary(if ed.buf.left + chars < line.len() { ed.buf.left + chars } else { line.len() })
+        if from < to {
+            let _ = c.text(f, body.x + 8, y, line[from..to].clone(), TEXT)
+        }
+        if li == ed.buf.cy && ed.buf.cx >= ed.buf.left {
+            let cx = body.x + 8 + (ed.buf.cx - ed.buf.left).to_i64() * 8
+            c.fill(bloodos.gfx.Rect { x: cx, y: y + 1, w: 2, h: 13 }, ACCENT)
+        }
+    }
+    if ed.msg.len() > 0 {
+        let _ = c.text(f, body.x + 8, body.y + body.h - 18, ed.msg, DIM)
+    }
+    if ed.confirm {
+        c.blend(body, 0x000000u32, 130)
+        let (box, sv, dd, cc) = dialog(win)
+        c.round(box, 6, POP)
+        let _ = c.text(f, box.x + 12, box.y + 14, "Discard unsaved changes?", TEXT)
+        c.round(sv, 4, ACCENT)
+        let _ = c.text(f, sv.x + 6, sv.y + 4, "Save", TEXT)
+        c.round(dd, 4, BAR_BTN)
+        let _ = c.text(f, dd.x + 6, dd.y + 4, "Discard", TEXT)
+        c.round(cc, 4, BAR_BTN)
+        let _ = c.text(f, cc.x + 6, cc.y + 4, "Cancel", TEXT)
+    }
+}
+
+/// The about box; its uptime line is live, the rest is fixed.
+priv fn draw_about(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, lines: Vec<str>, up: str) {
+    for i in 0..lines.len() {
+        let line = if lines[i].starts_with("Uptime") { "Uptime  $up" } else { lines[i].clone() }
+        let _ = c.text(f, body.x + 12, body.y + 10 + i.to_i64() * 20, line, if i == 0 { TEXT } else { DIM })
+    }
+}
+
+/// The machine's uptime as H:MM:SS.
+priv fn uptime_str() -> str needs { bloodos.hw.Hw } {
+    let s = bloodos.hw.Hw.ticks() / bloodos.hw.HZ
+    "${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}"
+}
+
+/// The task bar: menu button, a button per window, and the clock.
+priv fn draw_taskbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, menu_open: bool, clock: str) {
+    let tb = bloodos.wm.WM.taskbar(wm)
+    c.fill(tb, BAR)
+    c.fill(bloodos.gfx.Rect { x: tb.x, y: tb.y, w: tb.w, h: 1 }, BAR_LINE)
+    let mr = bloodos.wm.WM.menu_rect(wm)
+    c.round(mr, 4, if menu_open { ACCENT } else { BAR_BTN })
+    c.fill(bloodos.gfx.Rect { x: mr.x + 8, y: mr.y + 8, w: 12, h: 12 }, if menu_open { TEXT } else { ACCENT })
+    let _ = c.text(f, mr.x + 28, mr.y + 4, "Menu", TEXT)
+    let order = bloodos.wm.WM.task_ids(wm)
+    let focused = bloodos.wm.WM.focused_id(wm)
+    for i in 0..order.len() {
+        if bloodos.wm.WM.window(wm, order[i]) is .None { continue }
+        let win = match bloodos.wm.WM.window(wm, order[i]) { .Some(w) => w, .None => continue }
+        let br = bloodos.wm.WM.task_button_rect(wm, i)
+        c.round(br, 4, if focused == .Some(win.id) && !win.minimized { ACCENT_DARK } else { BAR_BTN })
+        let _ = c.text(f, br.x + 8, br.y + 4, short(win.title, (br.w - 16) / 8), TEXT)
+    }
+    let cw: i64 = clock.len().to_i64() * 8
+    let _ = c.text(f, tb.x + tb.w - 12 - cw, tb.y + (tb.h - 16) / 2, clock, TEXT)
+}
+
+/// The start menu, above the menu button.
+priv fn draw_menu(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, menu_sel: u64) {
+    let items = menu_items()
+    let r = bloodos.wm.WM.menu_popup(wm, items.len())
+    c.blend(bloodos.gfx.Rect { x: r.x + 4, y: r.y + 4, w: r.w, h: r.h }, 0x000000u32, 90)
+    c.round(r, 6, POP)
+    for i in 0..items.len() {
+        let rr = bloodos.wm.WM.menu_item_rect(wm, items.len(), i)
+        if i == menu_sel { c.round(rr, 4, ACCENT) }
+        let _ = c.text(f, rr.x + 8, rr.y + 4, items[i], TEXT)
+    }
+}
+
+/// The mouse pointer: a black shadow and a white arrow.
+priv fn pointer(mut c: bloodos.gfx.Canvas, x: i64, y: i64) {
+    let bits: Vec<u32> = Vec.new()
+    for b in [0x200u32, 0x300, 0x280, 0x240, 0x220, 0x210, 0x208, 0x204, 0x202, 0x2FE, 0x280, 0x2C0, 0x260, 0x240] { bits.push(b) }
+    for pass in 0..2u64 {
+        let col = if pass == 0 { 0x000000u32 } else { 0xF2EEF6u32 }
+        let ox = if pass == 0 { 1 } else { 0 }
+        let oy = if pass == 0 { 1 } else { 0 }
+        for ri in 0..bits.len() {
+            for ci in 0..10u64 {
+                if (bits[ri] >> (9 - ci).to_u32()) & 1 == 1 {
+                    c.pixel(x + ci.to_i64() + ox, y + ri.to_i64() + oy, col)
+                }
+            }
+        }
+    }
+}
+
+/// `s` cut to at most `n` characters, ending in ".." when it was cut.
+priv fn short(s: str, n: i64) -> str {
+    if n < 0 { "" }
+    else if s.len().to_i64() <= n { s.clone() }
+    else if n < 3 { s[0..n.to_u64()].clone() }
+    else { "${s[0..(n - 2).to_u64()].clone()}.." }
+}
+
+/// Shows the rows of `c` that differ from what the display last showed, and remembers
+/// them. True when anything was shown.
+priv fn flush(mut c: bloodos.gfx.Canvas, mut prev: Vec<u32>, at: u64) -> bool needs { bloodos.hw.Hw } {
+    let from: i64 = -1
+    let to: i64 = 0
+    for y in 0..H {
+        let base = y * W
+        let diff = false
+        for x in 0..W {
+            if c.px[base + x] != prev[base + x] { diff = true; break }
+        }
+        if diff {
+            if from < 0 { from = y.to_i64() }
+            to = y.to_i64() + 1
+        }
+    }
+    if from < 0 { return false }
+    bloodos.display.show(at, c.px, from.to_u64(), to.to_u64())
+    for y in from..to {
+        let base = (y * W.to_i64()).to_u64()
+        for x in 0..W { prev[base + x] = c.px[base + x] }
+    }
+    true
+}

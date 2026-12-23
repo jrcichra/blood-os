@@ -3,17 +3,19 @@
 A small operating system that boots in QEMU, written in [Blood](https://github.com/anomalyco/blood).
 There is no Linux underneath: it drives the screen, keyboard, serial port, timer and clock itself.
 
-It has a shell with history, an in-memory file system, a full-screen text editor, a BASIC interpreter and Snake.
+It has a shell with history, an in-memory file system, a full-screen text editor, a BASIC interpreter, Snake,
+and a desktop with a mouse: movable windows, a terminal, a file browser and an editor (type `desktop`).
 
-**In progress:** a windowed desktop (the display and mouse
-drivers work), networking, and a small web browser. The goal is an operating system that is Blood all the
-way up, with its own programs rather than Linux ones.
+**In progress:** saving files to disk, networking, HTTPS, and a small web browser. The goal is an operating
+system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
 
 | Shell | Snake |
 |---|---|
 | ![The BloodOS shell listing its commands and files](docs/shell.png) | ![Snake running in text mode](docs/snake.png) |
+| Desktop | Editor |
+| ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
 
 ## How it's made
 
@@ -36,7 +38,7 @@ Docker image and draws the screen in your terminal. For a real window on Arch:
 
 | Part | Language | Why |
 |---|---|---|
-| `kernel/` | Blood | The kernel: drivers, interrupt setup, shell, files, editor, BASIC, Snake |
+| `kernel/` | Blood | The kernel: drivers, interrupt setup, shell, files, editor, BASIC, Snake, desktop |
 | `boot/boot.S` | Assembly | Gets the CPU into 64-bit mode; interrupt stubs; port I/O instructions |
 | `boot/shim.c` | C | Memory allocator and the few libc functions Blood's runtime calls |
 

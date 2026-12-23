@@ -1,0 +1,359 @@
+/// The window manager's state: windows with a title, a rect and a z-order, plus the
+/// geometry of their title-bar buttons and the task bar. Everything here is pure: no
+/// services, no drawing. No trap is reachable from input, because every coordinate is
+/// clamped to +-100000 before it is used.
+namespace bloodos.wm
+
+pub const TITLE_H: i64 = 24
+/// Edge of a title-bar button (close, minimise).
+pub const BTN: i64 = 16
+/// Edge of the resize grip at the bottom-right corner.
+pub const GRIP: i64 = 14
+/// Height of the task bar.
+pub const TASK_H: i64 = 36
+pub const MIN_W: i64 = 240
+pub const MIN_H: i64 = 140
+/// Start-menu popup: width and row height.
+pub const MENU_W: i64 = 170
+pub const MENU_ROW: i64 = 24
+
+/// Coordinates are clamped to this range first, so no sum below can overflow.
+const LIMIT: i64 = 100000
+
+/// A window: identity, title, where it is, and whether it is minimised.
+@derive(Eq, Show)
+pub struct Window {
+    pub id: u64,
+    pub title: str,
+    pub rect: bloodos.gfx.Rect,
+    pub minimized: bool = false,
+}
+
+/// What a click or a key means, without applying it.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    None,
+    /// Clicked the body: focus and raise.
+    Focus(u64),
+    Close(u64),
+    Minimize(u64),
+    /// Pressed the title bar: focus, then drag by the pointer.
+    Drag(u64),
+    /// Pressed the bottom-right grip: resize by the pointer.
+    Resize(u64),
+    /// The task bar's menu button.
+    Menu,
+    /// An entry of the open start menu.
+    MenuItem(u64),
+    /// A task bar window button.
+    TaskWindow(u64),
+}
+
+/// The manager: windows bottom to top in z-order, the focused id, and the screen.
+pub struct WM {
+    wins: Vec<Window>,
+    focused: Option<u64>,
+    next_id: u64 = 1,
+    screen: bloodos.gfx.Rect,
+}
+
+fn clamp(v: i64) -> i64 { if v < -LIMIT { -LIMIT } else if v > LIMIT { LIMIT } else { v } }
+
+fn big(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+fn small(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+/// A manager for `screen`, whose rect is clamped like every other coordinate.
+pub fn WM.new(screen: bloodos.gfx.Rect) -> WM {
+    WM {
+        wins: Vec.new(),
+        focused: .None,
+        next_id: 1,
+        screen: bloodos.gfx.Rect { x: clamp(screen.x), y: clamp(screen.y), w: clamp(screen.w), h: clamp(screen.h) },
+    }
+}
+
+/// The task bar: the bottom strip of the screen.
+pub fn WM.taskbar(w: WM) -> bloodos.gfx.Rect {
+    let s = w.screen
+    bloodos.gfx.Rect { x: s.x, y: s.y + s.h - TASK_H, w: s.w, h: TASK_H }
+}
+
+/// The part of the screen above the task bar, where windows live.
+pub fn WM.area(w: WM) -> bloodos.gfx.Rect {
+    let s = w.screen
+    bloodos.gfx.Rect { x: s.x, y: s.y, w: s.w, h: big(0, s.h - TASK_H) }
+}
+
+/// The menu button at the left of the task bar.
+pub fn WM.menu_rect(w: WM) -> bloodos.gfx.Rect {
+    let t = WM.taskbar(w)
+    bloodos.gfx.Rect { x: t.x + 4, y: t.y + 4, w: 84, h: t.h - 8 }
+}
+
+/// The start-menu popup for `items` entries, above the menu button.
+pub fn WM.menu_popup(w: WM, items: u64) -> bloodos.gfx.Rect {
+    let t = WM.taskbar(w)
+    let mr = WM.menu_rect(w)
+    let n = if items > 64 { 64 } else { items }
+    let mh = n.to_i64() * MENU_ROW + 12
+    bloodos.gfx.Rect { x: mr.x, y: t.y - mh - 6, w: MENU_W, h: mh }
+}
+
+/// Entry `i` of the open menu. Indices past 63 map to the last slot, so the
+/// arithmetic below can never overflow.
+pub fn WM.menu_item_rect(w: WM, items: u64, i: u64) -> bloodos.gfx.Rect {
+    let r = WM.menu_popup(w, items)
+    let idx = if i > 63 { 63 } else { i }
+    bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6 + idx.to_i64() * MENU_ROW, w: r.w - 12, h: MENU_ROW - 2 }
+}
+
+/// Window ids in the order they were opened; the task bar follows this order.
+priv fn WM.open_order(w: WM) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    for x in w.wins { ids.push(x.id) }
+    ids.sort()
+    ids
+}
+
+/// The task bar buttons, in opening order.
+pub fn WM.task_ids(w: WM) -> Vec<u64> { WM.open_order(w) }
+
+/// Width of a task bar button: roomy when few, narrower as they pile up, and
+/// never reaching the clock's corner of the bar.
+priv fn task_bw(w: WM) -> i64 {
+    let n = w.wins.len()
+    if n == 0 { return 0 }
+    let t = WM.taskbar(w)
+    // 96 from the left for the menu button, 90 kept at the right for the clock,
+    // and a gap between buttons.
+    let avail = t.w - 96 - 90 - 8 * n.to_i64()
+    let bw = avail / n.to_i64()
+    if bw < 20 { 20 } else if bw > 140 { 140 } else { bw }
+}
+
+/// The task bar button of window number `i` in opening order.
+pub fn WM.task_button_rect(w: WM, i: u64) -> bloodos.gfx.Rect {
+    let t = WM.taskbar(w)
+    let order = WM.open_order(w)
+    let n = order.len()
+    let idx = if i < n { i } else { if n > 0 { n - 1 } else { 0 } }
+    let bw = task_bw(w)
+    // Kept left of the clock even when the buttons have to overlap.
+    let x = small(t.x + 96 + idx.to_i64() * (bw + 8), t.x + t.w - 90 - bw)
+    bloodos.gfx.Rect { x: x, y: t.y + 4, w: bw, h: t.h - 8 }
+}
+
+/// Opens a window: grown to the minimum size, kept wholly inside the desktop area,
+/// focused and on top. Returns its id.
+pub fn WM.open(mut w: WM, title: str, at: bloodos.gfx.Rect) -> u64 {
+    let a = WM.area(w)
+    let rw = small(big(MIN_W, at.w), big(MIN_W, a.w))
+    let rh = small(big(MIN_H, at.h), big(MIN_H, a.h))
+    let x = small(big(at.x, a.x), big(a.x, a.x + a.w - rw))
+    let y = small(big(at.y, a.y), big(a.y, a.y + a.h - rh))
+    let id = w.next_id
+    w.next_id += 1
+    w.wins.push(Window { id: id, title: title.clone(), rect: bloodos.gfx.Rect { x: x, y: y, w: rw, h: rh } })
+    w.focused = .Some(id)
+    id
+}
+
+/// Removes a window. Focus moves to the topmost window left, or to none.
+pub fn WM.close(mut w: WM, id: u64) {
+    let kept: Vec<Window> = Vec.new()
+    let had = false
+    for x in w.wins {
+        if x.id == id { had = true } else { kept.push(x.clone()) }
+    }
+    if !had { return }
+    w.wins = kept
+    if w.focused is .Some(f) {
+        if f == id { w.focused = WM.top_id(w) }
+    }
+}
+
+/// Raises a window to the top of the z-order and focuses it.
+pub fn WM.focus(mut w: WM, id: u64) {
+    let kept: Vec<Window> = Vec.new()
+    let top: Option<Window> = .None
+    for x in w.wins {
+        if x.id == id { top = .Some(x.clone()) } else { kept.push(x.clone()) }
+    }
+    if top is .None { return }
+    w.wins = kept
+    if top is .Some(win) { w.wins.push(win) }
+    w.focused = .Some(id)
+}
+
+/// Hides a window. Focus moves on when the minimised window had it.
+pub fn WM.minimize(mut w: WM, id: u64) {
+    for i in 0..w.wins.len() {
+        if w.wins[i].id == id {
+            w.wins[i].minimized = true
+            break
+        }
+    }
+    if w.focused is .Some(f) {
+        if f == id { w.focused = WM.top_id(w) }
+    }
+}
+
+/// Shows a window again and focuses it.
+pub fn WM.restore(mut w: WM, id: u64) {
+    for i in 0..w.wins.len() {
+        if w.wins[i].id == id {
+            w.wins[i].minimized = false
+            break
+        }
+    }
+    WM.focus(mut w, id)
+}
+
+/// Moves a window by (dx, dy). It can never leave the desktop area, however far the
+/// pointer goes or however absurd the delta is.
+pub fn WM.drag(mut w: WM, id: u64, dx: i64, dy: i64) {
+    if index_of(w, id) is .Some(idx) {
+        let r = w.wins[idx].rect
+        WM.move_to(mut w, id, r.x + clamp(dx), r.y + clamp(dy))
+    }
+}
+
+/// Moves a window to (x, y), keeping it wholly inside the desktop area.
+pub fn WM.move_to(mut w: WM, id: u64, x: i64, y: i64) {
+    let x = clamp(x)
+    let y = clamp(y)
+    if index_of(w, id) is .Some(idx) {
+        let a = WM.area(w)
+        let r = w.wins[idx].rect
+        let nx = small(big(x, a.x), big(a.x, a.x + a.w - r.w))
+        let ny = small(big(y, a.y), big(a.y, a.y + a.h - r.h))
+        w.wins[idx].rect = bloodos.gfx.Rect { x: nx, y: ny, w: r.w, h: r.h }
+    }
+}
+
+/// Resizes from the bottom-right corner: never below the minimum size, never past the
+/// desktop area. The top-left corner stays put.
+pub fn WM.resize(mut w: WM, id: u64, to: bloodos.gfx.Rect) {
+    if index_of(w, id) is .Some(idx) {
+        let a = WM.area(w)
+        let r = w.wins[idx].rect
+        let rw = small(big(to.w, MIN_W), big(MIN_W, a.x + a.w - r.x))
+        let rh = small(big(to.h, MIN_H), big(MIN_H, a.y + a.h - r.y))
+        w.wins[idx].rect = bloodos.gfx.Rect { x: r.x, y: r.y, w: rw, h: rh }
+    }
+}
+
+/// The title bar of a window.
+pub fn WM.title_rect(win: Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: win.rect.x, y: win.rect.y, w: win.rect.w, h: TITLE_H }
+}
+
+/// The close button, at the right of the title bar.
+pub fn WM.close_rect(win: Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect {
+        x: win.rect.x + win.rect.w - BTN - 6,
+        y: win.rect.y + (TITLE_H - BTN) / 2,
+        w: BTN,
+        h: BTN,
+    }
+}
+
+/// The minimise button, left of the close button.
+pub fn WM.min_rect(win: Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect {
+        x: win.rect.x + win.rect.w - BTN - 6 - 4 - BTN,
+        y: win.rect.y + (TITLE_H - BTN) / 2,
+        w: BTN,
+        h: BTN,
+    }
+}
+
+/// The resize grip, at the bottom-right corner.
+pub fn WM.grip_rect(win: Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: win.rect.x + win.rect.w - GRIP, y: win.rect.y + win.rect.h - GRIP, w: GRIP, h: GRIP }
+}
+
+/// What a left click at (x, y) means. With the menu open it wins over everything
+/// below it: the menu's entries, its button (which closes it again), or nothing.
+pub fn WM.hit(w: WM, x: i64, y: i64, menu_open: bool, menu_items: u64) -> Action {
+    let x = clamp(x)
+    let y = clamp(y)
+    if menu_open {
+        if WM.menu_rect(w).contains(x, y) { return .Menu }
+        if !WM.menu_popup(w, menu_items).contains(x, y) { return .None }
+        for i in 0..menu_items {
+            if WM.menu_item_rect(w, menu_items, i).contains(x, y) { return .MenuItem(i) }
+        }
+        return .None
+    }
+    let i = w.wins.len()
+    while i > 0 {
+        i -= 1
+        let win = w.wins[i]
+        if win.minimized { continue }
+        if !win.rect.contains(x, y) { continue }
+        if WM.close_rect(win).contains(x, y) { return .Close(win.id) }
+        if WM.min_rect(win).contains(x, y) { return .Minimize(win.id) }
+        if WM.grip_rect(win).contains(x, y) { return .Resize(win.id) }
+        if WM.title_rect(win).contains(x, y) { return .Drag(win.id) }
+        return .Focus(win.id)
+    }
+    WM.taskbar_hit(w, x, y)
+}
+
+/// What a click inside the task bar means.
+pub fn WM.taskbar_hit(w: WM, x: i64, y: i64) -> Action {
+    if !WM.taskbar(w).contains(x, y) { return .None }
+    if WM.menu_rect(w).contains(x, y) { return .Menu }
+    let order = WM.open_order(w)
+    for i in 0..order.len() {
+        if WM.task_button_rect(w, i).contains(x, y) { return .TaskWindow(order[i]) }
+    }
+    .None
+}
+
+/// What a key press means outside a window: Escape opens and closes the menu.
+pub fn WM.key(_w: WM, k: bloodos.keyboard.Key) -> Action {
+    match k { .Escape => .Menu, _ => .None }
+}
+
+/// The topmost window that is not minimised, if any.
+priv fn WM.top_id(w: WM) -> Option<u64> {
+    let i = w.wins.len()
+    while i > 0 {
+        i -= 1
+        if !w.wins[i].minimized { return .Some(w.wins[i].id) }
+    }
+    .None
+}
+
+priv fn index_of(w: WM, id: u64) -> Option<u64> {
+    for i in 0..w.wins.len() {
+        if w.wins[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// A window by id, or none.
+pub fn WM.window(w: WM, id: u64) -> Option<Window> {
+    if index_of(w, id) is .Some(i) { return .Some(w.wins[i].clone()) }
+    .None
+}
+
+/// Renames a window, for titles that follow the app's state.
+pub fn WM.rename(mut w: WM, id: u64, title: str) {
+    if index_of(w, id) is .Some(i) { w.wins[i].title = title.clone() }
+}
+
+/// The windows bottom to top, for drawing and for the task bar.
+pub fn WM.wins_view(w: WM) -> [Window] { w.wins.view_of() }
+
+pub fn WM.count(w: WM) -> u64 { w.wins.len() }
+
+pub fn WM.focused_id(w: WM) -> Option<u64> { w.focused }
+
+pub fn WM.is_minimized(w: WM, id: u64) -> bool {
+    if index_of(w, id) is .Some(i) { return w.wins[i].minimized }
+    false
+}
