@@ -1,0 +1,621 @@
+/// Minesweeper: pure game state, no drawing and no hardware in here. The
+/// board is three Vec<bool> of w*h cells; the first click places the mines
+/// (never on or next to the clicked cell, so it always opens an area) and
+/// opens the region around it with an explicit stack, never with recursion,
+/// because the kernel stack is small. Opening a mine loses, opening every
+/// cell that is not a mine wins and flags the mines. The clock counts
+/// seconds while a game runs and the desktop advances it once a second.
+namespace bloodos.mines
+
+/// How many board sizes there are, and what each one is.
+pub const LEVELS: u64 = 3
+
+priv fn level_w(level: u64) -> u64 { match level { 0 => 9, 1 => 16, _ => 30 } }
+
+priv fn level_h(level: u64) -> u64 { match level { 0 => 9, 1 => 16, _ => 16 } }
+
+priv fn level_mines(level: u64) -> u64 { match level { 0 => 10, 1 => 40, _ => 99 } }
+
+/// The label of level `i`, for the buttons above the field.
+pub fn level_label(i: u64) -> str {
+    let lv = if i > 2 { 2 } else { i }
+    match lv { 0 => "9x9", 1 => "16x16", _ => "30x16" }
+}
+
+/// A board of n false cells.
+priv fn board(n: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(false) }
+    v
+}
+
+/// One game: the level, the board and its state, the keyboard cursor, the
+/// clock in seconds and the xorshift64 state (never zero).
+pub struct Game {
+    level: u64,
+    w: u64,
+    h: u64,
+    mines: u64,
+    mine: Vec<bool>,
+    open: Vec<bool>,
+    flag: Vec<bool>,
+    /// The first click happened, so the mines are down.
+    started: bool,
+    over: bool,
+    won: bool,
+    /// The mine that ended the game; the cell count when none did.
+    boom: u64,
+    cursor: (u64, u64),
+    seconds: u64,
+    rnd: u64,
+}
+
+/// A fresh game at level 0. Seed 0 works like any other.
+pub fn Game.new(seed: u64) -> Game {
+    let g = Game {
+        level: 0,
+        w: 9,
+        h: 9,
+        mines: 10,
+        mine: Vec.new<bool>(),
+        open: Vec.new<bool>(),
+        flag: Vec.new<bool>(),
+        started: false,
+        over: false,
+        won: false,
+        boom: 81,
+        cursor: (0, 0),
+        seconds: 0,
+        // xorshift64 is a bijection on non-zero states, so | 1 keeps it alive.
+        rnd: seed | 1,
+    }
+    g.set_level(0)
+    g
+}
+
+/// Starts a new game at `level` (clamped to the last one), clearing the board.
+pub fn Game.set_level(mut g: Game, level: u64) {
+    let lv = if level > 2 { 2 } else { level }
+    g.level = lv
+    g.w = level_w(lv)
+    g.h = level_h(lv)
+    g.mines = level_mines(lv)
+    let n = g.w * g.h
+    g.mine = board(n)
+    g.open = board(n)
+    g.flag = board(n)
+    g.started = false
+    g.over = false
+    g.won = false
+    g.boom = n
+    g.cursor = (0, 0)
+    g.seconds = 0
+}
+
+pub fn level_of(g: Game) -> u64 { g.level }
+
+pub fn width(g: Game) -> u64 { g.w }
+
+pub fn height(g: Game) -> u64 { g.h }
+
+/// The next xorshift64 value.
+priv fn Game.rand(mut g: Game) -> u64 {
+    g.rnd = g.rnd ^ (g.rnd << 13)
+    g.rnd = g.rnd ^ (g.rnd >> 7)
+    g.rnd = g.rnd ^ (g.rnd << 17)
+    g.rnd
+}
+
+/// True when cell `k` lies in the 3x3 box around (x, y).
+priv fn near(k: u64, x: u64, y: u64, w: u64) -> bool {
+    let kx = k % w
+    let ky = k / w
+    let dx = if kx >= x { kx - x } else { x - kx }
+    let dy = if ky >= y { ky - y } else { y - ky }
+    dx <= 1 && dy <= 1
+}
+
+/// Puts the mines down, never in or next to the first click, so that click
+/// is always a zero and opens an area. Rejection sampling with a scan as
+/// the backstop, so the count is exact for every seed.
+priv fn Game.place(mut g: Game, x: u64, y: u64) {
+    g.started = true
+    let n = g.w * g.h
+    let cap: u64 = g.mines * 32 + 64
+    let placed: u64 = 0
+    let tries: u64 = 0
+    while placed < g.mines && tries < cap {
+        tries += 1
+        let k = g.rand() % n
+        if near(k, x, y, g.w) { continue }
+        if !g.mine[k] {
+            g.mine[k] = true
+            placed += 1
+        }
+    }
+    if placed < g.mines {
+        for k in 0..n {
+            if placed >= g.mines { break }
+            if near(k, x, y, g.w) { continue }
+            if !g.mine[k] {
+                g.mine[k] = true
+                placed += 1
+            }
+        }
+    }
+}
+
+/// The number of mines around cell `i`.
+priv fn Game.adjacent(g: Game, i: u64) -> u64 {
+    let x = g.x_of(i)
+    let y = g.y_of(i)
+    let count: u64 = 0
+    for oy in -1i64..=1i64 {
+        for ox in -1i64..=1i64 {
+            if ox == 0 && oy == 0 { continue }
+            let nx = x.to_i64() + ox
+            let ny = y.to_i64() + oy
+            if nx < 0 || ny < 0 || nx >= g.w.to_i64() || ny >= g.h.to_i64() { continue }
+            if g.mine[ny.to_u64() * g.w + nx.to_u64()] { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn Game.idx(g: Game, x: u64, y: u64) -> u64 { y * g.w + x }
+
+priv fn Game.x_of(g: Game, i: u64) -> u64 { i % g.w }
+
+priv fn Game.y_of(g: Game, i: u64) -> u64 { i / g.w }
+
+/// Opens cell `i` and everything connected to it through zeros, with an
+/// explicit stack: flagged cells stay closed, recursion would not fit.
+priv fn Game.reveal(mut g: Game, i: u64) {
+    let work: Vec<u64> = Vec.new()
+    work.push(i)
+    while !work.is_empty() {
+        let last = work.len() - 1
+        let j = work[last]
+        work.truncate(last)
+        if g.open[j] || g.flag[j] { continue }
+        g.open[j] = true
+        if g.adjacent(j) != 0 { continue }
+        let x = g.x_of(j).to_i64()
+        let y = g.y_of(j).to_i64()
+        for oy in -1i64..=1i64 {
+            for ox in -1i64..=1i64 {
+                if ox == 0 && oy == 0 { continue }
+                let nx = x + ox
+                let ny = y + oy
+                if nx < 0 || ny < 0 || nx >= g.w.to_i64() || ny >= g.h.to_i64() { continue }
+                let k = ny.to_u64() * g.w + nx.to_u64()
+                if !g.open[k] && !g.flag[k] { work.push(k) }
+            }
+        }
+    }
+}
+
+/// Ends the game on the mine at cell `i`.
+priv fn Game.lose(mut g: Game, i: u64) {
+    g.over = true
+    g.won = false
+    g.boom = i
+    g.open[i] = true
+}
+
+/// Wins when every cell that is not a mine is open; the mines get flagged,
+/// so the counter reads zero.
+priv fn Game.check_win(mut g: Game) {
+    if g.over { return }
+    let closed: u64 = 0
+    for i in 0..g.open.len() {
+        if !g.mine[i] && !g.open[i] { closed += 1 }
+    }
+    if closed > 0 { return }
+    g.over = true
+    g.won = true
+    for i in 0..g.mine.len() {
+        if g.mine[i] { g.flag[i] = true }
+    }
+}
+
+/// Opens the neighbours of an open number whose flags are complete. A wrong
+/// flag over a mine ends the game there.
+priv fn Game.chord(mut g: Game, i: u64) {
+    let n = g.adjacent(i)
+    if n == 0 { return }
+    let x = g.x_of(i)
+    let y = g.y_of(i)
+    let flags: u64 = 0
+    for oy in -1i64..=1i64 {
+        for ox in -1i64..=1i64 {
+            if ox == 0 && oy == 0 { continue }
+            let nx = x.to_i64() + ox
+            let ny = y.to_i64() + oy
+            if nx < 0 || ny < 0 || nx >= g.w.to_i64() || ny >= g.h.to_i64() { continue }
+            if g.flag[ny.to_u64() * g.w + nx.to_u64()] { flags += 1 }
+        }
+    }
+    if flags != n { return }
+    for oy in -1i64..=1i64 {
+        for ox in -1i64..=1i64 {
+            if ox == 0 && oy == 0 { continue }
+            let nx = x.to_i64() + ox
+            let ny = y.to_i64() + oy
+            if nx < 0 || ny < 0 || nx >= g.w.to_i64() || ny >= g.h.to_i64() { continue }
+            let k = ny.to_u64() * g.w + nx.to_u64()
+            if g.open[k] || g.flag[k] { continue }
+            if g.mine[k] {
+                g.lose(k)
+                return
+            }
+            g.reveal(k)
+        }
+    }
+    g.check_win()
+}
+
+/// A left click on cell (x, y): the first click places the mines, a flagged
+/// cell is ignored, an open number chords, a mine loses and anything else
+/// opens its area.
+pub fn Game.open_at(mut g: Game, x: u64, y: u64) {
+    if g.over { return }
+    if x >= g.w || y >= g.h { return }
+    let i = g.idx(x, y)
+    if g.flag[i] { return }
+    if !g.started { g.place(x, y) }
+    if g.open[i] {
+        g.chord(i)
+        return
+    }
+    if g.mine[i] {
+        g.lose(i)
+        return
+    }
+    g.reveal(i)
+    g.check_win()
+}
+
+/// A right click (or F) on cell (x, y): the flag toggles on a closed cell.
+pub fn Game.flag_at(mut g: Game, x: u64, y: u64) {
+    if g.over { return }
+    if x >= g.w || y >= g.h { return }
+    let i = g.idx(x, y)
+    if g.open[i] { return }
+    g.flag[i] = !g.flag[i]
+}
+
+/// Arrow keys move the cursor, Enter opens the cell under it and F flags it.
+pub fn Game.key(mut g: Game, k: bloodos.keyboard.Key) {
+    match k {
+        .Up => if g.cursor.1 > 0 { g.cursor.1 -= 1 },
+        .Down => if g.cursor.1 + 1 < g.h { g.cursor.1 += 1 },
+        .Left => if g.cursor.0 > 0 { g.cursor.0 -= 1 },
+        .Right => if g.cursor.0 + 1 < g.w { g.cursor.0 += 1 },
+        .Enter => {
+            let (cx, cy) = g.cursor
+            g.open_at(cx, cy)
+        },
+        .Char('f') | .Char('F') => {
+            let (cx, cy) = g.cursor
+            g.flag_at(cx, cy)
+        },
+        _ => {}
+    }
+}
+
+/// Advances the clock by one second while a game runs; true when the
+/// display changed and a redraw is due.
+pub fn Game.tick(mut g: Game) -> bool {
+    if !g.started || g.over { return false }
+    if g.seconds >= 999 { return false }
+    g.seconds += 1
+    true
+}
+// ---------------------------------------------------------------- layout
+//
+// The window is a fixed size and the board is centred in it, so every level
+// looks right without the window being resized. Coordinates are clamped
+// first, as gfx does, so no sum below can overflow.
+
+pub const CELL: i64 = 22
+const TOP_H: i64 = 34
+const STATUS_H: i64 = 20
+const BTN_W: i64 = 56
+const BTN_H: i64 = 24
+const LED_W: i64 = 40
+const NEW_W: i64 = 26
+
+const CLAMP: i64 = 100000
+
+fn clamp(v: i64) -> i64 { if v < -CLAMP { -CLAMP } else if v > CLAMP { CLAMP } else { v } }
+
+fn big(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// The window rect clamped.
+fn win_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: clamp(r.x), y: clamp(r.y), w: clamp(r.w), h: clamp(r.h) }
+}
+
+/// The window body below the title bar, as the desktop clips it.
+pub fn body_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = win_rect(r)
+    bloodos.gfx.Rect { x: b.x + 1, y: b.y + bloodos.wm.TITLE_H + 1, w: big(0, b.w - 2), h: big(0, b.h - bloodos.wm.TITLE_H - 2) }
+}
+
+/// The strip with the level buttons, the face, the counter and the clock.
+pub fn top_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x, y: b.y, w: b.w, h: TOP_H }
+}
+
+/// The message line at the bottom of the body.
+pub fn status_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x, y: b.y + big(0, b.h - STATUS_H), w: b.w, h: STATUS_H }
+}
+
+/// The board, centred between the top strip and the message line.
+pub fn field_rect(r: bloodos.gfx.Rect, g: Game) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    let t = top_rect(r)
+    let st = status_rect(r)
+    let fw = g.w.to_i64() * CELL
+    let fh = g.h.to_i64() * CELL
+    let avail = st.y - t.y - TOP_H
+    let fy = t.y + TOP_H + if avail > fh { (avail - fh) / 2 } else { 0 }
+    bloodos.gfx.Rect { x: b.x + (b.w - fw) / 2, y: fy, w: fw, h: fh }
+}
+
+/// The pixel rect of cell (x, y).
+pub fn cell_rect(r: bloodos.gfx.Rect, g: Game, x: u64, y: u64) -> bloodos.gfx.Rect {
+    let fr = field_rect(r, g)
+    bloodos.gfx.Rect { x: fr.x + x.to_i64() * CELL, y: fr.y + y.to_i64() * CELL, w: CELL, h: CELL }
+}
+
+/// The cell under (x, y), if any.
+pub fn cell_at(r: bloodos.gfx.Rect, g: Game, x: i64, y: i64) -> Option<(u64, u64)> {
+    let fr = field_rect(r, g)
+    let x = clamp(x)
+    let y = clamp(y)
+    if !fr.contains(x, y) { return .None }
+    let cx = (x - fr.x) / CELL
+    let cy = (y - fr.y) / CELL
+    if cx >= g.w.to_i64() || cy >= g.h.to_i64() { return .None }
+    .Some((cx.to_u64(), cy.to_u64()))
+}
+
+/// Level button `i` of the three.
+pub fn level_rect(r: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let t = top_rect(r)
+    let idx = if i > 2 { 2 } else { i }
+    bloodos.gfx.Rect { x: t.x + 8 + idx.to_i64() * (BTN_W + 6), y: t.y + (TOP_H - BTN_H) / 2, w: BTN_W, h: BTN_H }
+}
+
+/// The new-game face.
+pub fn new_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let t = top_rect(r)
+    bloodos.gfx.Rect { x: t.x + 8 + 3 * (BTN_W + 6) + 8, y: t.y + (TOP_H - BTN_H) / 2, w: NEW_W, h: BTN_H }
+}
+
+/// The mine counter.
+pub fn counter_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let nr = new_rect(r)
+    bloodos.gfx.Rect { x: nr.x + NEW_W + 10, y: nr.y, w: LED_W, h: BTN_H }
+}
+
+/// The clock.
+pub fn clock_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let cr = counter_rect(r)
+    bloodos.gfx.Rect { x: cr.x + LED_W + 8, y: cr.y, w: LED_W, h: BTN_H }
+}
+
+/// One click in the window: button 0 is the left, 1 the right. The level and
+/// new-game buttons answer the left only; the field opens on the left and
+/// flags on the right.
+pub fn Game.click(mut g: Game, r: bloodos.gfx.Rect, x: i64, y: i64, button: u64) {
+    let x = clamp(x)
+    let y = clamp(y)
+    for i in 0..3u64 {
+        if level_rect(r, i).contains(x, y) {
+            if button == 0 { g.set_level(i) }
+            return
+        }
+    }
+    if new_rect(r).contains(x, y) {
+        if button == 0 { g.set_level(g.level) }
+        return
+    }
+    if cell_at(r, g, x, y) is .Some((cx, cy)) {
+        if button == 1 { g.flag_at(cx, cy) } else { g.open_at(cx, cy) }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+const WIN_BG: u32 = 0x211b26
+const BAR: u32 = 0x1a141d
+const BAR_LINE: u32 = 0x4a2330
+const BAR_BTN: u32 = 0x241c28
+const ACCENT: u32 = 0x8c2334
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+const HIDDEN: u32 = 0x322a38
+const BEVEL_LIGHT: u32 = 0x4d4256
+const BEVEL_DARK: u32 = 0x1a141d
+const OPEN: u32 = 0x191320
+const FIELD_EDGE: u32 = 0x4d4256
+const FLAG: u32 = 0xd8434e
+const POLE: u32 = 0x0f0b12
+const MINE: u32 = 0xd8d2e0
+const LED_BG: u32 = 0x120d13
+const LED: u32 = 0xe8504a
+const CURSOR: u32 = 0xf2eef6
+const FACE: u32 = 0xf2c14e
+// The classic number colours, lightened to read on the dark open cells.
+const NUM: [u32; 9] = [0x000000u32, 0x7fa7e8, 0x8fcb8f, 0xe87d8a, 0xa98fe0, 0xd9a566, 0x7fc8c8, 0xe4deea, 0x97909f]
+
+/// One frame of the window into the back-buffer canvas.
+pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+    let b = body_rect(r)
+    c.fill(b, WIN_BG)
+    draw_top(mut c, f, r, g)
+    draw_field(mut c, f, r, g)
+    draw_status(mut c, f, r, g)
+}
+
+/// The top strip: level buttons, the face, the counter and the clock.
+priv fn draw_top(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+    let t = top_rect(r)
+    c.fill(t, BAR)
+    c.fill(bloodos.gfx.Rect { x: t.x, y: t.y + t.h - 1, w: t.w, h: 1 }, BAR_LINE)
+    for i in 0..3u64 {
+        let br = level_rect(r, i)
+        c.round(br, 4, if i == g.level { ACCENT } else { BAR_BTN })
+        let label = level_label(i)
+        let lx = br.x + (br.w - label.len().to_i64() * 8) / 2
+        let _ = c.text(f, lx, br.y + (br.h - 16) / 2, label, TEXT)
+    }
+    let nr = new_rect(r)
+    c.round(nr, 5, BAR_BTN)
+    face(mut c, nr, g)
+    led(mut c, f, counter_rect(r), counter_str(g))
+    led(mut c, f, clock_rect(r), clock_str(g))
+}
+
+/// A face on the new-game button: a smile while the game lives, a frown
+/// after the mine has won.
+priv fn face(mut c: bloodos.gfx.Canvas, nr: bloodos.gfx.Rect, g: Game) {
+    let cx = nr.x + nr.w / 2
+    let cy = nr.y + nr.h / 2
+    c.round(bloodos.gfx.Rect { x: cx - 9, y: cy - 9, w: 18, h: 18 }, 9, FACE)
+    c.fill(bloodos.gfx.Rect { x: cx - 5, y: cy - 4, w: 2, h: 4 }, BAR_BTN)
+    c.fill(bloodos.gfx.Rect { x: cx + 3, y: cy - 4, w: 2, h: 4 }, BAR_BTN)
+    if g.over && !g.won {
+        c.line(cx - 4, cy + 6, cx - 2, cy + 4, BAR_BTN)
+        c.line(cx - 2, cy + 4, cx + 2, cy + 4, BAR_BTN)
+        c.line(cx + 2, cy + 4, cx + 4, cy + 6, BAR_BTN)
+    } else {
+        c.line(cx - 4, cy + 4, cx - 2, cy + 6, BAR_BTN)
+        c.line(cx - 2, cy + 6, cx + 2, cy + 6, BAR_BTN)
+        c.line(cx + 2, cy + 6, cx + 4, cy + 4, BAR_BTN)
+    }
+}
+
+/// One LED panel with its digits centred.
+priv fn led(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, lr: bloodos.gfx.Rect, s: str) {
+    c.round(lr, 3, LED_BG)
+    let lx = lr.x + (lr.w - s.len().to_i64() * 8) / 2
+    let _ = c.text(f, lx, lr.y + (lr.h - 16) / 2, s, LED)
+}
+
+/// The counter as mines left, with a minus when flags outnumber them.
+priv fn counter_str(g: Game) -> str {
+    let flags: u64 = 0
+    for i in 0..g.flag.len() { if g.flag[i] { flags += 1 } }
+    let v = g.mines.to_i64() - flags.to_i64()
+    let b = std.bytes.Bytes.new()
+    if v < 0 {
+        b.push_byte('-')
+        let a = if v < -99 { 99 } else { (-v).to_u64() }
+        b.push_byte("0123456789".byte(a / 10))
+        b.push_byte("0123456789".byte(a % 10))
+    } else {
+        let u = if v > 999 { 999 } else { v.to_u64() }
+        b.push_byte("0123456789".byte(u / 100))
+        b.push_byte("0123456789".byte(u / 10 % 10))
+        b.push_byte("0123456789".byte(u % 10))
+    }
+    b.to_str() ?? ""
+}
+
+/// The clock as three digits.
+priv fn clock_str(g: Game) -> str {
+    let s = if g.seconds > 999 { 999 } else { g.seconds }
+    let b = std.bytes.Bytes.new()
+    b.push_byte("0123456789".byte(s / 100))
+    b.push_byte("0123456789".byte(s / 10 % 10))
+    b.push_byte("0123456789".byte(s % 10))
+    b.to_str() ?? ""
+}
+
+/// The board: closed cells raised, open cells flat with their number, flags,
+/// and on a loss every mine shown.
+priv fn draw_field(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+    let fr = field_rect(r, g)
+    c.frame(bloodos.gfx.Rect { x: fr.x - 1, y: fr.y - 1, w: fr.w + 2, h: fr.h + 2 }, FIELD_EDGE)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let i = y * g.w + x
+            let cr = cell_rect(r, g, x, y)
+            if g.open[i] {
+                c.fill(cr, OPEN)
+                if g.mine[i] {
+                    if i == g.boom { c.fill(cr, ACCENT) }
+                    mine_symbol(mut c, cr)
+                } else {
+                    let n = g.adjacent(i)
+                    if n > 0 {
+                        let _ = c.text(f, cr.x + (CELL - 8) / 2, cr.y + (CELL - 16) / 2, "0123456789"[n..n + 1].clone(), NUM[n])
+                    }
+                }
+            } else if g.flag[i] {
+                hidden_cell(mut c, cr)
+                flag_symbol(mut c, cr)
+                if g.over && !g.won && !g.mine[i] {
+                    // A flag on nothing: crossed out once the game is lost.
+                    c.line(cr.x + 4, cr.y + 4, cr.x + CELL - 5, cr.y + CELL - 5, LED)
+                    c.line(cr.x + 4, cr.y + CELL - 5, cr.x + CELL - 5, cr.y + 4, LED)
+                }
+            } else if g.mine[i] && g.over && !g.won {
+                hidden_cell(mut c, cr)
+                mine_symbol(mut c, cr)
+            } else {
+                hidden_cell(mut c, cr)
+            }
+            if !g.over && x == g.cursor.0 && y == g.cursor.1 {
+                c.frame(cr, CURSOR)
+            }
+        }
+    }
+}
+
+/// A closed cell: a raised button.
+priv fn hidden_cell(mut c: bloodos.gfx.Canvas, cr: bloodos.gfx.Rect) {
+    c.fill(cr, HIDDEN)
+    c.fill(bloodos.gfx.Rect { x: cr.x, y: cr.y, w: cr.w, h: 1 }, BEVEL_LIGHT)
+    c.fill(bloodos.gfx.Rect { x: cr.x, y: cr.y, w: 1, h: cr.h }, BEVEL_LIGHT)
+    c.fill(bloodos.gfx.Rect { x: cr.x, y: cr.y + cr.h - 1, w: cr.w, h: 1 }, BEVEL_DARK)
+    c.fill(bloodos.gfx.Rect { x: cr.x + cr.w - 1, y: cr.y, w: 1, h: cr.h }, BEVEL_DARK)
+}
+
+/// A flag: pole, base and cloth.
+priv fn flag_symbol(mut c: bloodos.gfx.Canvas, cr: bloodos.gfx.Rect) {
+    let cx = cr.x + CELL / 2
+    let cy = cr.y + CELL / 2
+    c.fill(bloodos.gfx.Rect { x: cx + 1, y: cy - 7, w: 2, h: 14 }, POLE)
+    c.fill(bloodos.gfx.Rect { x: cx - 4, y: cy + 6, w: 9, h: 2 }, POLE)
+    for dy in 0..6i64 {
+        c.fill(bloodos.gfx.Rect { x: cx - 5, y: cy - 7 + dy, w: 6 - dy, h: 1 }, FLAG)
+    }
+}
+
+/// A mine: spikes over a ball.
+priv fn mine_symbol(mut c: bloodos.gfx.Canvas, cr: bloodos.gfx.Rect) {
+    let cx = cr.x + CELL / 2
+    let cy = cr.y + CELL / 2
+    c.line(cx - 7, cy, cx + 7, cy, MINE)
+    c.line(cx, cy - 7, cx, cy + 7, MINE)
+    c.line(cx - 5, cy - 5, cx + 5, cy + 5, MINE)
+    c.line(cx - 5, cy + 5, cx + 5, cy - 5, MINE)
+    c.round(bloodos.gfx.Rect { x: cx - 4, y: cy - 4, w: 9, h: 9 }, 4, MINE)
+    c.pixel(cx - 2, cy - 2, WIN_BG)
+}
+
+/// The message line: the hint while playing, the result once it is over.
+priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+    let st = status_rect(r)
+    let msg = if g.won { "You win! ${g.seconds} seconds." } else if g.over { "Boom! Press the face for a new game." } else { "Left click opens, right click or F flags." }
+    let col = if g.won { 0x8fcb8fu32 } else if g.over { 0xe87d8a } else { DIM }
+    let _ = c.text(f, st.x + 8, st.y + (st.h - 16) / 2, msg, col)
+}

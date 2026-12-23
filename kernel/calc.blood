@@ -1,0 +1,579 @@
+/// A calculator: pure state, no hardware. The display is an expression the
+/// user types, with buttons and keys for + - * / ( ) decimals, percent,
+/// backspace and clear, plus the history of the last ten results. The
+/// arithmetic is exact: numbers are 64-bit integers scaled by 10^9, so 0.1 +
+/// 0.2 is exactly 0.3, and every operation goes through checked helpers on
+/// 128-bit intermediates, because overflow in a trap-checked language halts
+/// the machine: an overflow or a division by zero shows an error instead.
+/// The expression is parsed with an iterative shunting-yard pass, so a deeply
+/// nested input cannot blow the small kernel stack either.
+namespace bloodos.calc
+
+/// Numbers are i64 scaled by this: nine decimals.
+const SCALE: i64 = 1000000000
+const SCALE_U: u64 = 1000000000
+/// The longest expression the display accepts.
+const MAX_LEN: u64 = 64
+
+/// A calculator window: the expression being typed, the last result, the
+/// error on show, whether the last key was `=`, and the history.
+pub struct Calc {
+    input: str,
+    result: str,
+    err: str,
+    done: bool,
+    hist: Vec<str>,
+}
+
+/// An empty calculator.
+pub fn Calc.new() -> Calc {
+    Calc { input: "", result: "", err: "", done: false, hist: Vec.new<str>() }
+}
+
+// ---------------------------------------------------------------- arithmetic
+//
+// Checked on the outside, wrapping on the inside: the 128-bit helpers below
+// are exact for every input, and the i64 operations refuse to run when the
+// result would not fit.
+
+/// The magnitude of `a` as u64; `a` must not be i64::MIN.
+fn mag(a: i64) -> u64 { if a < 0 { (-a).to_u64() } else { a.to_u64() } }
+
+/// Unsigned 64x64 into a 128-bit product. Wrap arithmetic makes the carries
+/// explicit; the result is exact for every input.
+@overflow(wrap)
+fn mul_u64(a: u64, b: u64) -> (u64, u64) {
+    let mask: u64 = 0xFFFF_FFFF
+    let a0 = a & mask
+    let a1 = a >> 32
+    let b0 = b & mask
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let t = p00 >> 32
+    let s1 = p01 + p10
+    let c1 = if s1 < p01 { 1 } else { 0 }
+    let s2 = s1 + t
+    let c2 = if s2 < s1 { 1 } else { 0 }
+    let hi_mid = (c1 + c2) * (1u64 << 32) + (s2 >> 32)
+    let lo_raw = (s2 & mask) << 32
+    let lo = lo_raw + (p00 & mask)
+    let c3 = if lo < lo_raw { 1 } else { 0 }
+    (p11 + hi_mid + c3, lo)
+}
+
+/// 128-bit by 64-bit division, bit by bit, so no intermediate overflows. The
+/// caller keeps `d` below 2^63 and non-zero; the quotient is returned whole.
+@overflow(wrap)
+fn div_u128(nhi: u64, nlo: u64, d: u64) -> (u64, u64) {
+    let r: u64 = 0
+    let qhi: u64 = 0
+    let qlo: u64 = 0
+    for i in 0..128u64 {
+        let bit = if i < 64 { (nhi >> (63 - i)) & 1 } else { (nlo >> (127 - i)) & 1 }
+        r = (r << 1) | bit
+        if r >= d {
+            r -= d
+            // Bit i from the top of the numerator is bit 127 - i of the quotient.
+            if i < 64 { qhi = qhi | (1u64 << (63 - i)) } else { qlo = qlo | (1u64 << (127 - i)) }
+        }
+    }
+    (qhi, qlo)
+}
+
+/// 10^k for k up to nine.
+fn pow10(k: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..k { p = p * 10 }
+    p
+}
+
+fn checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b { return .None }
+    if b < 0 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+fn checked_sub(a: i64, b: i64) -> Option<i64> {
+    if b < 0 && a > std.i64.MAX + b { return .None }
+    if b > 0 && a < std.i64.MIN + b { return .None }
+    .Some(a - b)
+}
+
+fn neg_checked(v: i64) -> Option<i64> {
+    if v == std.i64.MIN { .None } else { .Some(-v) }
+}
+
+/// v * 10 + d for a single digit, or none on overflow.
+fn v10(v: i64, d: i64) -> Option<i64> {
+    if v > (std.i64.MAX - d) / 10 { return .None }
+    .Some(v * 10 + d)
+}
+
+/// (a * b) / SCALE for scaled values, or none when the result overflows i64.
+fn scaled_mul(a: i64, b: i64) -> Option<i64> {
+    let sa = a < 0
+    let sb = b < 0
+    let (hi, lo) = mul_u64(mag(a), mag(b))
+    let (qhi, qlo) = div_u128(hi, lo, SCALE_U)
+    if qhi != 0 || qlo > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+    let v = qlo.to_i64()
+    if sa != sb { neg_checked(v) } else { .Some(v) }
+}
+
+/// (a * SCALE) / b for scaled values, or none on overflow; b must not be zero.
+fn scaled_div(a: i64, b: i64) -> Option<i64> {
+    if b == 0 { return .None }
+    let sa = a < 0
+    let sb = b < 0
+    let (hi, lo) = mul_u64(mag(a), SCALE_U)
+    let (qhi, qlo) = div_u128(hi, lo, mag(b))
+    if qhi != 0 || qlo > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+    let v = qlo.to_i64()
+    if sa != sb { neg_checked(v) } else { .Some(v) }
+}
+
+/// A digit run with at most one point as a scaled integer.
+fn parse_scaled(s: str) -> Result<i64, str> {
+    if s.len() == 0 { return .Err("syntax error") }
+    let neg = s.byte(0) == '-'
+    let start = if neg { 1 } else { 0 }
+    if start >= s.len() { return .Err("syntax error") }
+    let iv: i64 = 0
+    let fv: i64 = 0
+    let f: u64 = 0
+    let seen_dot = false
+    for i in start..s.len() {
+        let ch = s.byte(i)
+        if ch == '.' {
+            if seen_dot { return .Err("syntax error") }
+            seen_dot = true
+            continue
+        }
+        if ch < '0' || ch > '9' { return .Err("syntax error") }
+        let d = (ch - '0').to_i64()
+        if seen_dot {
+            // Beyond nine decimals the extra digits change nothing visible.
+            if f < 9 {
+                match v10(fv, d) { .Some(w) => fv = w, .None => return .Err("overflow") }
+                f += 1
+            }
+        } else {
+            match v10(iv, d) { .Some(w) => iv = w, .None => return .Err("overflow") }
+        }
+    }
+    if iv > std.i64.MAX / SCALE { return .Err("overflow") }
+    let ivs = iv * SCALE
+    let fs = fv * pow10(9 - f).to_i64()
+    match checked_add(ivs, fs) {
+        .Some(t) => if neg { .Ok(-t) } else { .Ok(t) },
+        .None => .Err("overflow")
+    }
+}
+
+/// A scaled value as decimal text: the integer part, then the nine decimals
+/// with the trailing zeros trimmed.
+fn format_scaled(v: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    if v < 0 { b.push_byte('-') }
+    let u = mag(v)
+    let ip = u / SCALE_U
+    let fp = u % SCALE_U
+    b.push_u64(ip)
+    let fb = std.bytes.Bytes.new()
+    for j in 0..9u64 { fb.push_byte("0123456789".byte((fp / pow10(8 - j)) % 10)) }
+    let view = fb.view_of()
+    let cut: u64 = 9
+    while cut > 0 && view[cut - 1] == '0' { cut -= 1 }
+    if cut > 0 {
+        b.push_byte('.')
+        for j in 0..cut { b.push_byte(view[j]) }
+    }
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- expression
+
+// Stack codes for the shunting-yard pass.
+const P_OPEN: u8 = 0
+const P_UN: u8 = 1
+const P_ADD: u8 = 2
+const P_SUB: u8 = 3
+const P_MUL: u8 = 4
+const P_DIV: u8 = 5
+
+fn prec(op: u8) -> u64 {
+    match op { P_UN => 3, P_MUL | P_DIV => 2, _ => 1 }
+}
+
+/// Pops the top operator and applies it to the values.
+fn apply_op(op: u8, mut vals: Vec<i64>) -> Result<(), str> {
+    if op == P_UN {
+        if vals.is_empty() { return .Err("syntax error") }
+        let last = vals.len() - 1
+        let v = vals[last]
+        vals.truncate(last)
+        match neg_checked(v) { .Some(n) => { vals.push(n); .Ok(()) }, .None => .Err("overflow") }
+    } else {
+        if vals.len() < 2 { return .Err("syntax error") }
+        let lb = vals.len() - 1
+        let b = vals[lb]
+        vals.truncate(lb)
+        let la = vals.len() - 1
+        let a = vals[la]
+        vals.truncate(la)
+        if op == P_DIV && b == 0 { return .Err("divide by zero") }
+        let r = match op {
+            P_ADD => checked_add(a, b),
+            P_SUB => checked_sub(a, b),
+            P_MUL => scaled_mul(a, b),
+            _ => scaled_div(a, b)
+        }
+        match r {
+            .Some(v) => { vals.push(v); .Ok(()) }
+            .None => .Err("overflow")
+        }
+    }
+}
+
+/// Evaluates the expression: an iterative shunting-yard pass over a value
+/// stack and an operator stack, so nesting cannot recurse.
+fn evaluate(input: str) -> Result<i64, str> {
+    let vals: Vec<i64> = Vec.new()
+    let ops: Vec<u8> = Vec.new()
+    let n = input.len()
+    let i: u64 = 0
+    let expect_value = true
+    while i < n {
+        let ch = input.byte(i)
+        if ch >= '0' && ch <= '9' || ch == '.' {
+            let start = i
+            let j: u64 = i
+            while j < n && (input.byte(j) >= '0' && input.byte(j) <= '9' || input.byte(j) == '.') { j += 1 }
+            match parse_scaled(input[start..j].clone()) {
+                .Ok(v) => vals.push(v),
+                .Err(m) => return .Err(m)
+            }
+            i = j
+            expect_value = false
+            continue
+        }
+        if ch == '(' {
+            ops.push(P_OPEN)
+            i += 1
+            expect_value = true
+            continue
+        }
+        if ch == ')' {
+            let closed = false
+            while !ops.is_empty() {
+                let top = ops[ops.len() - 1]
+                ops.truncate(ops.len() - 1)
+                if top == P_OPEN { closed = true; break }
+                match apply_op(top, mut vals) { .Ok(_) => {}, .Err(m) => return .Err(m) }
+            }
+            if !closed { return .Err("syntax error") }
+            // A closing bracket right after an operator is not a value.
+            if expect_value { return .Err("syntax error") }
+            i += 1
+            expect_value = false
+            continue
+        }
+        if ch == '+' || ch == '-' || ch == '*' || ch == '/' {
+            if expect_value {
+                // A leading sign: unary minus, or a no-op plus.
+                if ch == '-' { ops.push(P_UN); i += 1; continue }
+                if ch == '+' { i += 1; continue }
+                return .Err("syntax error")
+            }
+            let code = match ch { '+' => P_ADD, '-' => P_SUB, '*' => P_MUL, _ => P_DIV }
+            while !ops.is_empty() {
+                let top = ops[ops.len() - 1]
+                if top == P_OPEN { break }
+                if prec(top) < prec(code) { break }
+                ops.truncate(ops.len() - 1)
+                match apply_op(top, mut vals) { .Ok(_) => {}, .Err(m) => return .Err(m) }
+            }
+            ops.push(code)
+            i += 1
+            expect_value = true
+            continue
+        }
+        return .Err("syntax error")
+    }
+    // An expression ending in an operator never reached its last operand.
+    if expect_value { return .Err("syntax error") }
+    while !ops.is_empty() {
+        let top = ops[ops.len() - 1]
+        ops.truncate(ops.len() - 1)
+        if top == P_OPEN { return .Err("syntax error") }
+        match apply_op(top, mut vals) { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    }
+    if vals.len() != 1 { return .Err("syntax error") }
+    .Ok(vals[0])
+}
+
+// ---------------------------------------------------------------- the window
+
+/// Appends a character to the expression; after `=` or an error a new input
+/// starts.
+priv fn Calc.type_char(mut c: Calc, s: str) {
+    if c.done || c.err.len() > 0 { c.input = ""; c.result = ""; c.err = ""; c.done = false }
+    if c.input.len() >= MAX_LEN { return }
+    c.input = "${c.input}${s}"
+}
+
+/// Appends an operator; after `=` the result continues the expression.
+priv fn Calc.type_op(mut c: Calc, s: str) {
+    if c.done { c.input = c.result.clone(); c.result = ""; c.done = false }
+    if c.err.len() > 0 { c.input = ""; c.result = ""; c.err = "" }
+    if c.input.len() >= MAX_LEN { return }
+    c.input = "${c.input}${s}"
+}
+
+/// The percent key: the trailing number of the expression becomes a hundredth
+/// of itself; with no number there, nothing happens.
+priv fn Calc.percent(mut c: Calc) {
+    if c.done { c.input = c.result.clone(); c.result = ""; c.done = false }
+    if c.err.len() > 0 { return }
+    let n = c.input.len()
+    let s: u64 = n
+    while s > 0 && (c.input.byte(s - 1) >= '0' && c.input.byte(s - 1) <= '9' || c.input.byte(s - 1) == '.') { s -= 1 }
+    if s == n { return }
+    match parse_scaled(c.input[s..n].clone()) {
+        .Ok(v) => match scaled_div(v, 100 * SCALE) {
+            .Some(w) => c.input = "${c.input[0..s].clone()}${format_scaled(w)}",
+            .None => c.err = "overflow"
+        },
+        .Err(_) => {}
+    }
+}
+
+priv fn Calc.backspace(mut c: Calc) {
+    if c.done { c.done = false; return }
+    if c.err.len() > 0 { c.err = ""; return }
+    if c.input.len() > 0 { c.input = c.input[0..c.input.len() - 1].clone() }
+}
+
+priv fn Calc.clear(mut c: Calc) { c.input = ""; c.result = ""; c.err = ""; c.done = false }
+
+/// The equals key: evaluates the expression and records it in the history,
+/// which keeps the last ten.
+pub fn Calc.eval(mut c: Calc) {
+    if c.done || c.input.len() == 0 { return }
+    match evaluate(c.input.clone()) {
+        .Ok(v) => {
+            let r = format_scaled(v)
+            c.result = r.clone()
+            c.err = ""
+            c.done = true
+            c.hist.push("${c.input} = $r")
+            if c.hist.len() > 10 { c.hist = c.hist.slice(1, c.hist.len()) }
+        },
+        .Err(m) => { c.err = m; c.result = ""; c.done = false }
+    }
+}
+
+/// One byte as text.
+fn one_byte(b: u8) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_byte(b)
+    s.to_str() ?? ""
+}
+
+/// One key press: the digits, the operators, the point, the percent, Enter
+/// for equals, Backspace and Delete for the rest.
+pub fn Calc.key(mut c: Calc, k: bloodos.keyboard.Key) {
+    match k {
+        .Char(b) if b >= '0' && b <= '9' || b == '.' => c.type_char(one_byte(b)),
+        .Char('(') => c.type_char("("),
+        .Char(')') => c.type_char(")"),
+        .Char('+') => c.type_op("+"),
+        .Char('-') => c.type_op("-"),
+        .Char('*') => c.type_op("*"),
+        .Char('/') => c.type_op("/"),
+        .Char('%') => c.percent(),
+        .Enter => c.eval(),
+        .Backspace => c.backspace(),
+        .Delete => c.clear(),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+const CLAMP: i64 = 100000
+
+fn clamp(v: i64) -> i64 { if v < -CLAMP { -CLAMP } else if v > CLAMP { CLAMP } else { v } }
+
+fn big(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+const BTN_W: i64 = 64
+const BTN_H: i64 = 32
+const GAP: i64 = 6
+const DISP_H: i64 = 64
+const HIST_H: i64 = 64
+
+/// The window rect clamped, so no sum below can overflow.
+fn win_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: clamp(r.x), y: clamp(r.y), w: clamp(r.w), h: clamp(r.h) }
+}
+
+/// The window body below the title bar, as the desktop clips it.
+pub fn body_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = win_rect(r)
+    bloodos.gfx.Rect { x: b.x + 1, y: b.y + bloodos.wm.TITLE_H + 1, w: big(0, b.w - 2), h: big(0, b.h - bloodos.wm.TITLE_H - 2) }
+}
+
+/// The display panel: the expression above, the value below.
+pub fn display_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x + 6, y: b.y + 6, w: big(0, b.w - 12), h: DISP_H }
+}
+
+/// The history lines under the display.
+pub fn hist_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    bloodos.gfx.Rect { x: b.x + 6, y: b.y + 6 + DISP_H + 6, w: big(0, b.w - 12), h: HIST_H }
+}
+
+/// The top row of the button grid.
+fn grid_y(r: bloodos.gfx.Rect) -> i64 {
+    let b = body_rect(r)
+    b.y + 6 + DISP_H + 6 + HIST_H + 6
+}
+
+/// Button `i` of the grid: four columns of five, and the equals bar under
+/// them.
+pub fn button_rect(r: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let b = body_rect(r)
+    let gw = 4 * BTN_W + 3 * GAP
+    let x0 = b.x + big(0, (b.w - gw) / 2)
+    let y0 = grid_y(r)
+    if i >= 20 {
+        return bloodos.gfx.Rect { x: x0, y: y0 + 5 * (BTN_H + GAP), w: gw, h: BTN_H }
+    }
+    let row = i / 4
+    let col = i % 4
+    bloodos.gfx.Rect { x: x0 + col.to_i64() * (BTN_W + GAP), y: y0 + row.to_i64() * (BTN_H + GAP), w: BTN_W, h: BTN_H }
+}
+
+/// The label of button `i`.
+pub fn button_label(i: u64) -> str {
+    match i {
+        0 => "C",
+        1 => "Bksp",
+        2 => "%",
+        3 => "/",
+        4 => "7",
+        5 => "8",
+        6 => "9",
+        7 => "*",
+        8 => "4",
+        9 => "5",
+        10 => "6",
+        11 => "-",
+        12 => "1",
+        13 => "2",
+        14 => "3",
+        15 => "+",
+        16 => "(",
+        17 => "0",
+        18 => ".",
+        19 => ")",
+        _ => "="
+    }
+}
+
+/// What a press on button `i` does.
+priv fn Calc.press(mut c: Calc, i: u64) {
+    match i {
+        0 => c.clear(),
+        1 => c.backspace(),
+        2 => c.percent(),
+        3 => c.type_op("/"),
+        4 => c.type_char("7"),
+        5 => c.type_char("8"),
+        6 => c.type_char("9"),
+        7 => c.type_op("*"),
+        8 => c.type_char("4"),
+        9 => c.type_char("5"),
+        10 => c.type_char("6"),
+        11 => c.type_op("-"),
+        12 => c.type_char("1"),
+        13 => c.type_char("2"),
+        14 => c.type_char("3"),
+        15 => c.type_op("+"),
+        16 => c.type_char("("),
+        17 => c.type_char("0"),
+        18 => c.type_char("."),
+        19 => c.type_char(")"),
+        _ => c.eval()
+    }
+}
+
+/// One click in the window: only the left button does anything, and only on
+/// a button.
+pub fn Calc.click(mut c: Calc, r: bloodos.gfx.Rect, x: i64, y: i64, button: u64) {
+    if button != 0 { return }
+    let x = clamp(x)
+    let y = clamp(y)
+    for i in 0..21u64 {
+        if button_rect(r, i).contains(x, y) {
+            c.press(i)
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+const WIN_BG: u32 = 0x211b26
+const BAR_BTN: u32 = 0x241c28
+const ACCENT: u32 = 0x8c2334
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+const PANEL: u32 = 0x120d13
+const ERR_COL: u32 = 0xe87d8a
+
+/// One frame of the window into the back-buffer canvas.
+pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Calc) {
+    let b = body_rect(r)
+    c.fill(b, WIN_BG)
+    // The display: the expression on top, the value below it.
+    let d = display_rect(r)
+    c.round(d, 4, PANEL)
+    let e = g.input.clone()
+    let emax = big(1, (d.w - 12) / 8)
+    let efrom = if e.len().to_i64() > emax { e.len() - emax.to_u64() } else { 0 }
+    let es = e[efrom..e.len()].clone()
+    let ex = d.x + d.w - 6 - es.len().to_i64() * 8
+    let _ = c.text(f, ex, d.y + 6, es, DIM)
+    let shown = if g.err.len() > 0 { g.err.clone() } else if g.result.len() > 0 { g.result.clone() } else { "0" }
+    let scale: u64 = if shown.len().to_i64() * 16 <= d.w - 12 { 2 } else { 1 }
+    let vx = d.x + d.w - 6 - shown.len().to_i64() * 8 * scale.to_i64()
+    let col = if g.err.len() > 0 { ERR_COL } else if g.result.len() > 0 { TEXT } else { DIM }
+    let _ = c.text_scaled(f, vx, d.y + 28, shown, col, scale)
+    // The history: the last four entries, right aligned.
+    let h = hist_rect(r)
+    let hmax = big(1, (h.w - 12) / 8)
+    let start = if g.hist.len() > 4 { g.hist.len() - 4 } else { 0 }
+    for j in start..g.hist.len() {
+        let row = (j - start).to_i64()
+        let s = g.hist[j].clone()
+        let sfrom = if s.len().to_i64() > hmax { s.len() - hmax.to_u64() } else { 0 }
+        let ss = s[sfrom..s.len()].clone()
+        let hx = h.x + h.w - 6 - ss.len().to_i64() * 8
+        let _ = c.text(f, hx, h.y + row * 16, ss, DIM)
+    }
+    // The buttons.
+    for i in 0..21u64 {
+        let br = button_rect(r, i)
+        c.round(br, 4, if i == 20 { ACCENT } else { BAR_BTN })
+        let label = button_label(i)
+        let lx = br.x + (br.w - label.len().to_i64() * 8) / 2
+        let _ = c.text(f, lx, br.y + (br.h - 16) / 2, label, TEXT)
+    }
+}

@@ -24,7 +24,7 @@ const DIR_COL: u32 = 0x9db8d9
 
 /// What a window is running.
 @derive(Copy, Eq)
-enum Kind { Terminal, Files, Editor, About, Browser }
+enum Kind { Terminal, Files, Editor, About, Browser, Mines, Calc }
 
 struct Term {
     lines: Vec<str>,
@@ -65,6 +65,8 @@ struct Slot {
     editor: Editor,
     about: Vec<str> = [],
     browser: bloodos.browser.Browser,
+    mines: bloodos.mines.Game,
+    calc: bloodos.calc.Calc,
 }
 
 /// The question a shutdown asks before the machine goes.
@@ -120,6 +122,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The window being resized from its corner.
     let grip: Option<u64> = .None
     let was_left = false
+    let was_right = false
     let clock: str = ""
     let clock_at: u64 = 0
     // The shutdown in progress, if any.
@@ -196,7 +199,12 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 grip = .None
                 for s in mut slots { if s.kind == .Browser { bloodos.browser.pointer_up(mut s.browser) } }
             }
+            if mouse.right && !was_right {
+                // The topmost window under the pointer gets the press.
+                if !menu_open && !asking(going.ask) { right_press(mut wm, mut slots, mouse.x, mouse.y) }
+            }
             was_left = mouse.left
+            was_right = mouse.right
             if drag is .Some((id, ox, oy)) {
                 // The grab offset keeps the window under the pointer, edges too.
                 bloodos.wm.WM.move_to(mut wm, id, mouse.x - ox, mouse.y - oy)
@@ -300,6 +308,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ {
             let next = clock_str()
             if next != clock { clock = next; event = true }
+            // A running Minesweeper clock redraws with the task-bar clock.
+            for s in mut slots {
+                if s.kind == .Mines && s.mines.tick() { event = true }
+            }
             clock_at = t
         }
         if event {
@@ -389,6 +401,8 @@ priv fn menu_items() -> Vec<str> {
     items.push("Editor")
     items.push("Browser")
     items.push("About")
+    items.push("Mines")
+    items.push("Calculator")
     items.push("Restart")
     items.push("Power off")
     items
@@ -565,6 +579,8 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         "Files" => ("Files", 440i64, 420i64),
         "Editor" => ("Editor: $ep", 660i64, 440i64),
         "Browser" => ("Browser", 720i64, 480i64),
+        "Mines" => ("Mines", 680i64, 440i64),
+        "Calculator" => ("Calculator", 300i64, 410i64),
         _ => ("About", 420i64, 260i64),
     }
     // Each app starts somewhere sensible; opening one more times cascades it.
@@ -573,6 +589,8 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         "Files" => (430i64, 90i64),
         "Editor" => (180i64, 180i64),
         "Browser" => (120i64, 60i64),
+        "Mines" => (170i64, 60i64),
+        "Calculator" => (600i64, 120i64),
         _ => (620i64, 320i64),
     }
     let at = bloodos.gfx.Rect { x: bx + 28 * n, y: by + 22 * n, w: w, h: h }
@@ -584,6 +602,8 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             "Files" => Kind.Files,
             "Editor" => Kind.Editor,
             "Browser" => Kind.Browser,
+            "Mines" => Kind.Mines,
+            "Calculator" => Kind.Calc,
             _ => Kind.About,
         },
         term: {
@@ -604,6 +624,8 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             Editor { path: ep, buf: bloodos.edit.Buffer.from_text(text), msg: msg, loaded: loaded }
         },
         about: about_lines(sys),
+        mines: bloodos.mines.Game.new(bloodos.hw.Hw.tsc()),
+        calc: bloodos.calc.Calc.new(),
         browser: {
             let nb = bloodos.browser.Browser.new()
             if name == "Browser" {
@@ -737,6 +759,8 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                 s.editor.buf.key(k)
                 refresh_title(mut wm, s.clone())
             }
+            .Mines => s.mines.key(k),
+            .Calc => s.calc.key(k),
             .About => {}
             .Browser => {
                 if bloodos.wm.WM.window(wm, id) is .Some(win) {
@@ -943,6 +967,14 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             }
             break
         }
+        if s.kind == .Mines {
+            s.mines.click(win.rect, x, y, 0)
+            break
+        }
+        if s.kind == .Calc {
+            s.calc.click(win.rect, x, y, 0)
+            break
+        }
         if s.kind == .Browser {
             if bloodos.wm.WM.window(wm, id) is .Some(win) {
                 bloodos.browser.click(mut s.browser, win.rect, x, y, sys.files)
@@ -953,6 +985,21 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
     }
     if want_close { close_slot(mut slots, mut wm, id) }
     open
+}
+
+/// A right press: the topmost window under the pointer gets it. Only Mines
+/// answers, with the right button; everywhere else the press is ignored.
+priv fn right_press(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, x: i64, y: i64) {
+    let act = bloodos.wm.WM.hit(wm, x, y, false, 0)
+    let id: u64 = match act { .Focus(i) => i, .Drag(i) => i, .Resize(i) => i, _ => 0 }
+    if id == 0 { return }
+    for s in mut slots {
+        if s.id != id { continue }
+        if s.kind == .Mines && bloodos.wm.WM.window(wm, id) is .Some(win) {
+            s.mines.click(win.rect, x, y, 1)
+        }
+        break
+    }
 }
 
 /// Writes the editor's buffer to its file, unless it was never loaded, marks
@@ -1066,6 +1113,8 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos
             .Terminal => draw_term(mut c, f, body, s.term),
             .Files => draw_files(mut c, f, body, s.files),
             .Editor => draw_editor(mut c, f, win, body, s.editor),
+            .Mines => bloodos.mines.draw(mut c, f, win.rect, s.mines),
+            .Calc => bloodos.calc.draw(mut c, f, win.rect, s.calc),
             .About => draw_about(mut c, f, body, s.about, uptime_str()),
             .Browser => bloodos.browser.draw(mut c, f, win.rect, s.browser),
         }

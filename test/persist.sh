@@ -320,7 +320,7 @@ scen_desk() {
         sleep 0.3
         # power off from the menu
         printf 'sendkey esc\n'; sleep 0.3
-        for i in 1 2 3 4 5 6; do printf 'sendkey down\n'; sleep 0.1; done
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do printf 'sendkey down\n'; sleep 0.1; done   # stops at the last entry, Power off
         sleep 0.2
         printf 'sendkey ret\n'; sleep 1
     } | timeout 90 qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot -display none \

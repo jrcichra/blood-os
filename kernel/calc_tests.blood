@@ -1,0 +1,243 @@
+/// Tests for the calculator: the exact decimal arithmetic, the expression
+/// parser, the keys, the buttons and the drawing. No hardware is touched.
+namespace bloodos.calc
+
+fn key_of(b: u8) -> bloodos.keyboard.Key {
+    bloodos.keyboard.Key.Char(b)
+}
+
+/// Types a string of characters as key presses.
+fn type_keys(mut c: Calc, s: str) {
+    for i in 0..s.len() { c.key(key_of(s.byte(i))) }
+}
+
+fn win() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 300, h: 410 } }
+
+test "decimals are exact: 0.1 + 0.2 is 0.3" {
+    let a = parse_scaled("0.1")
+    let b = parse_scaled("0.2")
+    assert a == .Ok(100000000)
+    assert b == .Ok(200000000)
+    let sum = checked_add(a.unwrap_or(0), b.unwrap_or(0))
+    assert sum == .Some(300000000)
+    assert format_scaled(300000000) == "0.3"
+    assert evaluate("0.1+0.2") == .Ok(300000000)
+    assert evaluate("1.5+1.5") == .Ok(3000000000)
+    assert format_scaled(3000000000) == "3"
+}
+
+test "parse rejects junk and overflow, never traps" {
+    assert parse_scaled("") == .Err("syntax error")
+    assert parse_scaled("abc") == .Err("syntax error")
+    assert parse_scaled("-") == .Err("syntax error")
+    assert parse_scaled("1.2.3") == .Err("syntax error")
+    assert parse_scaled("99999999999999999999999") == .Err("overflow")
+    assert parse_scaled("12.") == .Ok(12000000000)
+    assert parse_scaled("-0.5") == .Ok(-500000000)
+    // More than nine decimals simply stops at the ninth.
+    assert parse_scaled("0.1234567891234") == .Ok(123456789)
+}
+
+test "format trims zeros and keeps nine decimals" {
+    assert format_scaled(0) == "0"
+    assert format_scaled(1) == "0.000000001"
+    assert format_scaled(500000000) == "0.5"
+    assert format_scaled(-500000000) == "-0.5"
+    assert format_scaled(1234500000000) == "1234.5"
+    assert format_scaled(9223372036854775807) == "9223372036.854775807"
+    assert format_scaled(-9223372036854775807) == "-9223372036.854775807"
+}
+
+test "mul and div are exact and checked" {
+    let one = SCALE
+    assert scaled_mul(2 * one, 3 * one) == .Some(6 * one)
+    assert scaled_mul(one, one) == .Some(one)
+    assert scaled_mul(0 - one, 3 * one) == .Some(0 - 3 * one)
+    // 9223372036 * 9223372036 does not fit.
+    assert scaled_mul(9223372036 * SCALE, 9223372036 * SCALE) == .None
+    assert scaled_div(6 * one, 2 * one) == .Some(3 * one)
+    assert scaled_div(one, 3 * one) == .Some(333333333)
+    assert scaled_div(0 - 6 * one, 3 * one) == .Some(0 - 2 * one)
+    assert scaled_div(one, 0) == .None
+    assert scaled_div(9223372036 * SCALE, 1) == .None
+}
+
+test "add and sub are checked at the edges" {
+    assert checked_add(std.i64.MAX, 1) == .None
+    assert checked_add(std.i64.MAX, 0) == .Some(std.i64.MAX)
+    assert checked_add(std.i64.MIN, -1) == .None
+    assert checked_sub(std.i64.MIN, 1) == .None
+    assert checked_sub(std.i64.MIN, -1) == .Some(std.i64.MIN + 1)
+    assert neg_checked(std.i64.MIN) == .None
+    assert neg_checked(0) == .Some(0)
+}
+
+test "the expression parser follows the usual rules" {
+    let one = SCALE
+    assert evaluate("1+2*3") == .Ok(7 * one)
+    assert evaluate("(1+2)*3") == .Ok(9 * one)
+    assert evaluate("-2+3") == .Ok(1 * one)
+    assert evaluate("2*-3") == .Ok(0 - 6 * one)
+    assert evaluate("+5") == .Ok(5 * one)
+    assert evaluate("2--3") == .Ok(5 * one)
+    assert evaluate("10/(2*5)") == .Ok(one)
+    assert evaluate("1.5/0.5") == .Ok(3 * one)
+    assert evaluate("1/3") == .Ok(333333333)
+    assert evaluate("((1))") == .Ok(one)
+    assert evaluate("") == .Err("syntax error")
+    assert evaluate("1+") == .Err("syntax error")
+    assert evaluate("(1+2") == .Err("syntax error")
+    assert evaluate("1 2") == .Err("syntax error")
+    assert evaluate("*3") == .Err("syntax error")
+}
+
+test "a division by zero and an overflow show errors, not traps" {
+    assert evaluate("1/0") == .Err("divide by zero")
+    assert evaluate("9223372036*9223372036") == .Err("overflow")
+    assert evaluate("9223372036+9223372036") == .Err("overflow")
+    // Deeply nested input parses without recursion.
+    let deep: str = "1"
+    for _ in 0..200u64 { deep = "(${deep})" }
+    assert evaluate(deep) == .Ok(SCALE)
+}
+
+test "percent divides the trailing number" {
+    let c = Calc.new()
+    type_keys(mut c, "200*10")
+    c.key(key_of('%'))
+    assert c.input == "200*0.1"
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "20"
+    // With no number at the end, nothing happens.
+    let d = Calc.new()
+    type_keys(mut d, "2+")
+    d.key(key_of('%'))
+    assert d.input == "2+"
+    type_keys(mut d, "50")
+    d.key(key_of('%'))
+    assert d.input == "2+0.5"
+}
+
+test "the history keeps the last ten results" {
+    let c = Calc.new()
+    for i in 0..12u64 {
+        let b = std.bytes.Bytes.new()
+        b.push_u64(i)
+        type_keys(mut c, b.to_str() ?? "")
+        c.key(bloodos.keyboard.Key.Enter)
+    }
+    assert c.hist.len() == 10
+    assert c.hist[0] == "2 = 2"
+    assert c.hist[9] == "11 = 11"
+}
+
+test "after equals a digit starts fresh and an operator continues" {
+    let c = Calc.new()
+    type_keys(mut c, "23")
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "23" && c.done
+    type_keys(mut c, "5")
+    assert c.input == "5" && c.result == "" && !c.done
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "5"
+    c.key(key_of('+'))
+    assert c.input == "5+"
+    type_keys(mut c, "2")
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "7"
+    // Backspace after equals puts the expression back.
+    c.key(bloodos.keyboard.Key.Backspace)
+    assert c.input == "5+2" && !c.done
+}
+
+test "backspace, clear and the error state behave" {
+    let c = Calc.new()
+    type_keys(mut c, "12+3")
+    c.key(bloodos.keyboard.Key.Backspace)
+    assert c.input == "12+"
+    c.key(key_of('0'))
+    assert c.input == "12+0"
+    c.key(bloodos.keyboard.Key.Delete)
+    assert c.input == "" && c.result == ""
+    type_keys(mut c, "1/0")
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.err == "divide by zero"
+    // The next character clears the error and starts over.
+    type_keys(mut c, "8")
+    assert c.err == "" && c.input == "8"
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "8"
+    c.key(bloodos.keyboard.Key.Backspace)
+    assert c.done == false
+}
+
+test "the keyboard covers the whole expression" {
+    let c = Calc.new()
+    type_keys(mut c, "7*8")
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "56"
+    type_keys(mut c, "(2+3)*4-10/5")
+    c.key(bloodos.keyboard.Key.Enter)
+    assert c.result == "18"
+}
+
+test "clicks press the buttons" {
+    let r = win()
+    let c = Calc.new()
+    let b7 = button_rect(r, 4)
+    let bs = button_rect(r, 7)
+    let b8 = button_rect(r, 5)
+    let be = button_rect(r, 20)
+    let bc = button_rect(r, 0)
+    c.click(r, b7.x + b7.w / 2, b7.y + b7.h / 2, 0)
+    c.click(r, bs.x + bs.w / 2, bs.y + bs.h / 2, 0)
+    c.click(r, b8.x + b8.w / 2, b8.y + b8.h / 2, 0)
+    assert c.input == "7*8"
+    // The right button does nothing.
+    c.click(r, be.x + be.w / 2, be.y + be.h / 2, 1)
+    assert c.result == ""
+    c.click(r, be.x + be.w / 2, be.y + be.h / 2, 0)
+    assert c.result == "56"
+    c.click(r, bc.x + bc.w / 2, bc.y + bc.h / 2, 0)
+    assert c.input == "" && c.result == ""
+    // Clicks away from the buttons do nothing.
+    c.click(r, 2, 2, 0)
+    c.click(r, -50, -50, 0)
+    c.click(r, 100000, 100000, 0)
+    assert c.input == ""
+}
+
+/// A font with every glyph blank: enough to check the fills.
+fn blank_font() -> bloodos.gfx.Font {
+    let g: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { g.push(0) }
+    bloodos.gfx.Font.new(g)
+}
+
+test "drawing paints the panel and the buttons, and never traps" {
+    let c = Calc.new()
+    type_keys(mut c, "1+1")
+    c.key(bloodos.keyboard.Key.Enter)
+    type_keys(mut c, "2+2")
+    c.key(bloodos.keyboard.Key.Enter)
+    let r = win()
+    let cv = bloodos.gfx.Canvas.new(300, 410)
+    let f = blank_font()
+    draw(mut cv, f, r, c)
+    // The display panel and a button are painted.
+    let d = display_rect(r)
+    assert cv.get(d.x + 2, d.y + 2) == PANEL
+    let br = button_rect(r, 4)
+    assert cv.get(br.x + 2, br.y + 2) == BAR_BTN
+    let eq = button_rect(r, 20)
+    assert cv.get(eq.x + 2, eq.y + 2) == ACCENT
+    // Absurd rects and clicks change nothing and never trap.
+    let far = bloodos.gfx.Rect { x: std.i64.MAX, y: std.i64.MIN, w: std.i64.MAX, h: std.i64.MIN }
+    draw(mut cv, f, far, c)
+    c.click(far, std.i64.MAX, std.i64.MIN, 0)
+    let tiny = bloodos.gfx.Rect { x: 0, y: 0, w: 1, h: 1 }
+    draw(mut cv, f, tiny, c)
+    assert c.input == "2+2"
+}
+
+

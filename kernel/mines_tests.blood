@@ -1,0 +1,342 @@
+/// Tests for Minesweeper: pure state, no hardware and no drawing. The boards
+/// are small enough to check cell by cell.
+namespace bloodos.mines
+
+fn open_count(g: Game) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.open.len() { if g.open[i] { n += 1 } }
+    n
+}
+
+fn flag_count(g: Game) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.flag.len() { if g.flag[i] { n += 1 } }
+    n
+}
+
+fn mine_count(g: Game) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.mine.len() { if g.mine[i] { n += 1 } }
+    n
+}
+
+/// A game whose mines are already down; each test places them by hand.
+fn marked(seed: u64) -> Game {
+    let g = Game.new(seed)
+    g.started = true
+    g
+}
+
+test "a new game is an empty board at the beginner size" {
+    let g = Game.new(7)
+    assert level_of(g) == 0
+    assert width(g) == 9 && height(g) == 9
+    assert g.mines == 10
+    assert g.mine.len() == 81 && g.open.len() == 81 && g.flag.len() == 81
+    assert !g.started && !g.over && !g.won
+    assert g.seconds == 0
+    assert g.cursor == (0, 0)
+}
+
+test "seed 0 works like any other" {
+    let g = Game.new(0)
+    assert g.rnd != 0
+    g.open_at(4, 4)
+    assert g.started
+    assert mine_count(g) == 10
+}
+
+test "the first click is never a mine and opens an area" {
+    for seed in 0..=63u64 {
+        let g = Game.new(seed)
+        g.open_at(4, 4)
+        assert g.started && !g.over && !g.won
+        assert mine_count(g) == 10
+        // Nothing in the 3x3 box around the click holds a mine.
+        for dy in 0..3u64 {
+            for dx in 0..3u64 {
+                assert !g.mine[(3 + dy) * 9 + (3 + dx)]
+            }
+        }
+        // The clicked zero opens at least its eight neighbours.
+        assert open_count(g) >= 9
+    }
+    // A corner keeps only four cells out of the mine draw.
+    let c = Game.new(9)
+    c.open_at(0, 0)
+    assert !c.mine[0] && !c.mine[1] && !c.mine[9] && !c.mine[10]
+    assert open_count(c) >= 4
+}
+
+test "levels resize the board and the mine count" {
+    let e = Game.new(1)
+    e.set_level(2)
+    assert level_of(e) == 2 && width(e) == 30 && height(e) == 16
+    assert e.mine.len() == 480 && e.flag.len() == 480 && e.open.len() == 480
+    e.open_at(15, 8)
+    assert mine_count(e) == 99
+    let m = Game.new(2)
+    m.set_level(1)
+    assert width(m) == 16 && height(m) == 16
+    m.open_at(8, 8)
+    assert mine_count(m) == 40
+    // Beyond the last level clamps, and a new game clears the board.
+    let c = Game.new(3)
+    c.open_at(0, 0)
+    c.set_level(9)
+    assert level_of(c) == 2 && width(c) == 30
+    assert open_count(c) == 0 && !c.started && c.seconds == 0
+    assert level_label(0) == "9x9" && level_label(1) == "16x16" && level_label(2) == "30x16"
+}
+
+test "a flag blocks the cell and toggles off again" {
+    let g = Game.new(3)
+    g.open_at(4, 4)
+    let target: u64 = 0
+    let found = false
+    for i in 0..g.open.len() {
+        if !g.open[i] && !g.mine[i] { target = i; found = true; break }
+    }
+    assert found
+    let tx = target % 9
+    let ty = target / 9
+    g.flag_at(tx, ty)
+    assert g.flag[target]
+    g.open_at(tx, ty)
+    assert !g.open[target]
+    g.flag_at(tx, ty)
+    assert !g.flag[target]
+    g.open_at(tx, ty)
+    assert g.open[target]
+    // Flags can be set before the first click, and they do not place mines.
+    let p = Game.new(4)
+    p.flag_at(0, 0)
+    assert !p.started && p.flag[0]
+}
+
+test "a click on a complete number chords its neighbours" {
+    let g = marked(1)
+    // Mines at (4,4) and (5,4), the open number at (5,5).
+    g.mine[4 * 9 + 4] = true
+    g.mine[4 * 9 + 5] = true
+    g.open[5 * 9 + 5] = true
+    g.flag[4 * 9 + 4] = true
+    // One flag short chords nothing.
+    g.open_at(5, 5)
+    assert !g.open[5 * 9 + 6] && !g.open[6 * 9 + 5] && !g.open[4 * 9 + 6]
+    // Both flags down: everything else around the number opens.
+    g.flag[4 * 9 + 5] = true
+    g.open_at(5, 5)
+    assert g.open[5 * 9 + 4]
+    assert g.open[6 * 9 + 5]
+    assert g.open[6 * 9 + 4]
+    assert g.open[4 * 9 + 6]
+    assert g.open[5 * 9 + 6]
+    assert g.open[6 * 9 + 6]
+    // A zero chords nothing either.
+    let z = marked(2)
+    z.open[5 * 9 + 5] = true
+    z.open_at(5, 5)
+    assert open_count(z) == 1
+}
+
+test "a wrong flag over a mine ends the game in a chord" {
+    let g = marked(1)
+    g.mine[4 * 9 + 4] = true
+    g.mine[4 * 9 + 5] = true
+    g.open[5 * 9 + 5] = true
+    g.flag[4 * 9 + 4] = true // right
+    g.flag[6 * 9 + 6] = true // wrong: (6,6) holds no mine
+    g.open_at(5, 5)
+    assert g.over && !g.won
+    assert g.boom == 4 * 9 + 5
+    assert g.open[4 * 9 + 5]
+}
+
+test "opening every free cell wins and flags the mines" {
+    let g = marked(2)
+    for (x, y) in [(0u64, 0u64), (1, 0), (2, 0), (8, 0), (0, 8), (1, 8), (2, 8), (8, 8), (0, 4), (8, 4)] {
+        g.mine[y * 9 + x] = true
+    }
+    assert mine_count(g) == 10
+    for y in 0..9u64 {
+        for x in 0..9u64 {
+            if !g.mine[y * 9 + x] { g.open_at(x, y) }
+        }
+    }
+    assert g.won && g.over
+    assert flag_count(g) == 10
+    assert !g.tick()
+    // The finished game ignores further clicks.
+    let secs = g.seconds
+    g.open_at(4, 4)
+    g.flag_at(3, 3)
+    assert g.seconds == secs && flag_count(g) == 10
+}
+
+test "opening a mine loses and the game freezes" {
+    let g = Game.new(5)
+    g.open_at(4, 4)
+    let m: u64 = 0
+    let found = false
+    for i in 0..g.mine.len() {
+        if g.mine[i] { m = i; found = true; break }
+    }
+    assert found
+    // The clock runs while the game is live...
+    assert g.tick()
+    let secs = g.seconds
+    g.open_at(m % 9, m / 9)
+    assert g.over && !g.won && g.boom == m
+    assert g.open[m]
+    // ...and stops the moment it is lost.
+    g.open_at(0, 0)
+    g.flag_at(0, 0)
+    assert !g.tick()
+    assert g.seconds == secs
+}
+
+test "the clock runs only between the first click and the end" {
+    let g = Game.new(1)
+    assert !g.tick()
+    g.open_at(4, 4)
+    assert g.tick() && g.seconds == 1
+    assert g.tick() && g.seconds == 2
+    g.set_level(1)
+    assert g.seconds == 0 && !g.tick()
+    // The clock stops at 999.
+    let c = Game.new(2)
+    c.open_at(4, 4)
+    c.seconds = 999
+    assert !c.tick() && c.seconds == 999
+}
+
+test "the keyboard moves the cursor, opens with Enter and flags with F" {
+    let left: bloodos.keyboard.Key = .Left
+    let up: bloodos.keyboard.Key = .Up
+    let right: bloodos.keyboard.Key = .Right
+    let down: bloodos.keyboard.Key = .Down
+    let enter: bloodos.keyboard.Key = .Enter
+    let fkey: bloodos.keyboard.Key = .Char('f')
+    let Fkey: bloodos.keyboard.Key = .Char('F')
+    let g = Game.new(1)
+    g.key(left)
+    g.key(up)
+    assert g.cursor == (0, 0)
+    g.key(right)
+    g.key(right)
+    g.key(down)
+    assert g.cursor == (2, 1)
+    g.key(enter)
+    assert g.started && open_count(g) >= 1
+    let f = Game.new(2)
+    f.key(fkey)
+    assert f.flag[0]
+    f.key(Fkey)
+    assert !f.flag[0]
+    // The cursor stops at the edges.
+    let e = Game.new(3)
+    for _ in 0..40u64 { e.key(right); e.key(down) }
+    assert e.cursor == (8, 8)
+}
+
+test "the flood fill leaves flagged cells closed" {
+    let g = marked(1) // no mines at all: the whole board is one region
+    g.flag[5 * 9 + 4] = true
+    g.open_at(4, 4)
+    assert g.open[4 * 9 + 4]
+    assert !g.open[5 * 9 + 4]
+    assert open_count(g) == 80
+}
+
+test "clicks outside the board do nothing" {
+    let g = Game.new(1)
+    g.open_at(9, 0)
+    g.open_at(0, 9)
+    g.flag_at(100, 3)
+    assert !g.started && open_count(g) == 0 && flag_count(g) == 0
+}
+test "clicks reach the right widget" {
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 680, h: 440 }
+    let g = Game.new(1)
+    // A left click on the field opens.
+    let cr = cell_rect(r, g, 4, 4)
+    g.click(r, cr.x + 10, cr.y + 10, 0)
+    assert g.started && g.open[4 * 9 + 4]
+    // A right click flags a closed cell.
+    let target: u64 = 0
+    let found = false
+    for i in 0..81u64 { if !g.open[i] && !g.mine[i] { target = i; found = true; break } }
+    assert found
+    let tcr = cell_rect(r, g, target % 9, target / 9)
+    g.click(r, tcr.x + 10, tcr.y + 10, 1)
+    assert g.flag[target]
+    // Level buttons start a new game at that level.
+    g.click(r, level_rect(r, 2).x + 5, level_rect(r, 2).y + 5, 0)
+    assert level_of(g) == 2 && !g.started && open_count(g) == 0
+    // The face starts a new game at the same level.
+    let zcr = cell_rect(r, g, 0, 0)
+    g.click(r, zcr.x + 5, zcr.y + 5, 0)
+    assert g.started
+    g.click(r, new_rect(r).x + 5, new_rect(r).y + 5, 0)
+    assert !g.started && g.seconds == 0
+    // Clicks outside everything do nothing.
+    g.click(r, 2, 2, 0)
+    g.click(r, -50, -50, 1)
+    assert !g.started
+}
+
+/// A font with every glyph blank: enough to check the fills.
+fn blank_font() -> bloodos.gfx.Font {
+    let g: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { g.push(0) }
+    bloodos.gfx.Font.new(g)
+}
+
+test "drawing paints the strip, the bevels and the body" {
+    let g = Game.new(1)
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 680, h: 440 }
+    let c = bloodos.gfx.Canvas.new(680, 440)
+    let f = blank_font()
+    draw(mut c, f, r, g)
+    // The top strip covers the rows under the title bar.
+    assert c.get(400, 40) == BAR
+    // A closed cell: light bevel on top, face in the middle. Cell (0,0)
+    // carries the keyboard cursor, so check its neighbour.
+    let cr = cell_rect(r, g, 1, 0)
+    assert c.get(cr.x, cr.y) == BEVEL_LIGHT
+    assert c.get(cr.x + CELL / 2, cr.y + CELL / 2) == HIDDEN
+    // The cursor cell is framed.
+    let ccr = cell_rect(r, g, 0, 0)
+    assert c.get(ccr.x, ccr.y) == CURSOR
+    // Away from the board the body shows through.
+    let fr = field_rect(r, g)
+    assert c.get(fr.x - 8, fr.y - 8) == WIN_BG
+}
+
+test "drawing shows open cells, flags and mines" {
+    let g = marked(1)
+    g.mine[0] = true
+    g.open[4 * 9 + 4] = true
+    g.flag[2] = true
+    g.open_at(0, 0) // opens the mine: the game is lost
+    assert g.over && !g.won
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 680, h: 440 }
+    let c = bloodos.gfx.Canvas.new(680, 440)
+    let f = blank_font()
+    draw(mut c, f, r, g)
+    // The open number cell is flat.
+    let ocr = cell_rect(r, g, 4, 4)
+    assert c.get(ocr.x + CELL / 2, ocr.y + CELL / 2) == OPEN
+    // The boom cell keeps its mine over the red.
+    let bcr = cell_rect(r, g, 0, 0)
+    assert c.get(bcr.x + CELL / 2, bcr.y + CELL / 2) == MINE
+    // A mine that was never flagged shows on its closed cell.
+    g.mine[80] = true
+    let mcr = cell_rect(r, g, 8, 8)
+    draw(mut c, f, r, g)
+    assert c.get(mcr.x + CELL / 2, mcr.y + CELL / 2) == MINE
+    // The flag cloth is drawn on its cell.
+    let fcr = cell_rect(r, g, 2, 0)
+    assert c.get(fcr.x + CELL / 2 - 3, fcr.y + CELL / 2 - 5) == FLAG
+}

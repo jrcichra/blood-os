@@ -8,7 +8,7 @@ a desktop with a mouse (movable windows, a terminal, a file browser and an edito
 TCP/IP stack: `net`, `ping` and `get https://...` work on the real internet. HTTPS uses Blood's own TLS 1.3
 library (`vendor/tls`, pre-alpha and not audited), so do not trust it with secrets.
 
-**In progress:** pictures in web pages, JPEG, faster saving and a few small programs. The goal is an operating
+**In progress:** pictures in web pages, faster saving with larger files, and long-running health. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
@@ -20,6 +20,8 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
 | Browser |
 | ![Hacker News, loaded over HTTPS in the BloodOS browser](docs/browser.png) |
+| Mines and Calculator |
+| ![Minesweeper with a flagged cell and an open area beside the Calculator showing 1+3 = 4](docs/apps.png) |
 
 ## How it's made
 
