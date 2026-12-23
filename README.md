@@ -18,7 +18,7 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | Desktop | Editor |
 | ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
 | Browser |
-| ![The browser window on about:test, with a heading, links and lists](docs/browser.png) |
+| ![Two browser windows side by side: about:home and about:test, with headings, links and lists](docs/browser.png) |
 
 ## How it's made
 

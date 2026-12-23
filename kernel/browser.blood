@@ -31,6 +31,7 @@ const FIELD_EDGE: u32 = 0x8A8A8A
 const STATUS_BG: u32 = 0xE0E0E0
 const STATUS_INK: u32 = 0x444444
 const TRACK: u32 = 0xF0F0F0
+const SEL_BG: u32 = 0x99BBEE
 const THUMB: u32 = 0xB4B4B4
 
 // ---------------------------------------------------------------- history
@@ -130,8 +131,6 @@ pub fn home_page() -> str {
 </ul>
 <p>Or look at <a href="about:test">about:test</a>, a page that uses every
 supported element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
-<p>Plain http pages need the network stack; until it arrives they answer
-"no network yet".</p>
 </body></html>
 """
 }
@@ -267,6 +266,50 @@ of the window, so the wrapping can be seen.</blockquote>
 </body></html>
 """)
     b.to_str() ?? ""
+}
+
+/// The byte index of character number `n` in `s`, a character boundary.
+priv fn byte_at_char(s: str, n: u64) -> u64 {
+    let bi: u64 = 0
+    let ci: u64 = 0
+    while ci < n && bi < s.len() {
+        bi += 1
+        while bi < s.len() && !s.is_char_boundary(bi) { bi += 1 }
+        ci += 1
+    }
+    bi
+}
+
+/// Translates decoded page text into font glyph indices: ASCII passes
+/// through, a Latin-1 letter becomes its code page 437 byte, anything the
+/// font lacks becomes "?". One glyph per character.
+pub fn glyphs_of(s: str) -> Vec<u8> {
+    let g: Vec<u8> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80 {
+            g.push(b0)
+            i += 1
+            continue
+        }
+        let used = if b0 >= 0xC0 && b0 < 0xE0 { 2u64 } else if b0 >= 0xE0 && b0 < 0xF0 { 3 } else if b0 >= 0xF0 { 4 } else { 1 }
+        if i + used > n {
+            g.push(0x3F)
+            i += 1
+            continue
+        }
+        if used == 2 {
+            let cp = ((b0.to_u64() & 0x1F) << 6) | (s.byte(i + 1).to_u64() & 0x3F)
+            let gb = bloodos.html.cp437_of(cp)
+            g.push(if gb >= 0 { gb.to_u8() } else { 0x3F })
+        } else {
+            g.push(0x3F)
+        }
+        i += used
+    }
+    g
 }
 
 // ---------------------------------------------------------------- scrolling
@@ -408,6 +451,9 @@ pub struct Browser {
     status: str = "",
     dragging: bool = false,
     drag_off: i64 = 0,
+    /// Caret byte index inside the address bar, and whether it is all selected.
+    caret: u64 = 0,
+    sel: bool = false,
 }
 
 /// A browser with nothing loaded yet.
@@ -434,6 +480,8 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
         .Ok(html) => {
             b.url = url.clone()
             b.address = url.clone()
+            b.caret = 0
+            b.sel = false
             b.html = html
             if record { b.hist.visit(url) }
             b.scroll = 0
@@ -443,7 +491,11 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
         .Err(msg) => {
             b.url = url.clone()
             b.address = url.clone()
+            b.caret = 0
+            b.sel = false
             b.html = error_page(url, msg)
+            // The failed visit still enters the history: Back recovers from it.
+            b.hist.visit(url)
             b.scroll = 0
             relayout(mut b, r)
             b.status = "error: $msg"
@@ -479,26 +531,72 @@ pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: blo
     if b.editing {
         match k {
             .Char(c) => {
-                if b.address.len() < ADDR_MAX {
+                if b.sel {
+                    // Typing over a selection replaces the whole address.
                     let nb = std.bytes.Bytes.new()
-                    nb.push_str(b.address)
                     nb.push_byte(c)
                     b.address = nb.to_str() ?? ""
+                    b.caret = 1
+                    b.sel = false
+                } else if b.address.len() < ADDR_MAX {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(b.address[0..b.caret].clone())
+                    nb.push_byte(c)
+                    nb.push_str(b.address[b.caret..b.address.len()].clone())
+                    b.address = nb.to_str() ?? ""
+                    b.caret += 1
                 }
             }
             .Backspace => {
-                if b.address.len() > 0 {
-                    // Drop the whole last character, even when it is several bytes.
-                    let cut = b.address.floor_char_boundary(b.address.len() - 1)
-                    b.address = b.address[0..cut].clone()
+                if b.sel {
+                    b.address = ""
+                    b.caret = 0
+                    b.sel = false
+                } else if b.caret > 0 {
+                    // Drop the whole character before the caret, even when it is
+                    // several bytes.
+                    let start = b.address.floor_char_boundary(b.caret - 1)
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(b.address[0..start].clone())
+                    nb.push_str(b.address[b.caret..b.address.len()].clone())
+                    b.address = nb.to_str() ?? ""
+                    b.caret = start
                 }
             }
+            .Delete => {
+                if b.sel {
+                    b.address = ""
+                    b.caret = 0
+                    b.sel = false
+                } else if b.caret < b.address.len() {
+                    let cut = b.caret + 1
+                    while cut < b.address.len() && !b.address.is_char_boundary(cut) { cut += 1 }
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(b.address[0..b.caret].clone())
+                    nb.push_str(b.address[cut..b.address.len()].clone())
+                    b.address = nb.to_str() ?? ""
+                }
+            }
+            .Left => {
+                if b.sel { b.sel = false }
+                else if b.caret > 0 { b.caret = b.address.floor_char_boundary(b.caret - 1) }
+            }
+            .Right => {
+                if b.sel { b.sel = false }
+                else {
+                    b.caret += 1
+                    while b.caret < b.address.len() && !b.address.is_char_boundary(b.caret) { b.caret += 1 }
+                }
+            }
+            .Home => { b.sel = false; b.caret = 0 }
+            .End => { b.sel = false; b.caret = b.address.len() }
             .Enter => {
                 let want = address_url(b.address, b.url)
                 b.editing = false
+                b.sel = false
                 if want.len() > 0 { navigate(mut b, fs, want, r) }
             }
-            .Escape => { b.address = b.url.clone(); b.editing = false }
+            .Escape => { b.address = b.url.clone(); b.caret = 0; b.sel = false; b.editing = false }
             _ => {}
         }
         return
@@ -513,6 +611,25 @@ pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: blo
     }
 }
 
+/// The lower-case scheme of a URL, or "" when it has none.
+priv fn scheme_of(url: str) -> str {
+    let i: u64 = 0
+    while i < url.len() {
+        let c = url.byte(i)
+        if c == ':' { break }
+        if c == '/' || c == '?' || c == '#' { return "" }
+        i += 1
+    }
+    if i >= url.len() { return "" }
+    let head = url[0..i].clone()
+    let low = std.bytes.Bytes.new()
+    for k in 0..head.len() {
+        let c = head.byte(k)
+        low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    low.to_str() ?? ""
+}
+
 /// One click at (x, y) in a window of rect `r`: the buttons, the address bar,
 /// a link under the pointer, or the scroll bar, which starts a drag.
 pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs.Fs) {
@@ -520,15 +637,22 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
         .Back => { if b.hist.back() is .Some(url) { load(mut b, fs, url, r, false) } }
         .Forward => { if b.hist.forward() is .Some(url) { load(mut b, fs, url, r, false) } }
         .Reload => load(mut b, fs, b.url.clone(), r, false)
-        // The field starts empty, so typing replaces whatever was there.
-        .Address => { b.editing = true; b.address = "" }
+        // Clicking selects everything, so typing replaces it.
+        .Address => { b.editing = true; b.address = b.url.clone(); b.sel = true; b.caret = 0 }
         .Page => {
             b.editing = false
             let p = page_rect(r)
             let lx = x - (p.x + PAGE_PAD)
             let ly = y - p.y + b.scroll
             if bloodos.html.Page.link_at(b.page, lx, ly) is .Some(href) {
-                navigate(mut b, fs, bloodos.html.join_url(b.url, href), r)
+                let want = bloodos.html.join_url(b.url, href)
+                let sch = scheme_of(b.url)
+                if (sch == "http" || sch == "https") && want.starts_with("file:") {
+                    // An http page never opens the local file system.
+                    b.status = "http pages cannot open file: links"
+                } else {
+                    navigate(mut b, fs, want, r)
+                }
             }
         }
         .Scrollbar => {
@@ -596,13 +720,21 @@ priv fn draw_toolbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.
     c.frame(a, FIELD_EDGE)
     let max_ch = (a.w - 10) / 8
     if max_ch <= 0 { return }
-    // Show the end of a long address, and the caret after it while editing.
-    let raw = if b.address.len().to_i64() > max_ch { b.address.len() - max_ch.to_u64() } else { 0 }
-    let from = b.address.floor_char_boundary(raw)
-    let shown = b.address[from..b.address.len()].clone()
+    // A window around the caret: a long address shows the caret, not the start.
+    let maxu = max_ch.to_u64()
+    let nch = bloodos.html.char_count(b.address)
+    let caret_ch = bloodos.html.char_count(b.address[0..b.caret].clone())
+    let from_ch = if nch > maxu { std.num.min(caret_ch, nch - maxu) } else { 0 }
+    let to_ch = std.num.min(nch, from_ch + maxu)
+    let bi = byte_at_char(b.address, from_ch)
+    let bj = byte_at_char(b.address, to_ch)
+    let shown = b.address[bi..bj].clone()
+    if b.sel && bj > bi {
+        c.fill(bloodos.gfx.Rect { x: a.x + 4, y: a.y + 2, w: (bj - bi).to_i64() * 8, h: 16 }, SEL_BG)
+    }
     let _ = c.text(f, a.x + 5, a.y + 2, shown, INK)
-    if b.editing {
-        let cx = a.x + 5 + shown.len().to_i64() * 8
+    if b.editing && !b.sel {
+        let cx = a.x + 5 + (b.caret - bi).to_i64() * 8
         c.fill(bloodos.gfx.Rect { x: cx, y: a.y + 3, w: 2, h: 14 }, INK)
     }
 }
@@ -616,30 +748,50 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     c.set_clip(p)
     let top = b.scroll
     let x0 = p.x + PAGE_PAD
+    let bf = bloodos.gfx.bold_font(f)
     for ru in b.page.rules {
         if ru.y + 1 < top || ru.y > top + p.h { continue }
         c.fill(bloodos.gfx.Rect { x: x0 + ru.x, y: p.y + ru.y - top, w: ru.w, h: 1 }, RULE_COL)
     }
+    // Links are underlined as one piece per line: consecutive link items on
+    // the same row share a single underline, the spaces between them included.
+    let span_x: i64 = -1
+    let span_w: i64 = 0
+    let span_y: i64 = -1
+    let span_h: i64 = 0
     for it in b.page.items {
         let h = 16 * it.scale.to_i64()
         if it.y + h <= top || it.y >= top + p.h { continue }
         let sx = x0 + it.x
         let sy = p.y + it.y - top
-        let w = it.text.len().to_i64() * 8 * it.scale.to_i64()
+        let w = bloodos.html.char_count(it.text).to_i64() * 8 * it.scale.to_i64()
+        let is_link = it.style == .Link
+        if !is_link && span_x >= 0 {
+            c.fill(bloodos.gfx.Rect { x: x0 + span_x, y: p.y + span_y - top + span_h - 1, w: span_w, h: 1 }, LINK)
+            span_x = -1
+        }
+        if is_link {
+            if span_x < 0 || it.y != span_y {
+                span_x = it.x
+                span_w = w
+                span_y = it.y
+                span_h = h
+            } else {
+                span_w = it.x + w - span_x
+            }
+        }
         if it.style == .Code {
             c.fill(bloodos.gfx.Rect { x: sx - 2, y: sy - 2, w: w + 4, h: h + 4 }, CODE_BG)
         }
-        if it.style == .Bold {
-            // Bold is drawn by striking the text twice, one pixel over.
-            let _ = c.text(f, sx, sy, it.text, INK)
-            let _ = c.text(f, sx + 1, sy, it.text, INK)
-        } else {
-            let col = if it.style == .Link { LINK } else { INK }
-            let _ = c.text(f, sx, sy, it.text, col)
-        }
-        if it.style == .Link {
-            c.fill(bloodos.gfx.Rect { x: sx, y: sy + h - 1, w: w, h: 1 }, LINK)
-        }
+        // Bold, and every heading, is drawn with the thickened font.
+        let bolded = it.style == .Bold || it.style == .H1 || it.style == .H2 || it.style == .H3
+        let ft = if bolded { bf } else { f }
+        let col = if is_link { LINK } else { INK }
+        let gs = glyphs_of(it.text)
+        let _ = c.text_glyphs(ft, sx, sy, gs.view_of(), col, it.scale)
+    }
+    if span_x >= 0 {
+        c.fill(bloodos.gfx.Rect { x: x0 + span_x, y: p.y + span_y - top + span_h - 1, w: span_w, h: 1 }, LINK)
     }
     c.reset_clip()
     let sb = scrollbar_rect(r)

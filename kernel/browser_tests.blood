@@ -228,7 +228,8 @@ test "the address bar types, backs up and goes" {
     let a = address_rect(r)
     click(mut b, r, a.x + 10, a.y + 10, fs)
     assert b.editing
-    assert b.address == ""
+    assert b.sel
+    assert b.address == "about:home"
     let typed = "about:test"
     for i in 0..typed.len() { key(mut b, .Char(typed.byte(i)), r, fs) }
     assert b.address == "about:test"
@@ -266,15 +267,10 @@ test "a bad address shows a clear error page" {
     assert b.status.starts_with("error:")
     assert b.page.title == "Could not load page"
     assert b.html.contains("no such file or directory")
-    // The bad address did not enter the history; the error page offers a way home.
-    assert History.count(b.hist) == 1
-    let p = page_rect(r)
-    let at: Option<(i64, i64)> = .None
-    for it in b.page.items {
-        if it.link >= 0 { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
-    }
-    assert at is .Some(_)
-    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    // The failed visit is in the history, so Back recovers.
+    assert History.count(b.hist) == 2
+    let (bk, _, _) = button_rects(r)
+    click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
     assert b.url == "about:home"
     assert b.status == "BloodOS Browser"
 }
@@ -439,3 +435,260 @@ test "drawing puts ink on the paper, links underlined" {
     draw(mut c, f, r, b3)
 }
 
+
+test "headings are drawn at their scale" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<h1>AB</h1>")? } catch { _ => {} }
+    let r = win()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    for row in 0..16u64 {
+        glyphs[0x41u64 * 16 + row] = 0xFF
+        glyphs[0x42u64 * 16 + row] = 0xFF
+    }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let p = page_rect(r)
+    let sx = p.x + 4
+    // An h1 word is scale 3: each glyph is a 24x48 block, pitch 24.
+    assert c.get(sx, p.y) == 0x000000
+    assert c.get(sx + 23, p.y + 47) == 0x000000
+    assert c.get(sx + 24, p.y) == 0x000000
+    assert c.get(sx + 47, p.y + 1) == 0x000000
+}
+
+test "list numbers fit their indent and align right" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("<ol>")
+    for _ in 0..150u64 { src.push_str("<li>a</li>") }
+    src.push_str("</ol>")
+    let p = bloodos.html.render(std.bytes.of_str(src.to_str() ?? ""), 640)
+    let num_x: i64 = -1
+    let word_x: i64 = -1
+    let one_x: i64 = -1
+    let i: u64 = 0
+    while i < p.items.len() {
+        if p.items[i].text == "150." {
+            num_x = p.items[i].x
+            if i + 1 < p.items.len() { word_x = p.items[i + 1].x }
+        }
+        if p.items[i].text == "1." { one_x = p.items[i].x }
+        i += 1
+    }
+    assert num_x >= 0
+    assert one_x >= 0
+    // "150." is four glyphs: it must not touch the text after it.
+    assert num_x + 32 <= word_x
+    // Numbers align right: the right edge of "1." and "150." is the same.
+    assert one_x + 16 == num_x + 32
+}
+
+test "a line never breaks inside attached punctuation" {
+    let html = "<p>This page uses every element the renderer supports. Links:\n<a href=\"u1\">about:home</a>,\n<a href=\"u2\">a relative link</a>, and\n<a href=\"u3\">an absolute one</a>.</p>\n<p>Format: <img src=\"/x.png\" alt=\"an image\">.</p>"
+    for w in 160..=400u64 {
+        let p = bloodos.html.render(std.bytes.of_str(html), w.to_i64())
+        for it in p.items {
+            // Only the first item of a line can start a line.
+            let first = true
+            for o in p.items {
+                if o.y == it.y && o.x < it.x { first = false; break }
+            }
+            if first {
+                assert !it.text.starts_with(",")
+                assert it.text != "]"
+            }
+        }
+    }
+}
+
+test "a link is underlined as one piece per line" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<p><a href=\"u\">aa bb</a></p>")? } catch { _ => {} }
+    let r = win()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let p = page_rect(r)
+    let sx = p.x + 4
+    let uy = p.y + 15
+    // One underline across "aa bb": under both words and through the space.
+    assert c.get(sx + 4, uy) == 0x0000CC
+    assert c.get(sx + 18, uy) == 0x0000CC
+    assert c.get(sx + 30, uy) == 0x0000CC
+    // Past the link there is no underline.
+    assert c.get(sx + 44, uy) == 0xFFFFFF
+}
+
+test "the pointer has a black outline on any colour" {
+    let c = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.gfx.Canvas.fill(mut c, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, 0xFFFFFF)
+    bloodos.desktop.pointer(mut c, 10, 10)
+    // The arrow tip is white, and every neighbour of it is black.
+    assert c.get(10, 10) == 0xF2EEF6
+    assert c.get(10, 9) == 0x000000
+    assert c.get(9, 9) == 0x000000
+    assert c.get(11, 9) == 0x000000
+    assert c.get(9, 10) == 0x000000
+    // On black the arrow is still visible.
+    let c2 = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.desktop.pointer(mut c2, 10, 10)
+    assert c2.get(10, 10) == 0xF2EEF6
+}
+
+test "bold thickens strokes without closing gaps" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<p><b>A</b> <b>B</b></p>")? } catch { _ => {} }
+    let r = win()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    // "A": row 0 has strokes one pixel apart (columns 0,2,4,6).
+    glyphs[0x41u64 * 16] = 0xAA
+    for row in 1..16u64 { glyphs[0x41u64 * 16 + row] = 0xFF }
+    // "B": row 0 is a single pixel at column 0.
+    glyphs[0x42u64 * 16] = 0x80
+    for row in 1..16u64 { glyphs[0x42u64 * 16 + row] = 0xFF }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let p = page_rect(r)
+    let sx = p.x + 4
+    let sy = p.y
+    // "A" at column 0: the one-pixel gaps between strokes stay open.
+    assert c.get(sx, sy) == 0x000000
+    assert c.get(sx + 1, sy) == 0xFFFFFF
+    // "B" at column 16: its single pixel thickens into its neighbour.
+    assert c.get(sx + 16, sy) == 0x000000
+    assert c.get(sx + 17, sy) == 0x000000
+}
+
+test "a failed load still enters the history" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let typed = "/missing.txt"
+    for i in 0..typed.len() { key(mut b, .Char(typed.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.url == "file:///missing.txt"
+    // The failed visit is recorded, so Back recovers to the last good page.
+    assert History.count(b.hist) == 2
+    assert b.hist.can_back()
+    let (bk, _, _) = button_rects(r)
+    click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
+    assert b.url == "about:home"
+    assert !b.hist.can_back()
+}
+
+test "http pages cannot open file links, file and about pages may" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/welcome.txt", "<h1>Welcome</h1>")? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let p = page_rect(r)
+    let at: Option<(i64, i64)> = .None
+    for it in b.page.items {
+        if it.text == "/welcome.txt" { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
+    }
+    assert at is .Some(_)
+    // On an http page the file link is refused, and the status line says so.
+    b.url = "http://example.com/"
+    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    assert b.url == "http://example.com/"
+    assert b.status.contains("file")
+    // A file page may open file links.
+    b.url = "file:///welcome.txt"
+    if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
+    assert b.url == "file:///welcome.txt"
+    assert b.html.contains("<h1>Welcome</h1>")
+}
+
+test "latin-1 letters reach the font as code page 437 glyphs" {
+    // The renderer keeps the letter as UTF-8; char_count and the glyph
+    // translation give one 8-pixel pitch per character, not per byte.
+    let p = bloodos.html.render(std.bytes.of_str("<p>caf&#233;</p>"), 160)
+    assert p.items.len() == 1
+    let t = p.items[0].text
+    assert t.len() == 5
+    assert t.byte(3) == 0xC3
+    assert t.byte(4) == 0xA9
+    assert bloodos.html.char_count(t) == 4
+    let g = glyphs_of(t)
+    assert g.len() == 4
+    assert g[0] == 'c'
+    assert g[3] == 0x82
+    let p2 = bloodos.html.render(std.bytes.of_str("<p>&#223;&#239;</p>"), 160)
+    let g2 = glyphs_of(p2.items[0].text)
+    assert g2.len() == 2
+    assert g2[0] == 0xE1
+    assert g2[1] == 0x8B
+    // Drawing puts ink at one pitch per character: é is the fourth glyph.
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", "<p>caf&#233;</p>")? } catch { _ => {} }
+    let r = win()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    glyphs[0x82u64 * 16] = 0x80
+    for row in 1..16u64 { glyphs[0x82u64 * 16 + row] = 0xFF }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let pr = page_rect(r)
+    let sx = pr.x + 4
+    assert c.get(sx + 24, pr.y) == 0x000000
+    assert c.get(sx + 25, pr.y) == 0xFFFFFF
+}
+
+test "the address bar can be edited" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = address_rect(r)
+    // Clicking selects all: typing replaces.
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    assert b.sel
+    key(mut b, .Char('x'), r, fs)
+    assert b.address == "x"
+    assert !b.sel
+    key(mut b, .Char('y'), r, fs)
+    assert b.address == "xy"
+    // Left, Right, Home, End move the caret; Delete removes the glyph under it.
+    key(mut b, .Left, r, fs)
+    assert b.caret == 1
+    key(mut b, .Delete, r, fs)
+    assert b.address == "x"
+    key(mut b, .Right, r, fs)
+    key(mut b, .End, r, fs)
+    assert b.caret == b.address.len()
+    key(mut b, .Home, r, fs)
+    assert b.caret == 0
+    key(mut b, .Char('z'), r, fs)
+    assert b.address == "zx"
+    key(mut b, .Backspace, r, fs)
+    assert b.address == "x"
+    // Enter goes with what is in the bar.
+    key(mut b, .Enter, r, fs)
+    assert b.url == "http://x"
+}
+
+test "the home page just lists sites" {
+    let h = home_page()
+    assert !h.contains("network stack")
+    assert !h.contains("until it arrives")
+    assert h.contains("http://example.com/")
+    assert h.contains("<ul>")
+}

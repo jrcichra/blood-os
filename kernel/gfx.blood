@@ -340,10 +340,66 @@ pub fn Canvas.blit(mut c: Canvas, src: Canvas, x: i64, y: i64) {
     }
 }
 
+/// A glyph row thickened for bold: each lit pixel also lights the pixel to its
+/// right, unless that would close the one-pixel gap between two strokes.
+priv fn thicken(row: u8) -> u8 {
+    let bits = row.to_u64()
+    let out = bits
+    let col: u64 = 0
+    while col < 7 {
+        if (bits >> (7 - col)) & 1 == 1 {
+            let nxt = (bits >> (6 - col)) & 1
+            if nxt == 0 {
+                let after = if col + 2 <= 7 { (bits >> (5 - col)) & 1 } else { 0 }
+                if after == 0 { out = out | (1 << (6 - col)) }
+            }
+        }
+        col += 1
+    }
+    out.to_u8()
+}
+
+/// The font with every glyph thickened, for bold text: strokes grow by one
+/// pixel into empty space but never merge across a one-pixel gap.
+pub fn bold_font(f: Font) -> Font {
+    let g: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0..4096u64 { g.push(thicken(f.glyphs[i])) }
+    Font.new(g)
+}
+
 /// Draws s with font f at (x, y), 8x16 glyphs, transparent background. Returns the x coordinate
 /// just after the last glyph.
 pub fn Canvas.text(mut c: Canvas, f: Font, x: i64, y: i64, s: str, color: u32) -> i64 {
     c.text_scaled(f, x, y, s, color, 1)
+}
+
+/// Draws glyph indices (font bytes) at (x, y): eight pixels per glyph, each
+/// glyph a scale x scale block of pixels. The bytes are glyph indices, not
+/// text, so nothing is validated; returns the x just after the last glyph.
+pub fn Canvas.text_glyphs(mut c: Canvas, f: Font, x: i64, y: i64, gs: [u8], color: u32, scale: u64) -> i64 {
+    let sc = if scale < 1 { 1 } else if scale > 8 { 8 } else { scale }
+    let x = clamp(x)
+    let y = clamp(y)
+    for i in 0..gs.len() {
+        let gb = gs[i]
+        let gi = gb.to_u64() * 16
+        let cell = x + i.to_i64() * 8 * sc.to_i64()
+        for row in 0..16u64 {
+            let rb = if gi + row < f.glyphs.len() { f.glyphs[gi + row] } else { 0 }
+            let py = y + row.to_i64() * sc.to_i64()
+            for col in 0..8u64 {
+                if (rb.to_u64() >> (7 - col)) & 1 == 1 {
+                    let px = cell + col.to_i64() * sc.to_i64()
+                    for dy in 0..sc {
+                        for dx in 0..sc {
+                            c.pixel(px + dx.to_i64(), py + dy.to_i64(), color)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    x + gs.len().to_i64() * 8 * sc.to_i64()
 }
 
 /// Like text, but every glyph pixel becomes a scale x scale block. scale is clamped to 1..8.

@@ -896,19 +896,29 @@ priv fn draw_menu(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm
     }
 }
 
-/// The mouse pointer: a black shadow and a white arrow.
-priv fn pointer(mut c: bloodos.gfx.Canvas, x: i64, y: i64) {
+/// The mouse pointer: a white arrow with a full black outline, readable on
+/// any colour.
+pub fn pointer(mut c: bloodos.gfx.Canvas, x: i64, y: i64) {
     let bits: Vec<u32> = Vec.new()
     for b in [0x200u32, 0x300, 0x280, 0x240, 0x220, 0x210, 0x208, 0x204, 0x202, 0x2FE, 0x280, 0x2C0, 0x260, 0x240] { bits.push(b) }
-    for pass in 0..2u64 {
-        let col = if pass == 0 { 0x000000u32 } else { 0xF2EEF6u32 }
-        let ox = if pass == 0 { 1 } else { 0 }
-        let oy = if pass == 0 { 1 } else { 0 }
-        for ri in 0..bits.len() {
-            for ci in 0..10u64 {
-                if (bits[ri] >> (9 - ci).to_u32()) & 1 == 1 {
-                    c.pixel(x + ci.to_i64() + ox, y + ri.to_i64() + oy, col)
+    // The black ring: the arrow again at each of the eight neighbour offsets...
+    for ox in -1i64..=1i64 {
+        for oy in -1i64..=1i64 {
+            if ox == 0 && oy == 0 { continue }
+            for ri in 0..bits.len() {
+                for ci in 0..10u64 {
+                    if (bits[ri] >> (9 - ci).to_u32()) & 1 == 1 {
+                        c.pixel(x + ci.to_i64() + ox, y + ri.to_i64() + oy, 0x000000u32)
+                    }
                 }
+            }
+        }
+    }
+    // ...then the white arrow on top.
+    for ri in 0..bits.len() {
+        for ci in 0..10u64 {
+            if (bits[ri] >> (9 - ci).to_u32()) & 1 == 1 {
+                c.pixel(x + ci.to_i64(), y + ri.to_i64(), 0xF2EEF6u32)
             }
         }
     }

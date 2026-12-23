@@ -84,6 +84,34 @@ priv fn named_entity(name: str) -> str {
     }
 }
 
+/// The code page 437 glyph of a Latin-1 code point, or -1 when the VGA text
+/// font has no such letter. The kernel font is code page 437.
+pub fn cp437_of(cp: u64) -> i64 {
+    match cp {
+        0xC2 => 0x83, 0xC4 => 0x8E, 0xC5 => 0x8F, 0xC6 => 0x92, 0xC7 => 0x80,
+        0xC9 => 0x90, 0xD1 => 0xA5, 0xD6 => 0x99, 0xDC => 0x9A, 0xDF => 0xE1,
+        0xE0 => 0x85, 0xE1 => 0xA0, 0xE2 => 0x83, 0xE4 => 0x84, 0xE5 => 0x86,
+        0xE6 => 0x91, 0xE7 => 0x87, 0xE8 => 0x8A, 0xE9 => 0x82, 0xEA => 0x88,
+        0xEB => 0x89, 0xEC => 0x8D, 0xED => 0xA1, 0xEE => 0x8C, 0xEF => 0x8B,
+        0xF1 => 0xA4, 0xF2 => 0x95, 0xF3 => 0xA2, 0xF4 => 0x93, 0xF6 => 0x94,
+        0xF9 => 0x97, 0xFA => 0xA3, 0xFB => 0x96, 0xFC => 0x81, 0xFF => 0x98,
+        _ => -1
+    }
+}
+
+/// The number of characters in s: a UTF-8 sequence counts once.
+pub fn char_count(s: str) -> u64 {
+    let n = s.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        count += 1
+        i += 1
+        while i < n && !s.is_char_boundary(i) { i += 1 }
+    }
+    count
+}
+
 /// Writes the ASCII stand-in for one Unicode code point: punctuation where one
 /// exists, the plain letter for common accented Latin, "?" for everything else.
 priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
@@ -92,6 +120,16 @@ priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
         return
     }
     if cp == 0xA0 { out.push_str(" "); return }
+    // A Latin-1 letter the code page 437 font has is kept as UTF-8; the
+    // drawing side turns it into the font glyph.
+    if cp >= 0xC0 && cp <= 0xFF {
+        let g = cp437_of(cp)
+        if g >= 0 {
+            out.push_byte((0xC0 | (cp >> 6)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            return
+        }
+    }
     if cp == 0xA9 { out.push_str("(c)"); return }
     if cp == 0x2013 || cp == 0x2014 { out.push_str("-"); return }
     if cp == 0x2018 || cp == 0x2019 { out.push_str("'"); return }
@@ -301,6 +339,9 @@ priv struct St {
     // head auto-close and pre line state
     in_head: bool,
     pre_fresh: bool,
+    // Pre-scanned `<li>` count per `<ol>`, and how many `<ol>` have opened.
+    ol_counts: Vec<u64>,
+    ol_next: u64,
 }
 
 /// The style a run gets from the current heading level.
@@ -356,6 +397,75 @@ priv fn is_void_name(name: str) -> bool {
         | "source" | "track" | "wbr" | "col" | "param" | "keygen" => true
         _ => false
     }
+}
+
+/// The number of decimal digits of `n`; 0 counts as one.
+priv fn digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let v = n / 10
+    while v > 0 { d += 1; v /= 10 }
+    d
+}
+
+/// True when the tag name at `from` is `name`, case insensitive, ended by a
+/// boundary byte (white space, '>' or '/').
+priv fn tag_name_is(html: [u8], from: u64, n: u64, name: str) -> bool {
+    let nl = name.len()
+    if from + nl > n { return false }
+    for k in 0..nl {
+        let c = html[from + k]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != name.byte(k) { return false }
+    }
+    let end = from + nl
+    if end >= n { return true }
+    let c = html[end]
+    is_ws(c) || c == '>' || c == '/'
+}
+
+/// Counts the `<li>` inside each `<ol>`, in source order, so the layout can
+/// reserve room for the widest number. Comments and script/style content are
+/// skipped; a miscount only changes an indent, and never traps.
+priv fn ol_counts(html: [u8], end: u64) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.new()
+    let open: Vec<u64> = Vec.new()
+    let n = if end < html.len() { end } else { html.len() }
+    let i: u64 = 0
+    while i < n {
+        if html[i] != '<' { i += 1; continue }
+        if i + 4 <= n && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+            let j = i + 4
+            let end = n
+            while j + 3 <= n {
+                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { end = j + 3; break }
+                j += 1
+            }
+            i = end
+            continue
+        }
+        if i + 1 < n && (tag_name_is(html, i + 1, n, "script") || tag_name_is(html, i + 1, n, "style")) {
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        if i + 1 < n && html[i + 1] != '/' && tag_name_is(html, i + 1, n, "ol") {
+            counts.push(0)
+            open.push(counts.len() - 1)
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        if i + 1 < n && html[i + 1] == '/' && tag_name_is(html, i + 2, n, "ol") {
+            if open.len() > 0 { let _ = open.pop() ?? 0 }
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        if i + 1 < n && html[i + 1] != '/' && tag_name_is(html, i + 1, n, "li") {
+            if open.len() > 0 { let idx = open[open.len() - 1]; counts[idx] = counts[idx] + 1 }
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        i += 1
+    }
+    counts
 }
 
 /// Top, bottom margin and left indent delta of a block element.
@@ -422,8 +532,9 @@ priv fn emit_word(mut s: St, word: str, space_before: bool) {
             s.x += char_w
         }
     }
-    // Wrap when the word does not fit in the rest of the line.
-    if s.line_has_text && s.x + wlen * char_w > right {
+    // Wrap when the word does not fit in the rest of the line: only where the
+    // HTML had white space between it and the previous word.
+    if space_before && s.line_has_text && s.x + wlen * char_w > right {
         s.y += s.line_h.to_i64()
         s.x = s.indent.to_i64()
         s.line_has_text = false
@@ -799,9 +910,16 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     let heading: u64 = if name == "h1" { 1 } else if name == "h2" { 2 } else if name == "h3" { 3 }
         else if name == "h4" { 4 } else if name == "h5" { 5 } else if name == "h6" { 6 } else { 0 }
     let (top, bottom, indent_delta) = block_metrics(name)
+    // An `<ol>` reserves room for its widest number: eight pixels before the
+    // text plus the number itself, right-aligned.
+    let indent_delta = if name == "ol" {
+        let cnt = if s.ol_next < s.ol_counts.len() { s.ol_counts[s.ol_next] } else { 1 }
+        s.ol_next += 1
+        8 * (digits(cnt) + 1) + 8
+    } else { indent_delta }
     if block && !inline_cell { open_block(mut s, top, bottom, indent_delta) }
     if name == "li" {
-        // Bullet or number, 24 pixels to the left of the text.
+        // Bullet or number, right-aligned in the list's indent.
         let bullet = "*"
         let list_found = false
         for k in 0..s.stack.len() {
@@ -820,7 +938,12 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
             }
         }
         if !list_found && s.indent < 24 { s.indent += 24 }
-        let bx: i64 = if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
+        let blen = bullet.len()
+        let bx: i64 = if list_found && blen > 1 {
+            // A number: right-aligned, eight pixels before the text.
+            let left = s.indent.to_i64() - 8 - blen.to_i64() * 8
+            if left < 0 { 0 } else { left }
+        } else if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
         if s.items.len() < MAX_ITEMS {
             s.items.push(Item { x: bx, y: s.y, text: bullet, style: current_style(s), scale: heading_scale(s.heading), link: s.link_idx })
             note_content(mut s, true)
@@ -970,6 +1093,8 @@ pub fn render(html: [u8], width: i64) -> Page {
         title_buf: "",
         in_head: false,
         pre_fresh: false,
+        ol_counts: ol_counts(html, end),
+        ol_next: 0,
     }
     let i: u64 = 0
     let text_start: u64 = 0
