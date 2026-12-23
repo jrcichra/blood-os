@@ -469,16 +469,27 @@ test "DHCP retries every two seconds and restarts after four sends" {
     assert n.take_out().len() == 0
 }
 
-test "a DHCP NAK restarts the exchange" {
+test "a DHCP NAK restarts the exchange only while a request is outstanding" {
     let n = Net.new(T_MAC, 43)
     n.dhcp(0)
     let frames = n.take_out()
     let xid0 = t_rd32(frames[0].view_of(), 46)
-    let nak = t_dhcp_reply(T_MAC, xid0, 0, 6)
-    n.receive(nak.view_of(), 10)
+    // a NAK during the discover phase is not for us: nothing happens
+    let nak1 = t_dhcp_reply(T_MAC, xid0, 0, 6)
+    n.receive(nak1.view_of(), 10)
+    assert n.take_out().len() == 0
+    // an offer moves us on to the request phase
+    let offer = t_dhcp_server(T_MAC, frames[0].view_of()) ?? Vec.new()
+    n.receive(offer.view_of(), 20)
     let frames = n.take_out()
-    assert frames.len() == 1 // a fresh discover
-    assert t_rd32(frames[0].view_of(), 46) != xid0
+    assert frames.len() == 1 // the request
+    // now a NAK counts: start over with a fresh discover
+    let xid1 = t_rd32(frames[0].view_of(), 46)
+    let nak2 = t_dhcp_reply(T_MAC, xid1, 0, 6)
+    n.receive(nak2.view_of(), 30)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert t_rd32(frames[0].view_of(), 46) != xid1
     assert !n.ready()
 }
 
@@ -1639,4 +1650,29 @@ test "a window update is released by the next tick" {
     let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 10), 0x10, [])
     n.receive(ack.view_of(), 3)
     assert n.recv(id).len() == 0
+}
+
+test "close defers the FIN until buffered data is out" {
+    let n = Net.new(T_MAC, 98)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake_win(mut n, 5000, 0, 0)
+    let data = t_bytes("0123456789")
+    n.send(id, data.view_of(), 0)
+    assert n.take_out().len() == 0 // the closed window allows nothing
+    n.close(id, 1)
+    assert n.take_out().len() == 0 // the FIN waits for the data
+    // the peer opens the window: the data goes, then the FIN
+    let winupd = t_tcp_seg_win(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x10, 16384, [])
+    n.receive(winupd.view_of(), 2)
+    assert n.take_out().len() == 0 // no ACK progress: the tick releases the window
+    n.tick(3)
+    let frames = n.take_out()
+    assert frames.len() == 2
+    let d = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert frames[0].len() - d.5 == 10 // the whole buffer went first
+    assert d.2 == t_wadd(isn, 1)
+    let f = t_tcp_parse(frames[1].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert (f.4 & 0x01) != 0 // then the FIN
+    assert f.2 == t_wadd(t_wadd(isn, 1), 10)
 }

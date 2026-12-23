@@ -9,8 +9,12 @@ const RX_RING: u64 = 0x20000
 const TX_RING: u64 = 0x21000
 const RX_BUF: u64 = 0x30000
 const TX_BUF: u64 = 0x50000
-/// Descriptors per ring, 16 bytes each. Every buffer is 2048 bytes.
-const COUNT: u64 = 32
+/// Descriptors per ring, 16 bytes each. Every buffer is 2048 bytes. QEMU
+/// stops accepting frames for a second after RCTL is programmed and then
+/// flushes the whole backlog at once, so the receive ring is deep enough to
+/// hold that burst without overwriting frames the driver has not read yet.
+const RX_COUNT: u64 = 64
+const TX_COUNT: u64 = 32
 const MAX_FRAME: u64 = 1514
 
 pub struct Nic {
@@ -43,13 +47,13 @@ pub fn open() -> Option<Nic> needs { bloodos.hw.Hw } {
     for i in 0..4u32 { mac.push((low >> (i * 8)).to_u8()) }
     for i in 0..2u32 { mac.push((high >> (i * 8)).to_u8()) }
 
-    zero(RX_RING, COUNT * 16)
-    zero(TX_RING, COUNT * 16)
-    for i in 0..COUNT { bloodos.hw.Hw.store(RX_RING + i * 16, (RX_BUF + i * 2048).to_u32()) }
+    zero(RX_RING, RX_COUNT * 16)
+    zero(TX_RING, TX_COUNT * 16)
+    for i in 0..RX_COUNT { bloodos.hw.Hw.store(RX_RING + i * 16, (RX_BUF + i * 2048).to_u32()) }
     for (reg, value) in [
-        (0x2800u64, RX_RING), (0x2804, 0), (0x2808, COUNT * 16), (0x2810, 0), (0x2818, COUNT - 1),
+        (0x2800u64, RX_RING), (0x2804, 0), (0x2808, RX_COUNT * 16), (0x2810, 0), (0x2818, RX_COUNT - 1),
         (0x0100, 0x04008002), // receive on, accept broadcast, 2048-byte buffers, strip the checksum
-        (0x3800, TX_RING), (0x3804, 0), (0x3808, COUNT * 16), (0x3810, 0), (0x3818, 0),
+        (0x3800, TX_RING), (0x3804, 0), (0x3808, TX_COUNT * 16), (0x3810, 0), (0x3818, 0),
         (0x0410, 0x0060200A), (0x0400, 0x010400FA), // transmit on, pad short frames
     ] { bloodos.hw.Hw.store(base + reg, value.to_u32()) }
     .Some(Nic { base, mac })
@@ -59,7 +63,7 @@ pub fn open() -> Option<Nic> needs { bloodos.hw.Hw } {
 pub fn Nic.send(mut n: Nic, frame: [u8]) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
     if frame.len() == 0 || frame.len() > MAX_FRAME { return false }
     let at = TX_RING + n.tx * 16
-    let next = (n.tx + 1) % COUNT
+    let next = (n.tx + 1) % TX_COUNT
     if next == bloodos.hw.Hw.load(n.base + 0x3810).to_u64() { return false }
     let buf = std.ffi.MutPtr.from_raw<u8>(TX_BUF + n.tx * 2048)
     for i in 0..frame.len() { buf.write_at(i, frame[i]) }
@@ -86,6 +90,6 @@ pub fn Nic.receive(mut n: Nic) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Uns
     }
     bloodos.hw.Hw.store(at + 12, 0)
     bloodos.hw.Hw.store(n.base + 0x2818, n.rx.to_u32())
-    n.rx = (n.rx + 1) % COUNT
+    n.rx = (n.rx + 1) % RX_COUNT
     .Some(out)
 }

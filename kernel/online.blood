@@ -1,0 +1,253 @@
+/// The machine on the network: the e1000 card and the TCP/IP stack on top of
+/// it, pumped together. Time comes from the timer tick in milliseconds, and
+/// the blocking helpers wait in a pump loop that Escape can cancel.
+namespace bloodos.online
+
+/// How long start waits for an address.
+const DHCP_TIMEOUT: u64 = 15000
+/// How long resolve waits for DNS.
+const DNS_TIMEOUT: u64 = 8000
+/// How long ping waits for an answer.
+const PING_TIMEOUT: u64 = 5000
+/// How long a connection may take to open.
+const CONNECT_TIMEOUT: u64 = 12000
+/// How long one request/response exchange may take.
+const GET_TIMEOUT: u64 = 15000
+/// The most redirects http_get follows.
+const MAX_REDIRECTS: u64 = 5
+
+/// The machine's network: a card and the stack that runs on it.
+pub struct Online {
+    nic: bloodos.nic.Nic
+    net: bloodos.net.Net
+    /// Frames the card refused last time, oldest first.
+    stalled: Vec<Vec<u8>> = Vec.new()
+    /// True once open has looked for a card.
+    started: bool = false
+}
+
+/// An Online with no card yet; `open` looks for one.
+pub fn Online.new() -> Online {
+    Online { nic: bloodos.nic.Nic { base: 0, mac: Vec.new() }, net: bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) }
+}
+
+/// Opens the card if the machine has one and rebuilds the stack around its
+/// address; false when there is no usable card. The seed drives random ids.
+pub fn Online.open(mut o: Online, seed: u64) -> bool needs { bloodos.hw.Hw } {
+    let card = bloodos.nic.open()
+    let mac: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    let usable = false
+    if card is .Some(n) {
+        usable = n.mac.len() == 6
+        if usable { mac = [n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]] }
+    }
+    if !usable { return false }
+    let .Some(nic) = card else { return false }
+    o.nic = nic
+    o.net = bloodos.net.Net.new(mac, seed)
+    o.started = true
+    true
+}
+
+/// True once the stack has an address.
+pub fn Online.has_address(o: Online) -> bool { o.net.ready() }
+
+/// The card's hardware address as "52:54:00:12:34:56"; "" without a card.
+pub fn Online.mac_text(o: Online) -> str {
+    if !o.started { return "" }
+    let m = o.nic.mac
+    if m.len() != 6 { return "" }
+    let b = std.bytes.Bytes.new()
+    let hex: str = "0123456789abcdef"
+    for i in 0..6 {
+        if i > 0 { b.push_str(":") }
+        b.push_byte(hex.byte((m[i] >> 4).to_u64()))
+        b.push_byte(hex.byte((m[i] & 15).to_u64()))
+    }
+    b.to_str() ?? ""
+}
+
+/// Moves frames in both directions and runs the stack's timers. Time comes
+/// from the timer tick, in milliseconds.
+pub fn Online.pump(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let now = o.now_ms()
+    // frames the card refused last time go out first
+    if o.stalled.len() > 0 {
+        let waiting = o.stalled.clone()
+        o.stalled.clear()
+        let kept: Vec<Vec<u8>> = Vec.new()
+        for f in move waiting {
+            if !o.nic.send(f) { kept.push(f) }
+        }
+        o.stalled = kept
+    }
+    // whatever the card received goes into the stack
+    let more = true
+    while more {
+        more = false
+        if o.nic.receive() is .Some(frame) {
+            o.net.receive(frame.view_of(), now)
+            more = true
+        }
+    }
+    // whatever the stack produced goes to the card
+    for f in move o.net.take_out() {
+        if !o.nic.send(f) { o.stalled.push(f) }
+    }
+    o.net.tick(now)
+}
+
+/// Asks for an address with DHCP and waits for it; Escape cancels, and so
+/// does the timeout.
+pub fn Online.start(mut o: Online) -> Result<(), str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let deadline = o.now_ms() + DHCP_TIMEOUT
+    o.net.dhcp(o.now_ms())
+    loop {
+        o.pump()
+        bloodos.hw.Hw.wait()
+        if o.net.ready() { return .Ok(()) }
+        if escape_waiting() { return .Err("cancelled") }
+        if o.now_ms() >= deadline { return .Err("dhcp timeout") }
+    }
+}
+
+/// Resolves `name` to an address and waits for the answer; Escape cancels.
+pub fn Online.resolve(mut o: Online, name: str) -> Result<u32, str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let deadline = o.now_ms() + DNS_TIMEOUT
+    o.net.lookup(name, o.now_ms())
+    loop {
+        o.pump()
+        bloodos.hw.Hw.wait()
+        if o.net.lookup_result() is .Some(r) { return r }
+        if escape_waiting() { return .Err("cancelled") }
+        if o.now_ms() >= deadline { return .Err("dns timeout") }
+    }
+}
+
+/// Pings `ip` and waits for the round trip; Escape cancels.
+pub fn Online.ping(mut o: Online, ip: u32) -> Result<u64, str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let deadline = o.now_ms() + PING_TIMEOUT
+    o.net.ping(ip, o.now_ms())
+    loop {
+        o.pump()
+        bloodos.hw.Hw.wait()
+        if o.net.pong() is .Some(ms) { return .Ok(ms) }
+        if escape_waiting() { return .Err("cancelled") }
+        if o.now_ms() >= deadline { return .Err("no answer") }
+    }
+}
+
+/// Fetches `url` over HTTP and returns the response body, following up to
+/// MAX_REDIRECTS redirects. Only http:// works; https:// is reported as not
+/// supported yet. Escape cancels; the timeout covers each exchange.
+pub fn Online.http_get(mut o: Online, url: str) -> Result<Vec<u8>, str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let target: str = url.trim()
+    let hops: u64 = 0
+    loop {
+        let parsed = bloodos.http.parse_url(target)
+        let host: str = ""
+        let port: u16 = 80
+        let path: str = "/"
+        if parsed is .Ok(t) { host = t.0.clone(); port = t.1; path = t.2.clone() }
+        else if parsed is .Err(e) {
+            return .Err(if e == .Https { "https is not supported yet" } else { "bad url" })
+        }
+        if !o.net.ready() {
+            if o.start() is .Err(msg) { return .Err(msg) }
+        }
+        let ip = match o.resolve(host) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let id = match o.wait_connect(ip, port) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        // ask, then read the answer
+        let req = bloodos.http.get_request(host, port, path)
+        o.net.send(id, req.view_of(), o.now_ms())
+        let parser = bloodos.http.Parser.new()
+        let redirect_to: Option<str> = .None
+        let failure: Option<str> = .None
+        let deadline = o.now_ms() + GET_TIMEOUT
+        loop {
+            o.pump()
+            bloodos.hw.Hw.wait()
+            let data = o.net.recv(id)
+            let st = o.net.state(id)
+            let dead = st is .PeerClosed | .Closed | .Failed
+            if data.len() > 0 {
+                let _ = parser.feed(data.view_of())
+                // act on a redirect as soon as its head is in
+                let code = parser.status()
+                if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+                    if parser.header("Location") is .Some(loc) {
+                        let next = bloodos.http.resolve_location((host, port, path), loc)
+                        if next is .Some(_) { redirect_to = next; break }
+                        failure = .Some("bad redirect")
+                        break
+                    }
+                }
+                if parser.finished() { break }
+            }
+            if dead && data.len() == 0 && !parser.finished() {
+                let _ = parser.peer_closed()
+                if parser.finished() { break }
+            }
+            if o.now_ms() >= deadline { failure = .Some("timeout"); break }
+            if escape_waiting() { failure = .Some("cancelled"); break }
+        }
+        // end the connection politely, then forget it
+        o.net.close(id, o.now_ms())
+        let end = o.now_ms() + 1000
+        loop {
+            o.pump()
+            bloodos.hw.Hw.wait()
+            let st = o.net.state(id)
+            if st is .Closed | .Failed { break }
+            if o.now_ms() >= end { break }
+        }
+        o.net.forget(id)
+        if failure is .Some(msg) { return .Err(msg) }
+        if redirect_to is .Some(loc) {
+            hops += 1
+            if hops > MAX_REDIRECTS { return .Err("too many redirects") }
+            target = loc.clone()
+            continue
+        }
+        if parser.event() is .TooBig { return .Err("response too big") }
+        if parser.event() is .Bad { return .Err("malformed response") }
+        return .Ok(parser.take_body())
+    }
+}
+
+/// Connects to `ip:port` and waits for the connection to open or fail.
+priv fn Online.wait_connect(mut o: Online, ip: u32, port: u16) -> Result<u64, str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let deadline = o.now_ms() + CONNECT_TIMEOUT
+    let id = o.net.connect(ip, port, o.now_ms())
+    loop {
+        o.pump()
+        bloodos.hw.Hw.wait()
+        let st = o.net.state(id)
+        if st is .Open { return .Ok(id) }
+        if st is .Failed { return .Err("cannot connect to ${bloodos.net.ip_text(ip)}") }
+        if escape_waiting() { o.net.forget(id); return .Err("cancelled") }
+        if o.now_ms() >= deadline { o.net.forget(id); return .Err("timeout connecting") }
+    }
+}
+
+/// The clock in milliseconds, from the timer tick.
+priv fn Online.now_ms(o: Online) -> u64 needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+}
+
+/// True when Escape is waiting in the PS/2 key ring. Only that ring is read:
+/// bytes on the serial line belong to the shell's line editor.
+priv fn escape_waiting() -> bool needs { bloodos.hw.Hw } {
+    loop {
+        let code = bloodos.hw.Hw.key()
+        if code < 0 { return false }
+        if code.to_u64() == 1 { return true } // scancode 1 is Escape
+        // other keys typed while waiting are dropped
+    }
+}

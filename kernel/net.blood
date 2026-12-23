@@ -34,6 +34,8 @@ struct Conn {
     next_expect: u32 = 0
     recv: Vec<u8> = Vec.new()
     fin_sent: bool = false
+    /// True when close() waited for buffered data before the FIN could go.
+    fin_wanted: bool = false
     fin_seen: bool = false
     state: TcpState = .Connecting
 }
@@ -884,7 +886,8 @@ priv fn Net.handle_dhcp(mut n: Net, v: [u8], now: u64) {
         n.dns = if have_dns { dns } else { 0 }
         n.dhcp_state = 0
     } else if msg_type == 6 {
-        // nak: start over with a fresh discover
+        // nak: only counts while a request is outstanding; start over
+        if n.dhcp_state != 2 { return }
         n.dhcp_xid = n.rnd()
         n.dhcp_state = 1
         n.dhcp_tries = 1
@@ -1063,6 +1066,7 @@ priv fn Net.tcp_acked(mut n: Net, idx: u64, ackn: u32, now: u64) {
         n.conns[idx].retry_in = RTO
         n.conns[idx].retry_at = 0
         n.tcp_flush(idx, now)
+        n.tcp_try_fin(idx, now)
     }
     if syn_acked && n.conns[idx].state == .Connecting { n.conns[idx].state = .Open }
     if fin_acked { n.conns[idx].state = .Closed }
@@ -1226,7 +1230,8 @@ pub fn Net.recv(mut n: Net, id: u64) -> Vec<u8> {
     out
 }
 
-/// Closes connection `id`: sends a FIN and waits for its ACK.
+/// Closes connection `id`: buffered data goes first, then a FIN, and we wait
+/// for its ACK. While the window still holds data back, the FIN waits too.
 pub fn Net.close(mut n: Net, id: u64, now: u64) {
     let found = n.conn_idx(id)
     if found is .None { return }
@@ -1235,12 +1240,34 @@ pub fn Net.close(mut n: Net, id: u64, now: u64) {
     let state = n.conns[idx].state
     if state == .Closed || state == .Failed { return }
     if n.conns[idx].fin_sent { return }
+    // data the window has not allowed yet must reach the wire before the FIN
+    n.tcp_flush(idx, now)
+    if n.conns[idx].send_buf.len() > 0 {
+        n.conns[idx].fin_wanted = true
+        return
+    }
+    n.tcp_fin(idx, now)
+}
+
+/// Puts a FIN on the wire for connection `idx`; it consumes one sequence number.
+priv fn Net.tcp_fin(mut n: Net, idx: u64, now: u64) {
+    if idx >= n.conns.len() { return }
+    if n.conns[idx].fin_sent { return }
     n.conns[idx].fin_sent = true
     let seq = n.conns[idx].seq_next
     let none: Vec<u8> = Vec.new()
     n.tcp_seg(idx, seq, none.view_of(), false, true, now)
     n.conns[idx].pending.push(Pending { seq: seq, data: Vec.new(), syn: false, fin: true, tries: 1 })
     n.conns[idx].seq_next = wadd(seq, 1) // the FIN consumes one sequence number
+}
+
+/// Sends the FIN that close() deferred while data was still buffered.
+priv fn Net.tcp_try_fin(mut n: Net, idx: u64, now: u64) {
+    if idx >= n.conns.len() { return }
+    if !n.conns[idx].fin_wanted || n.conns[idx].fin_sent { return }
+    if n.conns[idx].send_buf.len() > 0 { return }
+    let state = n.conns[idx].state
+    if state == .Open || state == .PeerClosed { n.tcp_fin(idx, now) }
 }
 
 /// Removes connection `id` and everything belonging to it.
@@ -1309,6 +1336,7 @@ priv fn Net.tcp_tick(mut n: Net, idx: u64, now: u64) {
         n.conns[idx].retry_in = 0
         n.conns[idx].retry_at = 0
         n.tcp_flush(idx, now)
+        n.tcp_try_fin(idx, now)
         return
     }
     if n.conns[idx].retry_at == 0 {
@@ -1330,4 +1358,5 @@ priv fn Net.tcp_tick(mut n: Net, idx: u64, now: u64) {
         n.tcp_seg(idx, seq, data.view_of(), syn, fin, now)
     }
     n.tcp_flush(idx, now)
+    n.tcp_try_fin(idx, now)
 }

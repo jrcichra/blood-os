@@ -1,0 +1,406 @@
+/// HTTP/1.1 client pieces, pure: URL parsing, request building and an
+/// incremental response parser. No hardware and no services: bytes go in and
+/// come out, and every length and index is checked, because a server is
+/// hostile input.
+namespace bloodos.http
+
+/// The most a response body may grow to before the parser gives up.
+pub const LIMIT: u64 = 2 * 1024 * 1024
+
+/// The longest single line (status, header or chunk size) the parser accepts.
+const MAX_LINE: u64 = 1024
+
+/// The most headers one response may carry.
+const MAX_HEADERS: u64 = 64
+
+/// Why a URL could not be parsed.
+@derive(Copy, Eq)
+pub enum UrlError { BadUrl, Https }
+
+/// What one `feed` found out, or `event` reports.
+@derive(Copy, Eq, Show)
+pub enum Feed { More, Headers, Done, TooBig, Bad }
+
+/// Where the parser is in the response.
+@derive(Copy, Eq)
+priv enum Phase { Status, Headers, Body }
+
+/// True when `s` starts with `prefix`, ignoring case.
+priv fn starts_ci(s: view str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let x = lower(s.byte(i))
+        let y = lower(prefix.byte(i))
+        if x != y { return false }
+    }
+    true
+}
+
+/// One ASCII letter, lowercased.
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Case-insensitive equality.
+priv fn eq_ci(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// True when `needle` occurs in `hay`, ignoring case.
+priv fn contains_ci(hay: view str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let ok = true
+        for j in 0..needle.len() {
+            if lower(hay.byte(i + j)) != lower(needle.byte(j)) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Splits an `http://` URL into host, port and path. The port defaults to 80
+/// and the path always starts with "/". An `https://` URL is reported as not
+/// supported yet; anything else malformed is `.BadUrl`.
+pub fn parse_url(url: str) -> Result<(str, u16, str), UrlError> {
+    let u = url.trim()
+    if starts_ci(u, "https://") { return .Err(.Https) }
+    if !starts_ci(u, "http://") { return .Err(.BadUrl) }
+    let rest: view str = u[7..u.len()]
+    // the host runs to the first colon or slash
+    let cut: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ':' || b == '/' { cut = i; break }
+        if b < 33 || b > 126 || b == '@' { return .Err(.BadUrl) }
+    }
+    if cut == 0 { return .Err(.BadUrl) }
+    let host: str = rest[0..cut].clone()
+    let port: u16 = 80
+    let pos: u64 = cut
+    if cut < rest.len() && rest.byte(cut) == ':' {
+        let j: u64 = cut + 1
+        while j < rest.len() && rest.byte(j) != '/' { j += 1 }
+        let digits: view str = rest[cut + 1..j]
+        if digits.len() == 0 || digits.len() > 5 { return .Err(.BadUrl) }
+        let val: u64 = 0
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b < '0' || b > '9' { return .Err(.BadUrl) }
+            val = val * 10 + (b - '0').to_u64()
+        }
+        if val == 0 || val > 65535 { return .Err(.BadUrl) }
+        port = val.to_u16()
+        pos = j
+    }
+    for i in pos..rest.len() {
+        if rest.byte(i) < 33 { return .Err(.BadUrl) }
+    }
+    let path: str = if pos < rest.len() { rest[pos..rest.len()].clone() } else { "/" }
+    .Ok((host, port, path))
+}
+
+/// Builds the GET request for `path` on `host:port`: HTTP/1.1, a Host and
+/// User-Agent header, no compression and a close afterwards.
+pub fn get_request(host: str, port: u16, path: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1")
+    crlf(mut b)
+    b.push_str("Host: ")
+    b.push_str(host)
+    if port != 80 {
+        b.push_str(":")
+        let p: str = ""
+        std.text.push_u64(mut p, port.to_u64())
+        b.push_str(p)
+    }
+    crlf(mut b)
+    b.push_str("User-Agent: BloodOS")
+    crlf(mut b)
+    b.push_str("Connection: close")
+    crlf(mut b)
+    b.push_str("Accept-Encoding: identity")
+    crlf(mut b)
+    crlf(mut b)
+    b.into_vec()
+}
+
+/// Appends a CRLF to `b`.
+priv fn crlf(mut b: std.bytes.Bytes) {
+    b.push_byte(13)
+    b.push_byte(10)
+}
+
+/// Resolves a `Location` header against the URL it came from: an absolute URL
+/// stands as it is (an `https://` one is reported unsupported when the caller
+/// parses it), a rooted path stays on the same host, and anything else is
+/// resolved against the directory of the base path.
+pub fn resolve_location(base: (str, u16, str), location: str) -> Option<str> {
+    let loc = location.trim()
+    if loc.len() == 0 { return .None }
+    if starts_ci(loc, "http://") || starts_ci(loc, "https://") { return .Some(loc.clone()) }
+    let url: str = "http://"
+    url.push(base.0)
+    if base.1 != 80 {
+        url.push(":")
+        let p: str = ""
+        std.text.push_u64(mut p, base.1.to_u64())
+        url.push(p)
+    }
+    if loc.starts_with("/") {
+        url.push(loc)
+        return .Some(url)
+    }
+    // relative: against the directory of the base path
+    let cut: u64 = 0
+    for i in 0..base.2.len() {
+        if base.2.byte(i) == '/' { cut = i + 1 }
+    }
+    if cut > 0 { url.push(base.2[0..cut].clone()) }
+    url.push(loc)
+    .Some(url)
+}
+
+/// The incremental response parser. Feed it the bytes as they arrive; ask for
+/// the status, the headers and the body as they come in.
+pub struct Parser {
+    phase: Phase = .Status
+    outcome: Feed = .More
+    status: u16 = 0
+    headers: Vec<(str, str)> = Vec.new()
+    /// True when the body is chunked.
+    chunked: bool = false
+    /// Bytes left to receive in a fixed-length body.
+    left: u64 = 0
+    /// Bytes of the current chunk still to come.
+    chunk_left: u64 = 0
+    /// 0 reading a chunk size, 1 chunk data, 2 the CR, 3 the LF, 4 trailers.
+    chunk_phase: u8 = 0
+    body: Vec<u8> = Vec.new()
+    /// The line being assembled.
+    line: Vec<u8> = Vec.new()
+}
+
+/// A fresh parser.
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// Adds received bytes. Returns what the parser found out: `.More` while it
+/// waits for data, `.Headers` once the head is in, `.Done` when the body is
+/// complete, `.TooBig` past the limit and `.Bad` on a malformed response.
+/// Once it is Done, TooBig or Bad it stays that way.
+pub fn Parser.feed(mut p: Parser, data: [u8]) -> Feed {
+    if p.outcome is .Done | .TooBig | .Bad { return p.outcome }
+    let i: u64 = 0
+    while i < data.len() {
+        if p.outcome is .Done | .TooBig | .Bad { break }
+        if p.phase is .Status | .Headers {
+            let b = data[i]
+            i += 1
+            if p.line.len() >= MAX_LINE { p.outcome = .Bad; break }
+            p.line.push(b)
+            if b == '\n' && p.line.len() >= 2 && p.line[p.line.len() - 2] == '\r' {
+                let end = p.line.len() - 2
+                if p.phase is .Status {
+                    if !take_status(mut p, end) { p.outcome = .Bad; break }
+                    p.phase = .Headers
+                } else if end == 0 {
+                    p.phase = .Body
+                    p.outcome = .Headers
+                    head_done(mut p)
+                } else {
+                    if p.headers.len() >= MAX_HEADERS { p.outcome = .Bad; break }
+                    if !take_header(mut p, end) { p.outcome = .Bad; break }
+                }
+                p.line.clear()
+            }
+        } else if p.chunked {
+            if p.chunk_phase == 0 {
+                // a chunk size line
+                let b = data[i]
+                i += 1
+                if p.line.len() >= MAX_LINE { p.outcome = .Bad; break }
+                p.line.push(b)
+                if b == '\n' && p.line.len() >= 2 && p.line[p.line.len() - 2] == '\r' {
+                    let end = p.line.len() - 2
+                    let ok = take_chunk_size(mut p, end)
+                    p.line.clear()
+                    if !ok { break }
+                }
+            } else if p.chunk_phase == 1 {
+                // chunk data, capped at the limit
+                let room = LIMIT - p.body.len()
+                let want = if p.chunk_left < room { p.chunk_left } else { room }
+                if want == 0 { p.outcome = .TooBig; break }
+                let take = if want < data.len() - i { want } else { data.len() - i }
+                for _ in 0..take { p.body.push(data[i]); i += 1 }
+                p.chunk_left -= take
+                if p.chunk_left == 0 { p.chunk_phase = 2 }
+            } else if p.chunk_phase == 2 {
+                let b = data[i]
+                i += 1
+                if b != '\r' { p.outcome = .Bad; break }
+                p.chunk_phase = 3
+            } else if p.chunk_phase == 3 {
+                let b = data[i]
+                i += 1
+                if b != '\n' { p.outcome = .Bad; break }
+                p.chunk_phase = 0
+            } else {
+                // trailers after the last chunk: lines until an empty one
+                let b = data[i]
+                i += 1
+                if p.line.len() >= MAX_LINE { p.line.clear(); continue }
+                p.line.push(b)
+                if b == '\n' && p.line.len() >= 2 && p.line[p.line.len() - 2] == '\r' {
+                    let end = p.line.len() - 2
+                    p.line.clear()
+                    if end == 0 { p.outcome = .Done }
+                }
+            }
+        } else if p.left > 0 {
+            // a fixed-length body
+            let take = if p.left < data.len() - i { p.left } else { data.len() - i }
+            for _ in 0..take { p.body.push(data[i]); i += 1 }
+            p.left -= take
+            if p.left == 0 { p.outcome = .Done }
+        } else {
+            // no framing header: everything is body until the connection closes
+            if p.body.len() >= LIMIT { p.outcome = .TooBig; break }
+            p.body.push(data[i])
+            i += 1
+        }
+    }
+    p.outcome
+}
+
+/// Tells the parser the peer closed. An until-close body is then complete;
+/// anything else was truncated and is reported as bad.
+pub fn Parser.peer_closed(mut p: Parser) -> Feed {
+    if p.outcome is .Done | .TooBig | .Bad { return p.outcome }
+    if p.phase is .Status | .Headers || p.chunked || p.left > 0 { p.outcome = .Bad; return .Bad }
+    p.outcome = .Done
+    .Done
+}
+
+/// The status code; 0 until the status line is parsed.
+pub fn Parser.status(p: Parser) -> u16 { p.status }
+
+/// The value of header `name`, whatever its case; the first match wins.
+pub fn Parser.header(p: Parser, name: str) -> Option<str> { p.header_ci(name) }
+
+/// The length of the body received so far.
+pub fn Parser.body_len(p: Parser) -> u64 { p.body.len() }
+
+/// What the parser found out last.
+pub fn Parser.event(p: Parser) -> Feed { p.outcome }
+
+/// True once the response is over, one way or another.
+pub fn Parser.finished(p: Parser) -> bool { p.outcome is .Done | .TooBig | .Bad }
+
+/// The body received so far; empties the parser's buffer.
+pub fn Parser.take_body(mut p: Parser) -> Vec<u8> {
+    let out = p.body.clone()
+    p.body.clear()
+    out
+}
+
+/// The value of a header, matched without regard to case.
+priv fn Parser.header_ci(p: Parser, name: str) -> Option<str> {
+    for h in p.headers {
+        if eq_ci(h.0, name) { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+/// Parses the status line into `p`; false when it is not one.
+priv fn take_status(mut p: Parser, end: u64) -> bool {
+    if end < 12 { return false }
+    if p.line[0] != 'H' || p.line[1] != 'T' || p.line[2] != 'T' || p.line[3] != 'P' || p.line[4] != '/' { return false }
+    if p.line[5] != '1' || p.line[6] != '.' { return false }
+    if p.line[7] < '0' || p.line[7] > '9' { return false }
+    if p.line[8] != ' ' { return false }
+    if p.line[9] < '0' || p.line[9] > '9' { return false }
+    if p.line[10] < '0' || p.line[10] > '9' { return false }
+    if p.line[11] < '0' || p.line[11] > '9' { return false }
+    let code: u64 = 0
+    for i in 9..12 {
+        let b = p.line[i]
+        code = code * 10 + (b - '0').to_u64()
+    }
+    p.status = code.to_u16()
+    true
+}
+
+/// Stores one header line in `p`; false when it is malformed.
+priv fn take_header(mut p: Parser, end: u64) -> bool {
+    let colon: u64 = 0
+    let found = false
+    for i in 0..end {
+        if p.line[i] == ':' { colon = i; found = true; break }
+    }
+    if !found || colon == 0 { return false }
+    let name = std.text.from_utf8_slice(p.line.view_of()[0..colon]) ?? ""
+    if name.len() == 0 { return false }
+    // the value, trimmed of spaces and tabs
+    let a = colon + 1
+    let z = end
+    while a < z && (p.line.view_of()[a] == ' ' || p.line.view_of()[a] == '\t') { a += 1 }
+    while z > a && (p.line.view_of()[z - 1] == ' ' || p.line.view_of()[z - 1] == '\t') { z -= 1 }
+    let value = std.text.from_utf8_slice(p.line.view_of()[a..z]) ?? ""
+    p.headers.push((name, value))
+    true
+}
+
+/// Parses a chunk size line (hexadecimal, optional extensions) into `p`;
+/// false when it is malformed or past the limit, with `p.outcome` already set.
+priv fn take_chunk_size(mut p: Parser, end: u64) -> bool {
+    let cut = end
+    for i in 0..end {
+        if p.line.view_of()[i] == ';' { cut = i; break }
+    }
+    if cut == 0 { p.outcome = .Bad; return false }
+    let val: u64 = 0
+    for i in 0..cut {
+        let b = p.line.view_of()[i]
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { p.outcome = .Bad; return false }
+        if val >= LIMIT { p.outcome = .TooBig; return false }
+        val = val * 16 + d
+    }
+    if val > LIMIT { p.outcome = .TooBig; return false }
+    p.chunk_left = val
+    p.chunk_phase = if val == 0 { 4 } else { 1 }
+    true
+}
+
+/// Decides how the body is framed now that the head is in.
+priv fn head_done(mut p: Parser) {
+    let te = p.header_ci("Transfer-Encoding") ?? ""
+    if contains_ci(te, "chunked") {
+        p.chunked = true
+        return
+    }
+    let cl = p.header_ci("Content-Length")
+    if cl is .Some(s) {
+        if s.len() == 0 { p.outcome = .Bad; return }
+        let val: u64 = 0
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { p.outcome = .Bad; return }
+            if val < LIMIT { val = val * 10 + (b - '0').to_u64() }
+        }
+        if val > LIMIT { p.outcome = .TooBig; return }
+        p.left = val
+        if val == 0 { p.outcome = .Done }
+    }
+    // no framing header at all: the body ends when the connection closes
+}

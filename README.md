@@ -4,9 +4,10 @@ A small operating system that boots in QEMU, written in [Blood](https://github.c
 There is no Linux underneath: it drives the screen, keyboard, serial port, timer and clock itself.
 
 It has a shell with history, an in-memory file system, a full-screen text editor, a BASIC interpreter, Snake,
-and a desktop with a mouse: movable windows, a terminal, a file browser and an editor (type `desktop`).
+a desktop with a mouse (movable windows, a terminal, a file browser and an editor; type `desktop`), and its own
+TCP/IP stack: `net`, `ping` and `get http://...` work on the real internet.
 
-**In progress:** saving files to disk, networking, HTTPS, and a small web browser. The goal is an operating
+**In progress:** saving files to disk, HTTPS, and a small web browser. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots

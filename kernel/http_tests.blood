@@ -1,0 +1,344 @@
+/// Tests for the pure HTTP pieces: URL parsing, request building, location
+/// resolution and the incremental response parser.
+namespace bloodos.http
+
+/// `s` as bytes.
+priv fn t_bytes(s: str) -> Vec<u8> {
+    let r: Vec<u8> = Vec.new()
+    for i in 0..s.len() { r.push(s.byte(i)) }
+    r
+}
+
+/// True when the two byte strings are equal.
+priv fn t_eq_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Appends CRLF to `b`.
+priv fn t_crlf(mut b: std.bytes.Bytes) {
+    b.push_byte(13)
+    b.push_byte(10)
+}
+
+/// A response: the status line, then each header line, then a blank line,
+/// then the body.
+priv fn t_response(status: str, headers: [str], body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(status)
+    t_crlf(mut b)
+    for h in headers {
+        b.push_str(h)
+        t_crlf(mut b)
+    }
+    t_crlf(mut b)
+    for x in body { b.push_byte(x) }
+    b.into_vec()
+}
+
+/// Asserts a URL parses to the expected host, port and path.
+priv fn t_url_ok(url: str, host: str, port: u16, path: str) {
+    let r = parse_url(url)
+    assert r.is_ok()
+    if r is .Ok(t) {
+        assert t.0 == host
+        assert t.1 == port
+        assert t.2 == path
+    }
+}
+
+/// Asserts a URL is refused with the expected error.
+priv fn t_url_err(url: str, want: UrlError) {
+    let r = parse_url(url)
+    assert r.is_err()
+    if r is .Err(e) { assert e == want }
+}
+
+test "parse_url splits hosts, ports and paths" {
+    t_url_ok("http://example.com/", "example.com", 80, "/")
+    t_url_ok("http://example.com", "example.com", 80, "/")
+    t_url_ok("http://example.com:8080/a/b?c=d", "example.com", 8080, "/a/b?c=d")
+    t_url_ok("http://10.0.2.2:8000/", "10.0.2.2", 8000, "/")
+    t_url_ok("  http://EXAMPLE.com/x  ", "EXAMPLE.com", 80, "/x")
+    t_url_ok("http://host:65535/", "host", 65535, "/")
+    t_url_ok("http://host:1/", "host", 1, "/")
+}
+
+test "parse_url reports https and malformed URLs" {
+    t_url_err("https://example.com/", .Https)
+    t_url_err("HTTPS://example.com/", .Https)
+    t_url_err("ftp://example.com/", .BadUrl)
+    t_url_err("example.com/", .BadUrl)
+    t_url_err("http://", .BadUrl)
+    t_url_err("http:///x", .BadUrl)
+    t_url_err("http://host:0/", .BadUrl)
+    t_url_err("http://host:99999/", .BadUrl)
+    t_url_err("http://host:abc/", .BadUrl)
+    t_url_err("http://host:80x/", .BadUrl)
+    t_url_err("http://host:/", .BadUrl)
+    t_url_err("http://user@host/", .BadUrl)
+    t_url_err("http://ho st/", .BadUrl)
+    t_url_err("", .BadUrl)
+}
+
+test "the GET request matches the wire format" {
+    let req = get_request("example.com", 80, "/index.html")
+    let b = std.bytes.Bytes.new()
+    for l in ["GET /index.html HTTP/1.1", "Host: example.com", "User-Agent: BloodOS", "Connection: close", "Accept-Encoding: identity", ""] {
+        b.push_str(l)
+        t_crlf(mut b)
+    }
+    assert t_eq_bytes(req, b.into_vec())
+    // the port joins the Host header when it is not the default
+    let req2 = get_request("10.0.2.2", 8080, "/")
+    let text = std.text.from_utf8_slice(req2.view_of()) ?? ""
+    assert text.starts_with("GET / HTTP/1.1")
+    assert text.contains("Host: 10.0.2.2:8080")
+}
+
+test "redirect locations resolve against the base" {
+    let base: (str, u16, str) = ("example.com", 80, "/old/page")
+    assert resolve_location(base, "http://other.org/x") == .Some("http://other.org/x")
+    assert resolve_location(base, "/new") == .Some("http://example.com/new")
+    assert resolve_location(base, "page2") == .Some("http://example.com/old/page2")
+    assert resolve_location(base, "") == .None
+    assert resolve_location(base, "   ") == .None
+    // an https location stands as it is; the caller reports it unsupported
+    assert resolve_location(base, "https://x.org/") == .Some("https://x.org/")
+    let base2: (str, u16, str) = ("10.0.2.2", 8080, "/")
+    assert resolve_location(base2, "/x") == .Some("http://10.0.2.2:8080/x")
+    assert resolve_location(base2, "y") == .Some("http://10.0.2.2:8080/y")
+}
+
+test "the parser reads status and headers whatever their case" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 200 OK", ["Content-Type: text/html", "Content-Length: 5"], t_bytes("hello"))
+    let ev = p.feed(resp.view_of())
+    assert p.status() == 200
+    assert ev is .Done
+    assert p.header("content-TYPE") == .Some("text/html")
+    assert p.header("CONTENT-length") == .Some("5")
+    assert p.header("X-Missing").is_none()
+    assert t_eq_bytes(p.take_body(), t_bytes("hello"))
+    // the buffer is empty once taken
+    assert p.take_body().len() == 0
+}
+
+test "the first of a repeated header wins" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 200 OK", ["X-Dup: first", "x-dup: second", "Content-Length: 0"], [])
+    assert p.feed(resp.view_of()) is .Done
+    assert p.header("X-DUP") == .Some("first")
+}
+
+test "the parser assembles lines one byte at a time" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 404 Not Found", ["Content-Length: 3"], t_bytes("abc"))
+    let ev = Feed.More
+    for i in 0..resp.len() {
+        ev = p.feed(resp.view_of()[i..i + 1])
+    }
+    assert p.status() == 404
+    assert ev is .Done
+    assert t_eq_bytes(p.take_body(), t_bytes("abc"))
+}
+
+test "an empty body ends at the head" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 204 No Content", ["Content-Length: 0"], [])
+    assert p.feed(resp.view_of()) is .Done
+    assert p.status() == 204
+    assert p.body_len() == 0
+}
+
+test "the parser decodes chunked bodies" {
+    let p = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b)
+    b.push_str("Transfer-Encoding: Chunked")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    b.push_str("5")
+    t_crlf(mut b)
+    b.push_str("hello")
+    t_crlf(mut b)
+    b.push_str("4;chunk-extension")
+    t_crlf(mut b)
+    b.push_str("ABCD")
+    t_crlf(mut b)
+    b.push_str("0")
+    t_crlf(mut b)
+    b.push_str("X-Trailer: yes")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    let ev = p.feed(b.into_vec().view_of())
+    assert p.status() == 200
+    assert ev is .Done
+    assert t_eq_bytes(p.take_body(), t_bytes("helloABCD"))
+}
+
+test "chunked wins over a content length" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked", "Content-Length: 99"], [])
+    let b = std.bytes.Bytes.new()
+    for x in resp { b.push_byte(x) }
+    b.push_str("3")
+    t_crlf(mut b)
+    b.push_str("abc")
+    t_crlf(mut b)
+    b.push_str("0")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    assert p.feed(b.into_vec().view_of()) is .Done
+    assert t_eq_bytes(p.take_body(), t_bytes("abc"))
+}
+
+test "an until-close body ends when the peer closes" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.0 200 OK", [], t_bytes("plain body"))
+    let ev = p.feed(resp.view_of())
+    assert ev is .Headers
+    assert p.body_len() == 10
+    assert p.peer_closed() is .Done
+    assert t_eq_bytes(p.take_body(), t_bytes("plain body"))
+}
+
+test "the parser stops past the two MiB limit" {
+    // a response announcing more than the limit
+    let p = Parser.new()
+    let big = t_response("HTTP/1.1 200 OK", ["Content-Length: 2097153"], [])
+    assert p.feed(big.view_of()) is .TooBig
+    assert p.finished()
+    // feeding more changes nothing
+    assert p.feed(t_bytes("x").view_of()) is .TooBig
+    // a chunk claiming more than the limit
+    let p2 = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b)
+    b.push_str("Transfer-Encoding: chunked")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    b.push_str("200001")
+    t_crlf(mut b)
+    assert p2.feed(b.into_vec().view_of()) is .TooBig
+    // an until-close body that grows past it
+    let p3 = Parser.new()
+    let head = t_response("HTTP/1.0 200 OK", [], [])
+    assert p3.feed(head.view_of()) is .Headers
+    let first: Vec<u8> = Vec.new()
+    for _ in 0..LIMIT { first.push('x') }
+    assert p3.feed(first.view_of()) is .Headers
+    assert p3.feed(t_bytes("x").view_of()) is .TooBig
+}
+
+test "malformed responses are reported as bad" {
+    // not HTTP at all
+    let p = Parser.new()
+    let b0 = std.bytes.Bytes.new()
+    b0.push_str("garbage")
+    t_crlf(mut b0)
+    t_crlf(mut b0)
+    assert p.feed(b0.into_vec().view_of()) is .Bad
+    // a status line without digits
+    let p2 = Parser.new()
+    assert p2.feed(t_response("HTTP/1.1 abc OK", [], [])) is .Bad
+    // a header line without a colon
+    let p3 = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b)
+    b.push_str("broken header")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    assert p3.feed(b.into_vec().view_of()) is .Bad
+    // a chunk size that is not hexadecimal
+    let p4 = Parser.new()
+    let b4 = std.bytes.Bytes.new()
+    b4.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b4)
+    b4.push_str("Transfer-Encoding: chunked")
+    t_crlf(mut b4)
+    t_crlf(mut b4)
+    b4.push_str("zz")
+    t_crlf(mut b4)
+    assert p4.feed(b4.into_vec().view_of()) is .Bad
+    // the wrong byte after a chunk
+    let p5 = Parser.new()
+    let b5 = std.bytes.Bytes.new()
+    b5.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b5)
+    b5.push_str("Transfer-Encoding: chunked")
+    t_crlf(mut b5)
+    t_crlf(mut b5)
+    b5.push_str("2")
+    t_crlf(mut b5)
+    b5.push_str("ab")
+    b5.push_str("X")
+    assert p5.feed(b5.into_vec().view_of()) is .Bad
+}
+
+test "a truncated response is bad once the peer closes" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 200 OK", ["Content-Length: 10"], t_bytes("abc"))
+    assert p.feed(resp.view_of()) is .Headers
+    assert p.peer_closed() is .Bad
+    // chunked cut short is bad too
+    let p2 = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b)
+    b.push_str("Transfer-Encoding: chunked")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    b.push_str("5")
+    t_crlf(mut b)
+    b.push_str("hel")
+    let _ = p2.feed(b.into_vec().view_of())
+    assert p2.peer_closed() is .Bad
+    // a close during the head is bad
+    let p3 = Parser.new()
+    assert p3.feed(t_bytes("HTTP/1.1 200")) is .More
+    assert p3.peer_closed() is .Bad
+}
+
+test "the parser caps lines and headers" {
+    // more than the allowed number of headers
+    let p = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b)
+    for _ in 0..64 {
+        b.push_str("X-Note: yes")
+        t_crlf(mut b)
+    }
+    b.push_str("X-More: yes")
+    t_crlf(mut b)
+    t_crlf(mut b)
+    assert p.feed(b.into_vec().view_of()) is .Bad
+    // an over-long line
+    let p2 = Parser.new()
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("HTTP/1.1 200 OK")
+    t_crlf(mut b2)
+    for _ in 0..1100 { b2.push_byte('a') }
+    t_crlf(mut b2)
+    t_crlf(mut b2)
+    assert p2.feed(b2.into_vec().view_of()) is .Bad
+}
+
+test "a finished parser stays finished" {
+    let p = Parser.new()
+    let resp = t_response("HTTP/1.1 200 OK", ["Content-Length: 2"], t_bytes("hi"))
+    assert p.feed(resp.view_of()) is .Done
+    assert p.feed(t_bytes("more").view_of()) is .Done
+    assert p.peer_closed() is .Done
+    assert p.finished()
+    assert p.event() is .Done
+}
