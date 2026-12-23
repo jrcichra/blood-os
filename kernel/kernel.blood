@@ -1,0 +1,58 @@
+/// Where the kernel starts, and where it ends up if the CPU faults.
+namespace bloodos
+
+@export("kmain")
+pub fn kmain(magic: u32, info: u64, heap_bytes: u64) -> u32 {
+    provide { bloodos.hw.Hw, std.Unsafe } { boot(heap_bytes) }
+    0
+}
+
+priv fn boot(heap: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    bloodos.screen.init()
+    bloodos.hw.init()
+    let sys = bloodos.shell.System {
+        screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
+    }
+    sys.screen.clear()
+    sys.screen.color(.LightRed, "BloodOS")
+    sys.screen.println(" 0.1, written in Blood. ${heap / 1048576} MiB free. Type help.")
+    while true {
+        sys.screen.color(.LightGreen, "\n> ")
+        let line = sys.read_line()
+        sys.run(line)
+    }
+}
+
+const FAULTS: str = "divide debug nmi breakpoint overflow bounds opcode fpu double-fault - tss segment stack protection page-fault"
+
+/// A CPU exception: say what happened and stop. `boot.S` halts afterwards.
+@export("kfault")
+pub fn kfault(vector: u64, code: u64, rip: u64, addr: u64) -> () {
+    provide { bloodos.hw.Hw, std.Unsafe } {
+        for y in 0..4u64 { for x in 0..bloodos.screen.WIDTH { bloodos.screen.put_at(x, y, ' ', .White, .Red) } }
+        let name = FAULTS.split(" ").get_cloned(vector) ?? "exception $vector"
+        // Serial gets the same text, so a headless run shows it too.
+        let log = bloodos.screen.Screen { y: 4 }
+        for (row, line) in [
+            (1u64, "KERNEL FAULT: $name (code $code)"),
+            (2, "at ${hex(rip)}, address ${hex(addr)}. System halted."),
+        ] {
+            bloodos.screen.text_at(2, row, line, .White, .Red)
+            log.println(line)
+        }
+    }
+}
+
+/// `n` as `0x1f`.
+pub fn hex(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    let shift: u64 = 60
+    while shift > 0 && n >> shift == 0 { shift -= 4 }
+    while true {
+        out.push_byte("0123456789abcdef".byte((n >> shift) & 15))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? ""
+}

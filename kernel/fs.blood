@@ -1,0 +1,181 @@
+/// A small in-memory file system: directories and files keyed by absolute path.
+namespace bloodos.fs
+
+@derive(Eq, Show)
+pub enum FsError { NotFound, Exists, NotDir, IsDir, NotEmpty, BadName, TooBig }
+
+pub struct Entry { name: str, dir: bool, size: u64 }
+
+/// One node: a directory or a file with its text. The path is the key.
+struct Node { path: str, dir: bool = false, text: str = "" }
+
+pub struct Fs { nodes: Vec<Node> }
+
+/// The largest file `write` accepts, in bytes.
+const MAX_FILE: u64 = 65536
+
+/// A new file system holding just the root directory.
+pub fn Fs.new() -> Fs {
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(Node { path: "/", dir: true })
+    Fs { nodes: nodes }
+}
+
+/// The absolute normalized path `path` names, relative to `cwd`. "" means `cwd`, "." stays,
+/// ".." goes up (staying at "/"), and repeated slashes collapse.
+pub fn resolve(cwd: str, path: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    if !path.starts_with("/") {
+        for seg in cwd.split("/") { push_seg(mut parts, seg) }
+    }
+    for seg in path.split("/") { push_seg(mut parts, seg) }
+    if parts.len() == 0 { return "/" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("/")
+    for i in 0..parts.len() {
+        b.push_str(parts[i])
+        b.push_str("/")
+    }
+    b.truncate(b.len() - 1)
+    b.to_str() ?? "/"
+}
+
+/// Adds one path segment to `parts`, applying "." and "..".
+fn push_seg(mut parts: Vec<str>, seg: view str) {
+    if seg.len() == 0 || seg == "." { return }
+    if seg == ".." {
+        if parts.len() > 0 { let _ = parts.pop() ?? "" }
+        return
+    }
+    parts.push(seg.to_owned())
+}
+
+/// The directory holding `path`; anything one level down is in "/".
+fn parent_of(path: str) -> str {
+    if path.len() <= 1 { return "/" }
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { cut = i }
+    }
+    if cut == 0 { return "/" }
+    path[0..cut].clone()
+}
+
+/// The last segment of `path`.
+fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// True when `child` is a direct child of the directory `dir`. "/ab" is not a child of "/a".
+fn child_of(dir: str, child: str) -> bool {
+    if child.len() <= dir.len() || !child.starts_with(dir) { return false }
+    if !dir.ends_with("/") && child.byte(dir.len()) != '/' { return false }
+    let from = if dir.ends_with("/") { dir.len() } else { dir.len() + 1 }
+    for i in from..child.len() {
+        if child.byte(i) == '/' { return false }
+    }
+    true
+}
+
+/// Refuses paths that are not absolute or hold an empty, "." or ".." segment. The empty
+/// segment before the leading "/" is fine.
+fn check_name(path: str) fails { FsError } {
+    if path.len() == 0 || !path.starts_with("/") { fail .BadName }
+    if path == "/" { return }
+    let segs = path.split("/")
+    for i in 1..segs.len() {
+        let seg = segs[i]
+        if seg.len() == 0 || seg == "." || seg == ".." { fail .BadName }
+    }
+}
+
+/// The index of the node at `path`, or None.
+fn index_of(f: Fs, path: str) -> Option<u64> {
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the node at `path`, failing NotFound when there is none.
+fn find_or_fail(f: Fs, path: str) -> u64 fails { FsError } {
+    let .Some(i) = index_of(f, path) else { fail .NotFound }
+    i
+}
+
+/// The size of a node: its text length for files, 0 for directories.
+fn size_of(n: Node) -> u64 { if n.dir { 0 } else { n.text.len() } }
+
+/// Creates the file at `path` with `text`, replacing any file already there. The parent
+/// directory must exist. Fails TooBig above 65536 bytes.
+pub fn Fs.write(mut f: Fs, path: str, text: str) fails { FsError } {
+    check_name(path)?
+    if text.len() > MAX_FILE { fail .TooBig }
+    if index_of(f, path) is .Some(i) {
+        if f.nodes[i].dir { fail .IsDir }
+        f.nodes[i].text = text.clone()
+        return
+    }
+    let parent = parent_of(path)
+    let pi = find_or_fail(f, parent)?
+    if !f.nodes[pi].dir { fail .NotDir }
+    f.nodes.push(Node { path: path.clone(), text: text.clone() })
+}
+
+/// The text of the file at `path`.
+pub fn Fs.read(f: Fs, path: str) -> str fails { FsError } {
+    check_name(path)?
+    let i = find_or_fail(f, path)?
+    if f.nodes[i].dir { fail .IsDir }
+    f.nodes[i].text.clone()
+}
+
+/// Creates the directory at `path`. The parent directory must already exist.
+pub fn Fs.mkdir(mut f: Fs, path: str) fails { FsError } {
+    check_name(path)?
+    if index_of(f, path) is .Some(_) { fail .Exists }
+    let parent = parent_of(path)
+    let pi = find_or_fail(f, parent)?
+    if !f.nodes[pi].dir { fail .NotDir }
+    f.nodes.push(Node { path: path.clone(), dir: true })
+}
+
+/// Removes the file at `path`, or a directory with no children. The root cannot be removed.
+pub fn Fs.remove(mut f: Fs, path: str) fails { FsError } {
+    if path == "/" { fail .BadName }
+    check_name(path)?
+    let i = find_or_fail(f, path)?
+    if f.nodes[i].dir {
+        for n in f.nodes {
+            if child_of(path, n.path) { fail .NotEmpty }
+        }
+    }
+    let _ = f.nodes.try_remove(i)
+}
+
+/// The direct children of the directory at `path`, sorted by name.
+pub fn Fs.list(f: Fs, path: str) -> Vec<Entry> fails { FsError } {
+    check_name(path)?
+    let i = find_or_fail(f, path)?
+    if !f.nodes[i].dir { fail .NotDir }
+    let kids: Vec<str> = Vec.new()
+    for n in f.nodes {
+        if child_of(path, n.path) { kids.push(n.path.clone()) }
+    }
+    kids.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<Entry> = Vec.new()
+    for p in move kids {
+        let j = find_or_fail(f, p)?
+        out.push(Entry { name: base_name(p), dir: f.nodes[j].dir, size: size_of(f.nodes[j]) })
+    }
+    out
+}
+
+/// True when the path names a directory.
+pub fn Fs.is_dir(f: Fs, path: str) -> bool {
+    index_of(f, path) is .Some(i) && f.nodes[i].dir
+}

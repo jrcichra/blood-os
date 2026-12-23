@@ -1,0 +1,50 @@
+/// Graphics mode, through the Bochs/QEMU display adapter (`-vga std`).
+namespace bloodos.display
+
+pub const WIDTH: u64 = 1024
+pub const HEIGHT: u64 = 768
+
+/// The adapter's PCI ID: device 1111, vendor 1234.
+const ADAPTER: u32 = 0x11111234
+
+priv fn reg(index: u16, value: u16) -> () needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.outw(0x1CE, index)
+    bloodos.hw.Hw.outw(0x1CF, value)
+}
+
+/// Reads the 8x16 font the BIOS loaded for text mode. Call before `open`.
+pub fn font() -> Vec<u8> needs { bloodos.hw.Hw, std.Unsafe } {
+    // Point the CPU at plane 2, where text mode keeps its glyphs, then put it back.
+    let seq = [(2u8, 4u8), (4, 7)]
+    let gfx = [(4u8, 2u8), (5, 0), (6, 0)]
+    for (r, v) in seq { bloodos.hw.Hw.outb(0x3C4, r); bloodos.hw.Hw.outb(0x3C5, v) }
+    for (r, v) in gfx { bloodos.hw.Hw.outb(0x3CE, r); bloodos.hw.Hw.outb(0x3CF, v) }
+    let rows = std.ffi.Ptr.from_raw<u8>(0xA0000)
+    let out = Vec.with_capacity<u8>(4096)
+    // Each glyph has a 32-byte slot; only the first 16 rows are used.
+    for c in 0..256u64 { for y in 0..16u64 { out.push(rows.read_at(c * 32 + y)) } }
+    for (r, v) in [(2u8, 3u8), (4, 3)] { bloodos.hw.Hw.outb(0x3C4, r); bloodos.hw.Hw.outb(0x3C5, v) }
+    for (r, v) in [(4u8, 0u8), (5, 0x10), (6, 0x0E)] { bloodos.hw.Hw.outb(0x3CE, r); bloodos.hw.Hw.outb(0x3CF, v) }
+    out
+}
+
+/// Switches to 1024x768 true colour. Returns the framebuffer's address, or
+/// `.None` when there is no such adapter.
+pub fn open() -> Option<u64> needs { bloodos.hw.Hw } {
+    let .Some(slot) = bloodos.hw.pci_find(ADAPTER) else { return .None }
+    let at = (bloodos.hw.pci_read(slot, 0x10) & 0xFFFFFFF0).to_u64()
+    reg(4, 0)
+    reg(1, WIDTH.to_u16())
+    reg(2, HEIGHT.to_u16())
+    reg(3, 32)
+    reg(4, 0x41)
+    .Some(at)
+}
+
+/// Copies rows `from..to` of a full-screen picture to the display.
+pub fn show(at: u64, px: [u32], from: u64, to: u64) -> () needs { bloodos.hw.Hw } {
+    let end = if to > HEIGHT { HEIGHT } else { to }
+    if from < end && px.len() >= end * WIDTH {
+        bloodos.hw.Hw.copy(at + from * WIDTH * 4, px[from * WIDTH..end * WIDTH])
+    }
+}

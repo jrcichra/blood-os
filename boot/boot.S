@@ -1,0 +1,316 @@
+// Multiboot entry: 32-bit protected mode -> 64-bit long mode -> kmain (Blood).
+// Also the interrupt stubs. They only touch the tick counter and the key ring
+// buffer, so Blood code never runs inside a hardware interrupt.
+.set MB_FLAGS, 3                       // page-align modules, pass memory info
+.section .multiboot, "a"
+.align 4
+.long 0x1BADB002, MB_FLAGS, -(0x1BADB002 + MB_FLAGS)
+
+.section .text.boot, "ax"
+.code32
+.global _start
+_start:
+    cli
+    mov $stack_top, %esp
+    mov %eax, %esi                     // multiboot magic, kept out of cpuid/loops' way
+    mov %ebx, %ebp                     // multiboot info pointer
+    // Identity-map the first 4 GiB with 2 MiB pages.
+    mov $pdpt, %eax
+    or $3, %eax
+    mov %eax, pml4
+    mov $pd, %eax
+    or $3, %eax
+    mov $pdpt, %edi
+    mov $4, %ecx
+1:  mov %eax, (%edi)
+    add $4096, %eax
+    add $8, %edi
+    loop 1b
+    mov $pd, %edi
+    mov $0x83, %eax                    // present | writable | 2 MiB
+    mov $2048, %ecx
+2:  mov %eax, (%edi)
+    add $0x200000, %eax
+    add $8, %edi
+    loop 2b
+    mov $pml4, %eax
+    mov %eax, %cr3
+    mov %cr4, %eax
+    or $0x620, %eax                    // PAE | OSFXSR | OSXMMEXCPT
+    mov %eax, %cr4
+    mov $0xC0000080, %ecx              // EFER.LME
+    rdmsr
+    or $0x100, %eax
+    wrmsr
+    mov %cr0, %eax
+    and $0xFFFFFFFB, %eax              // clear EM
+    or $0x80010002, %eax               // PG | WP | MP
+    mov %eax, %cr0
+    lgdt gdt_ptr
+    ljmp $8, $long_mode
+
+.code64
+long_mode:
+    mov $16, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov %ax, %fs
+    mov %ax, %gs
+    mov $stack_top, %rsp
+    // TSS: interrupts switch to their own stack (IST1), because compiled Blood
+    // code may keep live data below %rsp (the red zone).
+    mov $tss, %rax
+    mov %ax, gdt_tss + 2
+    shr $16, %rax
+    mov %al, gdt_tss + 4
+    mov %ah, gdt_tss + 7
+    mov $24, %ax
+    ltr %ax
+    mov %esi, %edi
+    mov %ebp, %esi
+    call shim_start                    // C: thread-local block, heap, then kmain
+9:  cli
+    hlt
+    jmp 9b
+
+// ---- interrupts -----------------------------------------------------------
+.text
+.macro EXC n, code
+exc\n:
+    .if \code == 0
+    push $0
+    .endif
+    push $\n
+    jmp exc_common
+.endm
+EXC 0,0
+EXC 1,0
+EXC 2,0
+EXC 3,0
+EXC 4,0
+EXC 5,0
+EXC 6,0
+EXC 7,0
+EXC 8,1
+EXC 9,0
+EXC 10,1
+EXC 11,1
+EXC 12,1
+EXC 13,1
+EXC 14,1
+EXC 15,0
+EXC 16,0
+EXC 17,1
+EXC 18,0
+EXC 19,0
+EXC 20,0
+EXC 21,1
+EXC 22,0
+EXC 23,0
+EXC 24,0
+EXC 25,0
+EXC 26,0
+EXC 27,0
+EXC 28,0
+EXC 29,1
+EXC 30,1
+EXC 31,0
+exc_common:                            // vector, error code, rip are on the stack
+    mov 0(%rsp), %rdi
+    mov 8(%rsp), %rsi
+    mov 16(%rsp), %rdx
+    mov %cr2, %rcx
+    and $-16, %rsp
+    cld
+    call kfault
+1:  cli
+    hlt
+    jmp 1b
+
+irq_timer:
+    push %rax
+    incq ticks(%rip)
+    mov $0x20, %al
+    outb %al, $0x20
+    pop %rax
+    iretq
+
+irq_keyboard:
+    push %rax
+    push %rcx
+    push %rdx
+    inb $0x60, %al
+    mov key_head(%rip), %ecx
+    lea 1(%rcx), %edx
+    and $255, %edx
+    cmp key_tail(%rip), %edx
+    je 1f                              // full: drop the key
+    mov %al, key_ring(%rcx)
+    mov %edx, key_head(%rip)
+1:  mov $0x20, %al
+    outb %al, $0x20
+    pop %rdx
+    pop %rcx
+    pop %rax
+    iretq
+
+irq_mouse:
+    push %rax
+    push %rcx
+    push %rdx
+    inb $0x60, %al
+    mov mouse_head(%rip), %ecx
+    lea 1(%rcx), %edx
+    and $1023, %edx
+    cmp mouse_tail(%rip), %edx
+    je 1f
+    mov %al, mouse_ring(%rcx)
+    mov %edx, mouse_head(%rip)
+1:  mov $0x20, %al
+    outb %al, $0xA0
+    outb %al, $0x20
+    pop %rdx
+    pop %rcx
+    pop %rax
+    iretq
+
+irq_ignore:
+    push %rax
+    mov $0x20, %al
+    outb %al, $0xA0
+    outb %al, $0x20
+    pop %rax
+    iretq
+
+// ---- the hardware primitives Blood calls (extern service Hw) -----------------
+.global hw_outb, hw_inb, hw_outw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy
+hw_outb:  mov %edi, %edx; mov %esi, %eax; outb %al, %dx; ret
+hw_inb:   mov %edi, %edx; xor %eax, %eax; inb %dx, %al; ret
+hw_outw:  mov %edi, %edx; mov %esi, %eax; outw %ax, %dx; ret
+hw_outl:  mov %edi, %edx; mov %esi, %eax; outl %eax, %dx; ret
+hw_inl:   mov %edi, %edx; inl %dx, %eax; ret
+hw_ticks: mov ticks(%rip), %rax; ret
+hw_wait:  hlt; ret                      // sleep until the next interrupt
+hw_tsc:   rdtsc; shl $32, %rdx; or %rdx, %rax; ret
+hw_key:                                // next scancode, or -1
+    mov key_tail(%rip), %ecx
+    mov $-1, %eax
+    cmp key_head(%rip), %ecx
+    je 1f
+    movzbl key_ring(%rcx), %eax
+    inc %ecx
+    and $255, %ecx
+    mov %ecx, key_tail(%rip)
+1:  ret
+hw_mouse:                              // next byte from the mouse, or -1
+    mov mouse_tail(%rip), %ecx
+    mov $-1, %eax
+    cmp mouse_head(%rip), %ecx
+    je 1f
+    movzbl mouse_ring(%rcx), %eax
+    inc %ecx
+    and $1023, %ecx
+    mov %ecx, mouse_tail(%rip)
+1:  ret
+hw_copy:                               // (to address, from, count of u32): copy pixels out
+    mov %rdx, %rcx
+    rep movsl
+    ret
+hw_cpuid:                              // (leaf, reg 0..3 = eax ebx ecx edx)
+    push %rbx
+    mov %edi, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %esi
+    cmove %ebx, %eax
+    cmp $2, %esi
+    cmove %ecx, %eax
+    cmp $3, %esi
+    cmove %edx, %eax
+    pop %rbx
+    ret
+hw_vector:                             // address of the stub for vector %edi
+    cmp $48, %edi
+    jae 1f
+    mov %edi, %edi
+    mov vectors(,%rdi,8), %rax
+    ret
+1:  mov $irq_ignore, %eax
+    ret
+hw_idt_load:                           // (table address): load it, enable interrupts
+    sub $16, %rsp
+    movw $4095, (%rsp)
+    mov %rdi, 2(%rsp)
+    lidt (%rsp)
+    add $16, %rsp
+    sti
+    ret
+
+// ---- setjmp/longjmp, which Blood uses to unwind out of a trap ----------------
+.global _setjmp, _longjmp
+_setjmp:
+    mov %rbx, 0(%rdi); mov %rbp, 8(%rdi); mov %r12, 16(%rdi); mov %r13, 24(%rdi)
+    mov %r14, 32(%rdi); mov %r15, 40(%rdi)
+    lea 8(%rsp), %rax; mov %rax, 48(%rdi)
+    mov (%rsp), %rax; mov %rax, 56(%rdi)
+    xor %eax, %eax
+    ret
+_longjmp:
+    mov %esi, %eax
+    test %eax, %eax
+    jnz 1f
+    inc %eax
+1:  mov 0(%rdi), %rbx; mov 8(%rdi), %rbp; mov 16(%rdi), %r12; mov 24(%rdi), %r13
+    mov 32(%rdi), %r14; mov 40(%rdi), %r15; mov 48(%rdi), %rsp
+    jmp *56(%rdi)
+
+.section .rodata
+.align 8
+vectors:
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .quad exc\n
+.endr
+    .quad irq_timer, irq_keyboard
+    .rept 10
+    .quad irq_ignore
+    .endr
+    .quad irq_mouse, irq_ignore, irq_ignore, irq_ignore
+
+.data
+.align 8
+gdt:
+    .quad 0
+    .quad 0x00AF9A000000FFFF           // 64-bit code
+    .quad 0x00CF92000000FFFF           // data
+gdt_tss:
+    .word 103, 0
+    .byte 0, 0x89, 0, 0
+    .long 0, 0
+gdt_ptr:
+    .word gdt_ptr - gdt - 1
+    .quad gdt
+.align 16
+tss:
+    .skip 36                           // reserved, rsp0-2, reserved
+    .quad irq_stack_top                // ist1
+    .skip 58                           // ist2-7, reserved
+    .word 104                          // no I/O permission map
+ticks: .quad 0
+key_head: .long 0
+key_tail: .long 0
+mouse_head: .long 0
+mouse_tail: .long 0
+
+.bss
+.align 4096
+pml4: .skip 4096
+pdpt: .skip 4096
+pd:   .skip 4096 * 4
+.skip 262144
+stack_top:
+.skip 16384
+irq_stack_top:
+key_ring: .skip 256
+mouse_ring: .skip 1024
+.section .note.GNU-stack, "", @progbits

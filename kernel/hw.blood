@@ -1,0 +1,104 @@
+/// The machine: port I/O, interrupts and raw memory. Everything `Unsafe` in the
+/// kernel is in this file and `screen.blood`.
+namespace bloodos.hw
+
+/// Assembly primitives in `boot/boot.S` and the heap counter in `boot/shim.c`.
+extern service Hw {
+    fn outb(port: u16, value: u8) -> () = "hw_outb";
+    fn inb(port: u16) -> u8 = "hw_inb";
+    fn outw(port: u16, value: u16) -> () = "hw_outw";
+    fn outl(port: u16, value: u32) -> () = "hw_outl";
+    fn inl(port: u16) -> u32 = "hw_inl";
+    fn ticks() -> u64 = "hw_ticks";
+    fn wait() -> () = "hw_wait";
+    fn tsc() -> u64 = "hw_tsc";
+    fn key() -> i32 = "hw_key";
+    fn mouse() -> i32 = "hw_mouse";
+    /// Copies pixels to a physical address (a slice crosses as pointer and count).
+    fn copy(to: u64, from: [u32]) -> () = "hw_copy";
+    fn cpuid(leaf: u32, reg: u32) -> u32 = "hw_cpuid";
+    fn vector(n: u32) -> u64 = "hw_vector";
+    fn idt_load(table: u64) -> () = "hw_idt_load";
+    fn heap_free() -> u64 = "hw_heap_free";
+}
+
+/// Timer interrupts per second.
+pub const HZ: u64 = 100
+
+/// Where the interrupt table lives: a page of low memory the BIOS leaves unused.
+const IDT: u64 = 0x1000
+
+/// Remaps the interrupt controller, starts the timer, fills the interrupt table
+/// and turns interrupts on.
+pub fn init() -> () needs { Hw, std.Unsafe } {
+    // Hardware interrupts 0-15 become vectors 32-47, clear of the CPU's own.
+    for (port, value) in [
+        (0x20u16, 0x11u8), (0xA0, 0x11), (0x21, 32), (0xA1, 40), (0x21, 4), (0xA1, 2),
+        (0x21, 1), (0xA1, 1), (0x21, 0xF8), (0xA1, 0xEF),
+    ] { Hw.outb(port, value) }
+    let divisor = 1193182 / HZ
+    Hw.outb(0x43, 0x36)
+    Hw.outb(0x40, divisor.to_u8())
+    Hw.outb(0x40, (divisor >> 8).to_u8())
+
+    let idt = std.ffi.MutPtr.from_raw<u64>(IDT)
+    for n in 0..256u64 {
+        let at = Hw.vector(n.to_u32())
+        // offset 0-15 | code selector 8 | stack 1 | interrupt gate | offset 16-31
+        idt.write_at(n * 2, (at & 0xFFFF) | (8 << 16) | (1 << 32) | (0x8E << 40) | (((at >> 16) & 0xFFFF) << 48))
+        idt.write_at(n * 2 + 1, at >> 32)
+    }
+    Hw.idt_load(IDT)
+}
+
+/// Reads a 32-bit register of a PCI device.
+pub fn pci_read(slot: u64, reg: u64) -> u32 needs { Hw } {
+    Hw.outl(0xCF8, (0x80000000 | (slot << 11) | (reg & 0xFC)).to_u32())
+    Hw.inl(0xCFC)
+}
+
+pub fn pci_write(slot: u64, reg: u64, value: u32) -> () needs { Hw } {
+    Hw.outl(0xCF8, (0x80000000 | (slot << 11) | (reg & 0xFC)).to_u32())
+    Hw.outl(0xCFC, value)
+}
+
+/// The slot of the first device on bus 0 with this `device << 16 | vendor` ID.
+pub fn pci_find(id: u32) -> Option<u64> needs { Hw } {
+    for slot in 0..32u64 { if pci_read(slot, 0) == id { return .Some(slot) } }
+    .None
+}
+
+/// Sleeps the CPU for at least `ms` milliseconds.
+pub fn sleep(ms: u64) -> () needs { Hw } {
+    let end = Hw.ticks() + (ms * HZ + 999) / 1000
+    while Hw.ticks() < end { Hw.wait() }
+}
+
+/// Reads one battery-backed clock register, decoding BCD.
+priv fn cmos(reg: u8) -> u64 needs { Hw } {
+    Hw.outb(0x70, reg)
+    let v = Hw.inb(0x71).to_u64()
+    (v >> 4) * 10 + (v & 15)
+}
+
+/// The date and time as `2026-12-23 04:05:06` (UTC under QEMU).
+pub fn now() -> str needs { Hw } {
+    Hw.outb(0x70, 0x0A)
+    while Hw.inb(0x71) & 0x80 != 0 { Hw.outb(0x70, 0x0A) }
+    let day = "20${two(cmos(9))}-${two(cmos(8))}-${two(cmos(7))}"
+    "$day ${two(cmos(4))}:${two(cmos(2))}:${two(cmos(0))}"
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn reboot() -> () needs { Hw } {
+    Hw.outb(0x64, 0xFE)
+    while true { Hw.wait() }
+}
+
+/// ACPI power-off at the ports QEMU's `pc` and `q35` machines use.
+pub fn poweroff() -> () needs { Hw } {
+    Hw.outw(0x604, 0x2000)
+    Hw.outw(0xB004, 0x2000)
+    while true { Hw.wait() }
+}

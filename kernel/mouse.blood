@@ -1,0 +1,63 @@
+/// The PS/2 mouse.
+namespace bloodos.mouse
+
+pub struct Mouse {
+    x: i64
+    y: i64
+    /// The furthest the pointer can go.
+    max_x: i64
+    max_y: i64
+    left: bool = false
+    right: bool = false
+    packet: Vec<u8> = []
+}
+
+/// Adds one byte of a 3-byte packet. True when it completed one.
+pub fn Mouse.byte(mut m: Mouse, b: u8) -> bool {
+    // Bit 3 is always set in the first byte, which is how to get back in step.
+    if m.packet.len() == 0 && b & 8 == 0 { return false }
+    m.packet.push(b)
+    if m.packet.len() < 3 { return false }
+    let flags = m.packet[0]
+    let dx = m.packet[1].to_i64() - (if flags & 0x10 != 0 { 256 } else { 0 })
+    let dy = m.packet[2].to_i64() - (if flags & 0x20 != 0 { 256 } else { 0 })
+    m.packet.clear()
+    if flags & 0xC0 != 0 { return false } // overflowed: the distances are junk
+    m.x = std.num.clamp(m.x + dx, 0, m.max_x)
+    m.y = std.num.clamp(m.y - dy, 0, m.max_y)
+    m.left = flags & 1 != 0
+    m.right = flags & 2 != 0
+    true
+}
+
+/// Reads one packet's worth of movement. True when something changed.
+pub fn Mouse.poll(mut m: Mouse) -> bool needs { bloodos.hw.Hw } {
+    while true {
+        let b = bloodos.hw.Hw.mouse()
+        if b < 0 { return false }
+        if m.byte(b.to_u8()) { return true }
+    }
+    false
+}
+
+priv fn ready() -> () needs { bloodos.hw.Hw } {
+    for _ in 0..100000u64 { if bloodos.hw.Hw.inb(0x64) & 2 == 0 { return } }
+}
+
+/// Turns the mouse on. The keyboard controller sits between it and the CPU.
+pub fn init() -> () needs { bloodos.hw.Hw } {
+    ready()
+    bloodos.hw.Hw.outb(0x64, 0xA8)
+    ready()
+    bloodos.hw.Hw.outb(0x64, 0x60) // controller settings: both interrupts, translate keys
+    ready()
+    bloodos.hw.Hw.outb(0x60, 0x47)
+    for command in [0xF6u8, 0xF4] { // defaults, then start reporting
+        ready()
+        bloodos.hw.Hw.outb(0x64, 0xD4)
+        ready()
+        bloodos.hw.Hw.outb(0x60, command)
+        bloodos.hw.sleep(20)
+        while bloodos.hw.Hw.mouse() >= 0 {} // its acknowledgements
+    }
+}

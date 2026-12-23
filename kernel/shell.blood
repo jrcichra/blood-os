@@ -1,0 +1,188 @@
+/// The machine's state, and the command line that drives it.
+namespace bloodos.shell
+
+pub struct System {
+    screen: bloodos.screen.Screen
+    keys: bloodos.keyboard.Keyboard
+    files: bloodos.fs.Fs
+    cwd: str = "/"
+    /// Earlier command lines, oldest first.
+    history: Vec<str> = []
+    heap: u64
+}
+
+const HELP: str = """
+  ls [DIR]  cd DIR  pwd  mkdir DIR       look around
+  cat FILE  write FILE TEXT  rm PATH     files (kept in memory until power off)
+  edit FILE                              full-screen editor
+  basic [FILE]                           BASIC, or run a program from a file
+  snake                                  you know this one
+  echo TEXT  clear  date  uptime  mem  cpu
+  crash  reboot  off
+"""
+
+const WELCOME: str = """
+Welcome to BloodOS.
+
+Everything above the boot code is written in Blood.
+Try:  basic /demo/primes.bas
+      edit /demo/primes.bas
+      snake
+"""
+
+const PRIMES: str = """
+10 REM primes below 100
+20 FOR N = 2 TO 99
+30 FOR D = 2 TO N - 1
+40 IF N % D = 0 THEN GOTO 70
+50 NEXT D
+60 PRINT N; " ";
+70 NEXT N
+80 PRINT
+"""
+
+/// A fresh file system with something in it to try.
+pub fn demo_files() -> bloodos.fs.Fs {
+    let f = bloodos.fs.Fs.new()
+    try {
+        f.write("/welcome.txt", WELCOME)?
+        f.mkdir("/demo")?
+        f.write("/demo/primes.bas", PRIMES)?
+    } catch { _ => {} }
+    f
+}
+
+/// Splits a line into its first word and the rest, both trimmed.
+pub fn split(line: str) -> (str, str) {
+    let t = line.trim().clone()
+    for i in 0..t.len() {
+        if t.byte(i) == ' ' { return (t[0..i].clone(), t[i + 1..t.len()].trim().clone()) }
+    }
+    (t, "")
+}
+
+/// Reads one line. Up and Down walk through `history`.
+pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsafe } {
+    let line: str = ""
+    let at = sys.history.len()
+    while true {
+        let next = match sys.keys.next() {
+            .Enter => { sys.screen.print("\n"); return line }
+            .Backspace => if line.len() > 0 { line[0..line.len() - 1].clone() } else { "" }
+            .Char(c) => if line.len() < 70 { "$line${char(c)}" } else { line.clone() }
+            .Up => { if at > 0 { at -= 1 }; sys.history.get_cloned(at) ?? "" }
+            .Down => { if at < sys.history.len() { at += 1 }; sys.history.get_cloned(at) ?? "" }
+            _ => line.clone(),
+        }
+        // Repaint only what changed.
+        let same: u64 = 0
+        while same < line.len() && same < next.len() && line.byte(same) == next.byte(same) { same += 1 }
+        for _ in same..line.len() { sys.screen.print("\x08") }
+        sys.screen.print(next[same..next.len()])
+        line = next
+    }
+    line
+}
+
+/// One ASCII character as text.
+priv fn char(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c)
+    b.to_str() ?? ""
+}
+
+/// Runs one command line and records it.
+pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let (cmd, rest) = split(line)
+    if cmd.len() == 0 { return }
+    if sys.history.len() >= 50 { let _ = try sys.history.remove(0) }
+    sys.history.push(line.clone())
+    try { sys.command(cmd, rest)? } catch { e => sys.screen.color(.LightRed, "$cmd: ${explain(e)}\n") }
+}
+
+pub fn explain(e: bloodos.fs.FsError) -> str {
+    match e {
+        .NotFound => "no such file or directory",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory is not empty",
+        .BadName => "bad name",
+        .TooBig => "too big",
+    }
+}
+
+priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } fails { bloodos.fs.FsError } {
+    let path = bloodos.fs.resolve(sys.cwd, rest)
+    match cmd {
+        "help" => sys.screen.print(HELP),
+        "echo" => sys.screen.println(rest),
+        "clear" => sys.screen.clear(),
+        "pwd" => { let d = sys.cwd.clone(); sys.screen.println(d) }
+        "cd" => { if !sys.files.is_dir(path) { fail .NotDir }; sys.cwd = path }
+        "ls" => {
+            for e in sys.files.list(path)? {
+                if e.dir { sys.screen.color(.LightBlue, "  ${e.name}/\n") }
+                else { sys.screen.println("  ${e.name}  ${e.size}") }
+            }
+        }
+        "mkdir" => sys.files.mkdir(path)?,
+        "rm" => sys.files.remove(path)?,
+        "cat" => { let t = sys.files.read(path)?; sys.screen.print(t); if !t.ends_with("\n") { sys.screen.print("\n") } }
+        "write" => {
+            let (name, text) = split(rest)
+            sys.files.write(bloodos.fs.resolve(sys.cwd, name), "$text\n")?
+        }
+        "edit" => {
+            let old = try { sys.files.read(path)? } catch { bloodos.fs.FsError.NotFound => "", _ => ? }
+            if bloodos.edit.edit(mut sys, path, old) is .Some(text) { sys.files.write(path, text)? }
+        }
+        "basic" => if rest.len() == 0 { sys.basic() } else { let t = sys.files.read(path)?; sys.screen.print(run_basic(t)) }
+        "snake" => { let n = bloodos.snake.play(mut sys); sys.screen.println("You scored $n.") }
+        "date" => sys.screen.println(bloodos.hw.now()),
+        "uptime" => {
+            let s = bloodos.hw.Hw.ticks() / bloodos.hw.HZ
+            sys.screen.println("up ${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}")
+        }
+        "mem" => {
+            let free = bloodos.hw.Hw.heap_free()
+            sys.screen.println("${free / 1024} KiB free of ${sys.heap / 1024} KiB (${(sys.heap - free) / 1024} KiB used)")
+        }
+        "cpu" => sys.screen.println(cpu_name()),
+        "crash" => {
+            let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)
+            sys.screen.println("read ${p.read()}")
+        }
+        "reboot" => bloodos.hw.reboot(),
+        "off" => bloodos.hw.poweroff(),
+        _ => sys.screen.color(.LightRed, "unknown command: $cmd (try help)\n"),
+    }
+}
+
+/// Loads a program file and runs it.
+pub fn run_basic(text: str) -> str {
+    let b = bloodos.basic.Basic.new()
+    for line in text.lines() { if line.trim().len() > 0 { let _ = b.enter(line) } }
+    b.enter("RUN")
+}
+
+priv fn System.basic(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    sys.screen.println("BASIC. RUN, LIST, NEW, or BYE to leave.")
+    let b = bloodos.basic.Basic.new()
+    while true {
+        sys.screen.color(.Yellow, "] ")
+        let line = sys.read_line()
+        if line.trim() == "bye" || line.trim() == "BYE" { return }
+        sys.screen.print(b.enter(line))
+    }
+}
+
+/// The processor's brand string, from CPUID.
+pub fn cpu_name() -> str needs { bloodos.hw.Hw } {
+    let b = std.bytes.Bytes.new()
+    for leaf in [0x80000002u32, 0x80000003, 0x80000004] {
+        for reg in 0..4u32 { b.push_u32_le(bloodos.hw.Hw.cpuid(leaf, reg)) }
+    }
+    while b.len() > 0 && b.view_of()[b.len() - 1] == 0 { b.truncate(b.len() - 1) }
+    (b.to_str() ?? "unknown").trim().clone()
+}

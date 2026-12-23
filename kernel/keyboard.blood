@@ -1,0 +1,94 @@
+/// Keys from the PS/2 keyboard or the serial port.
+namespace bloodos.keyboard
+
+@derive(Copy, Eq, Show)
+pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right }
+
+pub struct Keyboard {
+    shift: bool = false
+    caps: bool = false
+    extended: bool = false
+    /// Progress through a serial `ESC [ X` sequence.
+    escape: u64 = 0
+    /// Polls since a lone ESC arrived.
+    quiet: u64 = 0
+}
+
+const PLAIN: str = "..1234567890-=..qwertyuiop[]..asdfghjkl;'`.\\zxcvbnm,./.*. "
+const SHIFTED: str = "..!@#$$%^&*()_+..QWERTYUIOP{}..ASDFGHJKL:\"~.|ZXCVBNM<>?.*. "
+
+/// Turns one scancode (set 1) into a key press, tracking shift and caps lock.
+pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
+    if code == 0xE0 { k.extended = true; return .None }
+    let extended = k.extended
+    k.extended = false
+    if extended {
+        return match code {
+            0x48 => .Some(.Up), 0x50 => .Some(.Down), 0x4B => .Some(.Left), 0x4D => .Some(.Right),
+            0x1C => .Some(.Enter), 0x35 => .Some(.Char('/')), _ => .None,
+        }
+    }
+    match code {
+        0x2A | 0x36 => { k.shift = true; .None }
+        0xAA | 0xB6 => { k.shift = false; .None }
+        0x3A => { k.caps = !k.caps; .None }
+        0x01 => .Some(.Escape),
+        0x0E => .Some(.Backspace),
+        0x1C => .Some(.Enter),
+        0x0F | 0x1D | 0x38 => .None,
+        _ => {
+            if code.to_u64() >= PLAIN.len() { return .None }
+            let c = PLAIN.byte(code.to_u64())
+            let letter = c >= 'a' && c <= 'z'
+            let up = if letter { k.shift != k.caps } else { k.shift }
+            .Some(.Char(if up { SHIFTED.byte(code.to_u64()) } else { c }))
+        }
+    }
+}
+
+/// Turns one byte from a serial terminal into a key press.
+pub fn Keyboard.serial(mut k: Keyboard, b: u8) -> Option<Key> {
+    if k.escape == 1 && b == '[' { k.escape = 2; return .None }
+    if k.escape == 2 {
+        k.escape = 0
+        return match b { 'A' => .Some(.Up), 'B' => .Some(.Down), 'C' => .Some(.Right), 'D' => .Some(.Left), _ => .None }
+    }
+    k.escape = 0
+    match b {
+        27 => { k.escape = 1; k.quiet = 0; .None }
+        '\r' | '\n' => .Some(.Enter),
+        8 | 127 => .Some(.Backspace),
+        _ => if b >= 32 && b < 127 { .Some(.Char(b)) } else { .None },
+    }
+}
+
+/// An ESC with nothing after it was the Escape key, not the start of an arrow key.
+/// Waits for a second quiet poll, since the rest of a sequence can arrive late.
+pub fn Keyboard.lone_escape(mut k: Keyboard) -> Option<Key> {
+    if k.escape != 1 { return .None }
+    k.quiet += 1
+    if k.quiet < 2 { return .None }
+    k.escape = 0
+    .Some(.Escape)
+}
+
+/// The next key press, if there is one.
+pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
+    loop {
+        let code = bloodos.hw.Hw.key()
+        if code < 0 { break }
+        if k.scancode(code.to_u8()) is .Some(key) { return .Some(key) }
+    }
+    while bloodos.hw.Hw.inb(0x3FD) & 1 != 0 {
+        if k.serial(bloodos.hw.Hw.inb(0x3F8)) is .Some(key) { return .Some(key) }
+    }
+    k.lone_escape()
+}
+
+/// Sleeps until a key is pressed. The timer wakes the CPU to check the serial port.
+pub fn Keyboard.next(mut k: Keyboard) -> Key needs { bloodos.hw.Hw } {
+    loop {
+        if k.poll() is .Some(key) { return key }
+        bloodos.hw.Hw.wait()
+    }
+}

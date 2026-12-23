@@ -1,0 +1,261 @@
+namespace bloodos.snake
+
+/// True when the food is not on any snake cell.
+fn food_free(g: Game) -> bool {
+    for c in g.snake.view_of() { if c.0 == g.food.0 && c.1 == g.food.1 { return false } }
+    true
+}
+
+/// A snake filling rows 0..=15 in a serpentine, head at (77, 15).
+fn long_game(seed: u64) -> Game {
+    let snake = Vec.new<(u64, u64)>()
+    for row in 0..16 {
+        for i in 0..78 {
+            let x = if row % 2 == 0 { 77 - i } else { i }
+            snake.push((x, row))
+        }
+    }
+    snake.reverse() // the last cell pushed becomes the head: (77, 15)
+    Game {
+        snake: snake,
+        food: (0, 0),
+        dir: .Right,
+        pending: Vec.new<Dir>(),
+        qhead: 0,
+        score: 0,
+        over: false,
+        rnd: seed | 1,
+    }
+}
+
+test "a new game starts in the middle, moving right" {
+    let g = Game.new(42)
+    assert g.snake.len() == 3
+    assert g.snake[0] == (39, 11)
+    assert g.snake[1] == (38, 11)
+    assert g.snake[2] == (37, 11)
+    assert g.dir == .Right
+    assert g.score == 0
+    assert !g.over
+    assert g.food.0 < W && g.food.1 < H
+    assert food_free(g)
+}
+
+test "seed 0 works" {
+    let g = Game.new(0)
+    assert g.rnd != 0
+    assert g.food.0 < W && g.food.1 < H
+    assert food_free(g)
+    g.step()
+    assert !g.over
+    assert g.snake[0] == (40, 11)
+}
+
+test "step moves one cell and the body follows" {
+    let g = Game.new(42)
+    g.step()
+    assert g.snake[0] == (40, 11)
+    assert g.snake[1] == (39, 11)
+    assert g.snake[2] == (38, 11)
+    assert g.snake.len() == 3
+    assert g.score == 0
+    g.turn(.Up)
+    g.step()
+    assert g.snake[0] == (40, 10)
+    assert g.snake[1] == (40, 11)
+}
+
+test "turning straight back into itself is ignored" {
+    let g = Game.new(42)
+    g.turn(.Left)
+    assert g.dir == .Right
+    assert g.pending.is_empty()
+    g.step()
+    assert !g.over
+    assert g.snake[0] == (40, 11)
+}
+
+test "two quick turns between steps both apply, in order" {
+    let g = Game.new(42)
+    g.turn(.Up)
+    g.turn(.Left)
+    g.step()
+    assert g.dir == .Up
+    assert g.snake[0] == (39, 10)
+    assert !g.over
+    g.step()
+    assert g.dir == .Left
+    assert g.snake[0] == (38, 10)
+    assert !g.over
+}
+
+test "a reversal is checked against the queued turn, not the current one" {
+    let g = Game.new(42)
+    g.turn(.Up)
+    g.turn(.Down) // opposite of the queued Up: ignored
+    g.step()
+    assert g.dir == .Up
+    assert g.snake[0] == (39, 10)
+    g.step() // no turns left queued: keeps going Up
+    assert g.dir == .Up
+    assert g.snake[0] == (39, 9)
+    assert !g.over
+}
+
+test "at most two turns wait between steps" {
+    let g = Game.new(42)
+    g.turn(.Up)
+    g.turn(.Left)
+    g.turn(.Down) // queue full: dropped
+    g.step()
+    assert g.dir == .Up
+    g.step()
+    assert g.dir == .Left
+    assert g.snake[0] == (38, 10)
+    // The queue is empty again, so new turns apply.
+    g.turn(.Up)
+    g.step()
+    assert g.dir == .Up
+    assert g.snake[0] == (38, 9)
+}
+
+test "walls kill on all four sides" {
+    // Right wall: after 38 steps the head is at x = 77; one more dies.
+    let g = Game.new(1)
+    for _ in 0..38 { g.step() }
+    assert !g.over
+    assert g.snake[0] == (77, 11)
+    g.step()
+    assert g.over
+
+    // Top wall: from y = 11, eleven steps up reach y = 0.
+    let g = Game.new(2)
+    g.turn(.Up)
+    for _ in 0..11 { g.step() }
+    assert !g.over
+    assert g.snake[0].1 == 0
+    g.step()
+    assert g.over
+
+    // Bottom wall: from y = 11, ten steps down reach y = 21.
+    let g = Game.new(3)
+    g.turn(.Down)
+    for _ in 0..10 { g.step() }
+    assert !g.over
+    assert g.snake[0].1 == 21
+    g.step()
+    assert g.over
+
+    // Left wall: right 5, up 1, then left 44 steps reach x = 0.
+    let g = Game.new(4)
+    for _ in 0..5 { g.step() }
+    g.turn(.Up)
+    g.step()
+    g.turn(.Left)
+    for _ in 0..44 { g.step() }
+    assert !g.over
+    assert g.snake[0].0 == 0
+    g.step()
+    assert g.over
+}
+
+test "running into its own body kills" {
+    let g = Game.new(42)
+    // Eat three times moving right, so the snake is six cells long.
+    for _ in 0..3 {
+        let head = g.snake[0]
+        let (dx, dy) = delta(g.dir)
+        g.food = ((head.0.to_i64() + dx).to_u64(), (head.1.to_i64() + dy).to_u64())
+        g.step()
+        assert !g.over
+    }
+    assert g.snake.len() == 6
+    g.turn(.Up)
+    g.step()
+    g.turn(.Left)
+    g.step()
+    assert !g.over
+    g.turn(.Down)
+    g.step()
+    assert g.over
+}
+
+test "moving into the cell the tail is leaving is allowed" {
+    // A 2x2 block: the head steps onto the tail cell, which is vacated.
+    let g = Game {
+        snake: Vec.new<(u64, u64)>(),
+        food: (50, 20),
+        dir: .Down,
+        pending: Vec.new<Dir>(),
+        qhead: 0,
+        score: 0,
+        over: false,
+        rnd: 7,
+    }
+    g.snake.push((10, 10))
+    g.snake.push((11, 10))
+    g.snake.push((11, 11))
+    g.snake.push((10, 11)) // tail
+    g.step()
+    assert !g.over
+    assert g.snake.len() == 4
+    assert g.snake[0] == (10, 11)
+    assert g.snake[1] == (10, 10)
+    assert g.snake[2] == (11, 10)
+    assert g.snake[3] == (11, 11)
+}
+
+test "eating grows by one, adds ten and refoods" {
+    let g = Game.new(42)
+    let head = g.snake[0]
+    let old_food = g.food
+    g.food = (head.0 + 1, head.1)
+    g.step()
+    assert !g.over
+    assert g.score == 10
+    assert g.snake.len() == 4
+    assert g.snake[0] == (head.0 + 1, head.1)
+    assert g.snake[1] == head
+    // The old food cell is now the head, so the new food moved and is free.
+    assert g.food != old_food
+    assert g.food.0 < W && g.food.1 < H
+    assert food_free(g)
+}
+
+test "food never lands on the snake: many seeds" {
+    for seed in 0..=127 {
+        let g = Game.new(seed)
+        assert g.food.0 < W && g.food.1 < H
+        assert food_free(g)
+    }
+}
+
+test "food never lands on the snake: long snake" {
+    for seed in 0..=63 {
+        let g = long_game(seed)
+        // The snake covers 1248 of the 1716 cells.
+        assert g.snake.len() == 16 * 78
+        // Eat the one free cell below the head: this places new food.
+        g.dir = .Down
+        g.food = (77, 16)
+        g.step()
+        assert !g.over
+        assert g.score == 10
+        assert g.food.0 < W && g.food.1 < H
+        assert food_free(g)
+    }
+}
+
+test "game over freezes the game" {
+    let g = Game.new(42)
+    for _ in 0..39 { g.step() } // died at the right wall
+    assert g.over
+    let head = g.snake[0]
+    let score = g.score
+    g.turn(.Up)
+    g.step()
+    assert g.over
+    assert g.snake[0] == head
+    assert g.score == score
+    assert g.pending.is_empty()
+}

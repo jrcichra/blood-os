@@ -1,0 +1,245 @@
+namespace bloodos.edit
+
+test "from_text splits on newlines, empty text is one empty line" {
+    let b = Buffer.from_text("")
+    assert b.lines.len() == 1
+    assert b.lines[0] == ""
+    let b = Buffer.from_text("a")
+    assert b.lines.len() == 1
+    let b = Buffer.from_text("a\nb")
+    assert b.lines.len() == 2
+    assert b.lines[0] == "a"
+    assert b.lines[1] == "b"
+    // Trailing newline keeps the empty last line.
+    let b = Buffer.from_text("a\n")
+    assert b.lines.len() == 2
+    assert b.lines[1] == ""
+    let b = Buffer.from_text("\n")
+    assert b.lines.len() == 2
+}
+
+test "to_text joins with newlines and round trips" {
+    for t in ["", "a", "a\nb", "a\n\nb", "\n", "a\n", "a\n\n", "hello world", "x\ny\nz\n"] {
+        let b = Buffer.from_text(t)
+        assert b.to_text() == t
+    }
+    let b = Buffer.from_text("ab")
+    b.cx = 2
+    b.key(.Char('c'))
+    assert b.to_text() == "abc"
+}
+
+test "Char inserts at the cursor" {
+    let b = Buffer.from_text("ad")
+    b.cx = 1
+    b.key(.Char('b'))
+    assert b.to_text() == "abd"
+    assert b.cx == 2
+    assert b.modified
+    // Insert at the end.
+    b.key(.Char('c'))
+    assert b.to_text() == "abcd"
+    // Insert at the start of a later line.
+    let b = Buffer.from_text("ab\ncd")
+    b.cy = 1
+    b.key(.Char('Z'))
+    assert b.to_text() == "ab\nZcd"
+}
+
+test "Enter splits the line at the cursor" {
+    let b = Buffer.from_text("abcd")
+    b.cx = 2
+    b.key(.Enter)
+    assert b.lines.len() == 2
+    assert b.lines[0] == "ab"
+    assert b.lines[1] == "cd"
+    assert b.cy == 1
+    assert b.cx == 0
+    assert b.modified
+    // Split at the start and at the end.
+    let b = Buffer.from_text("ab")
+    b.key(.Enter)
+    assert b.to_text() == "\nab"
+    let b = Buffer.from_text("ab")
+    b.cx = 2
+    b.key(.Enter)
+    assert b.to_text() == "ab\n"
+    // Splitting the middle line keeps the others.
+    let b = Buffer.from_text("a\nbb\nc")
+    b.cy = 1
+    b.cx = 1
+    b.key(.Enter)
+    assert b.to_text() == "a\nb\nb\nc"
+    assert b.cy == 2
+}
+
+test "Backspace deletes a character or joins lines" {
+    let b = Buffer.from_text("abc")
+    b.cx = 2
+    b.key(.Backspace)
+    assert b.to_text() == "ac"
+    assert b.cx == 1
+    assert b.modified
+    // At the start of the first line nothing happens.
+    let b = Buffer.from_text("ab")
+    b.key(.Backspace)
+    assert b.to_text() == "ab"
+    assert b.cx == 0
+    // At the start of a later line, join with the previous line.
+    let b = Buffer.from_text("ab\ncd")
+    b.cy = 1
+    b.key(.Backspace)
+    assert b.to_text() == "abcd"
+    assert b.cx == 2
+    assert b.cy == 0
+    // Joining an empty line into the previous one deletes it.
+    let b = Buffer.from_text("a\n\nb")
+    b.cy = 1
+    b.key(.Backspace)
+    assert b.to_text() == "a\nb"
+    assert b.cx == 1
+    assert b.cy == 0
+    // Joining onto an empty line: it takes the next line's text.
+    let b = Buffer.from_text("a\n\nb")
+    b.cy = 2
+    b.key(.Backspace)
+    assert b.to_text() == "a\nb"
+    assert b.cx == 0
+    assert b.cy == 1
+    // Deleting the last character of a joined line still works.
+    let b = Buffer.from_text("ab\ncd")
+    b.cy = 1
+    b.key(.Backspace)
+    b.key(.Backspace)
+    assert b.to_text() == "acd" // the 'b' went, not the 'd'
+    assert b.cx == 1
+    assert b.cy == 0
+}
+
+test "Left and Right wrap across line ends" {
+    let b = Buffer.from_text("ab\ncd")
+    // Right past the end of a line moves to the next line.
+    b.cx = 2
+    b.key(.Right)
+    assert b.cy == 1
+    assert b.cx == 0
+    // Left at the start of a line moves to the end of the previous one.
+    b.key(.Left)
+    assert b.cy == 0
+    assert b.cx == 2
+    // Left at the very start does nothing.
+    b.key(.Left)
+    b.key(.Left)
+    assert b.cx == 0
+    assert b.cy == 0
+    // Right at the very end does nothing.
+    let b = Buffer.from_text("ab")
+    b.cx = 2
+    b.key(.Right)
+    assert b.cx == 2
+    assert b.cy == 0
+    // Right within a line just moves.
+    let b = Buffer.from_text("ab")
+    b.key(.Right)
+    assert b.cx == 1
+}
+
+test "Up and Down clamp the column and stop at the edges" {
+    let b = Buffer.from_text("abcdef\ng\nhi")
+    b.cy = 2
+    b.cx = 4
+    b.key(.Up)
+    assert b.cy == 1
+    assert b.cx == 1 // clamped to the length of "g"
+    b.key(.Up)
+    assert b.cy == 0
+    assert b.cx == 1
+    b.key(.Down)
+    assert b.cy == 1
+    assert b.cx == 1
+    // Down clamps too.
+    let b = Buffer.from_text("a\nlong line")
+    b.cx = 3
+    b.key(.Down)
+    assert b.cy == 1
+    assert b.cx == 3
+    // Edges: Up on the first line, Down on the last.
+    b.key(.Up)
+    assert b.cy == 0
+    let b = Buffer.from_text("a")
+    b.key(.Down)
+    assert b.cy == 0
+    b.key(.Up)
+    assert b.cy == 0
+}
+
+test "vertical scrolling keeps the cursor in 23 rows" {
+    let lines = Vec.new<str>()
+    for i in 0..30u64 { lines.push("line $i") }
+    let b = Buffer { lines }
+    assert b.top == 0
+    // Move down past the last visible row.
+    for _ in 0..23u64 { b.key(.Down) }
+    assert b.cy == 23
+    assert b.top == 1
+    assert b.cy >= b.top
+    assert b.cy < b.top + 23
+    // Keep going to the bottom.
+    for _ in 0..10u64 { b.key(.Down) }
+    assert b.cy == 29
+    assert b.top == 7 // 29 is the last visible row
+    // Scroll back up.
+    for _ in 0..30u64 { b.key(.Up) }
+    assert b.cy == 0
+    assert b.top == 0
+}
+
+test "horizontal scrolling keeps the cursor in 80 columns" {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..100u64 { long.push_byte('x') }
+    let b = Buffer.from_text(long.to_str() ?? "")
+    assert b.left == 0
+    // Move right past column 80.
+    for _ in 0..80u64 { b.key(.Right) }
+    assert b.cx == 80
+    assert b.left == 1 // cx is the last visible column
+    assert b.cx < b.left + 80
+    // Move left back to the start.
+    for _ in 0..81u64 { b.key(.Left) }
+    assert b.cx == 0
+    assert b.left == 0
+    // A long line scrolls right; moving to a short line pulls the window back.
+    let long = std.bytes.Bytes.new()
+    for _ in 0..100u64 { long.push_byte('x') }
+    let xs = long.to_str() ?? ""
+    let b = Buffer.from_text("$xs\nshort")
+    for _ in 0..90u64 { b.key(.Right) }
+    assert b.cx == 90
+    assert b.left == 11
+    b.key(.Down)
+    assert b.cy == 1
+    assert b.cx == 5 // clamped to the length of "short"
+    assert b.left == 5 // cx fell below left, window follows
+    b.key(.Left)
+    assert b.cx == 4
+    assert b.left == 4
+}
+
+test "movement keys do not mark the buffer modified" {
+    let b = Buffer.from_text("ab\ncd")
+    b.key(.Right)
+    b.key(.Down)
+    b.key(.Left)
+    b.key(.Up)
+    assert !b.modified
+    b.key(.Char('z'))
+    assert b.modified
+}
+
+test "Escape does not edit the buffer" {
+    let b = Buffer.from_text("ab")
+    b.key(.Escape)
+    assert b.to_text() == "ab"
+    assert b.cx == 0
+    assert !b.modified
+}

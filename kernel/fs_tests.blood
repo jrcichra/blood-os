@@ -1,0 +1,202 @@
+/// Tests for the in-memory file system. Pure logic: no hardware, no services.
+namespace bloodos.fs
+
+/// Maps an FsError to a number so tests can compare which error a call gave.
+fn code(e: FsError) -> u64 {
+    match e {
+        .NotFound => 0
+        .Exists => 1
+        .NotDir => 2
+        .IsDir => 3
+        .NotEmpty => 4
+        .BadName => 5
+        .TooBig => 6
+    }
+}
+
+fn write_code(mut f: Fs, path: str, text: str) -> u64 {
+    let r = try { f.write(path, text)? }
+    match r {
+        .Ok(_) => 99
+        .Err(e) => code(e)
+    }
+}
+
+fn read_code(f: Fs, path: str) -> u64 {
+    let r = try { f.read(path)? }
+    match r {
+        .Ok(_) => 99
+        .Err(e) => code(e)
+    }
+}
+
+fn mkdir_code(mut f: Fs, path: str) -> u64 {
+    let r = try { f.mkdir(path)? }
+    match r {
+        .Ok(_) => 99
+        .Err(e) => code(e)
+    }
+}
+
+fn remove_code(mut f: Fs, path: str) -> u64 {
+    let r = try { f.remove(path)? }
+    match r {
+        .Ok(_) => 99
+        .Err(e) => code(e)
+    }
+}
+
+fn list_code(f: Fs, path: str) -> u64 {
+    let r = try { f.list(path)? }
+    match r {
+        .Ok(_) => 99
+        .Err(e) => code(e)
+    }
+}
+
+test "resolve normalizes paths" {
+    assert resolve("/", "/a/b") == "/a/b"
+    assert resolve("/a", "b") == "/a/b"
+    assert resolve("/a", "") == "/a"
+    assert resolve("/a", ".") == "/a"
+    assert resolve("/a/b", "..") == "/a"
+    assert resolve("/a", "../..") == "/"
+    assert resolve("/", "..") == "/"
+    assert resolve("/", "/../..") == "/"
+    assert resolve("/", "//") == "/"
+    assert resolve("/a", "//b") == "/b"
+    assert resolve("/a", "//") == "/"
+    assert resolve("/a/b", "c//d") == "/a/b/c/d"
+    assert resolve("/a/b", "/x/y") == "/x/y"
+    assert resolve("/a", "../b") == "/b"
+    assert resolve("/x/y", "../../..") == "/"
+}
+
+test "write and read files" {
+    let f = Fs.new()
+    f.write("/hello.txt", "hi")?
+    assert f.read("/hello.txt")? == "hi"
+    f.write("/hello.txt", "bye")?
+    assert f.read("/hello.txt")? == "bye"
+    f.write("/empty", "")?
+    assert f.read("/empty")? == ""
+}
+
+test "read reports missing files and directories" {
+    let f = Fs.new()
+    assert read_code(f, "/nope") == code(.NotFound)
+    assert read_code(f, "/") == code(.IsDir)
+    f.mkdir("/d")?
+    assert read_code(f, "/d") == code(.IsDir)
+    assert read_code(f, "/d/deep") == code(.NotFound)
+}
+
+test "write validates parent, target and size" {
+    let f = Fs.new()
+    assert write_code(mut f, "/nope/x", "hi") == code(.NotFound)
+    f.write("/file", "x")?
+    assert write_code(mut f, "/file/g", "y") == code(.NotDir)
+    assert write_code(mut f, "/", "y") == code(.IsDir)
+    assert write_code(mut f, "/a/../b", "y") == code(.BadName)
+    assert write_code(mut f, "/a//b", "y") == code(.BadName)
+    assert write_code(mut f, "relative", "y") == code(.BadName)
+    assert write_code(mut f, "", "y") == code(.BadName)
+    assert write_code(mut f, "/big", std.text.repeat("a", 65537)) == code(.TooBig)
+    f.write("/max", std.text.repeat("a", 65536))?
+    assert f.read("/max")?.len() == 65536
+}
+
+test "mkdir creates directories and checks the parent" {
+    let f = Fs.new()
+    assert f.is_dir("/")
+    f.mkdir("/a")?
+    assert f.is_dir("/a")
+    f.mkdir("/a/b")?
+    assert f.is_dir("/a/b")
+    assert mkdir_code(mut f, "/a") == code(.Exists)
+    assert mkdir_code(mut f, "/") == code(.Exists)
+    assert mkdir_code(mut f, "/a/b/c/d") == code(.NotFound)
+    f.write("/file", "x")?
+    assert mkdir_code(mut f, "/file/sub") == code(.NotDir)
+    assert mkdir_code(mut f, "/bad/../name") == code(.BadName)
+}
+
+test "remove deletes files and empty directories" {
+    let f = Fs.new()
+    f.write("/gone.txt", "x")?
+    f.remove("/gone.txt")?
+    assert read_code(f, "/gone.txt") == code(.NotFound)
+    assert remove_code(mut f, "/gone.txt") == code(.NotFound)
+    assert remove_code(mut f, "/") == code(.BadName)
+    assert remove_code(mut f, "/nope") == code(.NotFound)
+    f.mkdir("/d")?
+    f.write("/d/f", "x")?
+    assert remove_code(mut f, "/d") == code(.NotEmpty)
+    f.remove("/d/f")?
+    f.remove("/d")?
+    assert !f.is_dir("/d")
+    f.mkdir("/d")?
+    assert f.is_dir("/d")
+}
+
+test "list shows direct children sorted by name" {
+    let f = Fs.new()
+    assert f.list("/")?.len() == 0
+    f.write("/b.txt", "bee")?
+    f.write("/a.txt", "ay")?
+    f.mkdir("/c")?
+    f.mkdir("/ab")?
+    let kids = f.list("/")?
+    assert kids.len() == 4
+    assert kids[0].name == "a.txt"
+    assert kids[1].name == "ab"
+    assert kids[2].name == "b.txt"
+    assert kids[3].name == "c"
+    assert !kids[0].dir
+    assert kids[0].size == 2
+    assert kids[3].dir
+    assert kids[3].size == 0
+}
+
+test "list keeps directory boundaries" {
+    let f = Fs.new()
+    f.mkdir("/a")?
+    f.mkdir("/ab")?
+    f.write("/a/x", "1")?
+    f.write("/ab/y", "2")?
+    let ka = f.list("/a")?
+    assert ka.len() == 1
+    assert ka[0].name == "x"
+    let kab = f.list("/ab")?
+    assert kab.len() == 1
+    assert kab[0].name == "y"
+    f.remove("/a/x")?
+    f.remove("/a")?
+    assert !f.is_dir("/a")
+    assert f.is_dir("/ab")
+    f.mkdir("/a")?
+    f.mkdir("/a/deep")?
+    let ka2 = f.list("/a")?
+    assert ka2.len() == 1
+    assert ka2[0].name == "deep"
+    assert ka2[0].dir
+    assert f.list("/ab")?.len() == 1
+}
+
+test "list rejects files and missing paths" {
+    let f = Fs.new()
+    f.write("/f", "x")?
+    assert list_code(f, "/f") == code(.NotDir)
+    assert list_code(f, "/nope") == code(.NotFound)
+}
+
+test "is_dir tells directories from files" {
+    let f = Fs.new()
+    f.mkdir("/d")?
+    f.write("/f", "x")?
+    assert f.is_dir("/")
+    assert f.is_dir("/d")
+    assert !f.is_dir("/f")
+    assert !f.is_dir("/nope")
+    assert !f.is_dir("/d/missing")
+}

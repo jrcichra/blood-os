@@ -1,0 +1,111 @@
+/// 80x25 VGA text, mirrored to the first serial port.
+namespace bloodos.screen
+
+pub const WIDTH: u64 = 80
+pub const HEIGHT: u64 = 25
+const COM1: u16 = 0x3F8
+
+@derive(Copy, Eq)
+pub enum Color {
+    Black, Blue, Green, Cyan, Red, Magenta, Brown, Gray,
+    DarkGray, LightBlue, LightGreen, LightCyan, LightRed, Pink, Yellow, White
+}
+
+pub struct Screen {
+    x: u64 = 0
+    y: u64 = 0
+    fg: Color = .Gray
+    /// Copy text to the serial port. Full-screen programs turn this off.
+    serial: bool = true
+}
+
+priv fn code(c: Color) -> u16 {
+    match c {
+        .Black => 0, .Blue => 1, .Green => 2, .Cyan => 3, .Red => 4, .Magenta => 5, .Brown => 6, .Gray => 7,
+        .DarkGray => 8, .LightBlue => 9, .LightGreen => 10, .LightCyan => 11, .LightRed => 12, .Pink => 13,
+        .Yellow => 14, .White => 15,
+    }
+}
+
+priv fn cells() -> std.ffi.MutPtr<u16> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(0xB8000) }
+
+pub fn init() -> () needs { bloodos.hw.Hw } {
+    // 115200 baud, 8 data bits, no parity, FIFO on.
+    for (reg, value) in [(1u16, 0u8), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 0xC7), (4, 0x0B)] {
+        bloodos.hw.Hw.outb(COM1 + reg, value)
+    }
+}
+
+priv fn serial(b: u8) -> () needs { bloodos.hw.Hw } {
+    for _ in 0..100000u64 {
+        if bloodos.hw.Hw.inb(COM1 + 5) & 0x20 != 0 { break }
+    }
+    bloodos.hw.Hw.outb(COM1, b)
+}
+
+/// Draws one character at a fixed cell. Out-of-range cells are ignored.
+pub fn put_at(x: u64, y: u64, c: u8, fg: Color, bg: Color) -> () needs { std.Unsafe } {
+    if x < WIDTH && y < HEIGHT {
+        cells().write_at(y * WIDTH + x, c.to_u16() | ((code(bg) << 4 | code(fg)) << 8))
+    }
+}
+
+pub fn text_at(x: u64, y: u64, s: str, fg: Color, bg: Color) -> () needs { std.Unsafe } {
+    for i in 0..s.len() { put_at(x + i, y, s.byte(i), fg, bg) }
+}
+
+pub fn Screen.clear(mut s: Screen) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    for y in 0..HEIGHT { for x in 0..WIDTH { put_at(x, y, ' ', .Gray, .Black) } }
+    s.x = 0
+    s.y = 0
+    s.cursor()
+}
+
+/// Moves the blinking cursor to where the next character goes.
+pub fn Screen.cursor(s: Screen) -> () needs { bloodos.hw.Hw } {
+    let at = s.y * WIDTH + s.x
+    bloodos.hw.Hw.outb(0x3D4, 14)
+    bloodos.hw.Hw.outb(0x3D5, (at >> 8).to_u8())
+    bloodos.hw.Hw.outb(0x3D4, 15)
+    bloodos.hw.Hw.outb(0x3D5, at.to_u8())
+}
+
+priv fn Screen.newline(mut s: Screen) -> () needs { std.Unsafe } {
+    s.x = 0
+    if s.y + 1 < HEIGHT { s.y += 1; return }
+    let c = cells()
+    for i in 0..WIDTH * (HEIGHT - 1) { c.write_at(i, c.read_at(i + WIDTH)) }
+    for x in 0..WIDTH { put_at(x, HEIGHT - 1, ' ', .Gray, .Black) }
+}
+
+priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if s.serial {
+        if b == '\n' { serial('\r') }
+        serial(b)
+        if b == 8 { serial(' '); serial(8) }
+    }
+    if b == '\n' { s.newline() }
+    else if b == 8 { if s.x > 0 { s.x -= 1; put_at(s.x, s.y, ' ', .Gray, .Black) } }
+    else {
+        if s.x == WIDTH { s.newline() }
+        put_at(s.x, s.y, b, s.fg, .Black)
+        s.x += 1
+    }
+}
+
+pub fn Screen.print(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    for i in 0..t.len() { s.byte(t.byte(i)) }
+    s.cursor()
+}
+
+pub fn Screen.println(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    s.print(t)
+    s.print("\n")
+}
+
+pub fn Screen.color(mut s: Screen, fg: Color, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let old = s.fg
+    s.fg = fg
+    s.print(t)
+    s.fg = old
+}

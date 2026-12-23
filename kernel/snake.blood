@@ -1,0 +1,215 @@
+/// Snake: pure game state in Game, a thin drawing loop in play.
+namespace bloodos.snake
+
+/// The board is 78 wide by 22 high; play maps it into the screen at (1, 2).
+const W: u64 = 78
+const H: u64 = 22
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Up, Down, Left, Right }
+
+pub struct Game {
+    /// The snake, head first.
+    snake: Vec<(u64, u64)>
+    food: (u64, u64)
+    dir: Dir
+    /// Turns queued between steps, so two quick turns both apply in order.
+    pending: Vec<Dir>
+    qhead: u64
+    score: u64
+    over: bool
+    /// xorshift64 state; never zero.
+    rnd: u64
+}
+
+/// The cell one step ahead in direction `d`, as a signed offset.
+priv fn delta(d: Dir) -> (i64, i64) {
+    match d { .Up => (0, -1), .Down => (0, 1), .Left => (-1, 0), .Right => (1, 0) }
+}
+
+priv fn opposite(a: Dir, b: Dir) -> bool {
+    match (a, b) {
+        (.Up, .Down) | (.Down, .Up) | (.Left, .Right) | (.Right, .Left) => true,
+        _ => false,
+    }
+}
+
+/// A fresh game: 3 cells in the middle moving Right. Seed 0 works like any other.
+pub fn Game.new(seed: u64) -> Game {
+    let g = Game {
+        snake: Vec.new<(u64, u64)>(),
+        food: (0, 0),
+        dir: .Right,
+        pending: Vec.new<Dir>(),
+        qhead: 0,
+        score: 0,
+        over: false,
+        // xorshift64 is a bijection on non-zero states, so | 1 keeps it alive.
+        rnd: seed | 1,
+    }
+    let cx = W / 2
+    let cy = H / 2
+    g.snake.push((cx, cy))
+    g.snake.push((cx - 1, cy))
+    g.snake.push((cx - 2, cy))
+    g.place_food()
+    g
+}
+
+/// The next xorshift64 value.
+priv fn Game.rand(mut g: Game) -> u64 {
+    g.rnd = g.rnd ^ (g.rnd << 13)
+    g.rnd = g.rnd ^ (g.rnd >> 7)
+    g.rnd = g.rnd ^ (g.rnd << 17)
+    g.rnd
+}
+
+priv fn Game.on_snake(mut g: Game, x: u64, y: u64) -> bool {
+    for c in g.snake.view_of() { if c.0 == x && c.1 == y { return true } }
+    false
+}
+
+/// Puts the food on a random empty cell.
+priv fn Game.place_food(mut g: Game) -> () {
+    let tries: u64 = 0
+    while tries < 64 {
+        let x = g.rand() % W
+        let y = g.rand() % H
+        if !g.on_snake(x, y) { g.food = (x, y); return }
+        tries += 1
+    }
+    // Very full board: scan for the first empty cell.
+    for y in 0..H {
+        for x in 0..W {
+            if !g.on_snake(x, y) { g.food = (x, y); return }
+        }
+    }
+    // The board is completely full; the next step ends the game anyway.
+    g.food = (0, 0)
+}
+
+/// Queues a turn. Reversing straight back into itself is ignored, checked
+/// against the direction of the last queued turn so two quick turns work.
+pub fn Game.turn(mut g: Game, d: Dir) {
+    if g.over { return }
+    let base = if g.qhead < g.pending.len() { g.pending[g.qhead] } else { g.dir }
+    if opposite(d, base) { return }
+    if g.pending.len() - g.qhead < 2 { g.pending.push(d) }
+}
+
+/// Moves one cell. Walls or its own body end the game; moving into the cell
+/// the tail is leaving is allowed. Eating grows by one, adds 10 and refoods.
+pub fn Game.step(mut g: Game) -> () {
+    if g.over { return }
+    if g.qhead < g.pending.len() {
+        g.dir = g.pending[g.qhead]
+        g.qhead += 1
+    }
+    if g.qhead == g.pending.len() { g.pending.clear(); g.qhead = 0 }
+    let head = g.snake[0]
+    let (dx, dy) = delta(g.dir)
+    let nx = head.0.to_i64() + dx
+    let ny = head.1.to_i64() + dy
+    if nx < 0 || ny < 0 || nx >= W.to_i64() || ny >= H.to_i64() { g.over = true; return }
+    let next: (u64, u64) = (nx.to_u64(), ny.to_u64())
+    let eaten = next == g.food
+    // The tail cell is vacated this step, so it is free unless we grow.
+    let limit = g.snake.len() - (if eaten { 0 } else { 1 })
+    for i in 0..limit {
+        if g.snake[i] == next { g.over = true; return }
+    }
+    let body = Vec.with_capacity<(u64, u64)>(g.snake.len() + 1)
+    body.push(next)
+    // Keep every old cell but the tail, unless we grew.
+    let keep = g.snake.len() - (if eaten { 0 } else { 1 })
+    for c in g.snake.view_of()[0..keep] { body.push(c) }
+    g.snake = body
+    if eaten {
+        g.score += 10
+        g.place_food()
+    }
+}
+
+/// Draws one board cell (x in 0..78, y in 0..22) on the screen.
+priv fn cell(x: u64, y: u64, c: u8, fg: bloodos.screen.Color) -> () needs { std.Unsafe } {
+    bloodos.screen.put_at(x + 1, y + 2, c, fg, .Black)
+}
+
+/// The status bar on row 0.
+priv fn status(score: u64) -> () needs { std.Unsafe } {
+    bloodos.screen.text_at(0, 0, "SNAKE  score $score", .LightCyan, .Black)
+}
+
+/// The border around the board, on rows 1-24.
+priv fn frame() -> () needs { std.Unsafe } {
+    for x in 1..79 {
+        bloodos.screen.put_at(x, 1, '-', .Gray, .Black)
+        bloodos.screen.put_at(x, 24, '-', .Gray, .Black)
+    }
+    for y in 2..24 {
+        bloodos.screen.put_at(0, y, '|', .Gray, .Black)
+        bloodos.screen.put_at(79, y, '|', .Gray, .Black)
+    }
+    for (x, y) in [(0u64, 1u64), (79, 1), (0, 24), (79, 24)] {
+        bloodos.screen.put_at(x, y, '+', .Gray, .Black)
+    }
+}
+
+/// Milliseconds per step: 110 at the start, down to 50 as the score rises.
+priv fn speed(score: u64) -> u64 {
+    if score >= 120 { 50 } else { 110 - score / 2 }
+}
+
+/// Plays Snake until the game is over or the player quits. Returns the score.
+pub fn play(mut sys: bloodos.shell.System) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    sys.screen.serial = false
+    let g = Game.new(bloodos.hw.Hw.tsc())
+    for y in 0..25 { for x in 0..80 { bloodos.screen.put_at(x, y, ' ', .Gray, .Black) } }
+    frame()
+    status(g.score)
+    cell(g.food.0, g.food.1, '*', .LightRed)
+    for c in g.snake.view_of() { cell(c.0, c.1, '#', .LightGreen) }
+
+    let quit = false
+    while !g.over && !quit {
+        // Read all waiting keys.
+        loop {
+            match sys.keys.poll() {
+                .Some(.Up) | .Some(.Char('w')) | .Some(.Char('W')) => g.turn(.Up),
+                .Some(.Down) | .Some(.Char('s')) | .Some(.Char('S')) => g.turn(.Down),
+                .Some(.Left) | .Some(.Char('a')) | .Some(.Char('A')) => g.turn(.Left),
+                .Some(.Right) | .Some(.Char('d')) | .Some(.Char('D')) => g.turn(.Right),
+                .Some(.Escape) | .Some(.Char('q')) | .Some(.Char('Q')) => { quit = true; break }
+                _ => break,
+            }
+        }
+        if quit { break }
+        let len0 = g.snake.len()
+        let tail = g.snake[len0 - 1]
+        g.step()
+        if g.over { break }
+        // Redraw only the cells that changed.
+        let head = g.snake[0]
+        if g.snake.len() > len0 {
+            // Ate: the food cell is now the head, the tail stayed.
+            status(g.score)
+        } else {
+            cell(tail.0, tail.1, ' ', .Gray)
+        }
+        cell(head.0, head.1, '#', .LightGreen)
+        bloodos.hw.sleep(speed(g.score))
+    }
+
+    if !quit {
+        let msg = "GAME OVER  score ${g.score}  press Enter"
+        let x = if msg.len() > 79 { 0 } else { (80 - msg.len()) / 2 }
+        bloodos.screen.text_at(x, 12, msg, .LightRed, .Black)
+        loop {
+            let k = sys.keys.next()
+            if k == .Enter || k == .Escape { break }
+        }
+    }
+    sys.screen.serial = true
+    sys.screen.clear()
+    g.score
+}

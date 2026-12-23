@@ -1,0 +1,201 @@
+// The slice of libc that Blood's native runtime expects, on bare metal.
+// Blood's compiler has no kernel target yet, so its Linux library is linked
+// against this instead. No Linux code or system calls are involved.
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+extern char __tdata_start[], __tdata_size[], __tls_size[], __kernel_end[];
+extern uint32_t kmain(uint32_t magic, uint64_t info, uint64_t heap_bytes);
+extern void hw_outb(uint16_t, uint8_t);
+extern uint8_t hw_inb(uint16_t);
+extern uint64_t hw_ticks(void);
+
+// ---- memory and strings ------------------------------------------------------
+void *memcpy(void *d, const void *s, size_t n) {
+  void *r = d; __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) :: "memory"); return r;
+}
+void *memset(void *d, int c, size_t n) {
+  void *r = d; __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); return r;
+}
+void *memmove(void *d, const void *s, size_t n) {
+  if ((uintptr_t)d - (uintptr_t)s >= n) return memcpy(d, s, n);
+  char *a = d; const char *b = s;
+  while (n--) { a[n] = b[n]; __asm__ volatile("" ::: "memory"); }
+  return d;
+}
+int memcmp(const void *x, const void *y, size_t n) {
+  const uint8_t *a = x, *b = y;
+  for (; n--; a++, b++) if (*a != *b) return *a - *b;
+  return 0;
+}
+int bcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
+size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+// ---- panic output: serial and the top of the VGA screen, no dependencies --------
+static uint16_t *vga_at = (uint16_t *)0xB8000;
+static void put(char c) {
+  for (int i = 0; i < 100000 && !(hw_inb(0x3FD) & 0x20); i++) {}
+  hw_outb(0x3F8, c);
+  if (c == '\n') vga_at += 80 - (vga_at - (uint16_t *)0xB8000) % 80;
+  else *vga_at++ = 0x4F00 | (uint8_t)c;
+  if (vga_at >= (uint16_t *)0xB8000 + 80 * 25) vga_at = (uint16_t *)0xB8000;
+}
+static void halt(void) { for (;;) __asm__ volatile("cli; hlt"); }
+static void die(const char *why) {
+  for (const char *p = "\nKERNEL PANIC: "; *p; p++) put(*p);
+  while (*why) put(*why++);
+  put('\n'); halt();
+}
+
+// ---- allocator: one address-ordered free list with coalescing --------------------
+// First fit, O(free blocks). Fine at this scale.
+typedef struct block { size_t size; struct block *next; } block; // size includes header
+static block *freelist;
+static size_t heap_total, heap_free;
+uint64_t hw_heap_free(void) { return heap_free; }
+
+static void *take(size_t n, size_t align) {
+  if (n > heap_total) return 0;
+  size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;
+  for (block **pp = &freelist; *pp; pp = &(*pp)->next) {
+    block *b = *pp;
+    uintptr_t start = (uintptr_t)b + 16, at = (start + align - 1) & ~(uintptr_t)(align - 1);
+    size_t skip = at - start;                       // a multiple of 16
+    if (b->size < skip + need) continue;
+    if (skip) {                                     // keep the front as a free block
+      block *c = (block *)(at - 16);
+      c->size = b->size - skip; c->next = b->next;
+      b->size = skip; b->next = c; pp = &b->next; b = c;
+    }
+    if (b->size - need >= 32) {
+      block *rest = (block *)((char *)b + need);
+      rest->size = b->size - need; rest->next = b->next;
+      b->size = need; *pp = rest;
+    } else *pp = b->next;
+    heap_free -= b->size;
+    return (char *)b + 16;
+  }
+  return 0;
+}
+void free(void *p) {
+  if (!p) return;
+  block *b = (block *)((char *)p - 16), *prev = 0, *n = freelist;
+  heap_free += b->size;
+  while (n && n < b) { prev = n; n = n->next; }
+  if (n && (char *)b + b->size == (char *)n) { b->size += n->size; n = n->next; }
+  b->next = n;
+  if (prev && (char *)prev + prev->size == (char *)b) { prev->size += b->size; prev->next = b->next; }
+  else if (prev) prev->next = b;
+  else freelist = b;
+}
+void *malloc(size_t n) { return take(n, 16); }
+void *calloc(size_t a, size_t b) {
+  size_t n; if (__builtin_mul_overflow(a, b, &n)) return 0;
+  void *p = malloc(n); if (p) memset(p, 0, n); return p;
+}
+void *realloc(void *p, size_t n) {
+  if (!p) return malloc(n);
+  size_t old = ((block *)((char *)p - 16))->size - 16;
+  if (old >= n) return p;
+  void *q = malloc(n); if (q) { memcpy(q, p, old); free(p); } return q;
+}
+int posix_memalign(void **out, size_t align, size_t n) {
+  if (align < 16) align = 16;
+  void *p = take(n, align); if (!p) return 12; *out = p; return 0;
+}
+void *mmap(void *a, size_t n, int prot, int flags, int fd, long off) {
+  (void)a; (void)prot; (void)flags; (void)off;
+  void *p = fd >= 0 ? 0 : take((n + 4095) & ~4095UL, 4096);
+  if (!p) return (void *)-1;
+  return memset(p, 0, n);
+}
+// A caller may trim an over-aligned mapping, so only a whole mapping is returned.
+int munmap(void *p, size_t n) {
+  block *b = (block *)((char *)p - 16);
+  if (b->size == ((n + 4095) & ~4095UL) + 16) free(p);
+  return 0;
+}
+int mprotect(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
+int madvise(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
+
+// ---- output: only the runtime's own trap messages come this way ------------------
+long write(int fd, const void *p, size_t n) {
+  (void)fd; for (size_t i = 0; i < n; i++) put(((const char *)p)[i]); return n;
+}
+int putchar(int c) { put(c); return c; }
+int fflush(void *f) { (void)f; return 0; }
+static int fmt(char *out, size_t cap, const char *f, va_list ap) {
+  size_t n = 0;
+#define OUT(ch) do { char c_ = (ch); if (n + 1 < cap) out[n] = c_; n++; } while (0)
+  for (; *f; f++) {
+    if (*f != '%') { OUT(*f); continue; }
+    int lng = 0, prec = -1; f++;
+    while (*f == '0' || *f == '-' || (*f >= '1' && *f <= '9')) f++;
+    if (*f == '.') { f++; if (*f == '*') { prec = va_arg(ap, int); f++; } else { prec = 0; while (*f >= '0' && *f <= '9') prec = prec * 10 + *f++ - '0'; } }
+    while (*f == 'l' || *f == 'z' || *f == 'h') { lng |= *f != 'h'; f++; }
+    if (*f == 's') { const char *s = va_arg(ap, const char *); if (!s) s = "(null)"; while (*s && prec--) OUT(*s++); }
+    else if (*f == 'c') OUT(va_arg(ap, int));
+    else if (*f == '%') OUT('%');
+    else if (*f) {
+      int hex = *f == 'x' || *f == 'p', sg = *f == 'd' || *f == 'i';
+      uint64_t v = (lng || *f == 'p') ? va_arg(ap, uint64_t) : sg ? (uint64_t)(int64_t)va_arg(ap, int) : va_arg(ap, unsigned);
+      if (sg && (int64_t)v < 0) { OUT('-'); v = -v; }
+      char t[24]; int i = 0; do t[i++] = "0123456789abcdef"[v % (hex ? 16 : 10)]; while (v /= hex ? 16 : 10);
+      while (i) OUT(t[--i]);
+    } else break;
+  }
+  if (cap) out[n < cap ? n : cap - 1] = 0;
+  return n;
+}
+int snprintf(char *o, size_t c, const char *f, ...) { va_list a; va_start(a, f); int n = fmt(o, c, f, a); va_end(a); return n; }
+static int emit(const char *f, va_list a) { char b[512]; int n = fmt(b, sizeof b, f, a); write(2, b, strlen(b)); return n; }
+int printf(const char *f, ...) { va_list a; va_start(a, f); int n = emit(f, a); va_end(a); return n; }
+int dprintf(int fd, const char *f, ...) { (void)fd; va_list a; va_start(a, f); int n = emit(f, a); va_end(a); return n; }
+
+// ---- one CPU, one thread, no processes, no files ----------------------------------
+static int err; char **environ = (char *[]){0};
+int *__errno_location(void) { return &err; }
+static long nope(void) { err = 38; return -1; } // ENOSYS
+int atexit(void (*f)(void)) { (void)f; return 0; }
+int close(int fd) { (void)fd; return nope(); }
+int open(const char *p, int f, ...) { (void)p; (void)f; return nope(); }
+long read(int fd, void *p, size_t n) { (void)fd; (void)p; (void)n; return nope(); }
+int fcntl(int fd, int c, ...) { (void)fd; (void)c; return nope(); }
+int fstat(int fd, void *s) { (void)fd; (void)s; return nope(); }
+long syscall(long n, ...) { (void)n; return nope(); }
+void *dlsym(void *h, const char *s) { (void)h; (void)s; return 0; }
+unsigned long getauxval(unsigned long t) { return t == 6 ? 4096 : 0; }
+int getpagesize(void) { return 4096; }
+int getpid(void) { return 1; }
+int getppid(void) { return 0; }
+int sched_yield(void) { return 0; }
+int sigprocmask(int h, const void *s, void *o) { (void)h; (void)s; if (o) memset(o, 0, 128); return 0; }
+int raise(int s) { (void)s; die("raise"); return 0; }
+void _exit(int c) { (void)c; die("the kernel exited"); __builtin_unreachable(); }
+unsigned long pthread_self(void) { return 1; }
+int pthread_atfork(void (*a)(void), void (*b)(void), void (*c)(void)) { (void)a; (void)b; (void)c; return 0; }
+int pthread_key_create(unsigned *k, void (*d)(void *)) { static unsigned next; (void)d; *k = next++; return 0; }
+int pthread_setspecific(unsigned k, const void *v) { (void)k; (void)v; return 0; }
+int clock_gettime(int id, long ts[2]) {
+  (void)id; uint64_t t = hw_ticks(); ts[0] = t / 100; ts[1] = t % 100 * 10000000; return 0;
+}
+
+// ---- entry from boot.S --------------------------------------------------------------
+void shim_start(uint32_t magic, uint32_t *info) {
+  // Multiboot: bit 0 of flags says mem_upper (KiB above 1 MiB) is valid.
+  uint64_t top = 0x100000 + (magic == 0x2BADB002 && (info[0] & 1) ? (uint64_t)info[2] * 1024 : 15 << 20);
+  uintptr_t tls = (uintptr_t)__kernel_end, size = (uintptr_t)__tls_size, tp = tls + size;
+  memset((void *)tls, 0, size + 4096);
+  memcpy((void *)tls, __tdata_start, (size_t)__tdata_size);
+  *(uintptr_t *)tp = tp;
+  *(uint64_t *)(tp + 0x28) = 0x5bd1e995a7c3f00dULL; // stack-protector slot
+  __asm__ volatile("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)tp), "d"((uint32_t)(tp >> 32)));
+  uintptr_t heap = (tp + 4096 + 4095) & ~4095UL;
+  if (top < heap + (4 << 20)) die("not enough memory (give QEMU at least 32M)");
+  freelist = (block *)heap;
+  freelist->size = heap_total = heap_free = (top - heap) & ~15UL;
+  freelist->next = 0;
+  kmain(magic, (uint64_t)(uintptr_t)info, heap_total);
+  die("kmain returned");
+}

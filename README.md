@@ -1,0 +1,39 @@
+# BloodOS
+
+A small operating system that boots in QEMU, written in [Blood](https://github.com/anomalyco/blood).
+There is no Linux underneath: it drives the screen, keyboard, serial port, timer and clock itself.
+
+It has a shell with history, an in-memory file system, a full-screen text editor and Snake.
+
+**In progress:** a BASIC interpreter (a stand-in for now), a windowed desktop (the display and mouse
+drivers work), networking, and a small web browser. The goal is an operating system that is Blood all the
+way up, with its own programs rather than Linux ones.
+
+## Run it
+
+```sh
+make run     # Ctrl-Alt-2 then `quit`, or type `off`, to leave
+make test    # unit tests, then boot it headless and drive the shell
+```
+
+You need Blood 0.0.19, Clang and GNU binutils. If QEMU isn't installed, `make run` uses one from a small
+Docker image and draws the screen in your terminal. For a real window on Arch:
+`sudo pacman -S qemu-system-x86 qemu-ui-gtk`.
+
+## What is and isn't Blood
+
+| Part | Language | Why |
+|---|---|---|
+| `kernel/` | Blood | The kernel: drivers, interrupt setup, shell, files, editor, Snake |
+| `boot/boot.S` | Assembly | Gets the CPU into 64-bit mode; interrupt stubs; port I/O instructions |
+| `boot/shim.c` | C | Memory allocator and the few libc functions Blood's runtime calls |
+
+Blood has no bare-metal target yet. The kernel is built as a Linux static library and linked against
+`shim.c` instead of libc.
+
+## Limits
+
+- One program at a time: no processes, user mode or memory protection.
+- Files live in memory and are gone after a power off.
+- A Blood trap (overflow, bad index) or a CPU fault halts the machine with a message.
+- `BLOOD_CPU=generic` is required, because the boot code turns on SSE but not AVX.
