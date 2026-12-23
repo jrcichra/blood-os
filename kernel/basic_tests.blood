@@ -1,0 +1,416 @@
+/// Tests for the tiny BASIC interpreter. Pure logic: no hardware touched.
+namespace bloodos.basic
+
+/// Types each source line, then RUNs the program and returns its output.
+fn run_src(src: [str]) -> str {
+    let b = Basic.new()
+    for l in src { let _ = b.enter(l) }
+    b.enter("RUN")
+}
+
+/// A PRINT line with `n` nested parentheses around 1.
+fn deep_parens(n: u64) -> str {
+    let line = std.bytes.Bytes.new()
+    line.push_str("PRINT ")
+    for i in 0..n { line.push_byte('(') }
+    line.push_byte('1')
+    for i in 0..n { line.push_byte(')') }
+    line.to_str() ?? ""
+}
+
+test "arithmetic: precedence, parens, unary minus, left associativity" {
+    assert run_src([
+        "10 PRINT 2+3*4",
+        "20 PRINT (2+3)*4",
+        "30 PRINT 2*3+4*5",
+        "40 PRINT 100/10/2",
+        "50 PRINT 10-2-3",
+        "60 PRINT 7%3",
+        "70 PRINT -3*2",
+        "80 PRINT 2*-3",
+        "90 PRINT -(3+4)",
+        "100 PRINT 2*(3+4)-1",
+    ]) == "14\n20\n26\n5\n5\n1\n-6\n-6\n-7\n13\n"
+}
+
+test "print: separators, quoted strings, trailing suppression" {
+    let b = Basic.new()
+    assert b.enter("PRINT") == "\n"
+    assert b.enter("PRINT \"a\", \"b\"") == "a b\n"
+    assert b.enter("PRINT \"a\"; \"b\"") == "ab\n"
+    assert b.enter("PRINT 1,2;3") == "1 23\n"
+    assert b.enter("PRINT 1;") == "1"
+    assert b.enter("PRINT 1,") == "1"
+    assert b.enter("PRINT \"x\";1+1;") == "x2"
+    // An unterminated quote is a syntax error, not a trap.
+    assert b.enter("PRINT \"abc") == "?SYNTAX ERROR IN 0\n"
+}
+
+test "let and implicit assignment" {
+    let b = Basic.new()
+    let _ = b.enter("A=5")
+    let _ = b.enter("LET B = A * 2 + 1")
+    assert b.enter("PRINT A+B") == "16\n"
+    // LET is optional; a bad target is a syntax error.
+    assert b.enter("LET A=1") == ""
+    assert b.enter("PRINT A") == "1\n"
+    assert b.enter("AA=2") == "?SYNTAX ERROR IN 0\n"
+}
+
+test "for-next: basic count" {
+    assert run_src(["10 FOR I=1 TO 3", "20 PRINT I", "30 NEXT I"]) == "1\n2\n3\n"
+}
+
+test "for-next: negative step" {
+    assert run_src(["10 FOR I=5 TO 1 STEP -1", "20 PRINT I", "30 NEXT I"]) == "5\n4\n3\n2\n1\n"
+}
+
+test "for-next: step is an expression, body never runs when start is past limit" {
+    assert run_src(["10 FOR I=0 TO 10 STEP 2*2", "20 PRINT I", "30 NEXT I"]) == "0\n4\n8\n"
+    // start > limit with positive step: body skipped, nothing printed.
+    assert run_src(["10 FOR I=10 TO 1", "20 PRINT I", "30 NEXT I", "40 PRINT 99"]) == "99\n"
+}
+
+test "nested loops" {
+    assert run_src([
+        "10 FOR I=1 TO 2",
+        "20 FOR J=1 TO 2",
+        "30 PRINT I*10+J",
+        "40 NEXT J",
+        "50 NEXT I",
+    ]) == "11\n12\n21\n22\n"
+}
+
+test "gosub and return" {
+    assert run_src([
+        "10 GOSUB 50",
+        "20 PRINT 99",
+        "30 END",
+        "50 PRINT 42",
+        "60 RETURN",
+    ]) == "42\n99\n"
+    // Nested GOSUB returns to the right places.
+    assert run_src([
+        "10 GOSUB 40",
+        "20 PRINT 1",
+        "30 END",
+        "40 GOSUB 60",
+        "50 PRINT 2",
+        "60 RETURN",
+    ]) == "2\n1\n"
+}
+
+test "if: then a line number, then a statement" {
+    assert run_src(["10 IF 1=1 THEN 40", "20 PRINT 20", "30 PRINT 30", "40 PRINT 40"]) == "40\n"
+    // False condition does not jump.
+    assert run_src(["10 IF 1=2 THEN 40", "20 PRINT 20", "30 END", "40 PRINT 40"]) == "20\n"
+    assert run_src(["10 A=3", "20 IF A>2 THEN PRINT 1", "30 IF A>5 THEN PRINT 2"]) == "1\n"
+}
+
+test "if: every relop" {
+    let b = Basic.new()
+    assert b.enter("IF 1=1 THEN PRINT 1") == "1\n"
+    assert b.enter("IF 1=2 THEN PRINT 1") == ""
+    assert b.enter("IF 1<>2 THEN PRINT 1") == "1\n"
+    assert b.enter("IF 1<>1 THEN PRINT 1") == ""
+    assert b.enter("IF 1<2 THEN PRINT 1") == "1\n"
+    assert b.enter("IF 2<1 THEN PRINT 1") == ""
+    assert b.enter("IF 2>1 THEN PRINT 1") == "1\n"
+    assert b.enter("IF 1>2 THEN PRINT 1") == ""
+    assert b.enter("IF 1<=1 THEN PRINT 1") == "1\n"
+    assert b.enter("IF 2<=1 THEN PRINT 1") == ""
+    assert b.enter("IF 1>=2 THEN PRINT 1") == ""
+    assert b.enter("IF 1>=1 THEN PRINT 1") == "1\n"
+}
+
+test "fizzbuzz to 15" {
+    assert run_src([
+        "10 FOR I=1 TO 15",
+        "20 IF I%15=0 THEN 500",
+        "30 IF I%3=0 THEN 300",
+        "40 IF I%5=0 THEN 400",
+        "50 PRINT I",
+        "60 GOTO 600",
+        "300 PRINT \"Fizz\"",
+        "310 GOTO 600",
+        "400 PRINT \"Buzz\"",
+        "410 GOTO 600",
+        "500 PRINT \"FizzBuzz\"",
+        "510 GOTO 600",
+        "600 NEXT I",
+    ]) == "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n"
+}
+
+test "primes to 20 by trial division" {
+    assert run_src([
+        "10 FOR N=2 TO 20",
+        "20 D=2",
+        "30 IF D*D>N THEN 90",
+        "40 IF N%D=0 THEN 80",
+        "50 D=D+1",
+        "60 GOTO 30",
+        "80 GOTO 100",
+        "90 PRINT N",
+        "100 NEXT N",
+    ]) == "2\n3\n5\n7\n11\n13\n17\n19\n"
+}
+
+test "list prints in line order; store replaces and deletes" {
+    let b = Basic.new()
+    let _ = b.enter("30 C")
+    let _ = b.enter("10 A")
+    let _ = b.enter("20 B")
+    assert b.enter("LIST") == "10 A\n20 B\n30 C\n"
+    let _ = b.enter("10 Z")
+    assert b.enter("LIST") == "10 Z\n20 B\n30 C\n"
+    let _ = b.enter("10")
+    assert b.enter("LIST") == "20 B\n30 C\n"
+}
+
+test "new clears the program; run clears variables" {
+    let b = Basic.new()
+    let _ = b.enter("10 PRINT 1")
+    let _ = b.enter("NEW")
+    assert b.enter("LIST") == ""
+    assert b.enter("RUN") == ""
+    // RUN resets A-Z to 0 before the program runs.
+    let c = Basic.new()
+    let _ = c.enter("A=5")
+    let _ = c.enter("10 PRINT A")
+    let _ = c.enter("20 END")
+    assert c.enter("RUN") == "0\n"
+}
+
+test "min64 literal, and overflow is caught before it happens" {
+    assert run_src(["10 PRINT -9223372036854775808"]) == "-9223372036854775808\n"
+    assert run_src(["10 PRINT 9223372036854775808"]) == "?OVERFLOW IN 10\n"
+    assert run_src(["10 PRINT 9223372036854775807+1"]) == "?OVERFLOW IN 10\n"
+    assert run_src(["10 PRINT -9223372036854775808-1"]) == "?OVERFLOW IN 10\n"
+    assert run_src(["10 PRINT -9223372036854775808/-1"]) == "?OVERFLOW IN 10\n"
+    assert run_src(["10 PRINT -9223372036854775808*-1"]) == "?OVERFLOW IN 10\n"
+    // -9223372036854775808 % -1 is 0, not an overflow.
+    assert run_src(["10 PRINT -9223372036854775808%-1"]) == "0\n"
+}
+
+test "division by zero" {
+    assert run_src(["10 PRINT 1/0"]) == "?DIVISION BY ZERO IN 10\n"
+    assert run_src(["10 PRINT 1%0"]) == "?DIVISION BY ZERO IN 10\n"
+    assert run_src(["10 PRINT 5/(3-3)"]) == "?DIVISION BY ZERO IN 10\n"
+}
+
+test "syntax errors name the line" {
+    assert run_src(["20 PRINT 1+"]) == "?SYNTAX ERROR IN 20\n"
+    assert run_src(["10 REM ok", "20 FOR I=1 TO"]) == "?SYNTAX ERROR IN 20\n"
+    assert run_src(["10 FOR I=1 TO 2 STEP 0"]) == "?SYNTAX ERROR IN 10\n"
+    assert run_src(["10 IF 1 THEN PRINT 1"]) == "?SYNTAX ERROR IN 10\n"
+    assert run_src(["10 NEXT"]) == "?SYNTAX ERROR IN 10\n"
+    assert run_src(["10 RETURN"]) == "?SYNTAX ERROR IN 10\n"
+    assert run_src(["10 GOTO 1X"]) == "?SYNTAX ERROR IN 10\n"
+}
+
+test "undefined line" {
+    assert run_src(["10 GOTO 99"]) == "?UNDEFINED LINE IN 10\n"
+    assert run_src(["10 GOSUB 99"]) == "?UNDEFINED LINE IN 10\n"
+    assert run_src(["10 IF 1=1 THEN 99"]) == "?UNDEFINED LINE IN 10\n"
+    let b = Basic.new()
+    assert b.enter("GOTO 5") == "?UNDEFINED LINE IN 0\n"
+}
+
+test "expression nesting is limited to 50" {
+    let b = Basic.new()
+    assert b.enter(deep_parens(50)) == "1\n"
+    assert b.enter(deep_parens(51)) == "?SYNTAX ERROR IN 0\n"
+}
+
+test "for and gosub depth are limited to 100" {
+    let b = Basic.new()
+    for i in 1..=101 { let _ = b.enter("${i} FOR I=1 TO 1") }
+    assert b.enter("RUN") == "?TOO LONG\n"
+    let c = Basic.new()
+    for i in 1..=101 { let _ = c.enter("${i} GOSUB ${i + 1}") }
+    assert c.enter("RUN") == "?TOO LONG\n"
+}
+
+test "program is limited to 1000 lines" {
+    let b = Basic.new()
+    for i in 1..=1000 { let _ = b.enter("${i} REM x") }
+    assert b.enter("1001 REM y") == "?TOO LONG\n"
+    // Replacing an existing line is fine even at the limit.
+    let c = Basic.new()
+    for i in 1..=1000 { let _ = c.enter("${i} REM x") }
+    assert c.enter("5 REM z") == ""
+}
+
+test "output is limited to 20000 bytes" {
+    let b = Basic.new()
+    let _ = b.enter("10 FOR I=1 TO 5000")
+    let _ = b.enter("20 PRINT \"0123456789\"")
+    let _ = b.enter("30 NEXT I")
+    assert b.enter("RUN") == "?TOO LONG\n"
+}
+
+test "a run is limited to 1000000 statements" {
+    let b = Basic.new()
+    let _ = b.enter("10 GOTO 10")
+    assert b.enter("RUN") == "?TOO LONG\n"
+}
+
+test "line zero is the lowest line and a valid target" {
+    let b = Basic.new()
+    let _ = b.enter("10 PRINT 8")
+    let _ = b.enter("0 PRINT 7")
+    assert b.enter("LIST") == "0 PRINT 7\n10 PRINT 8\n"
+    assert b.enter("RUN") == "7\n8\n"
+    // GOTO 0 re-runs line 0; a guard stops it from looping forever.
+    let c = Basic.new()
+    let _ = c.enter("0 IF A=1 THEN 30")
+    let _ = c.enter("10 A=1")
+    let _ = c.enter("20 GOTO 0")
+    let _ = c.enter("30 PRINT 99")
+    assert c.enter("RUN") == "99\n"
+}
+
+test "hostile input never traps" {
+    let b = Basic.new()
+    assert b.enter("") == ""
+    assert b.enter("   ") == ""
+    assert b.enter("PRINT") == "\n"
+    assert b.enter("PRINT ;") == ""
+    assert b.enter("PRINT ,,,") == ""
+    assert b.enter("PRINT 1,,2") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("PRINT ()") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("PRINT 1 2") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("PRINT \"\"") == "\n"
+    assert b.enter("FOR") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("NEXT J") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("99999999999999999999999 REM") == "?SYNTAX ERROR IN 0\n"
+    assert b.enter("RUN") == ""
+}
+
+// ---- review fixes: each test below fails against the pre-fix interpreter ----
+
+test "goto out of a for loop: the outer NEXT skips the stale frame" {
+    // The shell demo: GOTO 70 jumps out of the inner D loop, leaving its frame
+    // behind; NEXT N must discard it and find N's own frame.
+    assert run_src([
+        "10 REM primes below 20",
+        "20 FOR N = 2 TO 19",
+        "30 FOR D = 2 TO N - 1",
+        "40 IF N % D = 0 THEN GOTO 70",
+        "50 NEXT D",
+        "60 PRINT N; \" \";",
+        "70 NEXT N",
+        "80 PRINT",
+    ]) == "2 3 5 7 11 13 17 19 \n"
+}
+
+test "re-entering a FOR line drops its stale frame instead of stacking" {
+    // GOTO back to the FOR with no NEXT must not accumulate frames (would hit
+    // the depth limit); the loop counter keeps going and prints 150.
+    assert run_src([
+        "10 C=0",
+        "20 FOR I=1 TO 1",
+        "30 C=C+1",
+        "40 IF C<150 THEN 20",
+        "50 PRINT C",
+    ]) == "150\n"
+}
+
+test "an error stops the run" {
+    assert run_src(["10 PRINT 1", "20 PRINT 1/0", "30 PRINT 3"]) == "1\n?DIVISION BY ZERO IN 20\n"
+    assert run_src(["10 A=1", "20 LET A=A/0", "30 PRINT A"]) == "?DIVISION BY ZERO IN 20\n"
+    assert run_src([
+        "10 FOR I=1 TO 2", "20 PRINT I", "30 NEXT I", "40 PRINT 1/0", "50 PRINT 9",
+    ]) == "1\n2\n?DIVISION BY ZERO IN 40\n"
+}
+
+test "unary minus depth is limited and cannot overflow the stack" {
+    let b = Basic.new()
+    let line = std.bytes.Bytes.new()
+    line.push_str("PRINT ")
+    for i in 0..60000 { line.push_byte('-') }
+    assert b.enter(line.to_str() ?? "") == "?SYNTAX ERROR IN 0\n"
+}
+
+test "IF THEN accepts every statement" {
+    assert run_src(["10 IF 1=1 THEN PRINT 5", "20 PRINT 6"]) == "5\n6\n"
+    assert run_src(["10 IF 1=1 THEN END", "20 PRINT 6"]) == ""
+    assert run_src(["10 IF 1=0 THEN REM x", "20 PRINT 6"]) == "6\n"
+    assert run_src(["10 IF 1=1 THEN IF 1=1 THEN PRINT 7"]) == "7\n"
+    assert run_src(["10 IF 1=1 THEN FOR I=1 TO 2", "20 PRINT I", "30 NEXT I"]) == "1\n2\n"
+    assert run_src([
+        "10 GOSUB 50", "20 PRINT 1", "30 END", "50 IF 1=1 THEN RETURN", "60 PRINT 2",
+    ]) == "1\n"
+}
+
+test "IF nesting is limited" {
+    let b = Basic.new()
+    let line = std.bytes.Bytes.new()
+    for i in 0..60 { line.push_str("IF 1=1 THEN ") }
+    line.push_str("PRINT 1")
+    assert b.enter(line.to_str() ?? "") == "?SYNTAX ERROR IN 0\n"
+}
+
+test "variables are case-insensitive" {
+    let b = Basic.new()
+    assert b.enter("let a = 5") == ""
+    assert b.enter("print A") == "5\n"
+    assert b.enter("PrInT a") == "5\n"
+    let c = Basic.new()
+    let _ = c.enter("10 FoR i=1 To 2")
+    let _ = c.enter("20 pRiNt i")
+    let _ = c.enter("30 nExT i")
+    assert c.enter("RUN") == "1\n2\n"
+}
+
+test "RUN and NEW clear every variable including Z" {
+    let b = Basic.new()
+    let _ = b.enter("Z=9")
+    let _ = b.enter("10 PRINT Z")
+    let _ = b.enter("20 END")
+    assert b.enter("RUN") == "0\n"
+    let _ = b.enter("Z=9")
+    let _ = b.enter("NEW")
+    assert b.enter("PRINT Z") == "0\n"
+}
+
+test "keywords do not need a space after them" {
+    let b = Basic.new()
+    let _ = b.enter("10 PRINT 42")
+    assert b.enter("GOTO10") == "42\n"
+    assert b.enter("PRINT\"x\"") == "x\n"
+    let c = Basic.new()
+    let _ = c.enter("10 FOR I=1TO3")
+    let _ = c.enter("20 PRINT I")
+    let _ = c.enter("30 NEXT I")
+    assert c.enter("RUN") == "1\n2\n3\n"
+}
+
+test "END at the prompt does nothing" {
+    let b = Basic.new()
+    assert b.enter("END") == ""
+    assert b.enter("PRINT 1") == "1\n"
+}
+
+/// Types one line at the prompt against an empty or a small stored program.
+fn feed_prompt(store: bool, line: str) -> () {
+    let b = Basic.new()
+    if store {
+        let _ = b.enter("10 PRINT 1")
+        let _ = b.enter("20 END")
+    }
+    let _ = b.enter(line)
+}
+
+test "every statement at the prompt never traps" {
+    let stmts = ["PRINT 1", "PRINT", "LET A=1", "A=2", "IF 1=1 THEN PRINT 3", "GOTO 10", "GOSUB 10", "RETURN", "FOR I=1 TO 3", "NEXT I", "REM hi", "END"]
+    let n: u64 = 0
+    for s in stmts {
+        feed_prompt(false, s)
+        feed_prompt(false, "IF 1=1 THEN $s")
+        feed_prompt(true, s)
+        feed_prompt(true, "IF 1=1 THEN $s")
+        n = n + 4
+    }
+    assert n == 48
+}

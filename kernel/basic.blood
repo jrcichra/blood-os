@@ -1,5 +1,705 @@
-/// Stand-in until the real interpreter lands.
+/// A tiny BASIC interpreter: numbered lines, variables A-Z, i64 arithmetic.
+/// Pure logic: no hardware, no `needs`. Errors come back as text, never as traps.
 namespace bloodos.basic
-pub struct Basic { lines: u64 = 0 }
-pub fn Basic.new() -> Basic { Basic {} }
-pub fn Basic.enter(mut b: Basic, line: str) -> str { b.lines += 1; "BASIC is not ready yet\n" }
+
+const MAX_LINES: u64 = 1000
+const MAX_NEST: u64 = 50
+const MAX_DEPTH: u64 = 100
+const MAX_IF_NEST: u64 = 50
+const MAX_OUT: u64 = 20000
+const MAX_STMTS: u64 = 1000000
+const MAX64: i64 = 9223372036854775807
+const MIN64: i64 = -9223372036854775808
+
+/// What can go wrong while evaluating an expression.
+enum BasicErr { Bad, DivZero, Overflow }
+
+/// Expression evaluator state: text, cursor, paren depth.
+struct Ex { s: str = "", i: u64 = 0, d: u64 = 0 }
+
+fn Ex.skip(mut x: Ex) -> () {
+    while x.i < x.s.len() && x.s.byte(x.i) == ' ' { x.i = x.i + 1 }
+}
+
+/// The next non-space byte, or 0 at the end.
+fn Ex.c(mut x: Ex) -> u8 {
+    x.skip()
+    if x.i < x.s.len() { x.s.byte(x.i) } else { 0 }
+}
+
+pub struct Basic {
+    lines: std.Map<u64, str>
+    vars: std.Map<u8, i64>
+    out: std.bytes.Bytes
+    ex: Ex
+    nums: std.Vec<u64>
+    pc: u64 = 0
+    gosubs: std.Vec<u64>
+    fors: std.Vec<(u8, i64, i64, i64, u64)>
+    stmts: u64 = 0
+    halt: bool = false
+    ifnest: u64 = 0
+}
+
+pub fn Basic.new() -> Basic {
+    let b = Basic {
+        lines: std.Map.new(),
+        vars: std.Map.new(),
+        out: std.bytes.Bytes.new(),
+        ex: Ex {},
+        nums: std.Vec.new(),
+        gosubs: std.Vec.new(),
+        fors: std.Vec.new(),
+    }
+    for c in 'A'..='Z' { b.vars.insert(c.to_u8(), 0) }
+    b
+}
+
+/// Takes one typed line. A line starting with a number is stored, replaced or
+/// (when nothing follows) deleted; anything else runs at once. Returns the text
+/// to show; a printed line ends in `\n` unless its last `;` suppressed it.
+pub fn Basic.enter(mut b: Basic, line: str) -> str {
+    b.out.clear()
+    b.begin()
+    let t = line.trim()
+    if t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9' {
+        b.store(t)
+        return b.finish()
+    }
+    let up = upper(t)
+    match up {
+        "RUN" => b.run(),
+        "LIST" => b.list(),
+        "NEW" => b.reset(),
+        "" => {},
+        _ => b.direct(t),
+    }
+    b.finish()
+}
+
+fn Basic.begin(mut b: Basic) -> () {
+    b.pc = 0
+    b.gosubs.clear()
+    b.fors.clear()
+    b.stmts = 0
+    b.halt = false
+    b.ifnest = 0
+}
+
+fn Basic.finish(mut b: Basic) -> str {
+    if b.out.len() > MAX_OUT {
+        let e = std.bytes.Bytes.new()
+        e.push_str("?TOO LONG\n")
+        return e.to_str() ?? "?TOO LONG\n"
+    }
+    b.out.to_str() ?? ""
+}
+
+/// Reports an error and stops the run: any error ends the program.
+fn Basic.err(mut b: Basic, msg: str, ln: u64) -> () {
+    b.halt = true
+    let e = std.bytes.Bytes.new()
+    e.push_str("?")
+    e.push_str(msg)
+    e.push_str(" IN ")
+    e.push_i64(ln.to_i64())
+    e.push_str("\n")
+    let add = e.view_of()
+    let i = 0
+    while i < add.len() { b.out.push_byte(add[i]); i = i + 1 }
+}
+
+/// The "?TOO LONG" message carries no line number.
+fn Basic.too_long(mut b: Basic) -> () {
+    b.halt = true
+    b.out.push_str("?TOO LONG\n")
+}
+
+/// Stores, replaces or deletes a numbered line.
+fn Basic.store(mut b: Basic, line: str) -> () {
+    let i = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i = i + 1 }
+    let n = std.num.parse_i64(line[0..i].clone()) ?? -1
+    if n < 0 { b.err("SYNTAX ERROR", 0); return }
+    let key = n.to_u64()
+    let rest = line[i..line.len()].trim()
+    if rest.is_empty() {
+        let _ = b.lines.remove(key)
+        b.rebuild()
+    } else if b.lines.contains(key) || b.lines.len() < MAX_LINES {
+        b.lines.insert(key, rest)
+        b.rebuild()
+    } else {
+        b.out.push_str("?TOO LONG\n")
+    }
+}
+
+fn Basic.rebuild(mut b: Basic) -> () {
+    b.nums.clear()
+    for k in b.lines.keys_view() { b.nums.push(k) }
+    b.nums.sort()
+}
+
+fn Basic.run(mut b: Basic) -> () {
+    b.reset_vars()
+    b.pc = 0
+    if b.nums.len() == 0 { return }
+    b.exec_body()
+}
+
+fn Basic.reset(mut b: Basic) -> () {
+    b.lines.clear()
+    b.nums.clear()
+    b.reset_vars()
+    b.begin()
+}
+
+fn Basic.reset_vars(mut b: Basic) -> () {
+    for c in 'A'..='Z' { b.vars.insert(c.to_u8(), 0) }
+}
+
+fn Basic.list(mut b: Basic) -> () {
+    for i in 0..b.nums.len() {
+        let n = b.nums[i]
+        let text = b.lines.get(n) ?? ""
+        b.out.push_str("${n} ${text}\n")
+    }
+}
+
+/// Runs one statement typed at the prompt. GOTO may jump into the program.
+fn Basic.direct(mut b: Basic, t: str) -> () {
+    let up = upper(t)
+    let kl = kw_len(up)
+    if kl == 0 { b.assign(t, 0); return }
+    let kw = up[0..kl].clone()
+    let rest = t[kl..t.len()].clone()
+    match kw {
+        "PRINT" => b.print_stmt(rest, 0),
+        "LET" => b.assign(rest, 0),
+        "IF" => b.if_stmt(rest, 0, true),
+        "GOTO" => b.do_goto(rest, 0, true),
+        "REM" => {},
+        "END" => {},
+        _ => b.assign(t, 0),
+    }
+}
+
+/// Uppercases one byte so variable names are case-insensitive.
+fn upch(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+fn upper(s: str) -> str {
+    let o = std.bytes.Bytes.new()
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        o.push_byte(upch(c))
+        i = i + 1
+    }
+    o.to_str() ?? ""
+}
+
+/// True when the uppercased `up` begins with `kw` and the byte after the
+/// keyword (if any) is not a letter, so PRINT"x" and GOTO10 match but GOTOX does not.
+fn has_kw(up: str, kw: str) -> bool {
+    if !up.starts_with(kw) { return false }
+    let k = kw.len()
+    if k >= up.len() { return true }
+    let c = up.byte(k)
+    !(c >= 'A' && c <= 'Z')
+}
+
+/// Length of the statement keyword at the start of the uppercased `up`, or 0.
+/// No keyword is a prefix of another, so the order here does not matter.
+fn kw_len(up: str) -> u64 {
+    if has_kw(up, "GOSUB") { return 5 }
+    if has_kw(up, "RETURN") { return 6 }
+    if has_kw(up, "PRINT") { return 5 }
+    if has_kw(up, "NEXT") { return 4 }
+    if has_kw(up, "GOTO") { return 4 }
+    if has_kw(up, "LET") { return 3 }
+    if has_kw(up, "FOR") { return 3 }
+    if has_kw(up, "END") { return 3 }
+    if has_kw(up, "REM") { return 3 }
+    if has_kw(up, "IF") { return 2 }
+    0
+}
+
+fn line_num(txt: str) -> Option<u64> {
+    let i = 0
+    while i < txt.len() && txt.byte(i) == ' ' { i = i + 1 }
+    let ds = i
+    while i < txt.len() && txt.byte(i) >= '0' && txt.byte(i) <= '9' { i = i + 1 }
+    if i == ds { return .None }
+    let n = std.num.parse_i64(txt[ds..i].clone()) ?? -1
+    if n < 0 { return .None }
+    if txt[i..txt.len()].clone().trim().len() > 0 { return .None }
+    .Some(n.to_u64())
+}
+
+fn Basic.exec_body(mut b: Basic) -> () {
+    while !b.halt && b.pc < b.nums.len() {
+        b.stmts = b.stmts + 1
+        if b.stmts > MAX_STMTS { b.too_long(); break }
+        let ln = b.nums[b.pc]
+        let text = b.lines.get(ln) ?? ""
+        b.pc = b.pc + 1
+        b.exec_stmt(text, ln)
+        if b.out.len() > MAX_OUT { b.too_long(); break }
+    }
+    b.fors.clear()
+    b.gosubs.clear()
+}
+
+fn Basic.exec_stmt(mut b: Basic, text: str, ln: u64) -> () {
+    if text.is_empty() { return }
+    let up = upper(text)
+    let kl = kw_len(up)
+    if kl == 0 { b.assign(text, ln); return }
+    let kw = up[0..kl].clone()
+    let rest = text[kl..text.len()].clone()
+    match kw {
+        "PRINT" => b.print_stmt(rest, ln),
+        "LET" => b.assign(rest, ln),
+        "IF" => b.if_stmt(rest, ln, false),
+        "GOTO" => b.do_goto(rest, ln, false),
+        "GOSUB" => b.gosub_stmt(rest, ln),
+        "RETURN" => b.return_stmt(ln),
+        "FOR" => b.for_stmt(rest, ln),
+        "NEXT" => b.next_stmt(rest, ln),
+        "REM" => {},
+        "END" => { b.halt = true },
+        _ => b.assign(text, ln),
+    }
+}
+
+fn Basic.print_stmt(mut b: Basic, txt: str, ln: u64) -> () {
+    let t = txt.trim()
+    if t.is_empty() { b.out.push_str("\n"); return }
+    let last = t.byte(t.len() - 1)
+    let suppress = last == ',' || last == ';'
+    b.ex.s = t.clone()
+    b.ex.i = 0
+    b.ex.d = 0
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        let have_item = false
+        let pending: u8 = 0
+        loop {
+            b.ex.skip()
+            if b.ex.i >= b.ex.s.len() { break }
+            let c = b.ex.s.byte(b.ex.i)
+            if c == ',' || c == ';' {
+                // Two separators in a row are only tolerated before the first item.
+                if have_item && pending != 0 { fail BasicErr.Bad }
+                b.ex.i = b.ex.i + 1
+                pending = c
+                continue
+            }
+            // A comma only prints its space between two items; a trailing one just suppresses.
+            if have_item && pending == ',' { buf.push_str(" ") }
+            pending = 0
+            if c == '"' {
+                b.ex.i = b.ex.i + 1
+                let start = b.ex.i
+                let end = start
+                while end < b.ex.s.len() && b.ex.s.byte(end) != '"' { end = end + 1 }
+                if end >= b.ex.s.len() { fail BasicErr.Bad }
+                buf.push_str(b.ex.s[start..end].clone())
+                b.ex.i = end + 1
+            } else {
+                let v = b.eval_expr()?
+                buf.push_i64(v)
+            }
+            have_item = true
+            // After an item only a separator or the end may follow.
+            b.ex.skip()
+            if b.ex.i < b.ex.s.len() {
+                let c2 = b.ex.s.byte(b.ex.i)
+                if c2 != ',' && c2 != ';' { fail BasicErr.Bad }
+            }
+        }
+        if !suppress { buf.push_str("\n") }
+        true
+    } catch {
+        // A failed PRINT leaves no partial output, only the error message.
+        BasicErr.Bad => { b.err("SYNTAX ERROR", ln); false },
+        BasicErr.DivZero => { b.err("DIVISION BY ZERO", ln); false },
+        BasicErr.Overflow => { b.err("OVERFLOW", ln); false },
+    }
+    if ok { b.out.push_bytes(buf.view_of()) }
+}
+
+fn Basic.assign(mut b: Basic, txt: str, ln: u64) -> () {
+    let _ = try {
+        b.ex.s = txt.clone()
+        b.ex.i = 0
+        b.ex.d = 0
+        b.ex.skip()
+        let vc = b.ex.c()
+        if !((vc >= 'A' && vc <= 'Z') || (vc >= 'a' && vc <= 'z')) { fail BasicErr.Bad }
+        let v = upch(vc)
+        b.ex.i = b.ex.i + 1
+        b.ex.skip()
+        if b.ex.c() != '=' { fail BasicErr.Bad }
+        b.ex.i = b.ex.i + 1
+        let val = b.eval_expr()?
+        b.ex.skip()
+        if b.ex.i < b.ex.s.len() { fail BasicErr.Bad }
+        b.vars.insert(v, val)
+        ()
+    } catch {
+        BasicErr.Bad => b.err("SYNTAX ERROR", ln),
+        BasicErr.DivZero => b.err("DIVISION BY ZERO", ln),
+        BasicErr.Overflow => b.err("OVERFLOW", ln),
+    }
+}
+
+fn Basic.if_stmt(mut b: Basic, txt: str, ln: u64, direct: bool) -> () {
+    let _ = try {
+        let t = txt.trim()
+        let rp: u64 = 0
+        let rl: u64 = 0
+        let found = false
+        let i: u64 = 0
+        loop {
+            if i >= t.len() { break }
+            let c = t.byte(i)
+            if c == '<' || c == '>' || c == '=' {
+                let nxt = if i + 1 < t.len() { t.byte(i + 1) } else { 0 }
+                rp = i
+                rl = if (c == '<' && (nxt == '>' || nxt == '=')) || (c == '>' && nxt == '=') { 2 } else { 1 }
+                found = true
+                break
+            }
+            i = i + 1
+        }
+        if !found { fail BasicErr.Bad }
+        let left = t[0..rp].clone()
+        let right = t[rp + rl..t.len()].clone()
+        b.ex.s = left
+        b.ex.i = 0
+        b.ex.d = 0
+        let v1 = b.eval_expr()?
+        b.ex.skip()
+        if b.ex.i < b.ex.s.len() { fail BasicErr.Bad }
+        b.ex.s = right
+        b.ex.i = 0
+        b.ex.d = 0
+        let v2 = b.eval_expr()?
+        b.ex.skip()
+        let rest = b.ex.s[b.ex.i..b.ex.s.len()].clone()
+        let ru = upper(rest)
+        if !ru.starts_with("THEN") { fail BasicErr.Bad }
+        let inner = rest[4..rest.len()].clone().trim()
+        let op = t.byte(rp)
+        let two = if rl == 2 { t.byte(rp + 1) } else { 0 }
+        let cond = if op == '=' { v1 == v2 }
+            else if op == '<' && two == '>' { v1 != v2 }
+            else if op == '<' && two == '=' { v1 <= v2 }
+            else if op == '<' { v1 < v2 }
+            else if op == '>' && two == '=' { v1 >= v2 }
+            else { v1 > v2 }
+        if cond {
+            if inner.is_empty() { fail BasicErr.Bad }
+            if inner.byte(0) >= '0' && inner.byte(0) <= '9' {
+                if line_num(inner) is .Some(n) {
+                    b.exec_target(n, ln, direct)
+                } else { fail BasicErr.Bad }
+            } else {
+                // Nesting is bounded. At the prompt the THEN statement follows the
+                // same rules as a typed statement: GOTO runs the program, while
+                // FOR/NEXT/GOSUB/RETURN are syntax errors. They must never reach
+                // for_stmt with pc = 0, where `b.pc - 1` would trap.
+                if b.ifnest >= MAX_IF_NEST { fail BasicErr.Bad }
+                b.ifnest = b.ifnest + 1
+                if direct { b.direct(inner) } else { b.exec_stmt(inner, ln) }
+                b.ifnest = b.ifnest - 1
+            }
+        }
+        ()
+    } catch {
+        BasicErr.Bad => b.err("SYNTAX ERROR", ln),
+        BasicErr.DivZero => b.err("DIVISION BY ZERO", ln),
+        BasicErr.Overflow => b.err("OVERFLOW", ln),
+    }
+}
+
+fn Basic.do_goto(mut b: Basic, txt: str, ln: u64, direct: bool) -> () {
+    if line_num(txt) is .Some(n) {
+        b.exec_target(n, ln, direct)
+    } else {
+        b.err("SYNTAX ERROR", ln)
+    }
+}
+
+fn Basic.exec_target(mut b: Basic, n: u64, ln: u64, direct: bool) -> () {
+    if b.find_target(n) {
+        if direct { b.exec_body() }
+    } else {
+        b.err("UNDEFINED LINE", ln)
+    }
+}
+
+fn Basic.find_target(mut b: Basic, n: u64) -> bool {
+    let i = 0
+    while i < b.nums.len() {
+        if b.nums[i] == n { b.pc = i; return true }
+        i = i + 1
+    }
+    false
+}
+
+fn Basic.gosub_stmt(mut b: Basic, txt: str, ln: u64) -> () {
+    if line_num(txt) is .Some(n) {
+        if b.gosubs.len() >= MAX_DEPTH { b.too_long(); return }
+        let ret = b.pc
+        if b.find_target(n) { b.gosubs.push(ret); return }
+        b.err("UNDEFINED LINE", ln)
+    } else { b.err("SYNTAX ERROR", ln) }
+}
+
+fn Basic.return_stmt(mut b: Basic, ln: u64) -> () {
+    if b.gosubs.len() == 0 { b.err("SYNTAX ERROR", ln); return }
+    b.pc = b.gosubs.pop() ?? 0
+}
+
+fn Basic.for_stmt(mut b: Basic, txt: str, ln: u64) -> () {
+    let _ = try {
+        b.ex.s = txt.clone()
+        b.ex.i = 0
+        b.ex.d = 0
+        b.ex.skip()
+        let vc = b.ex.c()
+        if !((vc >= 'A' && vc <= 'Z') || (vc >= 'a' && vc <= 'z')) { fail BasicErr.Bad }
+        let v = upch(vc)
+        b.ex.i = b.ex.i + 1
+        b.ex.skip()
+        if b.ex.c() != '=' { fail BasicErr.Bad }
+        b.ex.i = b.ex.i + 1
+        let start = b.eval_expr()?
+        b.ex.skip()
+        if b.ex.i + 2 > b.ex.s.len() { fail BasicErr.Bad }
+        if upper(b.ex.s[b.ex.i..b.ex.i + 2].clone()) != "TO" { fail BasicErr.Bad }
+        b.ex.i = b.ex.i + 2
+        let lim = b.eval_expr()?
+        b.ex.skip()
+        let step = 1
+        if b.ex.i + 4 <= b.ex.s.len() && upper(b.ex.s[b.ex.i..b.ex.i + 4].clone()) == "STEP" {
+            b.ex.i = b.ex.i + 4
+            step = b.eval_expr()?
+            b.ex.skip()
+        }
+        if b.ex.i < b.ex.s.len() { fail BasicErr.Bad }
+        if step == 0 { fail BasicErr.Bad }
+        let foridx = b.pc - 1
+        // A re-entered FOR line drops its own stale frame and anything nested in it.
+        b.drop_frame_for(v, foridx)
+        if b.fors.len() >= MAX_DEPTH { b.too_long(); return }
+        b.vars.insert(v, start)
+        if (step > 0 && start > lim) || (step < 0 && start < lim) {
+            // Body never runs: jump past the matching NEXT without a frame.
+            b.find_next_after(v, b.pc)
+            return
+        }
+        // Store the FOR line's index; NEXT jumps back to the body (index + 1).
+        b.fors.push((v, start, lim, step, foridx))
+        ()
+    } catch {
+        BasicErr.Bad => b.err("SYNTAX ERROR", ln),
+        BasicErr.DivZero => b.err("DIVISION BY ZERO", ln),
+        BasicErr.Overflow => b.err("OVERFLOW", ln),
+    }
+}
+
+/// Drops the frame this FOR line pushed on an earlier pass (and any frames
+/// nested inside it), so re-entering the line starts from a clean stack.
+fn Basic.drop_frame_for(mut b: Basic, v: u8, foridx: u64) -> () {
+    let i = b.fors.len()
+    let found = false
+    while i > 0 {
+        i = i - 1
+        if b.fors[i].0 == v && b.fors[i].4 == foridx { found = true; break }
+    }
+    if found {
+        while b.fors.len() > i {
+            let _ = b.fors.pop() ?? (0, 0, 0, 0, 0)
+        }
+    }
+}
+
+/// Sets `pc` past the `NEXT` that closes the FOR at nesting depth 0, counting
+/// nested FOR/NEXT lines so inner loops are skipped too.
+fn Basic.find_next_after(mut b: Basic, v: u8, from: u64) -> () {
+    let i = from
+    let depth: u64 = 0
+    while i < b.nums.len() {
+        let text = b.lines.get(b.nums[i]) ?? ""
+        let up = upper(text)
+        let kl = kw_len(up)
+        let kw = up[0..kl].clone()
+        if kw == "FOR" { depth = depth + 1 }
+        else if kw == "NEXT" {
+            if depth == 0 {
+                let arg = text[kl..text.len()].clone().trim()
+                if arg.len() == 0 || (arg.len() == 1 && upch(arg.byte(0)) == v) { b.pc = i + 1; return }
+            } else { depth = depth - 1 }
+        }
+        i = i + 1
+    }
+    b.pc = b.nums.len()
+}
+
+fn Basic.next_stmt(mut b: Basic, txt: str, ln: u64) -> () {
+    let t = txt.trim()
+    if t.len() > 1 { b.err("SYNTAX ERROR", ln); return }
+    if b.fors.len() == 0 { b.err("SYNTAX ERROR", ln); return }
+    let x = if t.len() == 1 { upch(t.byte(0)) } else { 0 }
+    // NEXT X discards inner frames (left by a GOTO out of them) until X is on top.
+    if x != 0 {
+        while b.fors.len() > 0 && b.fors[b.fors.len() - 1].0 != x {
+            let _ = b.fors.pop() ?? (0, 0, 0, 0, 0)
+        }
+        if b.fors.len() == 0 { b.err("SYNTAX ERROR", ln); return }
+    }
+    let top = b.fors.len() - 1
+    let (fv, counter, lim, step, foridx) = b.fors[top]
+    if add_ovf(counter, step) { b.err("OVERFLOW", ln); return }
+    let nc = counter + step
+    b.vars.insert(fv, nc)
+    let cont = if step > 0 { nc <= lim } else { nc >= lim }
+    if cont {
+        let _ = b.fors.pop() ?? (0, 0, 0, 0, 0)
+        b.fors.push((fv, nc, lim, step, foridx))
+        // Loop back to the first body line (just after the FOR).
+        b.pc = if foridx + 1 < b.nums.len() { foridx + 1 } else { b.nums.len() }
+    } else {
+        let _ = b.fors.pop() ?? (0, 0, 0, 0, 0)
+    }
+}
+
+fn add_ovf(a: i64, b: i64) -> bool {
+    if b > 0 { a > MAX64 - b } else if b < 0 { a < MIN64 - b } else { false }
+}
+
+// ---- expression evaluation ----
+
+fn Basic.eval_expr(mut b: Basic) -> i64 fails { BasicErr } {
+    let v = b.eval_term()?
+    loop {
+        let c = b.ex.c()
+        if c == '+' { b.ex.i = b.ex.i + 1; v = add_chk(v, b.eval_term())? }
+        else if c == '-' { b.ex.i = b.ex.i + 1; v = sub_chk(v, b.eval_term())? }
+        else { break }
+    }
+    v
+}
+
+fn Basic.eval_term(mut b: Basic) -> i64 fails { BasicErr } {
+    let v = b.eval_factor()?
+    loop {
+        let c = b.ex.c()
+        if c == '*' { b.ex.i = b.ex.i + 1; v = mul_chk(v, b.eval_factor())? }
+        else if c == '/' { b.ex.i = b.ex.i + 1; v = div_chk(v, b.eval_factor())? }
+        else if c == '%' { b.ex.i = b.ex.i + 1; v = mod_chk(v, b.eval_factor())? }
+        else { break }
+    }
+    v
+}
+
+fn Basic.eval_factor(mut b: Basic) -> i64 fails { BasicErr } {
+    let c = b.ex.c()
+    if c == '-' {
+        // `-5` right against a digit is a signed literal (needed for MIN64);
+        // otherwise it is a unary minus, counted towards the nesting limit.
+        let signed = b.ex.i + 1 < b.ex.s.len() && b.ex.s.byte(b.ex.i + 1) >= '0' && b.ex.s.byte(b.ex.i + 1) <= '9'
+        if signed { let n = b.eval_num()?; return n }
+        b.ex.d = b.ex.d + 1
+        if b.ex.d > MAX_NEST { fail .Bad }
+        b.ex.i = b.ex.i + 1
+        let v = b.eval_factor()?
+        b.ex.d = b.ex.d - 1
+        let r = neg_chk(v)?
+        return r
+    }
+    if c == '(' {
+        b.ex.d = b.ex.d + 1
+        if b.ex.d > MAX_NEST { fail .Bad }
+        b.ex.i = b.ex.i + 1
+        let v = b.eval_expr()?
+        b.ex.skip()
+        if b.ex.c() != ')' { fail .Bad }
+        b.ex.i = b.ex.i + 1
+        b.ex.d = b.ex.d - 1
+        return v
+    }
+    if c >= '0' && c <= '9' { let n = b.eval_num()?; return n }
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+        let v = upch(c)
+        b.ex.i = b.ex.i + 1
+        return b.vars.get(v) ?? 0
+    }
+    fail .Bad
+}
+
+fn Basic.eval_num(mut b: Basic) -> i64 fails { BasicErr } {
+    let start = b.ex.i
+    if b.ex.i < b.ex.s.len() && b.ex.s.byte(b.ex.i) == '-' { b.ex.i = b.ex.i + 1 }
+    let ds = b.ex.i
+    while b.ex.i < b.ex.s.len() && b.ex.s.byte(b.ex.i) >= '0' && b.ex.s.byte(b.ex.i) <= '9' { b.ex.i = b.ex.i + 1 }
+    if b.ex.i == ds { fail .Bad }
+    let text = b.ex.s[start..b.ex.i].clone()
+    let v = try { std.num.parse_i64(text)? }
+        catch { std.Overflow { .. } => fail .Overflow, std.Malformed { .. } => fail .Bad }
+    v
+}
+
+fn add_chk(a: i64, b: i64) -> i64 fails { BasicErr } {
+    if b > 0 { if a > MAX64 - b { fail .Overflow } }
+    else if b < 0 { if a < MIN64 - b { fail .Overflow } }
+    a + b
+}
+
+fn sub_chk(a: i64, b: i64) -> i64 fails { BasicErr } {
+    if b < 0 { if a > MAX64 + b { fail .Overflow } }
+    else if b > 0 { if a < MIN64 + b { fail .Overflow } }
+    a - b
+}
+
+fn mul_chk(a: i64, b: i64) -> i64 fails { BasicErr } {
+    if a == 0 || b == 0 { return 0 }
+    let neg = (a < 0) != (b < 0)
+    let aa = abs64(a)
+    let bb = abs64(b)
+    let lim: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    if aa > lim / bb { fail .Overflow }
+    let r = aa * bb
+    if r == 9223372036854775808 {
+        if neg { return MIN64 }
+        fail .Overflow
+    }
+    let m = r.to_i64()
+    if neg { -m } else { m }
+}
+
+fn div_chk(a: i64, b: i64) -> i64 fails { BasicErr } {
+    if b == 0 { fail .DivZero }
+    if a == MIN64 && b == -1 { fail .Overflow }
+    a / b
+}
+
+fn mod_chk(a: i64, b: i64) -> i64 fails { BasicErr } {
+    if b == 0 { fail .DivZero }
+    if b == -1 { return 0 }
+    a % b
+}
+
+fn neg_chk(v: i64) -> i64 fails { BasicErr } {
+    if v == MIN64 { fail .Overflow }
+    -v
+}
+
+fn abs64(v: i64) -> u64 {
+    if v == MIN64 { 9223372036854775808 } else { if v < 0 { (-v).to_u64() } else { v.to_u64() } }
+}
