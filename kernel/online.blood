@@ -1,6 +1,11 @@
 /// The machine on the network: the e1000 card and the TCP/IP stack on top of
-/// it, pumped together. Time comes from the timer tick in milliseconds, and
-/// the blocking helpers wait in a pump loop that Escape can cancel.
+/// it, pumped together. Time comes from the timer tick in milliseconds.
+///
+/// A fetch is a state machine, not a blocking call: `begin` starts one, `step`
+/// does a little work and comes straight back, and `cancel` gives up. The
+/// blocking `http_get` is only a loop around it, for the shell; the desktop
+/// steps it once per turn of its own loop, so the clock, the mouse and the
+/// other windows keep moving while a page is on its way in.
 namespace bloodos.online
 
 /// How long start waits for an address.
@@ -15,8 +20,119 @@ const CONNECT_TIMEOUT: u64 = 12000
 const GET_TIMEOUT: u64 = 15000
 /// How long a TLS handshake may take.
 const TLS_TIMEOUT: u64 = 15000
-/// The most redirects http_get follows.
+/// The most redirects one load follows.
 const MAX_REDIRECTS: u64 = 5
+/// The most an answer may inflate to, whatever the server sent.
+pub const GZIP_LIMIT: u64 = 4 * 1024 * 1024
+
+/// What one load is doing.
+@derive(Copy, Eq)
+pub enum Stage {
+    /// Nothing under way.
+    Idle
+    /// Asking the network for an address, then the host's address.
+    Resolving
+    /// Opening the TCP connection.
+    Connecting
+    /// The TLS handshake.
+    Securing
+    /// The request is out; waiting for the answer's head.
+    Waiting
+    /// The body is arriving.
+    Receiving
+    /// The answer is in.
+    Done
+    /// The load failed.
+    Failed
+}
+
+/// What one load is: the request, where it has got to, and what it ended with.
+pub struct Load {
+    /// True from `begin` until the answer is taken or the load is cancelled.
+    active: bool = false
+    /// The address the browser asked for; it stays put across redirects.
+    wanted: str = ""
+    /// The address the request now goes to, once redirects are followed.
+    target: str = ""
+    hops: u64 = 0
+    https: bool = false
+    host: str = ""
+    port: u16 = 80
+    path: str = "/"
+    stage: Stage = .Idle
+    /// True while the address itself is still being asked for.
+    dhcp: bool = false
+    id: u64 = 0
+    ip: u32 = 0
+    deadline: u64 = 0
+    parser: bloodos.http.Parser = bloodos.http.Parser.new()
+    /// Bytes of the body received so far.
+    received: u64 = 0
+    /// What came back: the status, the content type and the body.
+    status: u16 = 0
+    ctype: str = ""
+    body: Vec<u8> = Vec.new()
+    /// True once the certificate has been checked and accepted.
+    certified: bool = false
+    reason: str = ""
+    /// True when nothing can be done about the failure.
+    blocked: bool = false
+}
+
+/// What one fetch ended with: the answer, or why there was none.
+pub struct Answer {
+    /// True when a page arrived.
+    pub ok: bool = false
+    /// The status code of the answer.
+    pub status: u16 = 0
+    /// The Content-Type header, exactly as it came.
+    pub ctype: str = ""
+    /// The body, unpacked when it came compressed.
+    pub body: Vec<u8> = Vec.new()
+    /// The address the answer finally came from: redirects followed.
+    pub url: str = ""
+    /// True when the page came over https and its certificate checked out.
+    pub certified: bool = false
+    /// Why there was no page.
+    pub reason: str = ""
+    /// True when the reason cannot be worked around: a certificate that did not check out.
+    pub blocked: bool = false
+}
+
+/// What one turn of the sealed side left the session doing.
+@derive(Eq)
+priv enum Session {
+    /// The handshake is still running.
+    Handshaking
+    /// The session is open: application data can be sealed and read.
+    Open
+    /// The peer closed politely, with a close_notify.
+    Ended
+    /// The session failed; the reason says why.
+    Failed { reason: str }
+}
+
+/// Where a `Location` header leads.
+@derive(Eq)
+pub enum Redirect {
+    /// Follow it.
+    Follow { to: str }
+    /// The header is not usable.
+    Bad
+    /// An https page pointing down to http: refused, never followed.
+    Downgrade
+}
+
+/// What one turn of the body left.
+@derive(Eq)
+pub enum Turn {
+    /// Keep going.
+    More
+    /// The body is complete.
+    Complete
+    /// It ended badly; the reason says how.
+    Broken { reason: str }
+}
 
 /// The machine's network: a card and the stack that runs on it.
 pub struct Online {
@@ -26,12 +142,23 @@ pub struct Online {
     stalled: Vec<Vec<u8>> = Vec.new()
     /// True once open has looked for a card.
     started: bool = false
+    /// The load under way.
+    load: Load = Load.none()
+    /// TSC ticks per millisecond, worked out once; 0 when it is unknown.
+    tsc_per_ms: u64 = 0
+    /// The longest one step has taken, in microseconds, and the longest of those
+    /// taken during a TLS handshake.
+    worst_step_us: u64 = 0
+    worst_tls_us: u64 = 0
 }
 
 /// An Online with no card yet; `open` looks for one.
 pub fn Online.new() -> Online {
     Online { nic: bloodos.nic.Nic { base: 0, mac: Vec.new() }, net: bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) }
 }
+
+/// A `Load` with nothing under way.
+priv fn Load.none() -> Load { Load {} }
 
 /// Opens the card if the machine has one and rebuilds the stack around its
 /// address; false when there is no usable card. The seed drives random ids.
@@ -99,6 +226,8 @@ pub fn Online.pump(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.net.tick(now)
 }
 
+// ---- the blocking helpers, for the shell --------------------------------------
+
 /// Asks for an address with DHCP and waits for it; Escape cancels, and so
 /// does the timeout.
 pub fn Online.start(mut o: Online) -> Result<(), str> needs { bloodos.hw.Hw, std.Unsafe } {
@@ -139,272 +268,586 @@ pub fn Online.ping(mut o: Online, ip: u32) -> Result<u64, str> needs { bloodos.h
     }
 }
 
-/// What one request/response exchange ended with.
-priv enum Exchange {
-    Done { status: u16, body: Vec<u8> }
-    Redirect { to: str }
-    Failed { reason: str }
-}
-
-/// Fetches `url` over HTTP and returns the response body, following up to
-/// MAX_REDIRECTS redirects. https runs the same request through bloodos.secure; a
-/// certificate failure is reported with its reason and there is no way past it.
-/// Escape cancels; the timeouts cover each phase.
+/// Fetches `url` and waits for it: a small loop around the state machine, for
+/// the shell, where blocking is allowed. Escape cancels. https runs the same
+/// request through bloodos.secure; a certificate failure is reported with its
+/// reason and there is no way past it.
 pub fn Online.http_get(mut o: Online, url: str) -> Result<(u16, Vec<u8>), str> needs { bloodos.hw.Hw, std.Unsafe } {
-    let target: str = url.trim()
-    let hops: u64 = 0
+    let tls: Option<bloodos.secure.Client> = .None
+    o.begin(url)
     loop {
-        let parsed = bloodos.http.parse_url(target)
-        let https = false
-        let host: str = ""
-        let port: u16 = 80
-        let path: str = "/"
-        if parsed is .Some(t) { https = t.0; host = t.1.clone(); port = t.2; path = t.3.clone() }
-        else { return .Err("bad url") }
-        if !o.net.ready() {
-            if o.start() is .Err(msg) { return .Err(msg) }
-        }
-        let ip = match o.resolve(host) {
-            .Ok(v) => v,
-            .Err(msg) => return .Err(msg),
-        }
-        let id = match o.wait_connect(ip, port) {
-            .Ok(v) => v,
-            .Err(msg) => return .Err(msg),
-        }
-        let outcome: Exchange = if https {
-            o.https_exchange(id, host, port, path)
-        } else {
-            o.http_exchange(id, host, port, path)
-        }
-        // end the connection politely, then forget it
-        o.net.close(id, o.now_ms())
-        let end = o.now_ms() + 1000
-        loop {
-            o.pump()
-            bloodos.hw.Hw.wait()
-            let st = o.net.state(id)
-            if st is .Closed | .Failed { break }
-            if o.now_ms() >= end { break }
-        }
-        o.net.forget(id)
-        match outcome {
-            .Done { status, body } => return .Ok((status, body)),
-            .Redirect { to } => {
-                hops += 1
-                if hops > MAX_REDIRECTS { return .Err("too many redirects") }
-                target = to.clone()
-                continue
-            }
-            .Failed { reason } => return .Err(reason),
-        }
+        let st = o.stage()
+        if st is .Done | .Failed | .Idle { break }
+        tls = o.step(move tls)
+        bloodos.hw.Hw.wait()
+        if escape_waiting() { tls = o.cancel(move tls) }
+    }
+    // the load is over: whatever session is left is wiped
+    wipe(move tls)
+    match o.take() {
+        .Some(a) => if a.ok { .Ok((a.status, a.body)) } else { .Err(a.reason) },
+        .None => .Err("cancelled"),
     }
 }
+
+// ---- the state machine ---------------------------------------------------------
 
 /// True for the status codes that carry a redirect.
 priv fn is_redirect(code: u16) -> bool {
     code == 301 || code == 302 || code == 303 || code == 307 || code == 308
 }
 
-/// One plain request/response exchange on connection `id`.
-priv fn Online.http_exchange(mut o: Online, id: u64, host: str, port: u16, path: str) -> Exchange needs { bloodos.hw.Hw, std.Unsafe } {
-    let req = bloodos.http.get_request(host, port, path)
-    o.net.send(id, req.view_of(), o.now_ms())
-    let parser = bloodos.http.Parser.new()
-    let redirect_to: Option<str> = .None
-    let failure: Option<str> = .None
-    let deadline = o.now_ms() + GET_TIMEOUT
-    loop {
-        o.pump()
-        bloodos.hw.Hw.wait()
-        let data = o.net.recv(id)
-        let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
-        if data.len() > 0 {
-            let _ = parser.feed(data.view_of())
-            // act on a redirect as soon as its head is in
-            if is_redirect(parser.status()) {
-                if parser.header("Location") is .Some(loc) {
-                    let next = bloodos.http.resolve_location((false, host.clone(), port, path.clone()), loc)
-                    if next is .Some(_) { redirect_to = next; break }
-                    failure = .Some("bad redirect")
-                    break
-                }
-            }
-            if parser.finished() { break }
+/// True when `hay` holds `needle`, ignoring case.
+priv fn holds(hay: str, needle: str) -> bool {
+    if hay.len() < needle.len() { return false }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let ok = true
+        for j in 0..needle.len() {
+            let a = hay.byte(i + j)
+            let b = needle.byte(j)
+            let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if la != lb { ok = false; break }
         }
-        if dead && data.len() == 0 && !parser.finished() {
-            let _ = parser.peer_closed()
-            if parser.finished() { break }
-        }
-        if o.now_ms() >= deadline { failure = .Some("timeout"); break }
-        if escape_waiting() { failure = .Some("cancelled"); break }
+        if ok { return true }
     }
-    if failure is .Some(msg) { return .Failed { reason: msg } }
-    if redirect_to is .Some(to) { return .Redirect { to: to.clone() } }
-    if parser.event() is .TooBig { return .Failed { reason: "response too big" } }
-    if parser.event() is .Bad { return .Failed { reason: "malformed response" } }
-    return .Done { status: parser.status(), body: parser.take_body() }
+    false
 }
 
-/// One https request/response exchange: the TLS handshake runs first (refusing
-/// without RDRAND and with no way past a certificate failure), then the request is
-/// sealed and the answer decrypted. A TCP end without a TLS close is truncated
-/// unless the framing was complete; an https page is never redirected down to
-/// http. The client is wiped on every way out, so no keys outlive an exchange.
-priv fn Online.https_exchange(mut o: Online, id: u64, host: str, port: u16, path: str) -> Exchange needs { bloodos.hw.Hw, std.Unsafe } {
-    if !bloodos.hw.has_rdrand() { return .Failed { reason: "this CPU has no RDRAND; https refuses to start without it" } }
-    let .Some(seed) = bloodos.hw.random32() else { return .Failed { reason: "RDRAND refused; https will not start without it" } }
-    let roots = try { bloodos.secure.public_roots()? } catch { _ => return .Failed { reason: "the built-in roots do not parse" } }
-    let now = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
-    let c = bloodos.secure.start(host, seed, now, roots)
-    // the handshake, until it opens, fails or runs out of time
-    let hs_deadline = o.now_ms() + TLS_TIMEOUT
-    loop {
-        o.pump()
-        bloodos.hw.Hw.wait()
-        let data = o.net.recv(id)
-        // feeding empty bytes still steps the handshake: the ClientHello must go
-        // out before anything arrives
-        c = bloodos.secure.feed(c, data.view_of())
-        let wire = std.bytes.Bytes.new()
-        c = bloodos.secure.wire_into(c, mut wire)
-        if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
-        let st = bloodos.secure.state(c)
-        if st is .Open { break }
-        if st is .Failed { reason } {
-            bloodos.secure.kill(c)
-            return .Failed { reason: reason.clone() }
-        }
-        if st is .Closed {
-            bloodos.secure.kill(c)
-            return .Failed { reason: "the server closed during the handshake" }
-        }
-        let tcp = o.net.state(id)
-        if tcp is .PeerClosed | .Closed | .Failed {
-            bloodos.secure.kill(c)
-            return .Failed { reason: "the connection ended during the handshake" }
-        }
-        if escape_waiting() {
-            bloodos.secure.kill(c)
-            return .Failed { reason: "cancelled" }
-        }
-        if o.now_ms() >= hs_deadline {
-            bloodos.secure.kill(c)
-            return .Failed { reason: "timeout during the handshake" }
-        }
-    }
-    // the request, sealed
-    let req = bloodos.http.get_request(host, port, path)
-    c = bloodos.secure.send(c, req.view_of())
-    let wire = std.bytes.Bytes.new()
-    c = bloodos.secure.wire_into(c, mut wire)
-    if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
-    let parser = bloodos.http.Parser.new()
-    let redirect_to: Option<str> = .None
-    let failure: Option<str> = .None
-    let deadline = o.now_ms() + GET_TIMEOUT
-    loop {
-        o.pump()
-        bloodos.hw.Hw.wait()
-        let data = o.net.recv(id)
-        let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
-        c = bloodos.secure.feed(c, data.view_of())
-        let plain = std.bytes.Bytes.new()
-        c = bloodos.secure.plain_into(c, mut plain)
-        let out = std.bytes.Bytes.new()
-        c = bloodos.secure.wire_into(c, mut out)
-        if out.len() > 0 { o.net.send(id, out.view_of(), o.now_ms()) }
-        {
-            if plain.len() > 0 {
-                let _ = parser.feed(plain.view_of())
-                // act on a redirect as soon as its head is in
-                if is_redirect(parser.status()) {
-                    if parser.header("Location") is .Some(loc) {
-                        let next = bloodos.http.resolve_location((false, host.clone(), port, path.clone()), loc)
-                        if next is .Some(u) {
-                            // an https page is never sent down to http silently
-                            if bloodos.http.parse_url(u) is .Some(t) {
-                                if !t.0 {
-                                    bloodos.secure.kill(c)
-                                    failure = .Some("refusing to redirect https to http")
-                                    break
-                                }
-                            }
-                            bloodos.secure.kill(c)
-                            redirect_to = next
-                            break
-                        }
-                        bloodos.secure.kill(c)
-                        failure = .Some("bad redirect")
-                        break
-                    }
-                }
-                if parser.finished() {
-                    bloodos.secure.kill(c)
-                    break
-                }
+/// Resolves a `Location` header against the page it came from. `https` is the
+/// scheme of that page: a rooted or relative address keeps it, so an https page
+/// never resolves down to http by accident, and an absolute http address is a
+/// downgrade the browser refuses.
+pub fn redirect_target(https: bool, host: str, port: u16, path: str, location: str) -> Redirect {
+    let next = bloodos.http.resolve_location((https, host.clone(), port, path.clone()), location)
+    match next {
+        .Some(url) => {
+            if https {
+                let check = bloodos.http.parse_url(url)
+                if check is .Some(t) { if !t.0 { return .Downgrade } }
             }
+            .Follow { to: url }
         }
-        // the TLS state and the transport decide the end
-        let st = bloodos.secure.state(c)
-        if st is .Failed { reason } {
-            bloodos.secure.kill(c)
-            failure = .Some(reason.clone())
-            break
-        }
-        let framed = parser.event() is .Done
-        if st is .Closed {
-            bloodos.secure.kill(c)
-            if !framed { failure = .Some("the TLS session closed before the response was complete") }
-            break
-        }
-        if dead && data.len() == 0 {
-            if !framed {
-                // a TCP end without a TLS close is truncated
-                c = bloodos.secure.eof(c)
-                let st2 = bloodos.secure.state(c)
-                if st2 is .Failed { reason } { failure = .Some(reason.clone()) }
-                else { failure = .Some("the connection ended without a TLS close") }
-            }
-            bloodos.secure.kill(c)
-            break
-        }
-        if o.now_ms() >= deadline {
-            bloodos.secure.kill(c)
-            failure = .Some("timeout")
-            break
-        }
-        if escape_waiting() {
-            bloodos.secure.kill(c)
-            failure = .Some("cancelled")
-            break
-        }
+        .None => .Bad,
     }
-    if failure is .Some(msg) { return .Failed { reason: msg } }
-    if redirect_to is .Some(to) { return .Redirect { to: to.clone() } }
-    if parser.event() is .TooBig { return .Failed { reason: "response too big" } }
-    if parser.event() is .Bad { return .Failed { reason: "malformed response" } }
-    return .Done { status: parser.status(), body: parser.take_body() }
 }
 
-/// Connects to `ip:port` and waits for the connection to open or fail.
-priv fn Online.wait_connect(mut o: Online, ip: u32, port: u16) -> Result<u64, str> needs { bloodos.hw.Hw, std.Unsafe } {
-    let deadline = o.now_ms() + CONNECT_TIMEOUT
-    let id = o.net.connect(ip, port, o.now_ms())
-    loop {
-        o.pump()
-        bloodos.hw.Hw.wait()
-        let st = o.net.state(id)
-        if st is .Open { return .Ok(id) }
-        if st is .Failed { return .Err("cannot connect to ${bloodos.net.ip_text(ip)}") }
-        if escape_waiting() { o.net.forget(id); return .Err("cancelled") }
-        if o.now_ms() >= deadline { o.net.forget(id); return .Err("timeout connecting") }
+/// Decides how a body ends. `event` is what the parser last saw, `fr` how the
+/// body is framed, `https` whether the answer is sealed, `tls_closed` a proper
+/// TLS close (close_notify) and `tcp_end` the transport ending. A body that
+/// ends with the connection is complete once the peer closes the way the
+/// transport allows: a FIN on plain http, a close_notify on https. A bare TCP
+/// close under TLS is truncated, and so is a TLS close that arrives before a
+/// counted or chunked body is whole.
+pub fn body_end(event: bloodos.http.Feed, fr: bloodos.http.Framing, https: bool, tls_closed: bool, tcp_end: bool) -> Turn {
+    if event is .Done { return .Complete }
+    if event is .TooBig { return .Broken { reason: "response too big" } }
+    if event is .Bad { return .Broken { reason: "malformed response" } }
+    if !https {
+        // on plain http the FIN is the polite end
+        if tcp_end { return .Complete }
+        return .More
+    }
+    if tls_closed {
+        if fr is .UntilClose { return .Complete }
+        return .Broken { reason: "the TLS session closed before the response was complete" }
+    }
+    if tcp_end { return .Broken { reason: "the connection ended without a TLS close" } }
+    return .More
+}
+
+/// Starts loading `url`, dropping whatever load was under way. Nothing is
+/// fetched here: `step` does the work, a little at a time.
+pub fn Online.begin(mut o: Online, url: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.drop_connection()
+    if !o.started { let _ = o.open(bloodos.hw.Hw.tsc()) }
+    if !o.started {
+        o.load.reason = "this machine has no network card"
+        o.load.blocked = false
+        o.load.stage = .Failed
+        o.load.active = true
+        return
+    }
+    o.calibrate()
+    let t = url.trim()
+    o.load.wanted = t.clone()
+    o.load.active = true
+    let parsed = bloodos.http.parse_url(t)
+    if parsed is .None {
+        o.load.reason = "bad url"
+        o.load.stage = .Failed
+        return
+    }
+    if parsed is .Some(p) {
+        o.load.https = p.0
+        o.load.host = p.1.clone()
+        o.load.port = p.2
+        o.load.path = p.3.clone()
+    }
+    o.load.target = t.clone()
+    o.load.hops = 0
+    o.restart()
+}
+
+/// What the load under way is doing.
+pub fn Online.stage(o: Online) -> Stage { o.load.stage }
+
+/// The address the load was asked for, which stays put across redirects.
+pub fn Online.wanted(o: Online) -> str { o.load.wanted.clone() }
+
+/// The load under way, in words: what it is doing, and to whom.
+pub fn Online.state_text(o: Online) -> str {
+    let host = o.load.host.clone()
+    match o.load.stage {
+        .Idle => ""
+        .Resolving => if o.load.dhcp { "asking the network for an address" } else { "looking up $host" },
+        .Connecting => "connecting to $host",
+        .Securing => "securing $host over TLS",
+        .Waiting => "waiting for $host",
+        .Receiving => "receiving ${o.load.received} bytes from $host",
+        .Done => "",
+        .Failed => o.load.reason.clone(),
     }
 }
+
+/// The longest one step has taken, in microseconds, and the longest of those
+/// taken during a TLS handshake.
+pub fn Online.worst_step(o: Online) -> (u64, u64) { (o.worst_step_us, o.worst_tls_us) }
+
+/// Gives up on the load under way, and wipes whatever session the driver is
+/// holding. Its answer is never delivered, so whatever page was already there
+/// stays. The driver passes what it holds and takes back `.None`.
+pub fn Online.cancel(mut o: Online, move tls: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    o.drop_connection()
+    o.load.active = false
+    o.load.stage = .Idle
+    match tls {
+        .Some(c) => {
+            bloodos.secure.kill(c)
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// The answer once the load is over, or `.None` while it is still going or was
+/// cancelled. Taking it ends the load.
+pub fn Online.take(mut o: Online) -> Option<Answer> {
+    match o.load.stage {
+        .Done | .Failed => {},
+        _ => { return .None }
+    }
+    let a = Answer {
+        ok: o.load.stage is .Done,
+        status: o.load.status,
+        ctype: o.load.ctype.clone(),
+        body: std.mem.replace<Vec<u8>>(mut o.load.body, Vec.new()),
+        url: o.load.target.clone(),
+        certified: o.load.certified,
+        reason: o.load.reason.clone(),
+        blocked: o.load.blocked,
+    }
+    o.load.active = false
+    o.load.stage = .Idle
+    .Some(a)
+}
+
+/// One turn of the load: pump the card, do a little work for the state the load
+/// is in, and come straight back. `held` is the sealed side of an https load,
+/// which the driver holds between turns and hands back; the answer is the
+/// session to hold next, `.None` when the load is over or plain.
+pub fn Online.step(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    if !o.load.active { return held }
+    let t0 = bloodos.hw.Hw.tsc()
+    let in_tls = o.load.stage is .Securing
+    o.pump()
+    if !o.load.active { return held }
+    let stage = o.load.stage
+    let back: Option<bloodos.secure.Client> = match stage {
+        .Resolving => {
+            o.step_resolve()
+            held
+        }
+        .Connecting => o.step_connect(move held),
+        .Securing => o.step_secure(move held),
+        .Waiting => o.step_body(move held),
+        .Receiving => o.step_body(move held),
+        .Idle | .Done | .Failed => held,
+    }
+    let us = o.since_us(t0)
+    if us > o.worst_step_us { o.worst_step_us = us }
+    if in_tls && us > o.worst_tls_us { o.worst_tls_us = us }
+    back
+}
+
+/// Starts the address over: DHCP first when there is none, then DNS.
+priv fn Online.restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.drop_connection()
+    o.load.parser = bloodos.http.Parser.new()
+    o.load.body = Vec.new()
+    o.load.received = 0
+    o.load.status = 0
+    o.load.ctype = ""
+    o.load.reason = ""
+    o.load.blocked = false
+    o.load.certified = false
+    o.load.stage = .Resolving
+    let now = o.now_ms()
+    if !o.net.ready() {
+        o.load.dhcp = true
+        o.load.deadline = now + DHCP_TIMEOUT
+        o.net.dhcp(now)
+        return
+    }
+    o.load.dhcp = false
+    o.net.lookup(o.load.host, now)
+    o.load.deadline = now + DNS_TIMEOUT
+}
+
+/// One turn of resolving: the address itself, then the host.
+priv fn Online.step_resolve(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let now = o.now_ms()
+    if o.load.dhcp {
+        if o.net.ready() {
+            o.load.dhcp = false
+            o.net.lookup(o.load.host, now)
+            o.load.deadline = now + DNS_TIMEOUT
+            return
+        }
+        if now >= o.load.deadline { o.fail("the network never offered an address") }
+        return
+    }
+    let found = o.net.lookup_result()
+    if found is .Some(.Ok(ip)) {
+        o.load.ip = ip
+        o.load.id = o.net.connect(ip, o.load.port, now)
+        o.load.stage = .Connecting
+        o.load.deadline = now + CONNECT_TIMEOUT
+        return
+    }
+    if found is .Some(.Err(msg)) { o.fail(msg); return }
+    if now >= o.load.deadline { o.fail("dns timeout") }
+}
+
+/// One turn of connecting. Whatever session came in is wiped: a session only
+/// exists once the handshake has started, and this is where it starts.
+priv fn Online.step_connect(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    let st = o.net.state(o.load.id)
+    if st is .Open {
+        if o.load.https {
+            wipe(held)
+            return o.begin_secure()
+        }
+        return o.send_request(move held)
+    }
+    wipe(held)
+    if st is .Failed {
+        let ip = o.load.ip
+        o.fail("cannot connect to ${bloodos.net.ip_text(ip)}")
+        return .None
+    }
+    if o.now_ms() >= o.load.deadline { o.fail("timeout connecting") }
+    .None
+}
+
+/// Wipes a session the load has no use for.
+pub fn wipe_session(move tls: Option<bloodos.secure.Client>) -> () {
+    wipe(move tls)
+}
+
+/// Wipes a session the load has no use for.
+priv fn wipe(move tls: Option<bloodos.secure.Client>) -> () {
+    match tls {
+        .Some(c) => bloodos.secure.kill(c),
+        .None => {},
+    }
+}
+
+/// The compiled-in trust roots, or none when they do not parse.
+priv fn roots_parse() -> Option<tls.TrustStore> {
+    try { .Some(bloodos.secure.public_roots()?) } catch { _ => .None }
+}
+
+/// Opens the TLS handshake for the connection that is up. The session comes back
+/// for the driver to hold between turns.
+priv fn Online.begin_secure(mut o: Online) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    if !bloodos.hw.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return .None }
+    let .Some(seed) = bloodos.hw.random32() else { o.fail("RDRAND refused; https will not start without it"); return .None }
+    let roots = roots_parse()
+    match roots {
+        .Some(store) => {
+            let now = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
+            o.load.stage = .Securing
+            o.load.deadline = o.now_ms() + TLS_TIMEOUT
+            .Some(bloodos.secure.start(o.load.host, seed, now, store))
+        }
+        .None => {
+            o.fail("the built-in roots do not parse")
+            .None
+        }
+    }
+}
+
+/// One turn of the handshake: what arrived is fed in, what the client sealed goes
+/// out, and the state decides where the load goes next. The session comes back
+/// for the driver to hold.
+priv fn Online.step_secure(mut o: Online, move tls: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    let data = o.net.recv(o.load.id)
+    let held = tls
+    let (back, session): (Option<bloodos.secure.Client>, Session) = match held {
+        .Some(c) => {
+            // feeding empty bytes still steps the handshake: the ClientHello must
+            // go out before anything arrives
+            let c2 = bloodos.secure.feed(c, data.view_of())
+            let wire = std.bytes.Bytes.new()
+            let c3 = bloodos.secure.wire_into(c2, mut wire)
+            if wire.len() > 0 { o.net.send(o.load.id, wire.view_of(), o.now_ms()) }
+            match bloodos.secure.state(c3) {
+                .Open => (Option.Some(c3), Session.Open),
+                .Handshaking => (Option.Some(c3), Session.Handshaking),
+                .Closed => {
+                    bloodos.secure.kill(c3)
+                    (Option.None, Session.Ended)
+                }
+                .Failed { reason } => {
+                    bloodos.secure.kill(c3)
+                    (Option.None, Session.Failed { reason: reason.clone() })
+                }
+            }
+        }
+        .None => (Option.None, Session.Failed { reason: "the sealed side is gone" }),
+    }
+    // 0 still handshaking, 1 open, 2 failed
+    let outcome: u64 = match session {
+        .Handshaking => 0u64,
+        .Open => 1u64,
+        .Ended => {
+            o.fail("the server closed during the handshake")
+            2u64
+        }
+        .Failed { reason } => {
+            let blocked = bloodos.secure.cert_refused(reason)
+            o.fail_now(reason, blocked)
+            2u64
+        }
+    }
+    if outcome == 2 { return back }
+    if outcome == 1 { return o.send_request(move back) }
+    if o.net.state(o.load.id) is .PeerClosed | .Closed | .Failed {
+        o.fail("the connection ended during the handshake")
+        return back
+    }
+    if o.now_ms() >= o.load.deadline { o.fail("timeout during the handshake") }
+    back
+}
+
+/// Puts the request on the wire, sealed when the page is https, and waits for the
+/// answer's head. `held` is the session, which comes back for the driver.
+priv fn Online.send_request(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    let req = bloodos.http.get_request(o.load.host, o.load.port, o.load.path)
+    if !o.load.https {
+        // a plain page has no sealed side: whatever came in is wiped
+        match held {
+            .Some(c) => bloodos.secure.kill(c),
+            .None => {},
+        }
+        o.net.send(o.load.id, req.view_of(), o.now_ms())
+        o.load.stage = .Waiting
+        o.load.deadline = o.now_ms() + GET_TIMEOUT
+        return .None
+    }
+    let id = o.load.id
+    let out = match held {
+        .Some(c) => {
+            let c2 = bloodos.secure.send(c, req.view_of())
+            let wire = std.bytes.Bytes.new()
+            let c3 = bloodos.secure.wire_into(c2, mut wire)
+            if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
+            .Some(c3)
+        }
+        .None => .None,
+    }
+    o.load.stage = .Waiting
+    o.load.deadline = o.now_ms() + GET_TIMEOUT
+    out
+}
+
+/// One turn of the body, plain or sealed: the bytes in, the parser fed, a redirect
+/// followed as soon as its head is in, and the end looked for. `held` is the
+/// session of an https load, which comes back for the driver.
+priv fn Online.step_body(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    if !o.load.https { return o.body_plain(move held) }
+    o.body_sealed(move held)
+}
+
+/// The plain side of one turn of the body.
+priv fn Online.body_plain(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    let id = o.load.id
+    let data = o.net.recv(id)
+    let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(data.view_of())
+    o.body_after(plain, dead && data.len() == 0, false)
+    held
+}
+
+/// The sealed side of one turn of the body.
+priv fn Online.body_sealed(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+    let id = o.load.id
+    let data = o.net.recv(id)
+    let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
+    let plain = std.bytes.Bytes.new()
+    let (back, session): (Option<bloodos.secure.Client>, Session) = match held {
+        .Some(c) => {
+            let c2 = bloodos.secure.feed(c, data.view_of())
+            let c3 = bloodos.secure.plain_into(c2, mut plain)
+            let wire = std.bytes.Bytes.new()
+            c3 = bloodos.secure.wire_into(c3, mut wire)
+            if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
+            match bloodos.secure.state(c3) {
+                .Open => (Option.Some(c3), Session.Open),
+                .Handshaking => (Option.Some(c3), Session.Handshaking),
+                .Closed => {
+                    bloodos.secure.kill(c3)
+                    (Option.None, Session.Ended)
+                }
+                .Failed { reason } => {
+                    bloodos.secure.kill(c3)
+                    (Option.None, Session.Failed { reason: reason.clone() })
+                }
+            }
+        }
+        .None => (Option.None, Session.Failed { reason: "the sealed side is gone" }),
+    }
+    match session {
+        .Open | .Handshaking => o.body_after(plain, dead && data.len() == 0, false),
+        .Ended => o.body_after(plain, dead && data.len() == 0, true),
+        .Failed { reason } => {
+            let blocked = bloodos.secure.cert_refused(reason)
+            o.fail_now(reason, blocked)
+        }
+    }
+    back
+}
+
+/// The rest of one turn of the body: the parser fed, redirects followed, the end
+/// looked for and the state moved from waiting to receiving.
+priv fn Online.body_after(mut o: Online, plain: std.bytes.Bytes, dead: bool, tls_closed: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if plain.len() > 0 { let _ = bloodos.http.Parser.feed(mut o.load.parser, plain.view_of()) }
+    o.load.received = bloodos.http.Parser.body_len(o.load.parser)
+    // act on a redirect as soon as its head is in
+    if is_redirect(bloodos.http.Parser.status(o.load.parser)) {
+        let loc = bloodos.http.Parser.header(o.load.parser, "Location")
+        if loc is .Some(l) {
+            match redirect_target(o.load.https, o.load.host, o.load.port, o.load.path, l) {
+                .Follow { to } => { o.follow(to); return }
+                .Bad => { o.fail("bad redirect"); return }
+                .Downgrade => { o.fail("refusing to redirect https to http"); return }
+            }
+        }
+    }
+    let turn = body_end(
+        bloodos.http.Parser.event(o.load.parser),
+        bloodos.http.Parser.framing(o.load.parser),
+        o.load.https,
+        tls_closed,
+        dead,
+    )
+    match turn {
+        .More => {},
+        .Complete => {
+            // a body that ends with the connection is whole once the peer closes
+            let _ = bloodos.http.Parser.peer_closed(mut o.load.parser)
+            match bloodos.http.Parser.event(o.load.parser) {
+                .Done => { o.finish(); return }
+                .Bad => { o.fail("malformed response"); return }
+                _ => { o.fail("the response ended early"); return }
+            }
+        }
+        .Broken { reason } => { o.fail(reason); return }
+    }
+    // the state follows the body
+    if bloodos.http.Parser.event(o.load.parser) is .Headers { o.load.stage = .Receiving } else { o.load.stage = .Waiting }
+    if o.now_ms() >= o.load.deadline { o.fail("timeout") }
+}
+
+/// Follows a redirect: the address changes, the connection is dropped and the new
+/// one starts from the beginning.
+priv fn Online.follow(mut o: Online, to: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.load.hops += 1
+    if o.load.hops > MAX_REDIRECTS { o.fail("too many redirects"); return }
+    let parsed = bloodos.http.parse_url(to)
+    if parsed is .None { o.fail("bad url"); return }
+    if parsed is .Some(p) {
+        o.load.https = p.0
+        o.load.host = p.1.clone()
+        o.load.port = p.2
+        o.load.path = p.3.clone()
+    }
+    o.load.target = to.clone()
+    o.restart()
+}
+
+/// The answer is in: unpack it and remember it. The connection was ended
+/// politely by whoever was holding the session.
+priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let status = bloodos.http.Parser.status(o.load.parser)
+    let ctype = bloodos.http.Parser.header(o.load.parser, "Content-Type") ?? ""
+    let enc = bloodos.http.Parser.header(o.load.parser, "Content-Encoding") ?? ""
+    let body = bloodos.http.Parser.take_body(mut o.load.parser)
+    if holds(enc, "gzip") {
+        match bloodos.image.gunzip(body.view_of(), GZIP_LIMIT) {
+            .Ok(opened) => body = opened,
+            .Err(msg) => { o.fail(msg); return }
+        }
+    }
+    o.load.status = status
+    o.load.ctype = ctype
+    o.load.body = body
+    o.load.certified = o.load.https
+    o.load.stage = .Done
+}
+
+/// Ends the load with a reason.
+priv fn Online.fail(mut o: Online, reason: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.fail_now(reason, false)
+}
+
+/// Ends the load with a reason and whether it can be worked around.
+priv fn Online.fail_now(mut o: Online, reason: str, blocked: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.drop_connection()
+    o.load.reason = reason.clone()
+    o.load.blocked = blocked
+    o.load.stage = .Failed
+}
+
+/// Forgets the connection. Whatever seals it is the driver's to wipe.
+priv fn Online.drop_connection(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if o.load.id != 0 { o.net.forget(o.load.id); o.load.id = 0 }
+}
+
 
 /// The clock in milliseconds, from the timer tick.
 priv fn Online.now_ms(o: Online) -> u64 needs { bloodos.hw.Hw } {
     bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+}
+
+/// Microseconds between `tsc` and now, from the calibrated rate.
+priv fn Online.since_us(o: Online, tsc: u64) -> u64 needs { bloodos.hw.Hw } {
+    if o.tsc_per_ms == 0 { return 0 }
+    let now = bloodos.hw.Hw.tsc()
+    let d = if now > tsc { now - tsc } else { 0 }
+    (d * 1000) / o.tsc_per_ms
+}
+
+/// Works out how many TSC ticks make a millisecond, once.
+priv fn Online.calibrate(mut o: Online) -> () needs { bloodos.hw.Hw } {
+    if o.tsc_per_ms > 0 { return }
+    let a = bloodos.hw.Hw.tsc()
+    bloodos.hw.sleep(100)
+    let b = bloodos.hw.Hw.tsc()
+    let d = if b > a { b - a } else { 0 }
+    o.tsc_per_ms = d / 100
 }
 
 /// True when Escape is waiting in the PS/2 key ring. Only that ring is read:

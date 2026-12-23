@@ -1,0 +1,67 @@
+/// Tests for the pure parts of the network load: where a `Location` header leads
+/// and how a body ends. Nothing here touches hardware: bytes go in and answers
+/// come out, so the state machine's decisions can be checked without a card.
+namespace bloodos.online
+
+test "an https page keeps its scheme when a Location is relative" {
+    // The bug: the base was built with `false` for the scheme, so a rooted address
+    // on an https page came back as http and the load was refused.
+    assert redirect_target(true, "example.com", 443, "/index.html", "/login") is .Follow { to: "https://example.com/login" }
+    assert redirect_target(true, "example.com", 443, "/a/b", "c") is .Follow { to: "https://example.com/a/c" }
+    assert redirect_target(true, "example.com", 443, "/a/b", "?q=1") is .Follow { to: "https://example.com/a/b?q=1" }
+    assert redirect_target(true, "example.com", 443, "/", "//other.org/x") is .Follow { to: "https://other.org/x" }
+    assert redirect_target(true, "example.com", 443, "/", "https://other.org/x") is .Follow { to: "https://other.org/x" }
+    // plain http still resolves to http
+    assert redirect_target(false, "example.com", 80, "/index.html", "/login") is .Follow { to: "http://example.com/login" }
+    // an https page pointing down to http is refused, not followed
+    assert redirect_target(true, "example.com", 443, "/", "http://example.com/x") is .Downgrade
+    // a header that leads nowhere is bad
+    assert redirect_target(true, "example.com", 443, "/", "") is .Bad
+    assert redirect_target(false, "example.com", 80, "/", "   ") is .Bad
+}
+
+test "an https answer with no framing is complete on a proper TLS close" {
+    // The bug: a close_notify ended the load with an error even though a body
+    // that runs to the end of the connection was whole.
+    let fr = bloodos.http.Framing.UntilClose
+    assert body_end(bloodos.http.Feed.More, fr, true, true, false) is .Complete
+    // a bare TCP close under TLS is still truncated
+    assert body_end(bloodos.http.Feed.More, fr, true, false, true) is .Broken { reason: "the connection ended without a TLS close" }
+    // and while nothing has ended, the body goes on
+    assert body_end(bloodos.http.Feed.More, fr, true, false, false) is .More
+    // a counted body closed early by TLS was truncated
+    let counted = bloodos.http.Framing.Bytes
+    assert body_end(bloodos.http.Feed.More, counted, true, true, false) is .Broken { reason: "the TLS session closed before the response was complete" }
+    let chunks = bloodos.http.Framing.Chunked
+    assert body_end(bloodos.http.Feed.More, chunks, true, true, false) is .Broken { reason: "the TLS session closed before the response was complete" }
+}
+
+test "a plain http answer is complete when the connection closes" {
+    let fr = bloodos.http.Framing.UntilClose
+    assert body_end(bloodos.http.Feed.More, fr, false, false, true) is .Complete
+    assert body_end(bloodos.http.Feed.More, fr, false, false, false) is .More
+    // TLS has nothing to do with it here
+    assert body_end(bloodos.http.Feed.More, fr, false, true, false) is .More
+}
+
+test "a body the parser has finished or refused ends as the parser says" {
+    let fr = bloodos.http.Framing.UntilClose
+    assert body_end(bloodos.http.Feed.Done, fr, true, false, false) is .Complete
+    assert body_end(bloodos.http.Feed.Done, fr, false, false, true) is .Complete
+    assert body_end(bloodos.http.Feed.TooBig, fr, true, false, false) is .Broken { reason: "response too big" }
+    assert body_end(bloodos.http.Feed.Bad, fr, false, false, false) is .Broken { reason: "malformed response" }
+}
+
+test "the parser says how the body is framed" {
+    let p = bloodos.http.Parser.new()
+    assert p.framing() is .UntilClose
+    let _ = p.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert p.framing() is .Bytes
+    let q = bloodos.http.Parser.new()
+    let _ = q.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert q.framing() is .Chunked
+    let r = bloodos.http.Parser.new()
+    let _ = r.feed("HTTP/1.1 200 OK\r\n\r\nbody until the end")
+    assert r.framing() is .UntilClose
+    assert r.peer_closed() is .Done
+}

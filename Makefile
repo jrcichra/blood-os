@@ -46,6 +46,7 @@ test: all
 	sh test/boot.sh session
 	sh test/boot.sh net
 	sh test/boot.sh crash 6
+	sh test/boot.sh quick
 	sh test/persist.sh
 
 clean:

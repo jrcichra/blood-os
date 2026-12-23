@@ -117,20 +117,23 @@ pub fn address_url(input: str, base: str) -> str {
 
 // ---------------------------------------------------------------- loading
 
-/// The start page: a short list of plain-http sites and the built-in pages.
+/// The start page: a few sites that work over TLS 1.3, the built-in pages and
+/// one line about what this browser cannot do.
 pub fn home_page() -> str {
     """
 <html><head><title>BloodOS Browser</title></head><body>
 <h1>BloodOS Browser</h1>
-<p>Type an address in the bar above, or pick one of these plain-http sites:</p>
+<p>Type an address in the bar above, or pick one of these:</p>
 <ul>
-<li><a href="http://example.com/">Example</a> &mdash; reserved for documentation</li>
-<li><a href="http://example.org/">Example Org</a></li>
-<li><a href="http://example.net/">Example Net</a></li>
-<li><a href="http://info.cern.ch/">info.cern.ch</a> &mdash; the first website</li>
+<li><a href="https://example.com/">example.com</a> &mdash; reserved for documentation</li>
+<li><a href="https://news.ycombinator.com/">news.ycombinator.com</a> &mdash; Hacker News</li>
+<li><a href="https://en.wikipedia.org/">en.wikipedia.org</a> &mdash; the encyclopedia</li>
+<li><a href="https://lite.cnn.com/">lite.cnn.com</a> &mdash; CNN, without the pictures</li>
 </ul>
-<p>Or look at <a href="about:test">about:test</a>, a page that uses every
-supported element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
+<p>Or look at <a href="about:test">about:test</a>, a page that uses every supported
+element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
+<p>This browser cannot show pictures, run JavaScript, send a form, or load two
+pages at once: it shows text, one page at a time.</p>
 </body></html>
 """
 }
@@ -161,6 +164,112 @@ pub fn error_page(url: str, msg: str) -> str {
 """
 }
 
+/// What a Content-Type header says the body is.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// HTML, to be rendered.
+    Html
+    /// Text of some kind, shown as it is.
+    Text
+    /// Anything else: named, but not shown.
+    Other
+}
+
+/// What a `Content-Type` header means for the page. Empty means HTML, the way
+/// most servers mean it; `text/` is text; anything else is something else.
+pub fn content_kind(ctype: str) -> Kind {
+    let t = ctype.trim()
+    if t.len() == 0 { return .Html }
+    let low = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    let name = low.to_str() ?? ""
+    if name.starts_with("text/html") || name == "application/xhtml+xml" { return .Html }
+    if name.starts_with("text/") { return .Text }
+    .Other
+}
+
+/// The Content-Type up to its first ";", which is the type itself.
+pub fn content_type_of(ctype: str) -> str {
+    let t = ctype.trim()
+    for i in 0..t.len() {
+        if t.byte(i) == ';' { return t[0..i].trim().clone() }
+    }
+    t.clone()
+}
+
+/// The page for one answer: HTML is rendered, text is shown as it is, and
+/// anything else is named with its size.
+pub fn answer_page(status: u16, ctype: str, body: [u8]) -> str {
+    let text = std.text.from_utf8_slice(body) ?? ""
+    match content_kind(ctype) {
+        .Html => text,
+        .Text => plain_page(text),
+        .Other => other_page(content_type_of(ctype), body.len()),
+    }
+}
+
+/// Plain text, shown as it came: every character escaped, in a `<pre>`.
+pub fn plain_page(text: str) -> str {
+    """
+<html><head><title>Text</title></head><body>
+<pre>${escape_text(text)}</pre>
+</body></html>
+"""
+}
+
+/// Something the browser cannot show: what it is and how big it is.
+pub fn other_page(ctype: str, size: u64) -> str {
+    let n = std.bytes.Bytes.new()
+    n.push_u64(size)
+    let bytes = n.to_str() ?? "0"
+    """
+<html><head><title>Not a page</title></head><body>
+<h1>Not a page</h1>
+<p>That address answered <b>${escape_text(ctype)}</b>, ${bytes} bytes.</p>
+<p>This browser shows text only, so there is nothing to draw here.</p>
+</body></html>
+"""
+}
+
+/// The error page for a certificate that did not check out: the reason, and no
+/// way past it.
+pub fn cert_error_page(url: str, msg: str) -> str {
+    """
+<html><head><title>Certificate not trusted</title></head><body>
+<h1>Certificate not trusted</h1>
+<p>The address <b>${escape_text(url)}</b> presented a certificate this machine does
+not trust.</p>
+<p>${escape_text(msg)}</p>
+<p>There is no way past this: the page is not shown.</p>
+</body></html>
+"""
+}
+
+/// What the status line says about an answer that arrived: https with its
+/// certificate checked, the status code when it is 400 or more, and the title.
+pub fn answer_status(status: u16, title: str, https: bool, certified: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    if https {
+        b.push_str("https")
+        if certified { b.push_str(" - certificate checked") } else { b.push_str(" - certificate not checked") }
+    }
+    if status >= 400 {
+        if b.len() > 0 { b.push_str(" | ") }
+        b.push_str("HTTP ")
+        let code = std.bytes.Bytes.new()
+        code.push_u64(status.to_u64())
+        b.push_bytes(code.view_of())
+    }
+    if title.len() > 0 {
+        if b.len() > 0 { b.push_str(" | ") }
+        b.push_str(title)
+    }
+    if b.len() == 0 { "" } else { b.to_str() ?? "" }
+}
+
 /// Why a file could not be read, as plain text.
 priv fn file_error(e: bloodos.fs.FsError, path: str) -> str {
     let why = match e {
@@ -175,9 +284,9 @@ priv fn file_error(e: bloodos.fs.FsError, path: str) -> str {
     "cannot read $path: $why"
 }
 
-/// Loads `url` into page HTML. The one place the browser gets its pages: the
-/// network stack will plug in here. For now: about:home, about:test and
-/// file:///PATH from the file system; everything else says there is no network.
+/// Loads `url` into page HTML, for the pages that need no network: about:home,
+/// about:test and file:///PATH from the file system. A web address is fetched
+/// by the state machine in online.blood, a step at a time, and never comes here.
 pub fn fetch(url: str, fs: bloodos.fs.Fs) -> Result<str, str> {
     let u = url.trim()
     if u.starts_with("about:home") { return .Ok(home_page()) }
@@ -188,7 +297,7 @@ pub fn fetch(url: str, fs: bloodos.fs.Fs) -> Result<str, str> {
         let clean = bloodos.fs.resolve("/", path)
         return try { .Ok(fs.read(clean)?) } catch { e => .Err(file_error(e, clean)) }
     }
-    if has_scheme(u) { return .Err("no network yet") }
+    if has_scheme(u) { return .Err("web pages are fetched in steps, not here") }
     .Err("not a web address: $u")
 }
 
@@ -454,6 +563,14 @@ pub struct Browser {
     /// Caret byte index inside the address bar, and whether it is all selected.
     caret: u64 = 0,
     sel: bool = false,
+    /// The address of the page on its way in; "" when nothing is loading. The
+    /// desktop reads it, hands it to the network and writes the state back.
+    want: str = "",
+    /// True while a page is on its way in: the old page is still on screen.
+    loading: bool = false,
+    /// Whether the page on its way in is a new visit: back, forward and reload
+    /// keep the history position instead.
+    record: bool = true,
 }
 
 /// A browser with nothing loaded yet.
@@ -476,6 +593,11 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
 /// failure a clear error page is shown. `record` says whether the visit goes
 /// into the history: new pages do, back, forward and reload do not.
 priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
+    load_at(mut b, fs, url, r, record)
+}
+
+/// The same, with the history position left alone.
+priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
     match fetch(url, fs) {
         .Ok(html) => {
             b.url = url.clone()
@@ -503,9 +625,91 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
     }
 }
 
-/// Loads `url` as a new visit: the history gains an entry.
+/// Loads `url` as a new visit: the history gains an entry. A web address goes
+/// to the network and comes back through `finish`; anything local is read at
+/// once. Either way a load already under way is dropped, and the page on
+/// screen stays until the new one is there.
 priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    let sch = scheme_of(url)
+    if sch == "http" || sch == "https" {
+        begin_load(mut b, url, true)
+        return
+    }
+    b.want = ""
+    b.loading = false
     load(mut b, fs, url, r, true)
+}
+
+/// Starts loading `url` over the network. Nothing is fetched here: the desktop
+/// steps the load and calls `finish` when it is over.
+priv fn begin_load(mut b: Browser, url: str, record: bool) {
+    b.want = url.clone()
+    b.record = record
+    b.loading = true
+    b.editing = false
+    b.sel = false
+    b.address = url.clone()
+    b.status = "looking up $url"
+}
+
+/// Loads a page the history handed back: the position stays where it is.
+priv fn navigate_without_history(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    let sch = scheme_of(url)
+    if sch == "http" || sch == "https" {
+        begin_load(mut b, url, false)
+        return
+    }
+    b.want = ""
+    b.loading = false
+    load_at(mut b, fs, url, r, false)
+}
+
+/// True while a page is on its way in.
+pub fn is_loading(b: Browser) -> bool { b.loading }
+
+/// True while the address bar is being edited.
+pub fn is_editing(b: Browser) -> bool { b.editing }
+
+/// The address of the page on its way in; "" when nothing is loading.
+pub fn want_url(b: Browser) -> str { b.want.clone() }
+
+/// Gives up on the page on its way in. The old page stays and the status line
+/// says so.
+pub fn stop(mut b: Browser) {
+    if !b.loading { return }
+    b.want = ""
+    b.loading = false
+    b.status = "stopped"
+}
+
+/// Puts an answer in the window: the page, the address bar and the status line.
+/// The visit goes into the history, and the address is the one the answer
+/// finally came from, so relative links on it resolve against it.
+pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
+    b.loading = false
+    b.want = ""
+    b.caret = 0
+    b.sel = false
+    let record = b.record
+    b.record = true
+    b.url = a.url.clone()
+    b.address = a.url.clone()
+    if a.ok {
+        b.html = answer_page(a.status, a.ctype, a.body.view_of())
+        // a new visit goes into the history; back, forward and reload keep it
+        if record { b.hist.visit(a.url.clone()) }
+        b.scroll = 0
+        relayout(mut b, r)
+        let https = scheme_of(a.url) == "https"
+        b.status = answer_status(a.status, b.page.title.clone(), https, a.certified)
+        return
+    }
+    b.html = if a.blocked { cert_error_page(a.url.clone(), a.reason.clone()) } else { error_page(a.url.clone(), a.reason.clone()) }
+    // The failed visit still enters the history: Back recovers from it.
+    if record { b.hist.visit(a.url.clone()) }
+    b.scroll = 0
+    relayout(mut b, r)
+    b.status = "error: ${a.reason}"
 }
 
 /// Starts a browser on `url`, laid out for a window of rect `r`.
@@ -601,8 +805,10 @@ pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: blo
         }
         return
     }
+    // Escape stops a page on its way in; the arrow and page keys scroll.
     let step = view_height(r)
     match k {
+        .Escape => stop(mut b)
         .Up => scroll_step(mut b, r, -20)
         .Down => scroll_step(mut b, r, 20)
         .PageUp => scroll_step(mut b, r, -step)
@@ -634,9 +840,13 @@ priv fn scheme_of(url: str) -> str {
 /// a link under the pointer, or the scroll bar, which starts a drag.
 pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs.Fs) {
     match hit(r, x, y) {
-        .Back => { if b.hist.back() is .Some(url) { load(mut b, fs, url, r, false) } }
-        .Forward => { if b.hist.forward() is .Some(url) { load(mut b, fs, url, r, false) } }
-        .Reload => load(mut b, fs, b.url.clone(), r, false)
+        .Back => { if b.hist.back() is .Some(url) { navigate_without_history(mut b, fs, url, r) } }
+        .Forward => { if b.hist.forward() is .Some(url) { navigate_without_history(mut b, fs, url, r) } }
+        // While a page is on its way in the button is Stop; otherwise it loads
+        // the address again, over the network when it is a web address.
+        .Reload => {
+            if b.loading { stop(mut b) } else { navigate_without_history(mut b, fs, b.url.clone(), r) }
+        }
         // Clicking selects everything, so typing replaces it.
         .Address => { b.editing = true; b.address = b.url.clone(); b.sel = true; b.caret = 0 }
         .Page => {
@@ -706,14 +916,15 @@ priv fn button(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, br: bloodos.gfx.R
     let _ = c.text(f, lx, br.y + 2, label, ink)
 }
 
-/// The toolbar: Back, Forward, Reload and the address field.
+/// The toolbar: Back, Forward, Reload (Stop while a page is on its way in) and
+/// the address field.
 priv fn draw_toolbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
     let t = toolbar_rect(r)
     c.fill(t, BAR)
     let (bk, fw, rl) = button_rects(r)
     button(mut c, f, bk, "Back", b.hist.can_back())
     button(mut c, f, fw, "Fwd", b.hist.can_forward())
-    button(mut c, f, rl, "Reload", true)
+    button(mut c, f, rl, if b.loading { "Stop" } else { "Reload" }, true)
     let a = address_rect(r)
     if a.w <= 0 { return }
     c.round(a, 3, FIELD)

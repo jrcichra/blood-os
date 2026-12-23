@@ -28,22 +28,24 @@ until [ "$(grep -c '^> ' "$log")" -ge 1 ] || [ $i -gt 100 ]; do sleep 0.1; i=$((
 printf '\r' >&9
 i=0
 until [ "$(grep -c '^> ' "$log")" -ge 2 ] || [ $i -gt 20 ]; do sleep 0.1; i=$((i + 1)); done
-# Type each line; before a line, wait for the previous command's prompt to come
-# back, counting prompts so a fast command cannot race the wait. A machine that
-# has crashed or powered off will not answer again, so that ends the typing too.
-waited=0
+# Type each line; before a line, wait for the prompt the line before it earned.
+# The target is counted, not read back after typing: a command that answers
+# before the next line is read cannot race the wait, because the prompt it earns
+# is already the one being waited for. A machine that has crashed or powered off
+# will not answer again, so that ends the typing too.
+want=2                             # the two prompts absorbed above
+typed=0
 while IFS= read -r l || [ -n "$l" ]; do
-  if [ $waited = 1 ]; then
-    at=$(grep -c '^> ' "$log")
+  if [ $typed = 1 ]; then
+    want=$((want + 1))
     j=0
     while [ $j -lt 200 ]; do
       sleep 0.1
-      now=$(grep -c '^> ' "$log")
-      if [ "$now" -gt "$at" ] || grep -q "KERNEL FAULT\|KERNEL PANIC" "$log"; then break; fi
+      if [ "$(grep -c '^> ' "$log")" -ge $want ] || grep -q "KERNEL FAULT\|KERNEL PANIC" "$log"; then break; fi
       j=$((j + 1))
     done
   fi
-  waited=1
+  typed=1
   printf '%s\r' "$l" >&9
 done <"test/$name.txt"
 # End as soon as every expected line is present and the machine has powered off

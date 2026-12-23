@@ -94,8 +94,8 @@ test "fetch serves the built-in pages" {
     assert home.is_ok()
     let h = home.ok() ?? ""
     assert h.contains("<h1>")
-    assert h.contains("http://example.com/")
-    assert h.contains("http://info.cern.ch/")
+    assert h.contains("https://example.com/")
+    assert h.contains("https://lite.cnn.com/")
     let t = fetch("about:test", fs)
     assert t.is_ok()
     let page = t.ok() ?? ""
@@ -132,16 +132,16 @@ test "fetch reads files and reports errors clearly" {
     assert fetch("file:///dir", fs).is_err()
     assert fetch("http://example.com/", fs).is_err()
     let e3 = fetch("http://example.com/", fs).err() ?? ""
-    assert e3.contains("no network yet")
+    assert e3.contains("in steps")
     assert fetch("mailto:a@b.c", fs).is_err()
     assert fetch("", fs).is_err()
     assert fetch("not a url", fs).is_err()
 }
 
 test "the error page names the address and the reason" {
-    let page = error_page("http://x.example/<b>", "no network yet")
+    let page = error_page("http://x.example/<b>", "the network said no")
     assert page.contains("Could not load page")
-    assert page.contains("no network yet")
+    assert page.contains("the network said no")
     // The address cannot become markup.
     assert page.contains("x.example/&lt;b&gt;")
     assert !page.contains("x.example/<b>")
@@ -316,7 +316,7 @@ test "clicking a link follows it, relative ones too" {
     assert b.page.title == "Other"
 }
 
-test "http links answer that there is no network yet" {
+test "a web link starts a load and the old page stays" {
     let fs = bloodos.fs.Fs.new()
     let r = win()
     let b = Browser.new()
@@ -327,10 +327,21 @@ test "http links answer that there is no network yet" {
         if it.link >= 0 { at = .Some((text_x(r) + it.x + 8, p.y + it.y + 8)); break }
     }
     assert at is .Some(_)
+    let kept = b.html.clone()
     if at is .Some((cx, cy)) { click(mut b, r, cx, cy, fs) }
-    assert b.url == "http://example.com/"
-    assert b.status.starts_with("error:")
-    assert b.html.contains("no network yet")
+    // the address goes to the network and the page on screen is the old one
+    assert b.loading
+    assert want_url(b) == "https://example.com/"
+    assert b.html == kept
+    assert b.status.contains("looking up")
+    // an address typed into the bar replaces it
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let want = "http://other.example/"
+    for i in 0..want.len() { key(mut b, .Char(want.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert want_url(b) == "http://other.example/"
+    assert b.loading
 }
 
 test "the scroll bar can be dragged and clicked" {
@@ -680,15 +691,235 @@ test "the address bar can be edited" {
     assert b.address == "zx"
     key(mut b, .Backspace, r, fs)
     assert b.address == "x"
-    // Enter goes with what is in the bar.
+    // Enter goes with what is in the bar: a web address is on its way in.
     key(mut b, .Enter, r, fs)
-    assert b.url == "http://x"
+    assert !b.editing
+    assert b.loading
+    assert want_url(b) == "http://x"
+    assert b.url == "about:home"
 }
 
-test "the home page just lists sites" {
+test "the home page lists sites that work over TLS 1.3" {
     let h = home_page()
     assert !h.contains("network stack")
-    assert !h.contains("until it arrives")
-    assert h.contains("http://example.com/")
     assert h.contains("<ul>")
+    for site in ["https://example.com/", "https://news.ycombinator.com/", "https://en.wikipedia.org/", "https://lite.cnn.com/"] {
+        assert h.contains(site)
+    }
+    // one line about what the browser cannot do
+    assert h.contains("cannot")
+}
+
+test "a load can be stopped, and the old page stays" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let kept = b.html.clone()
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let site = "https://example.com/"
+    for i in 0..site.len() { key(mut b, .Char(site.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.loading
+    // Stop is the third button while a page is on its way in
+    let (_, _, rl) = button_rects(r)
+    click(mut b, r, rl.x + rl.w / 2, rl.y + rl.h / 2, fs)
+    assert !b.loading
+    assert want_url(b) == ""
+    assert b.html == kept
+    assert b.status == "stopped"
+    // Escape stops one too
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let site = "https://example.com/"
+    for i in 0..site.len() { key(mut b, .Char(site.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.loading
+    key(mut b, .Escape, r, fs)
+    assert !b.loading
+    assert b.html == kept
+    // and stopping nothing does nothing
+    stop(mut b)
+    assert b.status == "stopped"
+}
+
+/// An answer for `url`, with a title and a body to render.
+priv fn answer_for(url: str, title: str) -> bloodos.online.Answer {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<html><head><title>")
+    body.push_str(title)
+    body.push_str("</title></head><body><h1>")
+    body.push_str(title)
+    body.push_str("</h1></body></html>")
+    bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "text/html",
+        body: body.into_vec(),
+        url: url.clone(),
+        certified: url.starts_with("https"),
+        reason: "",
+        blocked: false,
+    }
+}
+
+test "back and forward over the network keep the history position" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = address_rect(r)
+    let (bk, fw, _) = button_rects(r)
+    // two web visits, each answered by the network
+    for url in ["https://one.example/", "https://two.example/"] {
+        click(mut b, r, a.x + 10, a.y + 10, fs)
+        for i in 0..url.len() { key(mut b, .Char(url.byte(i)), r, fs) }
+        key(mut b, .Enter, r, fs)
+        finish(mut b, answer_for(url, "page"), r)
+    }
+    assert History.count(b.hist) == 3
+    assert b.hist.can_back()
+    assert !b.hist.can_forward()
+    // Back reloads the first page without recording it again
+    click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
+    assert b.loading
+    finish(mut b, answer_for("https://one.example/", "page"), r)
+    assert b.url == "https://one.example/"
+    assert History.count(b.hist) == 3
+    assert b.hist.can_back()
+    assert b.hist.can_forward()
+    // and Forward goes on the same way
+    click(mut b, r, fw.x + fw.w / 2, fw.y + fw.h / 2, fs)
+    finish(mut b, answer_for("https://two.example/", "page"), r)
+    assert b.url == "https://two.example/"
+    assert History.count(b.hist) == 3
+    assert b.hist.can_back()
+    assert !b.hist.can_forward()
+}
+
+test "reload loads a web address again over the network" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    finish(mut b, answer_for("https://example.com/", "Example"), r)
+    let (_, _, rl) = button_rects(r)
+    click(mut b, r, rl.x + rl.w / 2, rl.y + rl.h / 2, fs)
+    // the address is fetched again, and the history keeps its place
+    assert b.loading
+    assert want_url(b) == "https://example.com/"
+    assert b.html.contains("<h1>Example</h1>")
+    finish(mut b, answer_for("https://example.com/", "Example"), r)
+    // the reload did not add an entry, and home is still behind
+    assert History.count(b.hist) == 2
+    assert b.hist.can_back()
+}
+
+test "an answer puts its page, address and status in the window" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    // an https page: the address bar shows where it ended up, after redirects
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "text/html",
+        body: std.bytes.of_str("<html><head><title>Wiki</title></head><body><h1>Wiki</h1><a href='/Rel'>x</a></body></html>"),
+        url: "https://en.wikipedia.org/wiki/Blood",
+        certified: true,
+        reason: "",
+        blocked: false,
+    }
+    finish(mut b, a, r)
+    assert !b.loading
+    assert b.url == "https://en.wikipedia.org/wiki/Blood"
+    assert b.address == "https://en.wikipedia.org/wiki/Blood"
+    assert b.page.title == "Wiki"
+    assert b.status.contains("https")
+    assert b.status.contains("certificate checked")
+    assert b.hist.can_back()
+    // relative links resolve against the final address, not the one asked for
+    let p = page_rect(r)
+    let href: Option<str> = .None
+    for it in b.page.items { if it.link >= 0 { href = .Some(bloodos.html.join_url(b.url, "/x")); break } }
+    assert bloodos.html.join_url("https://en.wikipedia.org/wiki/Blood", "/Relative") == "https://en.wikipedia.org/Relative"
+}
+
+test "a certificate failure is an error page with no way past it" {
+    let page = cert_error_page("https://bad.example/", "certificate refused at depth 0: not trusted")
+    assert page.contains("Certificate not trusted")
+    assert page.contains("certificate refused at depth 0: not trusted")
+    assert page.contains("no way past this")
+    // no link out of it
+    assert !page.contains("<a href")
+    // and an answer that failed that way shows it
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = bloodos.online.Answer {
+        ok: false,
+        status: 0,
+        ctype: "",
+        body: Vec.new(),
+        url: "https://bad.example/",
+        certified: false,
+        reason: "certificate refused at depth 1: expired",
+        blocked: true,
+    }
+    finish(mut b, a, r)
+    assert b.page.title == "Certificate not trusted"
+    assert b.status.starts_with("error:")
+    assert b.html.contains("expired")
+}
+
+test "content types decide the page" {
+    let html = std.bytes.of_str("<html><head><title>T</title></head><body><h1>Hi</h1></body></html>")
+    let text = std.bytes.of_str("line one\nline two & more")
+    let other: Vec<u8> = [1u8, 2, 3, 4, 5]
+    assert content_kind("") is .Html
+    assert content_kind("text/html") is .Html
+    assert content_kind("TEXT/HTML; charset=utf-8") is .Html
+    assert content_kind("text/plain") is .Text
+    assert content_kind("application/pdf") is .Other
+    assert content_type_of("text/plain; charset=utf-8") == "text/plain"
+    // html is rendered, text is shown as it is, and anything else is named
+    let p = answer_page(200, "text/html", html.view_of())
+    assert p.contains("<h1>Hi</h1>")
+    let q = answer_page(200, "text/plain; charset=utf-8", text.view_of())
+    assert q.contains("<pre>")
+    assert q.contains("line one")
+    assert q.contains("&amp;")
+    let o = answer_page(200, "image/png", other.view_of())
+    assert o.contains("image/png")
+    assert o.contains("5 bytes")
+    assert o.contains("Not a page")
+}
+
+test "a bad status still shows the page, with the code in the status line" {
+    let body = std.bytes.of_str("<html><head><title>Gone</title></head><body><h1>Not here</h1></body></html>")
+    assert answer_status(404, "Gone", false, false) == "HTTP 404 | Gone"
+    assert answer_status(200, "Fine", false, false) == "Fine"
+    assert answer_status(500, "", true, true) == "https - certificate checked | HTTP 500"
+    assert answer_status(0, "", false, false) == ""
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: 404,
+        ctype: "text/html",
+        body: body,
+        url: "https://example.com/missing",
+        certified: true,
+        reason: "",
+        blocked: false,
+    }
+    finish(mut b, a, r)
+    // the page is there, and the status line carries the code
+    assert b.page.title == "Gone"
+    assert b.html.contains("Not here")
+    assert b.status.contains("404")
 }

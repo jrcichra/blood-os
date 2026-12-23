@@ -122,6 +122,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let clock_at: u64 = 0
     // The shutdown in progress, if any.
     let going = Going { power: false, active: false, ask: .None, sel: 0 }
+    // The window whose page is on its way in (0 when none), and the sealed side
+    // of that page, which the load hands back and forth.
+    let loading: u64 = 0
+    let tls: Option<bloodos.secure.Client> = .None
 
     draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
     let _ = flush(mut canvas, mut prev, at)
@@ -236,7 +240,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         .Escape => menu_open = false,
                         _ => {}
                     }
-                } else if bloodos.wm.WM.key(wm, k) == .Menu {
+                } else if bloodos.wm.WM.key(wm, k) == .Menu && !escape_stops_page(slots, wm) {
                     menu_open = true
                     menu_sel = 0
                 } else if route(mut sys, mut slots, mut wm, k) is .Some(open) {
@@ -244,6 +248,44 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 }
             } else { keys = false }
         }
+        // One page at a time: the window under way is stepped once, and the
+        // first window waiting gets its turn. The clock, the mouse and the other
+        // windows keep moving while a page is on its way in.
+        let tls2 = tls
+        if loading != 0 && !still_loading(slots, loading, sys.online.wanted()) {
+            // the window was closed, stopped, or given another address
+            tls2 = sys.online.cancel(move tls2)
+            loading = 0
+            event = true
+        }
+        if loading == 0 {
+            let id = first_waiting(slots)
+            if id != 0 {
+                let url = waiting_url(slots, id)
+                sys.online.begin(url)
+                loading = id
+                event = true
+            }
+        } else {
+            tls2 = sys.online.step(move tls2)
+            let st = sys.online.stage()
+            if st is .Done | .Failed {
+                let id = loading
+                match sys.online.take() {
+                    .Some(answer) => {
+                        put_answer(mut slots, wm, id, answer)
+                        event = true
+                    }
+                    .None => {},
+                }
+                loading = 0
+            } else if st is .Idle {
+                loading = 0
+            } else if set_status(mut slots, loading, sys.online.state_text()) {
+                event = true
+            }
+        }
+        tls = tls2
         // Browser pages re-lay out when their window was resized.
         for s in mut slots {
             if s.kind == .Browser {
@@ -262,8 +304,73 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
             let _ = flush(mut canvas, mut prev, at)
         }
-        if !event { bloodos.hw.Hw.wait() }
+        if !event && loading == 0 { bloodos.hw.Hw.wait() }
     }
+    // The loop above never ends; this is here so a session cannot be left over.
+    bloodos.online.wipe_session(move tls)
+}
+
+/// True while the window `id` still wants the address that is on its way in:
+/// it is open, it is still loading, and it has not asked for another page.
+priv fn still_loading(slots: Vec<Slot>, id: u64, wanted: str) -> bool {
+    for s in slots {
+        if s.id == id {
+            return s.kind == .Browser && bloodos.browser.is_loading(s.browser) && bloodos.browser.want_url(s.browser) == wanted
+        }
+    }
+    false
+}
+
+/// The window that has been waiting longest for a page, or 0 when none has.
+priv fn first_waiting(slots: Vec<Slot>) -> u64 {
+    for s in slots {
+        if s.kind == .Browser && bloodos.browser.is_loading(s.browser) { return s.id }
+    }
+    0
+}
+
+/// The address window `id` is waiting for.
+priv fn waiting_url(slots: Vec<Slot>, id: u64) -> str {
+    for s in slots {
+        if s.id == id && s.kind == .Browser { return bloodos.browser.want_url(s.browser) }
+    }
+    ""
+}
+
+/// Writes what the load is doing into the window's status line; true when the
+/// line changed.
+priv fn set_status(mut slots: Vec<Slot>, id: u64, text: str) -> bool {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if s.browser.status == text { return false }
+            s.browser.status = text.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Puts an answer in the window it was fetched for.
+priv fn put_answer(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, id) is .Some(win) { bloodos.browser.finish(mut s.browser, a, win.rect) }
+        }
+    }
+}
+
+/// True when Escape belongs to the focused browser: a page of its own is on its
+/// way in and the address bar is not being edited.
+priv fn escape_stops_page(slots: Vec<Slot>, wm: bloodos.wm.WM) -> bool {
+    let fid = bloodos.wm.WM.focused_id(wm)
+    if fid is .None { return false }
+    let id = fid.unwrap_or(0)
+    for s in slots {
+        if s.id == id && s.kind == .Browser {
+            return bloodos.browser.is_loading(s.browser) && !bloodos.browser.is_editing(s.browser)
+        }
+    }
+    false
 }
 
 /// The clock as HH:MM, from the battery-backed clock.

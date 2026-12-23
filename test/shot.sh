@@ -19,12 +19,17 @@ rm -f build/shots/$name.ppm build/shots/$name-[0-9]*.ppm build/shots/$name.log
 
 kvm=""
 accel=tcg
+cpu="-cpu max"
 if [ -w /dev/kvm ]; then
     kvm="--device /dev/kvm"
     g=$(stat -c %g /dev/kvm 2>/dev/null)
     [ -n "$g" ] && kvm="$kvm --group-add $g"
     accel=kvm
+    # HTTPS needs RDRAND, so the shot needs a CPU that has it.
+    cpu="-cpu host"
 fi
+# A network card: the browser loads real pages.
+net="-netdev user,id=net0 -device e1000,netdev=net0"
 
 # Runs QEMU with its monitor on stdin; the monitor script is fed in with small gaps.
 n=$(grep -c '^[[:space:]]*screendump[[:space:]]*$' "$script")
@@ -58,7 +63,7 @@ feed() {
 }
 if command -v qemu-system-x86_64 >/dev/null; then
     feed | timeout 180 qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot \
-        -display none -serial file:build/shots/$name.log -monitor stdio -accel $accel \
+        -display none -serial file:build/shots/$name.log -monitor stdio $net -accel $accel $cpu \
         >/dev/null 2>&1
 else
     command -v docker >/dev/null || { echo "shot: no qemu and no docker"; exit 1; }
@@ -67,7 +72,7 @@ else
     feed | timeout 180 docker run --rm -i --user $(id -u):$(id -g) $kvm \
         -v "$PWD/build:/build" -w / bloodos-qemu \
         qemu-system-x86_64 -m 128 -kernel /build/bloodos.elf -no-reboot \
-        -display none -serial file:/build/shots/$name.log -monitor stdio -accel $accel \
+        -display none -serial file:/build/shots/$name.log -monitor stdio $net -accel $accel $cpu \
         >/dev/null 2>&1
 fi
 
