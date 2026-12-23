@@ -745,3 +745,32 @@ test "style: a page of many effects stays quick" {
     assert p.boxes.len() >= 2001
     }
 }
+
+test "style: an inline svg takes the page's size, hides when hidden, and keeps its text out" {
+    // The page's own width and height stand before the attributes'.
+    let p = render_with(slb("<svg width=\"10\" height=\"10\" style=\"width:80px;height:40px\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg>"), 320, Vec.new())
+    assert p.svgs.len() == 1
+    assert p.svgs[0].width == 80 && p.svgs[0].height == 40
+    // A hidden one stands nowhere, and the words inside an svg stay out of
+    // the page's text.
+    let q = render_with(slb("<svg style=\"display:none\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg>"), 320, Vec.new())
+    assert q.svgs.len() == 0
+    let r = render_with(slb("<svg><text x=\"0\" y=\"10\">hidden words</text></svg>"), 320, Vec.new())
+    assert r.items.len() == 0
+}
+
+test "style: a fill the page's style sheet chose reaches the inline svg" {
+    // Most icons on the web stand coloured from the sheet, not from an
+    // attribute of their own: the fill stands, and currentColor with it.
+    let p = render_with(slb("<svg width=\"20\" height=\"10\"><rect x=\"0\" width=\"10\" height=\"10\" style=\"fill:#00ff00\"/><rect x=\"10\" width=\"10\" height=\"10\" style=\"color:#ff0000;fill:currentColor\"/></svg>"), 320, Vec.new())
+    // The same by a style attribute, which needs no selector at all.
+    let q = render_with(slb("<svg width=\"10\" height=\"10\"><rect x=\"0\" width=\"10\" height=\"10\" style=\"fill:#00ff00\"/></svg>"), 320, Vec.new())
+    let qi = q.svgs[0]
+    assert ((qi.pixels[5u64 * qi.width + 5u64] >> 8) & 0xFF) > 200
+    assert p.svgs.len() == 1
+    let im = p.svgs[0]
+    let a = im.pixels[5u64 * im.width + 5u64]
+    let b = im.pixels[5u64 * im.width + 15u64]
+    assert ((a >> 8) & 0xFF) > 200 && ((a >> 16) & 0xFF) < 60
+    assert ((b >> 16) & 0xFF) > 200 && ((b >> 8) & 0xFF) < 60
+}

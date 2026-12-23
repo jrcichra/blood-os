@@ -93,7 +93,7 @@ priv fn num_at(t: [u8], i: u64) -> (f64, u64) {
         while j < t.len() && t[j] >= '0' && t[j] <= '9' { frac = frac * 10.0 + (t[j] - 48).to_f64(); div *= 10.0; saw = true; j += 1 }
     }
     if !saw { return (0.0, if j > i { j } else { i }) }
-    let v = whole + frac / div
+    let v = san(whole + frac / div)
     // An exponent: e, its sign and its digits, moving the point.
     if j + 1 < t.len() && (t[j] == 'e' || t[j] == 'E') {
         let k = j + 1
@@ -272,7 +272,9 @@ priv fn angle_of(v: str) -> f64 {
 
 /// One matrix as a function: the point (x, y) seen through it.
 priv fn put_pt(p: Paint, x: f64, y: f64) -> (f64, f64) {
-    (p.m00 * x + p.m01 * y + p.tx, p.m10 * x + p.m11 * y + p.ty)
+    // The product of a transform stands finite and within the bound, so the
+    // conversions below it cannot overflow.
+    (san(p.m00 * x + p.m01 * y + p.tx), san(p.m10 * x + p.m11 * y + p.ty))
 }
 
 /// The matrix of one transform function, in the order the page wrote them.
@@ -308,8 +310,8 @@ priv fn fold_tr(p: Paint, v: str) -> Paint {
         } else if name == "scale" {
             let sy = if args.len() > 1 { b } else { a }
             q.m00 *= a
-            q.m01 *= a
-            q.m10 *= sy
+            q.m10 *= a
+            q.m01 *= sy
             q.m11 *= sy
         } else if name == "rotate" {
             // The angle, with its unit if it carries one.
@@ -322,6 +324,11 @@ priv fn fold_tr(p: Paint, v: str) -> Paint {
             q.m01 = out.m01 * ca - out.m00 * sa
             q.m10 = out.m10 * ca + out.m11 * sa
             q.m11 = out.m11 * ca - out.m10 * sa
+            // Turned about (b, c): what the turn moves that point by, back.
+            let dx = b - (ca * b - sa * c)
+            let dy = c - (sa * b + ca * c)
+            q.tx += out.m00 * dx + out.m01 * dy
+            q.ty += out.m10 * dx + out.m11 * dy
         } else if name == "matrix" {
             // a b c d e f: the two by two and the shift.
             let g = a
@@ -337,7 +344,7 @@ priv fn fold_tr(p: Paint, v: str) -> Paint {
             q.tx = out.m00 * m + out.m01 * n + out.tx
             q.ty = out.m10 * m + out.m11 * n + out.ty
         } else if name == "skewx" || name == "skewy" {
-            let an = args[0] * 3.141592653589793 / 180.0
+            let an = a * 3.141592653589793 / 180.0
             let tk = an.sin() / an.cos()
             if name == "skewx" {
                 q.m01 += out.m00 * tk
@@ -462,9 +469,15 @@ priv fn path_of(mut d: Doc, t: [u8], p: Paint) -> Vec<Path> {
             let cy1 = y + (y1 - y) * (2.0 / 3.0)
             let cx2 = x3 + (x1 - x3) * (2.0 / 3.0)
             let cy2 = y3 + (y1 - y3) * (2.0 / 3.0)
+            // The pieces follow the size the curve stands at on the screen.
+            let bx = 0.125 * x + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x3
+            let by = 0.125 * y + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y3
+            let dx = bx - (x + x3) * 0.5
+            let dy = by - (y + y3) * 0.5
+            let cn = curve_n((dx * dx + dy * dy).sqrt() * paint_scale(p))
             let q = 1u64
-            while q <= 8 {
-                let tt = q.to_f64() / 8.0
+            while q <= cn {
+                let tt = q.to_f64() / cn.to_f64()
                 let u = 1.0 - tt
                 cur.push((u * u * u * x + 3.0 * u * u * tt * cx1 + 3.0 * u * tt * tt * cx2 + tt * tt * tt * x3,
                           u * u * u * y + 3.0 * u * u * tt * cy1 + 3.0 * u * tt * tt * cy2 + tt * tt * tt * y3))
@@ -478,8 +491,17 @@ priv fn path_of(mut d: Doc, t: [u8], p: Paint) -> Vec<Path> {
         } else if low == 'a' && a.len() >= 7 {
             let x4 = if upper { a[5] } else { a[5] + x }
             let y4 = if upper { a[6] } else { a[6] + y }
+            let sc = paint_scale(p)
+            let cdx = x4 - x
+            let cdy = y4 - y
+            let chord = (cdx * cdx + cdy * cdy).sqrt() * sc
+            let rmin = std.num.min(a[0], a[1]) * sc
+            let an0 = 2.0 * ((chord / (2.0 * rmin)).min(1.0)).asin()
+            let an = if a[3] > 0.5 { 6.283185307179586 - an0 } else { an0 }
+            let sag = rmin * (1.0 - (an * 0.5).cos())
+            let cn = curve_n(sag)
             let q = 1u64
-            while q <= 16 { arc_pt(mut cur, x, y, a[0], a[1], a[3] > 0.5, a[4] > 0.5, x4, y4, q); q += 1 }
+            while q <= cn { arc_pt(mut cur, x, y, a[0], a[1], a[2] * 0.017453292519943295, a[3] > 0.5, a[4] > 0.5, x4, y4, q, cn); q += 1 }
             x = x4
             y = y4
             cur.push((x, y))
@@ -501,42 +523,78 @@ priv fn path_of(mut d: Doc, t: [u8], p: Paint) -> Vec<Path> {
     out
 }
 
+/// A number the reader took, or a point after its transform: finite and
+/// within a bound, or it never goes further at all. A NaN stands for none.
+pub const SVG_BOUND: f64 = 1000000.0
+priv fn san(v: f64) -> f64 {
+    if v != v { 0.0 }
+    else if v > SVG_BOUND { SVG_BOUND }
+    else if v < -SVG_BOUND { -SVG_BOUND }
+    else { v }
+}
+
+/// How many pieces a curve whose whole sag stands at `sag` screen pixels gets:
+/// no chord then stands further from the curve than a fifth of a pixel, and
+/// never past 256 of them.
+priv fn curve_n(sag: f64) -> u64 {
+    if sag <= 0.0 { return 4 }
+    // A sag past a million pixels stands the whole bound at once.
+    if sag > 1000000000000.0 { return 256 }
+    let n = (20.0 * sag).sqrt().to_i64() + 1
+    std.num.min(std.num.max(n, 4).to_u64(), 256)
+}
+
+/// The scale the paint puts on one unit, in screen pixels.
+priv fn paint_scale(p: Paint) -> f64 {
+    let a = (p.m00 * p.m00 + p.m10 * p.m10).sqrt()
+    let b = (p.m01 * p.m01 + p.m11 * p.m11).sqrt()
+    if a > b { a } else { b }
+}
+
 /// The q'th point of the arc from (x0, y0) to (x1, y1), pushed onto `cur`.
-priv fn arc_pt(mut cur: Vec<(f64, f64)>, x0: f64, y0: f64, rx0: f64, ry0: f64, large: bool, sweep: bool, x1: f64, y1: f64, q: u64) {
+priv fn arc_pt(mut cur: Vec<(f64, f64)>, x0: f64, y0: f64, rx0: f64, ry0: f64, rot: f64, large: bool, sweep: bool, x1: f64, y1: f64, q: u64, n: u64) {
+    // A radius of none stands a straight line; a negative one stands its own
+    // absolute value, as F.6.2 and F.6.6 put it.
+    let rx0 = san(if rx0 < 0.0 { -rx0 } else { rx0 })
+    let ry0 = san(if ry0 < 0.0 { -ry0 } else { ry0 })
     if rx0 <= 0.0 || ry0 <= 0.0 { if q == 1 { cur.push((x1, y1)) }; return }
-    let rx = std.num.min(rx0, MAX_DIM)
-    let ry = std.num.min(ry0, MAX_DIM)
-    let dx = (x0 - x1) / 2.0
-    let dy = (y0 - y1) / 2.0
-    let rx2 = rx * rx
-    let ry2 = ry * ry
-    let dx2 = dx * dx
-    let dy2 = dy * dy
-    let lam = dx2 / rx2 + dy2 / ry2
-    if lam > 1.0 {
-        let s = lam.sqrt()
-        rx2 *= lam
-        ry2 *= lam
-    }
-    let num = rx2 * ry2 - rx2 * dy2 - ry2 * dx2
-    let den = rx2 * dy2 + ry2 * dx2
+    // The chord, in the frame the ellipse's own axis turns the page by.
+    let dx = san((x0 - x1) / 2.0)
+    let dy = san((y0 - y1) / 2.0)
+    let cosp = rot.cos()
+    let sinp = rot.sin()
+    let fx = cosp * dx + sinp * dy
+    let fy = -sinp * dx + cosp * dy
+    let rx2 = rx0 * rx0
+    let ry2 = ry0 * ry0
+    let lam = (fx * fx) / rx2 + (fy * fy) / ry2
+    // Radii too small for the chord grow to carry it.
+    let (rx2, ry2) = if lam > 1.0 { (san(rx2 * lam), san(ry2 * lam)) } else { (rx2, ry2) }
+    let rx = san(rx2.sqrt())
+    let ry = san(ry2.sqrt())
+    let num = san(rx2 * ry2 - rx2 * (fy * fy) - ry2 * (fx * fx))
+    let den = san(rx2 * (fy * fy) + ry2 * (fx * fx))
     if den == 0.0 { cur.push((x1, y1)); return }
-    let co = std.num.max(num / den, 0.0).sqrt()
-    let sg = if large == sweep { 1.0 } else { -1.0 }
-    let cx = sg * co * (rx * dy / ry) + (x0 + x1) / 2.0
-    let cy = sg * co * (-ry * dx / rx) + (y0 + y1) / 2.0
-    let a0 = ang_of(1.0, 0.0, (x0 - cx) / rx, (y0 - cy) / ry)
-    let da = ang_of((x0 - cx) / rx, (y0 - cy) / ry, (x1 - cx) / rx, (y1 - cy) / ry)
-    let swp = da
-    if !sweep && swp > 0.0 { swp -= 6.283185307179586 }
-    if sweep && swp < 0.0 { swp += 6.283185307179586 }
-    // The large-arc flag picks the long way round when the short one stands
-    // in the way.
-    if large {
-        swp = if sweep { 6.283185307179586 - swp } else { -6.283185307179586 - swp }
-    }
-    let t = a0 + swp * q.to_f64() / 16.0
-    cur.push((cx + rx * t.cos(), cy + ry * t.sin()))
+    let co = san(std.num.max(san(num / den), 0.0).sqrt())
+    // The sign rule of F.6.5 picks the centre; the flags stand in it, and the
+    // sweep angle stands as it comes from the centre afterwards.
+    let sg = if large != sweep { 1.0 } else { -1.0 }
+    let cxp = san(sg * co * (rx * san(fy) / ry))
+    let cyp = san(sg * co * (-ry * san(fx) / rx))
+    let mx = (x0 + x1) / 2.0
+    let my = (y0 + y1) / 2.0
+    let ux = san((fx - san(cxp)) / rx)
+    let uy = san((fy - san(cyp)) / ry)
+    let vx = san((-fx - san(cxp)) / rx)
+    let vy = san((-fy - san(cyp)) / ry)
+    let a0 = ang_of(1.0, 0.0, ux, uy)
+    let d0 = ang_of(ux, uy, vx, vy)
+    let swp = if !sweep && d0 > 0.0 { d0 - 6.283185307179586 } else if sweep && d0 < 0.0 { d0 + 6.283185307179586 } else { d0 }
+    let t = a0 + swp * q.to_f64() / n.to_f64()
+    // The point on the ellipse, back into the page's frame.
+    let ex = rx * t.cos()
+    let ey = ry * t.sin()
+    cur.push((mx + cosp * (cxp + ex) - sinp * (cyp + ey), my + sinp * (cxp + ex) + cosp * (cyp + ey)))
 }
 
 /// The angle between two vectors, in radians, with its sign.
@@ -571,9 +629,12 @@ priv fn put(mut r: Raster, x: i64, y: i64, col: u32, cov: i64) {
     let ar = cr.to_f64() * sc + or.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
     let ag = cg.to_f64() * sc + og.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
     let ab = cb.to_f64() * sc + ob.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
-    let rr = std.num.min(std.num.max(ar.to_i64(), 0), 255)
-    let gg = std.num.min(std.num.max(ag.to_i64(), 0), 255)
-    let bb = std.num.min(std.num.max(ab.to_i64(), 0), 255)
+    // The stored colour stands plain, not multiplied by its coverage: the
+    // window blends it as plain, and a multiplied colour would tint the rim.
+    let f = 255.0 / na.to_f64()
+    let rr = std.num.min(std.num.max((ar * f).to_i64(), 0), 255)
+    let gg = std.num.min(std.num.max((ag * f).to_i64(), 0), 255)
+    let bb = std.num.min(std.num.max((ab * f).to_i64(), 0), 255)
     r.px[i] = ((na << 24) | (rr << 16) | (gg << 8) | bb).to_u32()
 }
 
@@ -605,14 +666,18 @@ priv fn stamp(mut r: Raster, pa: Path, sh: Shape) {
     let half = sh.sw.to_f64() / 2.0 + 0.5
     let n = pa.pts.len()
     if n < 2 { return }
+    // A closed path stands its closing segment back to the first point too.
+    let end = if pa.closed { n } else { n - 1 }
     let k = 0u64
-    while k < n - 1 {
+    while k < end {
         let (x0, y0) = pa.pts[k]
-        let (x1, y1) = pa.pts[k + 1]
-        let lo_x = (std.num.min(x0, x1) - half - 1.0).to_i64()
-        let hi_x = (std.num.max(x0, x1) + half + 1.0).to_i64()
-        let lo_y = (std.num.min(y0, y1) - half - 1.0).to_i64()
-        let hi_y = (std.num.max(y0, y1) + half + 1.0).to_i64()
+        let (x1, y1) = pa.pts[(k + 1) % n]
+        // The stamp stands only where the raster can see it, so a wide
+        // segment cannot walk over the whole bound before put refuses.
+        let lo_x = std.num.max((std.num.min(x0, x1) - half - 1.0).to_i64(), 0)
+        let hi_x = std.num.min((std.num.max(x0, x1) + half + 1.0).to_i64(), r.w - 1)
+        let lo_y = std.num.max((std.num.min(y0, y1) - half - 1.0).to_i64(), 0)
+        let hi_y = std.num.min((std.num.max(y0, y1) + half + 1.0).to_i64(), r.h - 1)
         let y = lo_y
         while y <= hi_y {
             let x = lo_x
@@ -636,10 +701,10 @@ priv fn stamp(mut r: Raster, pa: Path, sh: Shape) {
     let j = i0
     while j < i1 {
         let (px, py) = pa.pts[j]
-        let lo_x = (px - half - 1.0).to_i64()
-        let hi_x = (px + half + 1.0).to_i64()
-        let lo_y = (py - half - 1.0).to_i64()
-        let hi_y = (py + half + 1.0).to_i64()
+        let lo_x = std.num.max((px - half - 1.0).to_i64(), 0)
+        let hi_x = std.num.min((px + half + 1.0).to_i64(), r.w - 1)
+        let lo_y = std.num.max((py - half - 1.0).to_i64(), 0)
+        let hi_y = std.num.min((py + half + 1.0).to_i64(), r.h - 1)
         let y = lo_y
         while y <= hi_y {
             let x = lo_x
@@ -811,28 +876,35 @@ priv fn rasterize_in(data: [u8], dw: i64, dh: i64) -> Result<bloodos.image.Image
     if h <= 0.0 { h = 150.0 }
     w = std.num.min(w, MAX_DIM)
     h = std.num.min(h, MAX_DIM)
+    // The size it is shown at stands before the viewBox one, so the aspect
+    // the page asked for is the aspect of the picture on the screen.
+    if dw > 0 && dh > 0 {
+        w = dw.to_f64()
+        h = dh.to_f64()
+    }
     let p = base_paint()
     if attr_at(attrs, 0, attrs.len(), "viewBox") is .Some(v) {
         let raw = nums(by(v), 0, v.len())
         if raw.len() == 4 && raw[2] > 0.0 && raw[3] > 0.0 {
-            p.m00 = w / raw[2]
-            p.m11 = h / raw[3]
-            p.tx = -raw[0] * p.m00
-            p.ty = -raw[1] * p.m11
+            // The default xMidYMid meet centres the drawing and never
+            // stretches it; slice fills the box and cuts the bands.
+            let par = attr_at(attrs, 0, attrs.len(), "preserveAspectRatio")
+            let lowp = if par is .Some(t) { bloodos.css.lower(t) } else { "" }
+            let slice = lowp.contains("slice")
+            let s = san(if slice { std.num.max(w / raw[2], h / raw[3]) } else { std.num.min(w / raw[2], h / raw[3]) })
+            let ox = if lowp.contains("xmax") { w - raw[2] * s }
+                else if lowp.contains("xmin") { 0.0 }
+                else { (w - raw[2] * s) / 2.0 }
+            let oy = if lowp.contains("ymax") { h - raw[3] * s }
+                else if lowp.contains("ymin") { 0.0 }
+                else { (h - raw[3] * s) / 2.0 }
+            p.m00 = s
+            p.m01 = 0.0
+            p.m10 = 0.0
+            p.m11 = s
+            p.tx = san(ox - raw[0] * s)
+            p.ty = san(oy - raw[1] * s)
         }
-    }
-    // The scale to the size it is shown at, over the viewBox one.
-    if dw > 0 && dh > 0 {
-        let sx = dw.to_f64() / w
-        let sy = dh.to_f64() / h
-        p.m00 *= sx
-        p.m01 *= sx
-        p.m10 *= sy
-        p.m11 *= sy
-        p.tx *= sx
-        p.ty *= sy
-        w = dw.to_f64()
-        h = dh.to_f64()
     }
     let d = Doc { w: w.to_i64(), h: h.to_i64(), shapes: Vec.new(), segs: 0 }
     walk(mut d, t, p, 0)
@@ -938,16 +1010,22 @@ priv fn walk(mut d: Doc, t: [u8], p: Paint, depth: u64) {
             let cx = num_of_attr(attrs, "cx")
             let cy = num_of_attr(attrs, "cy")
             let r0 = num_of_attr(attrs, "r")
-            let rx = if name == "circle" { r0 } else { num_of_attr(attrs, "rx") }
-            let ry = if name == "circle" { r0 } else { num_of_attr(attrs, "ry") }
+            let r0 = san(if r0 < 0.0 { -r0 } else { r0 })
+            let rx0 = if name == "circle" { r0 } else { num_of_attr(attrs, "rx") }
+            let ry0 = if name == "circle" { r0 } else { num_of_attr(attrs, "ry") }
+            let rx = san(if rx0 < 0.0 { -rx0 } else { rx0 })
+            let ry = san(if ry0 < 0.0 { -ry0 } else { ry0 })
             let pts: Vec<(f64, f64)> = Vec.new()
+            // The pieces follow the size the circle stands at on the screen,
+            // so a big one shows no corners.
+            let cn = curve_n(2.0 * std.num.max(rx, ry) * paint_scale(q))
             let k = 0u64
-            while k < 24 {
-                let a = k.to_f64() / 24.0 * 6.283185307179586
+            while k < cn {
+                let a = k.to_f64() / cn.to_f64() * 6.283185307179586
                 pts.push(put_pt(q, cx + rx * a.cos(), cy + ry * a.sin()))
                 k += 1
             }
-            d.segs += 24
+            d.segs += cn
             push_shape(mut d, q, true, pts)
         } else if name == "line" {
             let pts: Vec<(f64, f64)> = Vec.new()

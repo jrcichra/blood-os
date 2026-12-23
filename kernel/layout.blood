@@ -1564,9 +1564,13 @@ priv fn set_li(mut ctx: Ctx, b: u64, node: u64) {
 /// be. One that cannot show itself becomes a run of text.
 priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
     if tag == "svg" {
-        // The inline picture: rasterized once, at the size it asks for.
-        let w = std.num.min(attr_num(attr(ctx, node, "width")).to_i64(), 512)
-        let h = std.num.min(attr_num(attr(ctx, node, "height")).to_i64(), 512)
+        // The inline picture: rasterized once, at the size it asks for, and
+        // the page's own width and height stand before the attributes'.
+        let c0 = ctx.comps[ctx.boxes[b].cx]
+        // A hidden one is rasterized nowhere at all.
+        if c0.display == 1 { return }
+        let w = if c0.width > 0 { std.num.min(c0.width.to_i64(), 512) } else { std.num.min(attr_num(attr(ctx, node, "width")).to_i64(), 512) }
+        let h = if c0.height > 0 { std.num.min(c0.height.to_i64(), 512) } else { std.num.min(attr_num(attr(ctx, node, "height")).to_i64(), 512) }
         let vb = attr(ctx, node, "viewBox")
         if (w == 0 || h == 0) && vb.len() > 0 {
             let raw = bloodos.svg.nums_whole(vb)
@@ -1579,7 +1583,7 @@ priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
         if h <= 0 { h = 150 }
         let cost = w.to_u64() * h.to_u64()
         let local = if ctx.svgs.len() < 64 && ctx.px + cost <= bloodos.html.PX_BUDGET {
-            match bloodos.svg.rasterize(std.bytes.of_str(svg_markup(ctx, node))) {
+            match bloodos.svg.rasterize_at(std.bytes.of_str(svg_markup(mut ctx, node)), w, h) {
                 .Ok(img) => { ctx.px += img.width * img.height; ctx.svgs.push(img); ctx.svgs.len().to_i64() - 1 }
                 .Err(_) => -1
             }
@@ -4477,18 +4481,46 @@ priv fn file_bgpic(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, al: u64
 }
 
 /// The markup of the node `n` and its children, as text for the svg parser.
-priv fn svg_markup(ctx: Ctx, n: u64) -> str {
+pub fn svg_markup(mut ctx: Ctx, n: u64) -> str {
     let out = std.bytes.Bytes.new()
-    markup_at(ctx, n, mut out)
+    // The svg root takes the page's own style for itself, and the shapes
+    // below it take theirs from it, as the cascade stacks them.
+    let par = if n < ctx.styles.len() { ctx.comps[ctx.styles[n]].clone() } else { bloodos.css.Computed.base() }
+    markup_at(mut ctx, n, mut out, true, par)
     out.to_str() ?? ""
 }
 
+/// The colour `c` as the six digits after a sharp sign.
+priv fn push_hex(mut out: std.bytes.Bytes, c: u32) {
+    let digs = "0123456789abcdef"
+    let k = 0u64
+    while k < 6 {
+        let d: u64 = (c.to_u64() >> (20 - 4 * k)) & 0xF
+        out.push_byte(digs.byte(d))
+        k += 1
+    }
+}
+
 /// Files one element and its children into `out`.
-priv fn markup_at(ctx: Ctx, n: u64, mut out: std.bytes.Bytes) {
-    if n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return }
+priv fn markup_at(mut ctx: Ctx, n: u64, mut out: std.bytes.Bytes, svgd: bool, par: bloodos.css.Computed) -> bloodos.css.Computed {
+    if n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return par.clone() }
     let tag = bloodos.dom.Doc.tag_of(ctx.doc, n)
+    // The style the page gives this shape, computed from the one above it:
+    // the shapes of an svg stand in no box of their own.
+    let st = if svgd {
+        let d = decls_of(mut ctx, n, tag)
+        let ppx = if par.font_px > 0 { par.font_px } else { 16 }
+        bloodos.css.apply(d, par, ppx, PROBE, ctx.width.to_u64(), ctx.vp_h)
+    } else { par.clone() }
     out.push_str("<")
     out.push_str(tag)
+    // A fill the page's style sheet chose stands before the element's own,
+    // as the cascade puts it, and reaches the svg parser.
+    if svgd && st.fill_set && st.fill != 0 {
+        out.push_str(" fill=\"#")
+        push_hex(mut out, st.fill)
+        out.push_str("\"")
+    }
     for a in bloodos.dom.Doc.attrs_of(ctx.doc, n) {
         out.push_str(" ")
         out.push_str(a.0)
@@ -4498,11 +4530,12 @@ priv fn markup_at(ctx: Ctx, n: u64, mut out: std.bytes.Bytes) {
     }
     out.push_str(">")
     for k in bloodos.dom.Doc.children_of(ctx.doc, n) {
-        if bloodos.dom.Doc.is_element(ctx.doc, k) { markup_at(ctx, k, mut out) } else { out.push_str(bloodos.dom.Doc.own_text(ctx.doc, k)) }
+        if bloodos.dom.Doc.is_element(ctx.doc, k) { let st = markup_at(mut ctx, k, mut out, svgd, st.clone()); let _ = st } else { out.push_str(bloodos.dom.Doc.own_text(ctx.doc, k)) }
     }
     out.push_str("</")
     out.push_str(tag)
     out.push_str(">")
+    st
 }
 
 /// Files the mask of a box and returns its index: a `data:` is rasterized at
