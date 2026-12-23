@@ -10,16 +10,13 @@ extern service Hw {
     fn inw(port: u16) -> u16 = "hw_inw";
     fn outl(port: u16, value: u32) -> () = "hw_outl";
     fn inl(port: u16) -> u32 = "hw_inl";
-    /// One `rep outsw` / `rep insw`: moves `words` 16-bit words between a port
-    /// and memory. `insw` writes into `to`, so it is a mutable borrow: the
-    /// compiler must not assume the buffer still holds its old contents after
-    /// the call.
-    fn outsw(port: u16, from: [u8], words: u64) -> () = "hw_outsw";
-    fn insw(port: u16, mut to: [u8], words: u64) -> () = "hw_insw";
-    /// The same pair, 32 bits wide. The disk driver moves its sectors with
-    /// these: under a hypervisor every port access is a VM exit, string *in* is
-    /// served in one exit but string *out* is not, so a sector costs 128 exits
-    /// rather than 256 and a write is half the price.
+    /// One `rep outsl` / `rep insl`: moves `dwords` 32-bit words between a port
+    /// and memory, so a whole sector costs one instruction. The disk driver uses
+    /// these rather than 16-bit string I/O: under a hypervisor every port access
+    /// is a VM exit and a hypervisor does not batch string out, so 128 dwords
+    /// cost half of what 256 words cost. `insl` writes into `to`, so it is a
+    /// mutable borrow: the compiler must not assume the buffer still holds its
+    /// old contents after the call.
     fn outsl(port: u16, from: [u8], dwords: u64) -> () = "hw_outsl";
     fn insl(port: u16, mut to: [u8], dwords: u64) -> () = "hw_insl";
     fn ticks() -> u64 = "hw_ticks";

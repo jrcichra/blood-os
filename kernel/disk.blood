@@ -72,14 +72,14 @@ const TIMEOUT: u64 = 200
 /// and 0 would mean 65536, so runs stay small and every sector still waits
 /// for its own DRQ before its data moves.
 const MAX_RUN: u64 = 128
-/// Dwords in a sector. Sectors move as 32-bit port accesses, not 16-bit: under
-/// a hypervisor every port access costs a VM exit and a hypervisor does not
-/// batch string out, so 128 dwords are twice as cheap as 256 words per sector.
-const SECTOR_DWORDS: u64 = bloodos.store.SECTOR / 4
 /// How long an all-zero status (no device answering) is tolerated before we
 /// conclude there is no disk. A present drive raises DRQ at once, so this only
 /// delays the no-disk case, keeping it to a couple of hundred ms.
 const DETECT_GRACE: u64 = 20
+/// Dwords in a sector. Sectors move as 32-bit port accesses, not 16-bit: under
+/// a hypervisor every port access costs a VM exit and a hypervisor does not
+/// batch string out, so 128 dwords are twice as cheap as 256 words per sector.
+const SECTOR_DWORDS: u64 = bloodos.store.SECTOR / 4
 
 /// True when a disk is on the primary master; returns its sector count, or 0
 /// when nothing answered. Waits for BSY to clear before issuing IDENTIFY.
@@ -154,10 +154,10 @@ priv fn issue(cmd: u8, lba: u64, count: u64) -> () needs { bloodos.hw.Hw } {
     bloodos.hw.Hw.outb(STAT_CMD, cmd)
 }
 
-/// Reads `count` sectors from `lba`, appending their bytes to `out`. The run is
-/// split into commands of at most MAX_RUN sectors; before every sector the
-/// driver waits for DRQ and then moves the 512 bytes with one `rep insl`.
-/// Refuses runs that reach past the end of the disk.
+/// Reads `count` sectors from `lba`, appending their bytes to `out` over port
+/// I/O. The run is split into commands of at most MAX_RUN sectors; before every
+/// sector the driver waits for DRQ and then moves the 512 bytes with one
+/// `rep insl`. Refuses runs that reach past the end of the disk.
 pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
     if count == 0 { return true }
     if lba >= limit || count > limit - lba { return false }
@@ -190,9 +190,9 @@ pub fn read_run(lba: u64, count: u64, limit: u64, mut out: Vec<u8>) -> bool need
 }
 
 /// Writes `count` sectors starting at `lba` from `data` (exactly
-/// count * 512 bytes). The run is split into commands of at most MAX_RUN
-/// sectors; before every sector the driver waits for DRQ and then moves the
-/// 512 bytes with one `rep outsl`. Refuses runs past the end of the disk.
+/// count * 512 bytes) over port I/O. The run is split into commands of at most
+/// MAX_RUN sectors; before every sector the driver waits for DRQ and then moves
+/// the 512 bytes with one `rep outsl`. Refuses runs past the end of the disk.
 pub fn write_run(lba: u64, count: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
     if count == 0 { return true }
     if lba >= limit || count > limit - lba { return false }
