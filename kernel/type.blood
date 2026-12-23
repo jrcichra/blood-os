@@ -1,0 +1,1259 @@
+/// A TrueType font renderer: it parses a TTF (head, maxp, cmap formats 4 and 12, hhea,
+/// hmtx, loca, glyf with simple and compound glyphs), rasterises glyphs with integers
+/// only -- 16.16 fixed point, exact area coverage per pixel, 256 grey levels, nonzero
+/// winding, quadratic curves split until flat -- and blends the result onto a
+/// `bloodos.gfx.Canvas`. Hinting instructions are ignored.
+///
+/// Every offset and count read out of the font bytes is checked against the buffer, so
+/// a damaged font yields an error from `Face.load` or an empty glyph and never a trap.
+/// Compound glyphs nest at most five deep and contribute at most 100 parts. Sizes are
+/// clamped to 8..=96 pixels. Advance widths are whole pixels, so `width` and `draw`
+/// agree exactly. Text is UTF-8; a code point the cmap does not map draws as a box.
+/// Bold and italic come from their own font files (see `family`); when a bold file is
+/// missing, bold is drawn twice with a one pixel offset. Each face keeps a glyph cache
+/// of at most 1 MiB, oldest entry out first.
+namespace bloodos.type
+
+/// The cache holds this many bytes of glyph bitmaps per face.
+const CACHE_LIMIT: u64 = 1048576
+/// Compound glyphs nest at most this deep.
+const MAX_DEPTH: u64 = 5
+/// ... and contribute at most this many component parts.
+const MAX_PARTS: u64 = 100
+/// A quadratic curve is split until its chord deviates by less than this, in 16.16
+/// units: 512 is 1/128 of a pixel.
+const FLAT: i64 = 512
+/// Splits stop here even if the curve is still rough.
+const MAX_SPLIT: u64 = 12
+/// Scaled coordinates are clamped to +-2^29 (16.16 units, +-8192 pixels): anything
+/// further is off any canvas, and the clamp keeps every product below inside i64.
+const PX_CLAMP: i64 = 536870912
+/// Font-unit coordinates are clamped to +-2^28 before scaling, for the same reason.
+const FU_CLAMP: i64 = 268435456
+/// A rasterised glyph is at most this tall and wide, in pixels.
+const ROW_CAP: u64 = 512
+const COL_CAP: u64 = 1024
+
+// ---- checked readers over the font bytes ------------------------------------
+
+/// The big-endian u16 at `off`, or none when the read leaves the buffer.
+priv fn u16_at(d: [u8], off: u64) -> Option<u64> {
+    if off + 2 > d.len() { return .None }
+    .Some((d[off].to_u64() << 8) | d[off + 1].to_u64())
+}
+
+/// The big-endian u32 at `off`, or none when the read leaves the buffer.
+priv fn u32_at(d: [u8], off: u64) -> Option<u64> {
+    if off + 4 > d.len() { return .None }
+    .Some((d[off].to_u64() << 24) | (d[off + 1].to_u64() << 16)
+        | (d[off + 2].to_u64() << 8) | d[off + 3].to_u64())
+}
+
+/// The big-endian i16 at `off`; 0 when the read leaves the buffer.
+priv fn i16_at(d: [u8], off: u64) -> i64 {
+    match u16_at(d, off) {
+        .None => 0
+        .Some(v) => if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+    }
+}
+
+/// The signed byte at `off`; 0 when the read leaves the buffer.
+priv fn i8_at(d: [u8], off: u64) -> i64 {
+    if off >= d.len() { return 0 }
+    let v = d[off].to_i64()
+    if v >= 128 { v - 256 } else { v }
+}
+
+/// Floor division by a positive divisor.
+priv fn fdiv(a: i64, b: i64) -> i64 {
+    if b <= 0 { return 0 }
+    let q = a / b
+    if a - q * b < 0 { q - 1 } else { q }
+}
+
+/// Ceiling division by a positive divisor.
+priv fn cdiv(a: i64, b: i64) -> i64 {
+    -fdiv(-a, b)
+}
+
+/// `a / b` rounded to nearest, both unsigned; 0 when b is 0.
+priv fn rdiv_u(a: u64, b: u64) -> u64 {
+    if b == 0 { return 0 }
+    (a + b / 2) / b
+}
+
+/// `a / b` rounded to nearest, a signed and b positive.
+priv fn rdiv(a: i64, b: u64) -> i64 {
+    if b == 0 { return 0 }
+    let bb = b.to_i64()
+    (a * 2 + bb) / (bb * 2)
+}
+
+// ---- glyph images ------------------------------------------------------------
+
+/// One rasterised glyph: `w` x `h` pixels of coverage, 0..255 per pixel, row major
+/// with row 0 on top. The bitmap sits at `x_off`, `y_off` pixels from the pen and the
+/// baseline; `advance` is the whole-pixel width the pen moves by.
+pub struct Glyph {
+    w: u64,
+    h: u64,
+    x_off: i64,
+    y_off: i64,
+    advance: u64,
+    alpha: Vec<u8>,
+}
+
+@derive(Copy)
+/// An outline point in font units: `on` marks an on-curve point, an off point is a
+/// quadratic control point.
+priv struct Pt { x: i64, y: i64, on: bool }
+
+@derive(Copy)
+/// One flattened outline segment in 16.16 pixel coordinates.
+priv struct Edge { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+// ---- the face ------------------------------------------------------------------
+
+/// A parsed TrueType font plus its glyph cache and, optionally, its bold and italic
+/// siblings. `bold` and `italic` hold at most one face each; an empty `bold` with
+/// `fake_bold` set means bold text is drawn twice, one pixel apart.
+pub struct Face {
+    data: Vec<u8> = Vec.new()
+    upem: u64 = 1
+    num_glyphs: u64 = 0
+    loca: Vec<u64> = Vec.new()
+    glyf_off: u64 = 0
+    glyf_len: u64 = 0
+    cmap_fmt: u64 = 4
+    cmap_sub: u64 = 0
+    cmap_count: u64 = 0
+    hmetrics: Vec<u64> = Vec.new()
+    ascent: i64 = 0
+    descent: i64 = 0
+    line_gap: i64 = 0
+    cache: std.Map<u64, Glyph> = std.Map.new()
+    cache_bytes: u64 = 0
+    bold: Vec<Face> = Vec.new()
+    italic: Vec<Face> = Vec.new()
+    fake_bold: bool = false
+}
+
+/// Parses a TrueType font. Errors on anything damaged or unsupported -- a collection
+/// ('ttcf'), CFF ('OTTO'), a missing or out-of-buffer table, a bad count or offset --
+/// and never traps.
+pub fn Face.load(data: [u8]) -> Result<Face, str> {
+    match parse(data) {
+        .Some(f) => .Ok(f),
+        .None => .Err("malformed font"),
+    }
+}
+
+priv fn parse(d: [u8]) -> Option<Face> {
+    if d.len() < 12 { return .None }
+    let version = u32_at(d, 0) ?? 0
+    // TrueType outlines only: 0x00010000 or 'true'. 'ttcf' collections and 'OTTO'
+    // (CFF) are refused.
+    if version != 0x00010000 && version != 0x74727565 { return .None }
+    let ntab = u16_at(d, 4) ?? 0
+    if ntab == 0 || ntab * 16 + 12 > d.len() { return .None }
+    let head_off: u64 = std.u64.MAX
+    let head_len: u64 = 0
+    let maxp_off: u64 = std.u64.MAX
+    let maxp_len: u64 = 0
+    let cmap_off: u64 = std.u64.MAX
+    let cmap_len: u64 = 0
+    let hhea_off: u64 = std.u64.MAX
+    let hhea_len: u64 = 0
+    let hmtx_off: u64 = std.u64.MAX
+    let hmtx_len: u64 = 0
+    let loca_off: u64 = std.u64.MAX
+    let loca_len: u64 = 0
+    let glyf_off: u64 = std.u64.MAX
+    let glyf_len: u64 = 0
+    for i in 0..ntab {
+        let e = 12 + i * 16
+        let tag = u32_at(d, e) ?? 0
+        let off = u32_at(d, e + 8) ?? 0
+        let len = u32_at(d, e + 12) ?? 0
+        if off + len > d.len() { return .None }
+        if tag == 0x68656164 && head_off == std.u64.MAX { head_off = off; head_len = len }
+        if tag == 0x6D617870 && maxp_off == std.u64.MAX { maxp_off = off; maxp_len = len }
+        if tag == 0x636D6170 && cmap_off == std.u64.MAX { cmap_off = off; cmap_len = len }
+        if tag == 0x68686561 && hhea_off == std.u64.MAX { hhea_off = off; hhea_len = len }
+        if tag == 0x686D7478 && hmtx_off == std.u64.MAX { hmtx_off = off; hmtx_len = len }
+        if tag == 0x6C6F6361 && loca_off == std.u64.MAX { loca_off = off; loca_len = len }
+        if tag == 0x676C7966 && glyf_off == std.u64.MAX { glyf_off = off; glyf_len = len }
+    }
+    if head_off == std.u64.MAX || maxp_off == std.u64.MAX || cmap_off == std.u64.MAX
+        || hhea_off == std.u64.MAX || hmtx_off == std.u64.MAX || loca_off == std.u64.MAX
+        || glyf_off == std.u64.MAX { return .None }
+    if head_len < 54 { return .None }
+    let upem = u16_at(d, head_off + 18) ?? 0
+    if upem == 0 { return .None }
+    let lfmt = i16_at(d, head_off + 50)
+    if lfmt != 0 && lfmt != 1 { return .None }
+    if maxp_len < 6 { return .None }
+    let nglyph = u16_at(d, maxp_off + 4) ?? 0
+    if nglyph == 0 { return .None }
+    // loca: num_glyphs + 1 offsets into glyf, short (u16, doubled) or long (u32).
+    let per = if lfmt == 0 { 2 } else { 4 }
+    let entries = nglyph + 1
+    if loca_len < entries * per { return .None }
+    let loca: Vec<u64> = Vec.with_capacity(entries)
+    for i in 0..entries {
+        let v = if lfmt == 0 { (u16_at(d, loca_off + i * 2) ?? 0) * 2 } else { u32_at(d, loca_off + i * 4) ?? 0 }
+        loca.push(v)
+    }
+    for i in 0..entries { if loca[i] > glyf_len { return .None } }
+    if hhea_len < 36 { return .None }
+    let asc = i16_at(d, hhea_off + 4)
+    let desc = i16_at(d, hhea_off + 6)
+    let gap = i16_at(d, hhea_off + 8)
+    let nhm = u16_at(d, hhea_off + 34) ?? 0
+    if nhm == 0 || nhm > nglyph { return .None }
+    if hmtx_len < nhm * 2 { return .None }
+    let hmetrics: Vec<u64> = Vec.with_capacity(nhm)
+    for i in 0..nhm { hmetrics.push(u16_at(d, hmtx_off + i * 4) ?? 0) }
+    // cmap: prefer a Unicode format 12 subtable, then a format 4 one.
+    let cm = match find_cmap(d, cmap_off, cmap_len, 12) {
+        .Some(v) => v
+        .None => match find_cmap(d, cmap_off, cmap_len, 4) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(d.len())
+    for b in d { data.push(b) }
+    .Some(Face {
+        data: data
+        upem: upem
+        num_glyphs: nglyph
+        loca: loca
+        glyf_off: glyf_off
+        glyf_len: glyf_len
+        cmap_fmt: cm.2
+        cmap_sub: cm.0
+        cmap_count: cm.1
+        hmetrics: hmetrics
+        ascent: asc
+        descent: desc
+        line_gap: gap
+        cache: std.Map.new()
+        cache_bytes: 0
+        bold: Vec.new()
+        italic: Vec.new()
+        fake_bold: false
+    })
+}
+
+/// Picks a cmap subtable of `want` format (12 or 4) out of the encoding records and
+/// returns its offset in `d` plus its segment or group count. The subtable must sit
+/// inside the cmap table and the buffer, and its arrays must fit.
+priv fn find_cmap(d: [u8], coff: u64, clen: u64, want: u64) -> Option<(u64, u64, u64)> {
+    if coff + 4 > d.len() { return .None }
+    // The header is a reserved u16 and the table count; each record is eight bytes.
+    let nenc = u16_at(d, coff + 2) ?? 0
+    if nenc == 0 { return .None }
+    let tend = coff + clen
+    if tend > d.len() { return .None }
+    if coff + 4 + nenc * 8 > tend { return .None }
+    for i in 0..nenc {
+        let e = coff + 4 + i * 8
+        let plat = u16_at(d, e) ?? 0
+        let enc = u16_at(d, e + 2) ?? 0
+        let off = u32_at(d, e + 4) ?? 0
+        let ok = if want == 12 {
+            (plat == 3 && enc == 10) || (plat == 0 && enc == 10)
+        } else {
+            (plat == 3 && (enc == 0 || enc == 1)) || plat == 0
+        }
+        if !ok { continue }
+        let s = coff + off
+        if s < coff || s + 2 > tend { continue }
+        let fmt = u16_at(d, s) ?? 0
+        if fmt != want { continue }
+        if want == 12 {
+            if s + 16 > tend { continue }
+            let ng = u32_at(d, s + 12) ?? 0
+            if ng == 0 || ng > (tend - s - 16) / 12 { continue }
+            return .Some((s, ng, 12))
+        } else {
+            if s + 16 > tend { continue }
+            let scx2 = u16_at(d, s + 6) ?? 0
+            let segs = scx2 / 2
+            if segs == 0 || segs > (tend - s - 16) / 8 { continue }
+            return .Some((s, segs, 4))
+        }
+    }
+    .None
+}
+
+/// The glyph index `cp` maps to, 0 when the cmap does not map it.
+priv fn glyph_of(f: Face, cp: u64) -> u64 {
+    if f.cmap_fmt == 12 { cmap12(f, cp) } else { cmap4(f, cp) }
+}
+
+/// Format 4: binary search the segments by end code, then the idDelta or the
+/// glyphIdArray indirection. Every read is bounds checked.
+priv fn cmap4(f: Face, cp: u64) -> u64 {
+    let s = f.cmap_sub
+    let segs = f.cmap_count
+    let ebase = s + 14
+    let sbase = ebase + segs * 2 + 2
+    let dbase = sbase + segs * 2
+    let rbase = dbase + segs * 2
+    if cp > 0xFFFF { return 0 }
+    let lo = 0u64
+    let hi = segs
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = u16_at(f.data, ebase + mid * 2) ?? 0
+        if e >= cp { hi = mid } else { lo = mid + 1 }
+    }
+    if lo >= segs { return 0 }
+    let st = u16_at(f.data, sbase + lo * 2) ?? 0
+    if cp < st { return 0 }
+    let delta = i16_at(f.data, dbase + lo * 2)
+    let ro = u16_at(f.data, rbase + lo * 2) ?? 0
+    if ro == 0 {
+        return wrap_gid((cp.to_i64() + delta).to_u64(), f.num_glyphs)
+    }
+    let addr = rbase + lo * 2 + ro + (cp - st) * 2
+    let g0 = u16_at(f.data, addr) ?? 0
+    if g0 == 0 { return 0 }
+    wrap_gid((g0.to_i64() + delta).to_u64(), f.num_glyphs)
+}
+
+/// Format 12: binary search the groups by end character code.
+priv fn cmap12(f: Face, cp: u64) -> u64 {
+    let s = f.cmap_sub
+    let groups = f.cmap_count
+    let lo = 0u64
+    let hi = groups
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = s + 16 + mid * 12
+        let e = u32_at(f.data, g + 4) ?? 0
+        if e >= cp { hi = mid } else { lo = mid + 1 }
+    }
+    if lo >= groups { return 0 }
+    let g = s + 16 + lo * 12
+    let st = u32_at(f.data, g) ?? 0
+    if cp < st { return 0 }
+    let sg = u32_at(f.data, g + 8) ?? 0
+    let gid = sg + (cp - st)
+    if gid >= f.num_glyphs { return 0 }
+    gid
+}
+
+/// A gid as TrueType computes it: modulo 65536, and 0 (notdef) past the last glyph.
+priv fn wrap_gid(g: u64, num_glyphs: u64) -> u64 {
+    let g = g & 0xFFFF
+    if g >= num_glyphs { 0 } else { g }
+}
+
+// ---- metrics and advances -------------------------------------------------------
+
+/// The line metrics of `face` at `size`, in pixels. `descent` is the depth below the
+/// baseline as a positive number; `line_height` is ascent + descent + line gap.
+pub struct Metrics { ascent: i64, descent: i64, line_gap: i64, line_height: i64 }
+
+/// The metrics of `face` at `size`, clamped to 8..=96 pixels.
+pub fn metrics(face: Face, size: u64) -> Metrics {
+    let size = clamp_size(size)
+    let cap = (8 * size).to_i64()
+    let a = clamp_i(rdiv(face.ascent * size.to_i64(), face.upem), 0, cap)
+    let d = clamp_i(rdiv(-face.descent * size.to_i64(), face.upem), 0, cap)
+    let g = clamp_i(rdiv(face.line_gap * size.to_i64(), face.upem), 0, cap)
+    Metrics { ascent: a, descent: d, line_gap: g, line_height: a + d + g }
+}
+
+/// The ascent above the baseline, in pixels.
+pub fn ascent(face: Face, size: u64) -> i64 { metrics(face, size).ascent }
+
+/// The depth below the baseline, in pixels, positive.
+pub fn descent(face: Face, size: u64) -> i64 { metrics(face, size).descent }
+
+/// The line gap, in pixels.
+pub fn line_gap(face: Face, size: u64) -> i64 { metrics(face, size).line_gap }
+
+/// The height of one line of text, in pixels.
+pub fn line_height(face: Face, size: u64) -> i64 { metrics(face, size).line_height }
+
+priv fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// The size in pixels a draw or measure call uses: clamped to 8..=96.
+priv fn clamp_size(size: u64) -> u64 {
+    if size < 8 { 8 } else if size > 96 { 96 } else { size }
+}
+
+/// The advance width of glyph `gid` at `size`, in whole pixels, capped at 4 em.
+priv fn advance_scaled(f: Face, gid: u64, size: u64) -> u64 {
+    let h = f.hmetrics
+    if h.is_empty() { return 0 }
+    let i = if gid < h.len() { gid } else { h.len() - 1 }
+    let a = rdiv_u(h[i] * size, f.upem)
+    let cap = 4 * size
+    if a > cap { cap } else { a }
+}
+
+/// The pen move for one code point: the advance of its glyph, or, for a code point
+/// the cmap does not map (drawn as a box), the notdef advance or half an em when
+/// that is too narrow to draw.
+priv fn cell_advance(f: Face, gid: u64, size: u64) -> u64 {
+    if gid != 0 { return advance_scaled(f, gid, size) }
+    let a = advance_scaled(f, 0, size)
+    if a >= 2 { a } else { size / 2 }
+}
+
+/// `text` cut to at most `max_w` pixels wide at `size`, ending in "..." when it
+/// was cut. The cut walks whole code points, so the result is valid text.
+pub fn fit(f: Face, text: str, size: u64, max_w: i64) -> str {
+    let size = clamp_size(size)
+    if width(f, text, size).to_i64() <= max_w { return text.clone() }
+    let end = 0u64
+    let k = 0u64
+    while k < text.len() {
+        let (_, n) = decode_at(text, k)
+        k += if n == 0 { 1 } else { n }
+        let b = text.floor_char_boundary(k)
+        if width(f, "${text[0..b].clone()}...", size).to_i64() > max_w { break }
+        end = b
+    }
+    "${text[0..end].clone()}..."
+}
+
+/// The width of `text` at `size`, in pixels: the sum of the advances `draw` uses.
+pub fn width(face: Face, text: str, size: u64) -> u64 {
+    let size = clamp_size(size)
+    let total = 0u64
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let (cp, nb) = decode_at(text, i)
+        i += if nb == 0 { 1 } else { nb }
+        total += cell_advance(face, glyph_of(face, cp), size)
+    }
+    total
+}
+
+// ---- drawing ----------------------------------------------------------------------
+
+/// The style of a draw call.
+pub enum Style { Regular, Bold, Italic }
+
+/// Draws `text` with `face` at (x, baseline), blended over what is already on the
+/// canvas, clipped to `clip`. Returns the x just past the last glyph.
+pub fn draw(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str,
+            size: u64, color: u32, clip: bloodos.gfx.Rect) -> i64 {
+    draw_style(mut c, mut face, Style.Regular, x, baseline, text, size, color, clip)
+}
+
+/// Like `draw`, in `style`. Bold uses the face's bold sibling when it has one; when
+/// it does not and `fake_bold` is set, the text is drawn twice with a one pixel
+/// offset. Italic uses the italic sibling, else the regular face.
+pub fn draw_style(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64,
+                  baseline: i64, text: str, size: u64, color: u32,
+                  clip: bloodos.gfx.Rect) -> i64 {
+    let size = clamp_size(size)
+    match style {
+        .Regular => draw_run(mut c, mut face, x, baseline, text, size, color, clip),
+        .Bold => {
+            if !face.bold.is_empty() {
+                draw_style(mut c, mut face.bold[0], .Regular, x, baseline, text, size, color, clip)
+            } else if face.fake_bold {
+                let w = draw_run(mut c, mut face, x, baseline, text, size, color, clip)
+                let _ = draw_run(mut c, mut face, x + 1, baseline, text, size, color, clip)
+                w
+            } else {
+                draw_run(mut c, mut face, x, baseline, text, size, color, clip)
+            }
+        }
+        .Italic => {
+            if !face.italic.is_empty() {
+                draw_style(mut c, mut face.italic[0], .Regular, x, baseline, text, size, color, clip)
+            } else {
+                draw_run(mut c, mut face, x, baseline, text, size, color, clip)
+            }
+        }
+    }
+}
+
+/// The drawing loop: one code point at a time, through the cache, onto the canvas.
+priv fn draw_run(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64,
+                 text: str, size: u64, color: u32, clip: bloodos.gfx.Rect) -> i64 {
+    let pen = clamp_pen(x)
+    let baseline = clamp_pen(baseline)
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let (cp, nb) = decode_at(text, i)
+        i += if nb == 0 { 1 } else { nb }
+        let gid = glyph_of(face, cp)
+        let key = cp * 128 + size
+        if face.cache.lookup(key).is_none() {
+            let g = if gid == 0 { box_glyph(face, size) } else { raster_glyph(face, gid, size) }
+            cache_put(mut face, key, move g)
+        }
+        match face.cache.get_view(key) {
+            .Some(g) => {
+                blend_glyph(mut c, pen + g.x_off, baseline + g.y_off, g, color)
+                pen = clamp_pen(pen + g.advance.to_i64())
+            }
+            .None => { pen = clamp_pen(pen + cell_advance(face, gid, size).to_i64()) }
+        }
+    }
+    pen
+}
+
+/// The pen never leaves the range the canvas clamps to, so no coordinate it feeds
+/// to the blend can overflow.
+priv fn clamp_pen(v: i64) -> i64 {
+    if v > 100000 { 100000 } else if v < -100000 { -100000 } else { v }
+}
+
+/// Puts `g` in the cache under `key`, evicting the oldest entries until it fits.
+/// A bitmap larger than the whole cache is not cached at all.
+priv fn cache_put(mut face: Face, key: u64, move g: Glyph) {
+    let sz = g.w * g.h + 64
+    if sz > CACHE_LIMIT { return }
+    while face.cache_bytes + sz > CACHE_LIMIT && !face.cache.is_empty() {
+        let old = face.cache.keys_view()[0]
+        let esz = match face.cache.lookup(old) {
+            .Some(e) => e.w * e.h + 64
+            .None => 0
+        }
+        face.cache_bytes -= esz
+        let _ = face.cache.remove(old)
+    }
+    face.cache.insert(key, g)
+    face.cache_bytes += sz
+}
+
+/// The box drawn for a code point the cmap does not map: a one pixel outline from
+/// the ascent to the descent, as wide as the cell.
+priv fn box_glyph(f: Face, size: u64) -> Glyph {
+    let m = metrics(f, size)
+    let w = clamp_u(cell_advance(f, 0, size), 2, COL_CAP)
+    let hs = m.ascent + m.descent
+    let h = if hs < 2 { 2 } else if hs > ROW_CAP.to_i64() { ROW_CAP } else { hs.to_u64() }
+    let alpha: Vec<u8> = Vec.with_capacity(w * h)
+    for r in 0..h {
+        for col in 0..w {
+            let edge = r == 0 || r == h - 1 || col == 0 || col == w - 1
+            alpha.push(if edge { 255 } else { 0 })
+        }
+    }
+    Glyph { w: w, h: h, x_off: 0, y_off: -m.ascent, advance: w, alpha: alpha }
+}
+
+priv fn clamp_u(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Blends one glyph bitmap over the canvas at (gx, gy), the bitmap's top left.
+/// Pixels outside the clip and the canvas are skipped; the mix is the canvas's own:
+/// out = (src * a + dst * (255 - a) + 127) / 255 per channel.
+priv fn blend_glyph(mut c: bloodos.gfx.Canvas, gx: i64, gy: i64, g: view Glyph, color: u32) {
+    if g.w == 0 || g.h == 0 { return }
+    let cw = c.w.to_i64()
+    let ch = c.h.to_i64()
+    let cl = c.clip
+    let x0 = gx
+    let y0 = gy
+    let x1 = gx + g.w.to_i64()
+    let y1 = gy + g.h.to_i64()
+    if x0 < cl.x { x0 = cl.x }
+    if y0 < cl.y { y0 = cl.y }
+    if x1 > cl.x + cl.w { x1 = cl.x + cl.w }
+    if y1 > cl.y + cl.h { y1 = cl.y + cl.h }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > cw { x1 = cw }
+    if y1 > ch { y1 = ch }
+    if x1 <= x0 || y1 <= y0 { return }
+    let sr = ((color >> 16) & 0xFF).to_i64()
+    let sg = ((color >> 8) & 0xFF).to_i64()
+    let sb = (color & 0xFF).to_i64()
+    let gw = g.w
+    for yi in y0..y1 {
+        let abase = (yi - gy).to_u64() * gw
+        let cbase = yi.to_u64() * c.w
+        for xi in x0..x1 {
+            let a = g.alpha[abase + (xi - gx).to_u64()].to_i64()
+            if a == 0 { continue }
+            let d = c.px[cbase + xi.to_u64()]
+            let dr = ((d >> 16) & 0xFF).to_i64()
+            let dg = ((d >> 8) & 0xFF).to_i64()
+            let db = (d & 0xFF).to_i64()
+            let nr = (sr * a + dr * (255 - a) + 127) / 255
+            let ng = (sg * a + dg * (255 - a) + 127) / 255
+            let nb = (sb * a + db * (255 - a) + 127) / 255
+            c.px[cbase + xi.to_u64()] = (nr.to_u32() << 16) | (ng.to_u32() << 8) | nb.to_u32()
+        }
+    }
+}
+
+// ---- UTF-8 ------------------------------------------------------------------------
+
+/// Decodes the code point at byte `i` of `s` and the number of bytes it takes.
+/// Invalid or truncated sequences yield 0 with one byte consumed, so the caller
+/// draws a box and moves on; the loop always makes progress.
+priv fn decode_at(s: str, i: u64) -> (u64, u64) {
+    let n = s.len()
+    if i >= n { return (0, 0) }
+    let b0 = s.byte(i)
+    if b0 < 0x80 { return (b0.to_u64(), 1) }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if i + 1 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
+        return (((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F), 2)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if i + 2 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
+        let cp = (b0.to_u64() & 0x0F) << 12 | (b1.to_u64() & 0x3F) << 6 | (b2.to_u64() & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
+        return (cp, 3)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if i + 3 >= n { return (0, 1) }
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        let b3 = s.byte(i + 3)
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 {
+            return (0, 1)
+        }
+        let cp = (b0.to_u64() & 0x07) << 18 | (b1.to_u64() & 0x3F) << 12
+            | (b2.to_u64() & 0x3F) << 6 | (b3.to_u64() & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
+        return (cp, 4)
+    }
+    (0, 1)
+}
+
+// ---- the rasteriser -----------------------------------------------------------------
+
+/// Rasterises glyph `gid` at `size`: collects its outline (through compound glyphs),
+/// flattens the curves, and scans it with nonzero winding. A damaged or empty glyph
+/// gives a zero-sized bitmap; the advance is always the cell's.
+priv fn raster_glyph(f: Face, gid: u64, size: u64) -> Glyph {
+    let contours: Vec<Vec<Pt>> = Vec.new()
+    collect(f, gid, 0, MAX_PARTS, 16384, 0, 0, 16384, 0, 0, mut contours)
+    if contours.is_empty() {
+        return Glyph { w: 0, h: 0, x_off: 0, y_off: 0, advance: advance_scaled(f, gid, size), alpha: Vec.new() }
+    }
+    let sn = (size * 65536).to_i64()
+    let upem = f.upem.to_i64()
+    // Scale every point to 16.16 pixels and gather the outline's box.
+    let xmn: i64 = PX_CLAMP
+    let xmx: i64 = -PX_CLAMP
+    let ymn: i64 = PX_CLAMP
+    let ymx: i64 = -PX_CLAMP
+    let scaled: Vec<Vec<Pt>> = Vec.new()
+    for contour in contours {
+        let sc: Vec<Pt> = Vec.with_capacity(contour.len())
+        for p in contour {
+            let qx = clamp_px(p.x * sn / upem)
+            let qy = clamp_px(p.y * sn / upem)
+            if qx < xmn { xmn = qx }
+            if qx > xmx { xmx = qx }
+            if qy < ymn { ymn = qy }
+            if qy > ymx { ymx = qy }
+            sc.push(Pt { x: qx, y: qy, on: p.on })
+        }
+        scaled.push(sc)
+    }
+    let x0 = fdiv(xmn, 65536)
+    let x1 = cdiv(xmx, 65536)
+    let y0 = fdiv(ymn, 65536)
+    let y1 = cdiv(ymx, 65536)
+    if x1 - x0 > COL_CAP.to_i64() { x1 = x0 + COL_CAP.to_i64() }
+    if y1 - y0 > ROW_CAP.to_i64() { y1 = y0 + ROW_CAP.to_i64() }
+    let w = x1 - x0
+    let h = y1 - y0
+    if w <= 0 || h <= 0 {
+        return Glyph { w: 0, h: 0, x_off: 0, y_off: 0, advance: advance_scaled(f, gid, size), alpha: Vec.new() }
+    }
+    // Flatten every contour into segments.
+    let edges: Vec<Edge> = Vec.new()
+    for contour in scaled {
+        contour_edges(contour, mut edges)
+    }
+    // Scanline fill, row by row, top of the bitmap first: font-up row y1-1-r.
+    // Each row is covered by 16 sub-scanlines with exact horizontal coverage, so the
+    // vertical direction is integrated as well: the result is the true area of the
+    // outline in the pixel, not a single centre sample.
+    let wu = w.to_u64()
+    let alpha: Vec<u8> = Vec.with_capacity(wu * h.to_u64())
+    let cov: Vec<u64> = Vec.with_capacity(wu)
+    let xs: Vec<(i64, i64)> = Vec.new()
+    let act: Vec<Edge> = Vec.new()
+    for r in 0..h.to_u64() {
+        let row = y1 - 1 - r.to_i64()
+        let band_lo = row * 65536
+        let band_hi = band_lo + 65536
+        cov.clear()
+        for _ in 0..wu { cov.push(0) }
+        // Only edges whose y span meets this row can cross its sub-scanlines.
+        act.clear()
+        for e in edges {
+            let lo = if e.y0 < e.y1 { e.y0 } else { e.y1 }
+            let hi = if e.y0 < e.y1 { e.y1 } else { e.y0 }
+            if lo < band_hi && band_lo < hi { act.push(e) }
+        }
+        for k in 0..16i64 {
+            let yc = band_lo + (2 * k + 1) * 2048
+            xs.clear()
+            for e in act {
+                if e.y0 <= yc && yc < e.y1 {
+                    // Upward: interpolate from (x0, y0) towards (x1, y1).
+                    xs.push((e.x0 + (e.x1 - e.x0) * (yc - e.y0) / (e.y1 - e.y0), 1))
+                } else if e.y1 <= yc && yc < e.y0 {
+                    // Downward: interpolate from (x1, y1) towards (x0, y0).
+                    xs.push((e.x1 + (e.x0 - e.x1) * (yc - e.y1) / (e.y0 - e.y1), -1))
+                }
+            }
+            xs.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
+            let wind = 0i64
+            let prev = 0i64
+            let have = false
+            for (x, dir) in xs {
+                if have && wind != 0 && x > prev {
+                    add_span(mut cov, wu, x0, prev, x)
+                }
+                wind += dir
+                prev = x
+                have = true
+            }
+        }
+        for i in 0..wu {
+            // The sum of the 16 exact horizontal coverages, averaged and rounded.
+            let a = (cov[i] + 2048) / 4096
+            alpha.push(if a >= 255 { 255 } else { a.to_u8() })
+        }
+    }
+    Glyph { w: wu, h: h.to_u64(), x_off: x0, y_off: -y1, advance: advance_scaled(f, gid, size), alpha: alpha }
+}
+
+priv fn clamp_px(v: i64) -> i64 {
+    if v > PX_CLAMP { PX_CLAMP } else if v < -PX_CLAMP { -PX_CLAMP } else { v }
+}
+
+/// Adds the ink of span [a, b) (16.16 pixels, pen origin) to the row coverage,
+/// column by column. The caller calls this once per sub-scanline and divides by the
+/// count at the end, so no per-pixel cap is applied here.
+priv fn add_span(mut cov: Vec<u64>, wu: u64, x0: i64, a: i64, b: i64) {
+    let ca = fdiv(a, 65536)
+    let cb = cdiv(b, 65536)
+    let col = ca
+    while col < cb {
+        let idx = col - x0
+        if idx >= 0 && idx < wu.to_i64() {
+            let lo = if a > col * 65536 { a } else { col * 65536 }
+            let hi = if b < (col + 1) * 65536 { b } else { (col + 1) * 65536 }
+            if hi > lo { cov[idx.to_u64()] += (hi - lo).to_u64() }
+        }
+        col += 1
+    }
+}
+
+/// Walks one contour of scaled points into closed segments, appending flattened
+/// edges. The contour may start or end on off-curve points; a missing on-curve
+/// anchor is the midpoint of its two neighbours.
+@overflow(wrap)
+priv fn contour_edges(pts: Vec<Pt>, mut edges: Vec<Edge>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let seq: Vec<Pt> = Vec.with_capacity(n + 1)
+    let start = 0u64
+    let any_on = false
+    for i in 0..n {
+        if pts[i].on { any_on = true; start = i; break }
+    }
+    if any_on {
+        for i in 0..n { seq.push(pts[(start + i) % n]) }
+    } else {
+        // All points off-curve: the anchor between the last and the first.
+        let mx = (pts[n - 1].x + pts[0].x) / 2
+        let my = (pts[n - 1].y + pts[0].y) / 2
+        seq.push(Pt { x: mx, y: my, on: true })
+        for i in 0..n { seq.push(pts[i]) }
+    }
+    let m = seq.len()
+    let cur = seq[0]
+    let offs: Vec<Pt> = Vec.new()
+    let i = 1u64
+    while i < m {
+        if seq[i].on {
+            emit_chain(cur, offs, seq[i], mut edges)
+            cur = seq[i]
+            offs.clear()
+        } else {
+            offs.push(seq[i])
+        }
+        i += 1
+    }
+    if !offs.is_empty() {
+        emit_chain(cur, offs, seq[0], mut edges)
+    } else if m >= 2 {
+        edges.push(Edge { x0: cur.x, y0: cur.y, x1: seq[0].x, y1: seq[0].y })
+    }
+}
+
+/// The run of off-curve points between two anchors: a line for none, one quadratic
+/// for one, and a chain of quadratics through their midpoints for more.
+@overflow(wrap)
+priv fn emit_chain(cur: Pt, offs: Vec<Pt>, next: Pt, mut edges: Vec<Edge>) {
+    let k = offs.len()
+    if k == 0 {
+        edges.push(Edge { x0: cur.x, y0: cur.y, x1: next.x, y1: next.y })
+    } else if k == 1 {
+        flatten_quad(cur.x, cur.y, offs[0].x, offs[0].y, next.x, next.y, 0, mut edges)
+    } else {
+        let p = cur
+        let j = 0u64
+        while j + 1 < k {
+            let mx = (offs[j].x + offs[j + 1].x) / 2
+            let my = (offs[j].y + offs[j + 1].y) / 2
+            flatten_quad(p.x, p.y, offs[j].x, offs[j].y, mx, my, 0, mut edges)
+            p = Pt { x: mx, y: my, on: true }
+            j += 1
+        }
+        flatten_quad(p.x, p.y, offs[k - 1].x, offs[k - 1].y, next.x, next.y, 0, mut edges)
+    }
+}
+
+/// Splits the quadratic (x0, y0)-(cx, cy)-(x1, y1) at t = 1/2 until its chord
+/// deviates by less than FLAT, then emits it as a segment.
+@overflow(wrap)
+priv fn flatten_quad(x0: i64, y0: i64, cx: i64, cy: i64, x1: i64, y1: i64,
+                     depth: u64, mut edges: Vec<Edge>) {
+    // The quadratic strays from its chord by half the control point's distance
+    // from the chord midpoint; compare squared to avoid a square root.
+    let dx = cx - (x0 + x1) / 2
+    let dy = cy - (y0 + y1) / 2
+    if depth >= MAX_SPLIT || dx * dx + dy * dy <= 4 * FLAT * FLAT {
+        edges.push(Edge { x0: x0, y0: y0, x1: x1, y1: y1 })
+        return
+    }
+    let x01 = (x0 + cx) / 2
+    let y01 = (y0 + cy) / 2
+    let x12 = (cx + x1) / 2
+    let y12 = (cy + y1) / 2
+    let xm = (x01 + x12) / 2
+    let ym = (y01 + y12) / 2
+    flatten_quad(x0, y0, x01, y01, xm, ym, depth + 1, mut edges)
+    flatten_quad(xm, ym, x12, y12, x1, y1, depth + 1, mut edges)
+}
+
+// ---- outline collection --------------------------------------------------------------
+
+/// Collects the outline of glyph `gid` as contours in font units, applying compound
+/// transforms. `depth` caps the nesting at MAX_DEPTH and `parts` the number of
+/// component parts at MAX_PARTS; a glyph past either limit, or damaged, contributes
+/// nothing rather than trapping. The transform (a, b, c, d, e, g) maps a point
+/// (x, y) to ((a*x + b*y)/16384 + e, (c*x + d*y)/16384 + g).
+@overflow(wrap)
+priv fn collect(f: Face, gid: u64, depth: u64, parts: u64,
+                a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, mut out: Vec<Vec<Pt>>) {
+    if depth > MAX_DEPTH || parts == 0 { return }
+    if gid >= f.num_glyphs { return }
+    let base = f.loca[gid]
+    let end = f.loca[gid + 1]
+    if end <= base { return }
+    let gb = f.glyf_off + base
+    let ge = f.glyf_off + end
+    if gb + 10 > f.data.len() { return }
+    let ncont = i16_at(f.data, gb)
+    if ncont == 0 { return }
+    if ncont > 0 {
+        collect_simple(f, gb, ge, ncont.to_u64(), a, b, c, d, e, g, mut out)
+    } else {
+        collect_compound(f, gb, ge, depth, parts, a, b, c, d, e, g, mut out)
+    }
+}
+
+/// Parses a simple glyph's points and end points in its own coordinate space.
+/// Returns false when the glyph is damaged: every read stays inside the glyph.
+/// The end points come first, then the instructions, then the flags, the x deltas
+/// and the y deltas as separate arrays -- the order fontTools writes and reads.
+@overflow(wrap)
+priv fn simple_points(f: Face, gb: u64, ge: u64, ncont: u64, mut pts: Vec<Pt>, mut ends: Vec<u64>) -> bool {
+    let p = gb + 10
+    let total = 0u64
+    for i in 0..ncont {
+        let ep = match u16_at(f.data, p + i * 2) { .Some(v) => v, .None => return false }
+        ends.push(ep)
+        if ep + 1 > total { total = ep + 1 }
+    }
+    p += ncont * 2
+    let ilen = u16_at(f.data, p) ?? 0
+    p += 2 + ilen
+    if total == 0 || p > ge { return false }
+    // Pass 1: the flag bytes, with their repeats, form one array...
+    let flags: Vec<u64> = Vec.with_capacity(total)
+    let fl = 0u64
+    let cur = 0u64
+    let fp = p
+    while flags.len() < total {
+        let c = cur
+        let fleft = fl
+        if fleft == 0 {
+            if fp >= ge || fp >= f.data.len() { return false }
+            c = f.data[fp].to_u64()
+            fp += 1
+            fleft = 1
+            if (c & 0x08) != 0 {
+                if fp >= ge || fp >= f.data.len() { return false }
+                let rep = f.data[fp].to_u64()
+                fp += 1
+                fleft = rep + 1
+            }
+        }
+        flags.push(c)
+        cur = c
+        fl = fleft - 1
+    }
+    p = fp
+    // Pass 2: the x deltas, one array of their own.
+    let xs: Vec<i64> = Vec.with_capacity(total)
+    let x = 0i64
+    for i in 0..total {
+        let fb = flags[i]
+        if (fb & 0x02) != 0 {
+            if p >= ge || p >= f.data.len() { return false }
+            let dx = f.data[p].to_i64()
+            p += 1
+            x += if (fb & 0x10) != 0 { dx } else { -dx }
+        } else if (fb & 0x10) == 0 {
+            if p + 2 > ge || p + 2 > f.data.len() { return false }
+            x += i16_at(f.data, p)
+            p += 2
+        }
+        xs.push(x)
+    }
+    // Pass 3: the y deltas, and the points themselves.
+    let y = 0i64
+    for i in 0..total {
+        let fb = flags[i]
+        if (fb & 0x04) != 0 {
+            if p >= ge || p >= f.data.len() { return false }
+            let dy = f.data[p].to_i64()
+            p += 1
+            y += if (fb & 0x20) != 0 { dy } else { -dy }
+        } else if (fb & 0x20) == 0 {
+            if p + 2 > ge || p + 2 > f.data.len() { return false }
+            y += i16_at(f.data, p)
+            p += 2
+        }
+        pts.push(Pt { x: clamp_fu(xs[i]), y: clamp_fu(y), on: (fb & 0x01) != 0 })
+    }
+    true
+}
+
+/// A simple glyph: its points transformed by (a, b, c, d, e, g), split into
+/// contours at the end points.
+@overflow(wrap)
+priv fn collect_simple(f: Face, gb: u64, ge: u64, ncont: u64,
+                       a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, mut out: Vec<Vec<Pt>>) {
+    let pts: Vec<Pt> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    if !simple_points(f, gb, ge, ncont, mut pts, mut ends) { return }
+    let tpts: Vec<Pt> = Vec.with_capacity(pts.len())
+    for pt in pts {
+        let tx = (a * pt.x + b * pt.y) / 16384 + e
+        let ty = (c * pt.x + d * pt.y) / 16384 + g
+        tpts.push(Pt { x: clamp_fu(tx), y: clamp_fu(ty), on: pt.on })
+    }
+    // The end points split the point run into the glyph's contours.
+    let start = 0u64
+    for i in 0..ncont {
+        let ep = ends[i]
+        if ep < start { return }
+        let contour: Vec<Pt> = Vec.with_capacity(ep + 1 - start)
+        let k = start
+        while k <= ep {
+            contour.push(tpts[k])
+            k += 1
+        }
+        out.push(contour)
+        start = ep + 1
+    }
+}
+
+/// True when any component of the glyph places itself by point matching, which is
+/// the only case where the accumulated component points have to be known.
+@overflow(wrap)
+priv fn has_point_match(f: Face, gb: u64, ge: u64) -> bool {
+    let p = gb + 10
+    loop {
+        if p + 4 > ge { return false }
+        let flags = u16_at(f.data, p) ?? 0
+        p += 4
+        if (flags & 0x0002) == 0 { return true }
+        if (flags & 0x0001) != 0 { p += 4 } else { p += 2 }
+        if (flags & 0x0008) != 0 { p += 2 }
+        else if (flags & 0x0040) != 0 { p += 4 }
+        else if (flags & 0x0080) != 0 { p += 8 }
+        if (flags & 0x0020) == 0 { return false }
+    }
+}
+
+/// One component element of a compound glyph, read in stream order: the args
+/// first, then the scale or matrix. `np` receives the position after the element.
+/// Returns false when the glyph is damaged.
+@overflow(wrap)
+priv fn read_component(f: Face, p: u64, ge: u64, flags: u64,
+                       mut sa: i64, mut sb: i64, mut sc: i64, mut sd: i64,
+                       mut sdx: i64, mut sdy: i64, mut p1: u64, mut p2: u64,
+                       mut np: u64) -> bool {
+    if (flags & 0x0001) != 0 {
+        if p + 4 > ge { return false }
+        if (flags & 0x0002) != 0 {
+            sdx = i16_at(f.data, p)
+            sdy = i16_at(f.data, p + 2)
+        } else {
+            p1 = u16_at(f.data, p) ?? 0
+            p2 = u16_at(f.data, p + 2) ?? 0
+        }
+        np = p + 4
+    } else {
+        if p + 2 > ge { return false }
+        if (flags & 0x0002) != 0 {
+            sdx = i8_at(f.data, p)
+            sdy = i8_at(f.data, p + 1)
+        } else {
+            p1 = f.data[p].to_u64()
+            p2 = f.data[p + 1].to_u64()
+        }
+        np = p + 2
+    }
+    // Then the scale or matrix.
+    if (flags & 0x0008) != 0 {
+        let v = i16_at(f.data, np)
+        sa = v
+        sd = v
+        np += 2
+    } else if (flags & 0x0040) != 0 {
+        sa = i16_at(f.data, np)
+        sd = i16_at(f.data, np + 2)
+        np += 4
+    } else if (flags & 0x0080) != 0 {
+        sb = i16_at(f.data, np + 2)
+        sc = i16_at(f.data, np + 4)
+        sa = i16_at(f.data, np)
+        sd = i16_at(f.data, np + 6)
+        np += 8
+    }
+    true
+}
+
+/// The flattened points of glyph `gid` in its own coordinate space, used for the
+/// point-matching offsets. Bounded like collect.
+@overflow(wrap)
+priv fn flat_points(f: Face, gid: u64, depth: u64, parts: u64, mut out: Vec<(i64, i64)>) {
+    if depth > MAX_DEPTH || parts == 0 { return }
+    if gid >= f.num_glyphs { return }
+    let base = f.loca[gid]
+    let end = f.loca[gid + 1]
+    if end <= base { return }
+    let gb = f.glyf_off + base
+    let ge = f.glyf_off + end
+    if gb + 10 > f.data.len() { return }
+    let ncont = i16_at(f.data, gb)
+    if ncont == 0 { return }
+    if ncont > 0 {
+        let pts: Vec<Pt> = Vec.new()
+        let ends: Vec<u64> = Vec.new()
+        if simple_points(f, gb, ge, ncont.to_u64(), mut pts, mut ends) {
+            for q in pts { out.push((q.x, q.y)) }
+        }
+        return
+    }
+    let points = has_point_match(f, gb, ge)
+    let acc: Vec<(i64, i64)> = Vec.new()
+    let tbuf: Vec<(i64, i64)> = Vec.new()
+    let p = gb + 10
+    loop {
+        if parts == 0 || p + 4 > ge { break }
+        let flags = u16_at(f.data, p) ?? 0
+        let cg = u16_at(f.data, p + 2) ?? 0
+        let sa = 16384i64
+        let sb = 0i64
+        let sc = 0i64
+        let sd = 16384i64
+        let sdx = 0i64
+        let sdy = 0i64
+        let p1 = 0u64
+        let p2 = 0u64
+        let nxt = p
+        if !read_component(f, p + 4, ge, flags, mut sa, mut sb, mut sc, mut sd, mut sdx, mut sdy, mut p1, mut p2, mut nxt) { break }
+        p = nxt
+        tbuf.clear()
+        flat_points(f, cg, depth + 1, parts - 1, mut tbuf)
+        let dx = sdx
+        let dy = sdy
+        if (flags & 0x0002) == 0 && points {
+            // Point matching: the referenced points line up.
+            dx = 0
+            dy = 0
+            if p1 < acc.len() && p2 < tbuf.len() {
+                let tx = (sa * tbuf[p2].0 + sb * tbuf[p2].1) / 16384
+                let ty = (sc * tbuf[p2].0 + sd * tbuf[p2].1) / 16384
+                dx = acc[p1].0 - tx
+                dy = acc[p1].1 - ty
+            }
+        }
+        for q in tbuf.view_of() {
+            acc.push(((sa * q.0 + sb * q.1) / 16384 + dx, (sc * q.0 + sd * q.1) / 16384 + dy))
+        }
+        if (flags & 0x0020) == 0 { break }
+    }
+    for q in acc.view_of() { out.push(q) }
+}
+
+/// A compound glyph: each component is collected recursively with the composed
+/// transform, until the parts or the depth budget runs out. A component places
+/// itself by a signed offset (word or byte) or, rarely, by point matching.
+@overflow(wrap)
+priv fn collect_compound(f: Face, gb: u64, ge: u64, depth: u64, parts: u64,
+                         a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, mut out: Vec<Vec<Pt>>) {
+    let points = has_point_match(f, gb, ge)
+    let acc: Vec<(i64, i64)> = Vec.new()
+    let tbuf: Vec<(i64, i64)> = Vec.new()
+    let p = gb + 10
+    loop {
+        if parts == 0 || p + 4 > ge { return }
+        let flags = u16_at(f.data, p) ?? 0
+        let cg = u16_at(f.data, p + 2) ?? 0
+        let sa = 16384i64
+        let sb = 0i64
+        let sc = 0i64
+        let sd = 16384i64
+        let sdx = 0i64
+        let sdy = 0i64
+        let p1 = 0u64
+        let p2 = 0u64
+        let nxt = p
+        if !read_component(f, p + 4, ge, flags, mut sa, mut sb, mut sc, mut sd, mut sdx, mut sdy, mut p1, mut p2, mut nxt) { return }
+        p = nxt
+        let dx = sdx
+        let dy = sdy
+        if (flags & 0x0002) == 0 && points {
+            // Point matching: the referenced points line up.
+            dx = 0
+            dy = 0
+            tbuf.clear()
+            flat_points(f, cg, depth + 1, parts - 1, mut tbuf)
+            if p1 < acc.len() && p2 < tbuf.len() {
+                let tx = (sa * tbuf[p2].0 + sb * tbuf[p2].1) / 16384
+                let ty = (sc * tbuf[p2].0 + sd * tbuf[p2].1) / 16384
+                dx = acc[p1].0 - tx
+                dy = acc[p1].1 - ty
+            }
+        }
+        // The parent transform composed with this component's.
+        let na = (a * sa + b * sc) / 16384
+        let nb = (a * sb + b * sd) / 16384
+        let nc = (c * sa + d * sc) / 16384
+        let nd = (c * sb + d * sd) / 16384
+        // The offset: the Apple way scales it with the component, the MS way (the
+        // default) does not; point matching always moves after the scale.
+        let ne = if (flags & 0x0800) != 0 { na * dx + nb * dy + e } else { (a * dx + b * dy) / 16384 + e }
+        let ng = if (flags & 0x0800) != 0 { nc * dx + nd * dy + g } else { (c * dx + d * dy) / 16384 + g }
+        collect(f, cg, depth + 1, parts - 1, na, nb, nc, nd, ne, ng, mut out)
+        if points {
+            // Keep the component's moved points for later point matching.
+            tbuf.clear()
+            flat_points(f, cg, depth + 1, parts - 1, mut tbuf)
+            for q in tbuf.view_of() {
+                acc.push(((sa * q.0 + sb * q.1) / 16384 + dx, (sc * q.0 + sd * q.1) / 16384 + dy))
+            }
+        }
+        if (flags & 0x0020) == 0 { return }
+    }
+}
+
+priv fn clamp_fu(v: i64) -> i64 {
+    if v > FU_CLAMP { FU_CLAMP } else if v < -FU_CLAMP { -FU_CLAMP } else { v }
+}
+
+// ---- the bundled fonts ----------------------------------------------------------------
+
+/// Reads the font blob out of the kernel image: `Hw.font_blob` is its first byte and
+/// `Hw.font_blob_end` the byte after its last. Each font sits behind its length as a
+/// little-endian u32. Returns the bytes of bundled font `kind` (0 sans, 1 bold,
+/// 2 oblique, 3 mono) or none when the blob does not hold it.
+priv fn blob_bytes(kind: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+    let base = bloodos.hw.Hw.font_blob()
+    let end = bloodos.hw.Hw.font_blob_end()
+    if end <= base { return .None }
+    let n = end - base
+    let p64 = std.ffi.Ptr.from_raw<u64>(base)
+    let p8 = std.ffi.Ptr.from_raw<u8>(base)
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    let i = 0u64
+    while i + 8 <= n {
+        let w = p64.read_at(i / 8)
+        buf.push(w.to_u8())
+        buf.push((w >> 8).to_u8())
+        buf.push((w >> 16).to_u8())
+        buf.push((w >> 24).to_u8())
+        buf.push((w >> 32).to_u8())
+        buf.push((w >> 40).to_u8())
+        buf.push((w >> 48).to_u8())
+        buf.push((w >> 56).to_u8())
+        i += 8
+    }
+    while i < n {
+        buf.push(p8.read_at(i))
+        i += 1
+    }
+    let pos = 0u64
+    for k in 0..4 {
+        if pos + 4 > buf.len() { return .None }
+        let len = buf[pos].to_u64() | buf[pos + 1].to_u64() << 8
+            | buf[pos + 2].to_u64() << 16 | buf[pos + 3].to_u64() << 24
+        if len > buf.len() - pos - 4 { return .None }
+        if k == kind {
+            let bytes = buf.view_of()[pos + 4..pos + 4 + len]
+            let out: Vec<u8> = Vec.with_capacity(len)
+            for b in bytes { out.push(b) }
+            return .Some(out)
+        }
+        pos += 4 + len
+    }
+    .None
+}
+
+/// The bundled sans serif family: regular, its bold sibling and its oblique
+/// sibling as italic. Should a bold file ever be missing, `fake_bold` is set and
+/// bold draws twice, one pixel apart.
+pub fn family() -> Option<Face> needs { bloodos.hw.Hw, std.Unsafe } {
+    let bytes = match blob_bytes(0) { .Some(b) => b, .None => return .None }
+    let out = match Face.load(bytes.view_of()) { .Ok(f) => f, .Err(_) => return .None }
+    match blob_bytes(1) {
+        .Some(b) => match Face.load(b.view_of()) { .Ok(f) => out.bold.push(f), .Err(_) => {} }
+        .None => {}
+    }
+    if out.bold.is_empty() { out.fake_bold = true }
+    match blob_bytes(2) {
+        .Some(b) => match Face.load(b.view_of()) { .Ok(f) => out.italic.push(f), .Err(_) => {} }
+        .None => {}
+    }
+    .Some(out)
+}
+
+/// The bundled monospace face.
+pub fn mono() -> Option<Face> needs { bloodos.hw.Hw, std.Unsafe } {
+    match blob_bytes(3) {
+        .Some(b) => match Face.load(b.view_of()) { .Ok(f) => .Some(f), .Err(_) => .None }
+        .None => .None
+    }
+}

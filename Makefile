@@ -5,6 +5,7 @@ BLOOD ?= $(or $(shell command -v blood),$(HOME)/.blood/bin/blood)
 B := build
 QEMU_ARGS := -m 128 -kernel $(B)/bloodos.elf -no-reboot $(if $(wildcard /dev/kvm),-accel kvm -cpu host,-cpu max) -accel tcg
 CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-avx -Wall -Wextra
+FONTS := $(wildcard vendor/fonts/*)
 
 all: $(B)/bloodos.elf
 
@@ -13,7 +14,7 @@ $(B)/libbloodos.a: package.blood $(wildcard kernel/*.blood)
 	@mkdir -p $(B)
 	BLOOD_CPU=generic $(BLOOD) build bloodos --emit staticlib -o $@
 
-$(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld
+$(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld $(FONTS)
 	clang -c boot/boot.S -o $(B)/boot.o
 	clang -c $(CFLAGS) boot/shim.c -o $(B)/shim.o
 	ld -n -static --gc-sections -T boot/linker.ld -o $@ $(B)/boot.o $(B)/shim.o $(B)/libbloodos.a

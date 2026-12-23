@@ -455,26 +455,30 @@ const FACE: u32 = 0xf2c14e
 // The classic number colours, lightened to read on the dark open cells.
 const NUM: [u32; 9] = [0x000000u32, 0x7fa7e8, 0x8fcb8f, 0xe87d8a, 0xa98fe0, 0xd9a566, 0x7fc8c8, 0xe4deea, 0x97909f]
 
+/// Interface text size in pixels, the same band the desktop speaks in.
+const UI: u64 = 15
+
 /// One frame of the window into the back-buffer canvas.
-pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, r: bloodos.gfx.Rect, g: Game) {
     let b = body_rect(r)
     c.fill(b, WIN_BG)
-    draw_top(mut c, f, r, g)
+    draw_top(mut c, f, mut tf, r, g)
     draw_field(mut c, f, r, g)
-    draw_status(mut c, f, r, g)
+    draw_status(mut c, f, mut tf, r, g)
 }
 
 /// The top strip: level buttons, the face, the counter and the clock.
-priv fn draw_top(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+priv fn draw_top(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, r: bloodos.gfx.Rect, g: Game) {
     let t = top_rect(r)
     c.fill(t, BAR)
     c.fill(bloodos.gfx.Rect { x: t.x, y: t.y + t.h - 1, w: t.w, h: 1 }, BAR_LINE)
     for i in 0..3u64 {
         let br = level_rect(r, i)
         c.round(br, 4, if i == g.level { ACCENT } else { BAR_BTN })
-        let label = level_label(i)
-        let lx = br.x + (br.w - label.len().to_i64() * 8) / 2
-        let _ = c.text(f, lx, br.y + (br.h - 16) / 2, label, TEXT)
+        let label = bloodos.type.fit(tf, level_label(i), UI, br.w - 10)
+        let lw = bloodos.type.width(tf, label, UI).to_i64()
+        let _ = bloodos.type.draw(mut c, mut tf, br.x + (br.w - lw) / 2,
+            br.y + (br.h - UI.to_i64()) / 2 + UI.to_i64() - 3, label, UI, TEXT, c.clip)
     }
     let nr = new_rect(r)
     c.round(nr, 5, BAR_BTN)
@@ -613,9 +617,12 @@ priv fn mine_symbol(mut c: bloodos.gfx.Canvas, cr: bloodos.gfx.Rect) {
 }
 
 /// The message line: the hint while playing, the result once it is over.
-priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, g: Game) {
+priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, r: bloodos.gfx.Rect, g: Game) {
     let st = status_rect(r)
     let msg = if g.won { "You win! ${g.seconds} seconds." } else if g.over { "Boom! Press the face for a new game." } else { "Left click opens, right click or F flags." }
     let col = if g.won { 0x8fcb8fu32 } else if g.over { 0xe87d8a } else { DIM }
-    let _ = c.text(f, st.x + 8, st.y + (st.h - 16) / 2, msg, col)
+    let msg2 = bloodos.type.fit(tf, msg, UI, st.w - 16)
+    let mw = bloodos.type.width(tf, msg2, UI).to_i64()
+    let _ = bloodos.type.draw(mut c, mut tf, st.x + (st.w - mw) / 2,
+        st.y + (st.h - UI.to_i64()) / 2 + UI.to_i64() - 3, msg2, UI, col, c.clip)
 }

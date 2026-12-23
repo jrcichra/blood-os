@@ -22,6 +22,24 @@ const DIM: u32 = 0x97909f
 const POP: u32 = 0x241d29
 const DIR_COL: u32 = 0x9db8d9
 
+/// Interface text size in pixels; the desktop speaks at 15, inside the 14..16 band.
+const UI: u64 = 15
+
+/// Draws `text` with the TrueType face at (x, baseline), inside the canvas's
+/// current clip.
+priv fn ui_text(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, x: i64, y: i64, text: str, color: u32) {
+    let cl = c.clip
+    let _ = bloodos.type.draw(mut c, mut tf, x, y, text, UI, color, cl)
+}
+
+/// The baseline that centres interface text of height `h` pixels at `y`.
+priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64() - 3 }
+
+/// The x that centres `text` between x0 and x1.
+priv fn ui_mid(tf: bloodos.type.Face, x0: i64, x1: i64, text: str) -> i64 {
+    x0 + (x1 - x0 - bloodos.type.width(tf, text, UI).to_i64()) / 2
+}
+
 /// What a window is running.
 @derive(Copy, Eq)
 enum Kind { Terminal, Files, Editor, About, Browser, Mines, Calc }
@@ -98,6 +116,14 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The font comes out of text mode's glyph plane, so it must be read before
     // the adapter turns that plane into the framebuffer.
     let font = bloodos.gfx.Font.new(bloodos.display.font())
+    // The TrueType family is loaded once and kept for the whole session.
+    let tf = match bloodos.type.family() {
+        .Some(f) => f
+        .None => {
+            sys.screen.println("desktop: bundled fonts unreadable")
+            return
+        }
+    }
     let .Some(at) = bloodos.display.open() else {
         sys.screen.println("desktop: no graphics adapter")
         return
@@ -132,7 +158,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let loading: u64 = 0
     let tls: Option<bloodos.secure.Client> = .None
 
-    draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
+    draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
     let _ = flush(mut canvas, mut prev, at)
     while true {
         // Every packet in the ring counts: a press and a release that arrive
@@ -327,7 +353,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             clock_at = t
         }
         if event {
-            draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
+            draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
             let _ = flush(mut canvas, mut prev, at)
         }
         if !event && loading == 0 { bloodos.hw.Hw.wait() }
@@ -1107,41 +1133,43 @@ priv fn editor_close_rect(win: bloodos.wm.Window) -> bloodos.gfx.Rect {
 // ---- drawing ----------------------------------------------------------------
 
 /// One frame of the desktop into the back-buffer canvas.
-priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going) needs { bloodos.hw.Hw } {
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going) needs { bloodos.hw.Hw } {
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, BG_TOP, BG_BOT)
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
-        draw_window(mut c, f, win, focused == .Some(win.id), slots)
+        draw_window(mut c, f, mut tf, win, focused == .Some(win.id), slots)
     }
-    draw_taskbar(mut c, f, wm, menu_open, clock)
-    if menu_open { draw_menu(mut c, f, wm, menu_sel) }
-    if asking(going.ask) { draw_shutdown(mut c, f, slots, going) }
+    draw_taskbar(mut c, f, mut tf, wm, menu_open, clock)
+    if menu_open { draw_menu(mut c, f, mut tf, wm, menu_sel) }
+    if asking(going.ask) { draw_shutdown(mut c, f, mut tf, slots, going) }
     pointer(mut c, mx, my)
 }
 
 /// The shutdown dialog: a dimmed screen, a centred box, the question and its
 /// buttons. The keyboard-selected button is highlighted.
-priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, slots: Vec<Slot>, going: Going) {
+priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, slots: Vec<Slot>, going: Going) {
     let labels = shut_labels(going.ask)
     let n = labels.len()
     if n == 0 { return }
     c.blend(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, 0x000000u32, 130)
     let bx = shut_box(n)
     c.round(bx, 6, POP)
-    let _ = c.text(f, bx.x + 16, bx.y + 18, shut_question(slots, going.ask), TEXT)
+    let q = bloodos.type.fit(tf, shut_question(slots, going.ask), UI, bx.w - 32)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, bx.x + 16, bx.x + bx.w - 16, q), bx.y + 26, q, TEXT)
     for i in 0..n {
         let br = shut_button(bx, i, n)
         c.round(br, 4, if i == going.sel { ACCENT } else { BAR_BTN })
-        let _ = c.text(f, br.x + 8, br.y + 7, labels[i], TEXT)
+        let lab = bloodos.type.fit(tf, labels[i], UI, br.w - 12)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, br.x, br.x + br.w, lab), ui_base(br.y, br.h), lab, TEXT)
     }
 }
 
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.
 /// The app state is looked up by id and borrowed, never cloned: a browser page
 /// can hold tens of thousands of items.
-priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
     let r = win.rect
     c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
     c.round(r, 6, WIN_EDGE)
@@ -1149,24 +1177,25 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos
     let tc = if focused { ACCENT } else { TITLE_OFF }
     c.round(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: bloodos.wm.TITLE_H - 1 }, 5, tc)
     c.fill(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 7, w: r.w - 2, h: bloodos.wm.TITLE_H - 8 }, tc)
-    c.text(f, r.x + 10, r.y + 4, short(win.title, (r.w - 90) / 8), if focused { TEXT } else { DIM })
+    let title = bloodos.type.fit(tf, win.title, UI, r.w - 96)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, r.x + 10, r.x + r.w - 78, title), ui_base(r.y, bloodos.wm.TITLE_H), title, if focused { TEXT } else { DIM })
     let cr = bloodos.wm.WM.close_rect(win)
     c.round(cr, 3, if focused { ACCENT_DARK } else { BAR_BTN })
-    let _ = c.text(f, cr.x + 4, cr.y, "x", TEXT)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, cr.x, cr.x + cr.w, "x"), ui_base(cr.y, cr.h), "x", TEXT)
     let mr = bloodos.wm.WM.min_rect(win)
     c.round(mr, 3, BAR_BTN)
-    let _ = c.text(f, mr.x + 4, mr.y, "-", TEXT)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, mr.x, mr.x + mr.w, "-"), ui_base(mr.y, mr.h), "-", TEXT)
     for s in slots {
         if s.id != win.id { continue }
         let body = bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
         c.set_clip(body)
         match s.kind {
             .Terminal => draw_term(mut c, f, body, s.term),
-            .Files => draw_files(mut c, f, body, s.files),
-            .Editor => draw_editor(mut c, f, win, body, s.editor),
-            .Mines => bloodos.mines.draw(mut c, f, win.rect, s.mines),
-            .Calc => bloodos.calc.draw(mut c, f, win.rect, s.calc),
-            .About => draw_about(mut c, f, body, s.about, uptime_str()),
+            .Files => draw_files(mut c, f, mut tf, body, s.files),
+            .Editor => draw_editor(mut c, f, mut tf, win, body, s.editor),
+            .Mines => bloodos.mines.draw(mut c, f, mut tf, win.rect, s.mines),
+            .Calc => bloodos.calc.draw(mut c, f, mut tf, win.rect, s.calc),
+            .About => draw_about(mut c, f, mut tf, body, s.about, uptime_str()),
             .Browser => bloodos.browser.draw(mut c, f, win.rect, s.browser),
         }
         c.reset_clip()
@@ -1191,7 +1220,7 @@ priv fn draw_term(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.
 }
 
 /// The file browser: ".." then the entries, the selection highlighted.
-priv fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, fi: Files) {
+priv fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, body: bloodos.gfx.Rect, fi: Files) {
     let row: i64 = 18
     let up = if fi.dir != "/" { 1 } else { 0 }
     let n = up + fi.entries.len().to_i64()
@@ -1202,10 +1231,12 @@ priv fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos
         let rr = bloodos.gfx.Rect { x: body.x + 2, y: body.y + 4 + i * row, w: body.w - 4, h: row - 2 }
         if at == fi.sel.to_i64() { c.round(rr, 3, ACCENT_DARK) }
         let (label, col) = files_label(fi, at.to_u64())
-        let _ = c.text(f, rr.x + 6, rr.y + 1, label, col)
+        let lab = bloodos.type.fit(tf, label, UI, rr.w - 12)
+        let _ = ui_text(mut c, mut tf, rr.x + 6, ui_base(rr.y, rr.h), lab, col)
     }
     if fi.msg.len() > 0 {
-        let _ = c.text(f, body.x + 8, body.y + body.h - 18, fi.msg, DIM)
+        let msg = bloodos.type.fit(tf, fi.msg, UI, body.w - 16)
+        let _ = ui_text(mut c, mut tf, body.x + 8, ui_base(body.y + body.h - 18, 18), msg, DIM)
     }
 }
 
@@ -1221,13 +1252,13 @@ priv fn files_label(fi: Files, i: u64) -> (str, u32) {
 }
 
 /// The editor: Save and Close buttons, then the text with its caret.
-priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
+priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
     let sv = bloodos.gfx.Rect { x: body.x + 6, y: body.y + 4, w: 70, h: 20 }
     let cl = bloodos.gfx.Rect { x: body.x + 82, y: body.y + 4, w: 70, h: 20 }
     c.round(sv, 4, ACCENT)
-    let _ = c.text(f, sv.x + 10, sv.y + 2, "Save", TEXT)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, sv.x, sv.x + sv.w, "Save"), ui_base(sv.y, sv.h), "Save", TEXT)
     c.round(cl, 4, BAR_BTN)
-    let _ = c.text(f, cl.x + 10, cl.y + 2, "Close", TEXT)
+    let _ = ui_text(mut c, mut tf, ui_mid(tf, cl.x, cl.x + cl.w, "Close"), ui_base(cl.y, cl.h), "Close", TEXT)
     let row: i64 = 16
     let ty = body.y + 32
     let rows = if body.y + body.h - 20 - ty > row { (body.y + body.h - 20 - ty) / row } else { 0 }
@@ -1254,21 +1285,22 @@ priv fn draw_editor(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, win: bloodos
         c.blend(body, 0x000000u32, 130)
         let (box, sv, dd, cc) = dialog(win)
         c.round(box, 6, POP)
-        let _ = c.text(f, box.x + 12, box.y + 14, "Discard unsaved changes?", TEXT)
+        let q = bloodos.type.fit(tf, "Discard unsaved changes?", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q), box.y + 24, q, TEXT)
         c.round(sv, 4, ACCENT)
-        let _ = c.text(f, sv.x + 6, sv.y + 4, "Save", TEXT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, sv.x, sv.x + sv.w, "Save"), ui_base(sv.y, sv.h), "Save", TEXT)
         c.round(dd, 4, BAR_BTN)
-        let _ = c.text(f, dd.x + 6, dd.y + 4, "Discard", TEXT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, dd.x, dd.x + dd.w, "Discard"), ui_base(dd.y, dd.h), "Discard", TEXT)
         c.round(cc, 4, BAR_BTN)
-        let _ = c.text(f, cc.x + 6, cc.y + 4, "Cancel", TEXT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, cc.x, cc.x + cc.w, "Cancel"), ui_base(cc.y, cc.h), "Cancel", TEXT)
     }
 }
 
 /// The about box; its uptime line is live, the rest is fixed.
-priv fn draw_about(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, body: bloodos.gfx.Rect, lines: Vec<str>, up: str) {
+priv fn draw_about(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, body: bloodos.gfx.Rect, lines: Vec<str>, up: str) {
     for i in 0..lines.len() {
-        let line = if lines[i].starts_with("Uptime") { "Uptime  $up" } else { lines[i].clone() }
-        let _ = c.text(f, body.x + 12, body.y + 10 + i.to_i64() * 20, line, if i == 0 { TEXT } else { DIM })
+        let line = bloodos.type.fit(tf, if lines[i].starts_with("Uptime") { "Uptime  $up" } else { lines[i].clone() }, UI, body.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, body.x + 12, body.x + body.w - 12, line), ui_base(body.y + i.to_i64() * 20, 20), line, if i == 0 { TEXT } else { DIM })
     }
 }
 
@@ -1279,14 +1311,14 @@ priv fn uptime_str() -> str needs { bloodos.hw.Hw } {
 }
 
 /// The task bar: menu button, a button per window, and the clock.
-priv fn draw_taskbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, menu_open: bool, clock: str) {
+priv fn draw_taskbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, wm: bloodos.wm.WM, menu_open: bool, clock: str) {
     let tb = bloodos.wm.WM.taskbar(wm)
     c.fill(tb, BAR)
     c.fill(bloodos.gfx.Rect { x: tb.x, y: tb.y, w: tb.w, h: 1 }, BAR_LINE)
     let mr = bloodos.wm.WM.menu_rect(wm)
     c.round(mr, 4, if menu_open { ACCENT } else { BAR_BTN })
     c.fill(bloodos.gfx.Rect { x: mr.x + 8, y: mr.y + 8, w: 12, h: 12 }, if menu_open { TEXT } else { ACCENT })
-    let _ = c.text(f, mr.x + 28, mr.y + 4, "Menu", TEXT)
+    let _ = ui_text(mut c, mut tf, mr.x + 28, ui_base(mr.y, mr.h), "Menu", TEXT)
     let order = bloodos.wm.WM.task_ids(wm)
     let focused = bloodos.wm.WM.focused_id(wm)
     for i in 0..order.len() {
@@ -1294,14 +1326,15 @@ priv fn draw_taskbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos
         let win = match bloodos.wm.WM.window(wm, order[i]) { .Some(w) => w, .None => continue }
         let br = bloodos.wm.WM.task_button_rect(wm, i)
         c.round(br, 4, if focused == .Some(win.id) && !win.minimized { ACCENT_DARK } else { BAR_BTN })
-        let _ = c.text(f, br.x + 8, br.y + 4, short(win.title, (br.w - 16) / 8), TEXT)
+        let lab = bloodos.type.fit(tf, win.title, UI, br.w - 16)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, br.x, br.x + br.w, lab), ui_base(br.y, br.h), lab, TEXT)
     }
-    let cw: i64 = clock.len().to_i64() * 8
-    let _ = c.text(f, tb.x + tb.w - 12 - cw, tb.y + (tb.h - 16) / 2, clock, TEXT)
+    let cw: i64 = bloodos.type.width(tf, clock, UI).to_i64()
+    let _ = ui_text(mut c, mut tf, tb.x + tb.w - 12 - cw, ui_base(tb.y, tb.h), clock, TEXT)
 }
 
 /// The start menu, above the menu button.
-priv fn draw_menu(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, menu_sel: u64) {
+priv fn draw_menu(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, wm: bloodos.wm.WM, menu_sel: u64) {
     let items = menu_items()
     let r = bloodos.wm.WM.menu_popup(wm, items.len())
     c.blend(bloodos.gfx.Rect { x: r.x + 4, y: r.y + 4, w: r.w, h: r.h }, 0x000000u32, 90)
@@ -1309,7 +1342,7 @@ priv fn draw_menu(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm
     for i in 0..items.len() {
         let rr = bloodos.wm.WM.menu_item_rect(wm, items.len(), i)
         if i == menu_sel { c.round(rr, 4, ACCENT) }
-        let _ = c.text(f, rr.x + 8, rr.y + 4, items[i], TEXT)
+        let _ = ui_text(mut c, mut tf, rr.x + 10, ui_base(rr.y, rr.h), items[i], TEXT)
     }
 }
 

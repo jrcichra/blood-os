@@ -1,0 +1,893 @@
+/// Tests for the TrueType renderer: a small synthetic font is built byte by byte
+/// (simple glyphs, a compound glyph, cmap formats 4 and 12), parsed, rasterised,
+/// drawn, blended, cached, and then attacked with every truncation and 2000 random
+/// mutations. Nothing here touches hardware.
+namespace bloodos.type
+
+// ---- byte writers -------------------------------------------------------------------
+
+priv fn w8(mut b: Vec<u8>, v: u64) { b.push(v.to_u8()) }
+
+priv fn w16(mut b: Vec<u8>, v: u64) { b.push((v >> 8).to_u8()); b.push(v.to_u8()) }
+
+/// A signed 16-bit field: the low 16 bits of the two's complement.
+priv fn w16s(mut b: Vec<u8>, v: i64) { w16(mut b, v.to_u64() & 0xFFFF) }
+
+priv fn w32(mut b: Vec<u8>, v: u64) {
+    w16(mut b, v >> 16)
+    w16(mut b, v & 0xFFFF)
+}
+
+priv fn append(move dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    let d = dst
+    for b in src { d.push(b) }
+    d
+}
+
+// ---- the synthetic font ---------------------------------------------------------------
+//
+// Four glyphs: 0 .notdef (empty), 1 'A' (a square of straight lines), 2 'B' (a hill
+// with one quadratic curve), 3 'C' (a compound of 'B' shifted right and 'A').
+// cmap maps 65..=67 to glyphs 1..=3. upem 1000, hhea 800/-200/60, advances
+// 500/600/600/1200.
+
+priv fn glyf_a() -> Vec<u8> {
+    let g: Vec<u8> = Vec.new()
+    w16s(mut g, 1)
+    w16s(mut g, 100); w16s(mut g, 0); w16s(mut g, 500); w16s(mut g, 700)
+    w16(mut g, 3)                       // one contour, four points
+    w16(mut g, 0)                       // no instructions
+    w8(mut g, 1); w8(mut g, 1); w8(mut g, 1); w8(mut g, 1)
+    w16s(mut g, 100); w16s(mut g, 400); w16s(mut g, 0); w16s(mut g, -400)
+    w16s(mut g, 0); w16s(mut g, 0); w16s(mut g, 700); w16s(mut g, 0)
+    g
+}
+
+priv fn glyf_b() -> Vec<u8> {
+    let g: Vec<u8> = Vec.new()
+    w16s(mut g, 1)
+    w16s(mut g, 0); w16s(mut g, 0); w16s(mut g, 500); w16s(mut g, 600)
+    w16(mut g, 2)                       // one contour, three points
+    w16(mut g, 0)                       // no instructions
+    w8(mut g, 1)                        // on
+    w8(mut g, 0)                        // off: the control point
+    w8(mut g, 1)                        // on
+    w16s(mut g, 0); w16s(mut g, 250); w16s(mut g, 250)
+    w16s(mut g, 0); w16s(mut g, 600); w16s(mut g, -600)
+    w8(mut g, 0)                        // pad to an even length
+    g
+}
+
+priv fn glyf_c() -> Vec<u8> {
+    let g: Vec<u8> = Vec.new()
+    w16s(mut g, -1)                     // compound
+    w16s(mut g, 0); w16s(mut g, 0); w16s(mut g, 1000); w16s(mut g, 700)
+    w16(mut g, 0x0023); w16(mut g, 2); w16s(mut g, 500); w16s(mut g, 0)   // 'B' at (500, 0), more
+    w16(mut g, 0x0003); w16(mut g, 1); w16s(mut g, 0); w16s(mut g, 0)     // 'A' at (0, 0)
+    g
+}
+
+priv fn head_table() -> Vec<u8> {
+    let t: Vec<u8> = Vec.new()
+    w32(mut t, 0x00010000)              // version
+    w32(mut t, 0)                       // revision
+    w32(mut t, 0)                       // checksum
+    w32(mut t, 0x5F0F3CF5)              // magic
+    w16(mut t, 0)                       // flags
+    w16(mut t, 1000)                    // unitsPerEm, at 18
+    for _ in 0..16 { w8(mut t, 0) }     // created, modified
+    for _ in 0..8 { w8(mut t, 0) }      // bbox
+    w16(mut t, 0)                       // macStyle
+    w16(mut t, 8)                       // lowestRecPPEM
+    w16s(mut t, 2)                      // fontDirectionHint
+    w16s(mut t, 0)                      // indexToLocFormat: short, at 50
+    w16(mut t, 0)                       // glyphDataFormat
+    t
+}
+
+priv fn maxp_table(num: u64) -> Vec<u8> {
+    let t: Vec<u8> = Vec.new()
+    w32(mut t, 0x00010000)
+    w16(mut t, num)
+    for _ in 0..26 { w8(mut t, 0) }
+    t
+}
+
+priv fn hhea_table() -> Vec<u8> {
+    let t: Vec<u8> = Vec.new()
+    w32(mut t, 0x00010000)
+    w16s(mut t, 800)                    // ascent, at 4
+    w16s(mut t, -200)                   // descent, at 6
+    w16s(mut t, 60)                     // lineGap, at 8
+    w16(mut t, 1200)                    // advanceWidthMax
+    for _ in 0..22 { w8(mut t, 0) }
+    w16(mut t, 4)                       // numberOfHMetrics, at 34
+    t
+}
+
+priv fn hmtx_table() -> Vec<u8> {
+    let t: Vec<u8> = Vec.new()
+    w16(mut t, 500); w16s(mut t, 100)
+    w16(mut t, 600); w16s(mut t, 0)
+    w16(mut t, 600); w16s(mut t, 0)
+    w16(mut t, 1200); w16s(mut t, 0)
+    t
+}
+
+priv fn cmap4_table() -> Vec<u8> {
+    let c: Vec<u8> = Vec.new()
+    w16(mut c, 0)                       // reserved version
+    w16(mut c, 1)                       // one encoding record
+    w16(mut c, 3); w16(mut c, 1); w32(mut c, 12) // (3, 1) at offset 4 + 8
+    w16(mut c, 4)                       // format 4
+    w16(mut c, 32)                      // length: 14 + 8 * 2 + 2
+    w16(mut c, 0)                       // language
+    w16(mut c, 4)                       // segCountX2: two segments
+    w16(mut c, 4); w16(mut c, 1); w16(mut c, 0) // searchRange, entrySelector, rangeShift
+    w16(mut c, 67); w16(mut c, 0xFFFF)      // endCode
+    w16(mut c, 0)                       // reservedPad
+    w16(mut c, 65); w16(mut c, 0xFFFF)      // startCode
+    w16s(mut c, -64); w16s(mut c, 1)        // idDelta: 65->1, 66->2, 67->3; sentinel -> 0
+    w16(mut c, 0); w16(mut c, 0)            // idRangeOffset
+    c
+}
+
+priv fn cmap12_table() -> Vec<u8> {
+    let c: Vec<u8> = Vec.new()
+    w16(mut c, 0)                       // reserved version
+    w16(mut c, 1)
+    w16(mut c, 3); w16(mut c, 10); w32(mut c, 12)
+    w16(mut c, 12)                      // format 12
+    w16(mut c, 0)                       // reserved
+    w32(mut c, 28)                      // length
+    w32(mut c, 0)                       // language
+    w32(mut c, 1)                       // one group
+    w32(mut c, 65); w32(mut c, 67); w32(mut c, 1)
+    c
+}
+
+/// The whole font: header, seven table records, then the tables. `fmt12` picks a
+/// format 12 cmap instead of a format 4 one.
+priv fn rec(move b: Vec<u8>, tag: u64, off: u64, len: u64) -> Vec<u8> {
+    w32(mut b, tag); w32(mut b, 0); w32(mut b, off); w32(mut b, len)
+    b
+}
+
+priv fn build_font(fmt12: bool) -> Vec<u8> {
+    let ga = glyf_a()
+    let gb = glyf_b()
+    let gc = glyf_c()
+    let glyf: Vec<u8> = Vec.new()
+    glyf = append(glyf, ga)
+    glyf = append(glyf, gb)
+    glyf = append(glyf, gc)
+    let head = head_table()
+    let maxp = maxp_table(4)
+    let cmap = if fmt12 { cmap12_table() } else { cmap4_table() }
+    let hhea = hhea_table()
+    let hmtx = hmtx_table()
+    let loca: Vec<u8> = Vec.new()
+    w16(mut loca, 0)
+    w16(mut loca, 0)
+    w16(mut loca, ga.len() / 2)
+    w16(mut loca, (ga.len() + gb.len()) / 2)
+    w16(mut loca, (ga.len() + gb.len() + gc.len()) / 2)
+    let dir: u64 = 12 + 7 * 16
+    let o_head = dir
+    let o_maxp = o_head + head.len()
+    let o_cmap = o_maxp + maxp.len()
+    let o_hhea = o_cmap + cmap.len()
+    let o_hmtx = o_hhea + hhea.len()
+    let o_loca = o_hmtx + hmtx.len()
+    let o_glyf = o_loca + loca.len()
+    let f: Vec<u8> = Vec.new()
+    w32(mut f, 0x00010000)
+    w16(mut f, 7)
+    w16(mut f, 64)          // searchRange: 2^2 * 16 for seven tables
+    w16(mut f, 2)           // entrySelector
+    w16(mut f, 48)          // rangeShift: 7 * 16 - 64
+    f = rec(f, 0x68656164, o_head, head.len())
+    f = rec(f, 0x6D617870, o_maxp, maxp.len())
+    f = rec(f, 0x636D6170, o_cmap, cmap.len())
+    f = rec(f, 0x68686561, o_hhea, hhea.len())
+    f = rec(f, 0x686D7478, o_hmtx, hmtx.len())
+    f = rec(f, 0x6C6F6361, o_loca, loca.len())
+    f = rec(f, 0x676C7966, o_glyf, glyf.len())
+    f = append(f, head)
+    f = append(f, maxp)
+    f = append(f, cmap)
+    f = append(f, hhea)
+    f = append(f, hmtx)
+    f = append(f, loca)
+    f = append(f, glyf)
+    f
+}
+
+fn small() -> Face {
+    match Face.load(build_font(false).view_of()) {
+        .Ok(f) => f
+        .Err(_) => { assert false; Face {} }
+    }
+}
+
+fn big() -> Face {
+    match Face.load(build_font(true).view_of()) {
+        .Ok(f) => f
+        .Err(_) => { assert false; Face {} }
+    }
+}
+
+fn canvas(w: u64, h: u64) -> bloodos.gfx.Canvas {
+    bloodos.gfx.Canvas.new(w, h)
+}
+
+fn full(c: bloodos.gfx.Canvas) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }
+}
+
+// ---- parsing ---------------------------------------------------------------------------
+
+test "parse: the synthetic font parses and maps code points" {
+    let f = small()
+    assert f.upem == 1000
+    assert f.num_glyphs == 4
+    assert glyph_of(f, 'A') == 1
+    assert glyph_of(f, 'B') == 2
+    assert glyph_of(f, 'C') == 3
+    assert glyph_of(f, 'Z') == 0
+    assert glyph_of(f, 0x2012) == 0
+    let f12 = big()
+    assert f12.cmap_fmt == 12
+    assert glyph_of(f12, 'A') == 1
+    assert glyph_of(f12, 'C') == 3
+    assert glyph_of(f12, 'Z') == 0
+}
+
+test "parse: damaged fonts are refused, never trap" {
+    let font = build_font(false)
+    // A collection and a CFF font are refused.
+    let ttcf = font.clone()
+    ttcf[0] = 't'; ttcf[1] = 't'; ttcf[2] = 'c'; ttcf[3] = 'f'
+    assert Face.load(ttcf.view_of()).is_err()
+    let otto = font.clone()
+    otto[0] = 'O'; otto[1] = 'T'; otto[2] = 'T'; otto[3] = 'O'
+    assert Face.load(otto.view_of()).is_err()
+    // A table pointing past the end is refused.
+    let far = font.clone()
+    far[12 + 8] = 0xFF
+    assert Face.load(far.view_of()).is_err()
+    // Empty and tiny inputs.
+    let nothing: Vec<u8> = Vec.new()
+    assert Face.load(nothing.view_of()).is_err()
+    assert Face.load(font.view_of()[0..11]).is_err()
+}
+
+// ---- metrics and advances ----------------------------------------------------------------
+
+test "metrics: ascent, descent, gap and line height at 16 pixels" {
+    let f = small()
+    let m = metrics(f, 16)
+    assert m.ascent == 13        // 800 * 16 / 1000 = 12.8, rounded
+    assert m.descent == 3        // 200 * 16 / 1000 = 3.2
+    assert m.line_gap == 1       // 60 * 16 / 1000 = 0.96
+    assert m.line_height == 17
+    assert ascent(f, 8) == 6     // 6.4
+    assert descent(f, 96) == 19  // 19.2
+}
+
+test "advances: whole pixels, and width matches the sum" {
+    let f = small()
+    // 600 * 16 / 1000 = 9.6 -> 10; 1200 * 16 / 1000 = 19.2 -> 19
+    assert width(f, "A", 16) == 10
+    assert width(f, "AB", 16) == 20
+    assert width(f, "ABC", 16) == 39
+    assert width(f, "", 16) == 0
+    // Sizes clamp to 8..=96.
+    assert width(f, "A", 1) == width(f, "A", 8)
+    assert width(f, "A", 500) == width(f, "A", 96)
+    // A missing code point draws as a box: the notdef advance, or half an em.
+    assert width(f, "Z", 16) == 8        // 500 * 16 / 1000 = 8
+    assert width(f, "ZZ", 16) == 16
+}
+
+// ---- rasterising -------------------------------------------------------------------------
+
+test "raster: the square glyph fills its box with exact coverage" {
+    let f = small()
+    // 'A' at 32: x from 3.2 to 16.0, y from 0 to 22.4 pixels above the baseline.
+    let g = raster_glyph(f, 1, 32)
+    assert g.w == 13               // floor(3.2)=3 to ceil(16.0)=16
+    assert g.h == 23
+    assert g.x_off == 3
+    assert g.y_off == -23          // rows 0..22 above the baseline
+    assert g.advance == 19         // 600 * 32 / 1000 = 19.2
+    // The middle of the square is fully covered.
+    let mid = g.alpha[(g.h / 2) * g.w + g.w / 2]
+    assert mid == 255
+    // The left edge column is partly covered: 3.2 starts inside column 3.
+    let left = g.alpha[10 * g.w + 0]
+    assert left > 0 && left < 255
+    // The top-left corner cell is only partly covered in both directions now that
+    // the vertical direction is integrated: some ink, well below full.
+    assert g.alpha[0] > 0 && g.alpha[0] < 128
+}
+
+test "raster: curves are flattened finely and the hill has ink" {
+    let f = small()
+    let g = raster_glyph(f, 2, 32)
+    assert g.w > 0 && g.h > 0
+    let ink = 0u64
+    let partial = 0u64
+    for a in g.alpha.view_of() {
+        if a > 0 { ink += 1 }
+        if a > 0 && a < 255 { partial += 1 }
+    }
+    assert ink > 100
+    // A curve must produce grey levels, not just black and white.
+    assert partial > 10
+    // The curve peaks at y = 300 units = 9.6 pixels above the baseline: the
+    // bitmap row for font row 9 has ink, though the bbox top (the control point)
+    // does not.
+    let apex_ink = 0u64
+    for x in 0..g.w { if g.alpha[(g.h - 10) * g.w + x] > 0 { apex_ink += 1 } }
+    assert apex_ink > 0
+}
+
+test "raster: a compound glyph gathers its parts" {
+    let f = small()
+    let ga = raster_glyph(f, 1, 32)
+    let gb = raster_glyph(f, 2, 32)
+    let gc = raster_glyph(f, 3, 32)
+    // 'C' is 'B' at (500, 0) plus 'A': wider than either part.
+    assert gc.w > ga.w
+    assert gc.w > gb.w
+    // Both parts are inside: the left part has ink, the right part has ink.
+    let left_ink = 0u64
+    let right_ink = 0u64
+    for x in 0..gc.w / 2 { for y in 0..gc.h { if gc.alpha[y * gc.w + x] > 0 { left_ink += 1 } } }
+    for x in gc.w / 2..gc.w { for y in 0..gc.h { if gc.alpha[y * gc.w + x] > 0 { right_ink += 1 } } }
+    assert left_ink > 20
+    assert right_ink > 20
+}
+
+test "raster: a damaged or empty glyph gives an empty bitmap" {
+    let f = small()
+    let g0 = raster_glyph(f, 0, 16)     // .notdef is empty
+    assert g0.w == 0 && g0.h == 0 && g0.alpha.is_empty()
+    assert g0.advance == 8              // 500 * 16 / 1000
+}
+
+// ---- drawing ------------------------------------------------------------------------------
+
+test "draw: ink lands where the metrics say, and blends over what is there" {
+    let f = small()
+    let c = canvas(80, 60)
+    // Paint the canvas grey first.
+    c.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 80, h: 60 }, 0x808080)
+    let cl = full(c)
+    let end = draw(mut c, mut f, 10, 50, "A", 32, 0xFFFFFF, cl)
+    assert end == 29                    // pen moved by the advance, 19
+    // The glyph box: columns 13..25 (10 + 3), rows 27..49 (50 - 23).
+    let ink = 0u64
+    for y in 27i64..50 {
+        for x in 13i64..26 {
+            if c.get(x, y) != 0x808080 { ink += 1 }
+        }
+    }
+    assert ink > 100
+    // Inside the square the pixel is pure white; on an edge it is a blend.
+    assert c.get(19, 40) == 0xFFFFFF
+    let blended = 0u64
+    for y in 27i64..50 {
+        for x in 13i64..26 {
+            let p = c.get(x, y)
+            if p != 0xFFFFFF && p != 0x808080 { blended += 1 }
+        }
+    }
+    assert blended > 0
+}
+
+test "draw: missing code points draw as a box" {
+    let f = small()
+    let c = canvas(40, 40)
+    let cl = full(c)
+    let _ = draw(mut c, mut f, 5, 30, "Z", 16, 0xFF0000, cl)
+    // The box is 8 wide (the notdef advance) from the ascent to the descent.
+    let m = metrics(f, 16)
+    assert c.get(5, 30 - m.ascent) != 0            // top edge
+    assert c.get(5, 30 + m.descent - 1) != 0       // bottom edge
+    assert c.get(5 + 7, 30 - m.ascent) != 0        // right edge
+    assert c.get(6, 30 - m.ascent / 2) == 0        // hollow inside
+}
+
+test "draw: multi-byte text and absurd coordinates" {
+    let f = small()
+    // Three-byte sequences are decoded; they are missing, so boxes.
+    let c = canvas(200, 60)
+    let cl = full(c)
+    let w3 = width(f, "\u{3b1}\u{3b2}\u{3b3}", 16)
+    assert w3 == 24
+    let _ = draw(mut c, mut f, 0, 40, "\u{3b1}\u{3b2}\u{3b3}", 16, 0xFFFFFF, cl)
+    // Mixed scripts and control-range code points: boxes, no trap.
+    let _ = draw(mut c, mut f, 0, 20, "\u{4}\u{e4}\u{ff}\u{2192}", 16, 0xFFFFFF, cl)
+    let _ = width(f, "\u{4}\u{e4}\u{ff}\u{2192}", 16)
+    // Coordinates far off the canvas clamp without trapping.
+    let _ = draw(mut c, mut f, std.i64.MAX, std.i64.MIN, "ABC", 96, 0xFFFFFF, cl)
+    let _ = draw(mut c, mut f, -1000000000000, 5, "ABC", 8, 0xFFFFFF, cl)
+    // A clip of zero width draws nothing and traps on nothing.
+    let empty = bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 }
+    let _ = draw(mut c, mut f, 0, 40, "ABC", 16, 0xFFFFFF, empty)
+}
+
+test "draw: bold falls back to two passes, italic to the regular face" {
+    let f = small()
+    f.fake_bold = true
+    let c1 = canvas(80, 60)
+    let cl1 = full(c1)
+    let _ = draw(mut c1, mut f, 10, 50, "A", 32, 0xFFFFFF, cl1)
+    let c2 = canvas(80, 60)
+    let cl2 = full(c2)
+    let _ = draw_style(mut c2, mut f, .Bold, 10, 50, "A", 32, 0xFFFFFF, cl2)
+    // The fake bold pass is one pixel right: column 26 carries ink only in the
+    // bold canvas.
+    let only2 = 0u64
+    for y in 0i64..60 {
+        if c2.get(26, y) != 0 && c1.get(26, y) == 0 { only2 += 1 }
+    }
+    assert only2 > 0
+    // With a real bold sibling, bold uses it and the fake pass does not run.
+    let reg = small()
+    let bold = small()
+    reg.bold.push(bold)
+    let c3 = canvas(80, 60)
+    let cl3 = full(c3)
+    let _ = draw_style(mut c3, mut reg, .Bold, 10, 50, "A", 32, 0xFFFFFF, cl3)
+    assert reg.bold.len() == 1
+    // Italic without a sibling draws the regular face.
+    let c4 = canvas(80, 60)
+    let cl4 = full(c4)
+    let _ = draw_style(mut c4, mut small(), .Italic, 10, 50, "A", 32, 0xFFFFFF, cl4)
+}
+
+// ---- the cache ---------------------------------------------------------------------------
+
+test "cache: oldest entries go first and the limit holds" {
+    let f = small()
+    // Each empty glyph costs 64 bytes, so 1 MiB holds 16384 of them; push 20000
+    // in and watch the old keys leave.
+    for k in 0..20000u64 {
+        let empty = Glyph { w: 0, h: 0, x_off: 0, y_off: 0, advance: 0, alpha: Vec.new() }
+        cache_put(mut f, k * 128 + 16, empty)
+    }
+    assert f.cache_bytes <= CACHE_LIMIT
+    assert f.cache.len() < 20000
+    assert f.cache.lookup(0 * 128 + 16).is_none()           // the oldest is gone
+    assert f.cache.lookup(19999 * 128 + 16).is_some()       // the newest is there
+    // A bitmap larger than the whole cache is drawn, not stored.
+    let g = small()
+    let huge = Glyph { w: 2048, h: 1024, x_off: 0, y_off: 0, advance: 0, alpha: Vec.new() }
+    cache_put(mut g, 1, huge)
+    assert g.cache_bytes == 0
+    assert g.cache.is_empty()
+}
+
+test "cache: drawing the same text twice rasterises once" {
+    let f = small()
+    let c = canvas(120, 60)
+    let cl = full(c)
+    let _ = draw(mut c, mut f, 0, 50, "ABCABCABC", 24, 0xFFFFFF, cl)
+    let after_first = f.cache.len()
+    assert after_first == 3               // A, B and C
+    let _ = draw(mut c, mut f, 0, 30, "ABCABCABC", 24, 0xFFFFFF, cl)
+    assert f.cache.len() == 3
+    // A different size is a different entry.
+    let _ = draw(mut c, mut f, 0, 10, "ABC", 16, 0xFFFFFF, cl)
+    assert f.cache.len() == 6
+}
+
+// ---- UTF-8 ---------------------------------------------------------------------------------
+
+test "decode: valid sequences and the end of the string" {
+    assert decode_at("A", 0) == (65, 1)
+    assert decode_at("\u{e9}", 0) == (0xE9, 2)             // é
+    assert decode_at("\u{3b1}x", 0) == (0x3b1, 2)          // α is two bytes
+    assert decode_at("\u{1f600}", 0) == (0x1F600, 4)
+    assert decode_at("\u{e9}", 2) == (0, 0)                // past the end
+    assert decode_at("", 0) == (0, 0)
+    // Two bytes at a time: the second code point starts where the first ended.
+    let s = "\u{3b1}\u{3b2}"
+    assert decode_at(s, 0) == (0x3b1, 2)
+    assert decode_at(s, 2) == (0x3b2, 2)
+}
+
+// ---- hostile inputs ------------------------------------------------------------------------
+
+/// xorshift64: the value and the next state.
+priv fn rnd(s: u64) -> (u64, u64) {
+    let x = s ^ (s << 13)
+    let x = x ^ (x >> 7)
+    let x = x ^ (x << 17)
+    (x, x)
+}
+
+test "hostile: every truncation of the small font is safe" {
+    let font = build_font(false)
+    let n = font.len()
+    let st0 = 0x9E3779B97F4A7C15u64
+    for t in 0..(n + 1) {
+        let cut = font.view_of()[0..t]
+        match Face.load(cut) {
+            .Ok(f) => {
+                let c = canvas(64, 48)
+                let cl = full(c)
+                let _ = draw(mut c, mut f, 0, 40, "ABCZ", 16, 0xFFFFFF, cl)
+                let _ = width(f, "ABCZ", 96)
+                // Rasterise every glyph directly, too.
+                for gid in 0..f.num_glyphs {
+                    let _ = raster_glyph(f, gid, 8 + st0 % 88)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "hostile: 2000 random mutations never trap and stay fast" {
+    let font = build_font(false)
+    let n = font.len()
+    let st = 0x2545F4914F6CDD1Du64
+    let slowest = 0u64
+    provide { std.sys.Clock.Live } {
+        for i in 0..2000u64 {
+            // Mutate one to three bytes.
+            let m = font.clone()
+            let count = 1 + st % 3
+            let k = 0u64
+            while k < count {
+                let (r, ns) = rnd(st)
+                st = ns
+                let pos = r % n
+                let (r2, ns2) = rnd(st)
+                st = ns2
+                let old = m[pos].to_u64()
+                m[pos] = ((old + 1 + r2 % 255) & 0xFF).to_u8()
+                k += 1
+            }
+            match Face.load(m.view_of()) {
+                .Ok(f) => {
+                    // Draw every mapped and unmapped character at a few sizes and
+                    // time each draw call: none may take 50 ms per glyph.
+                    for size in [8u64, 16, 47, 96] {
+                        let t0 = std.sys.Clock.now()
+                        let c = canvas(200, 120)
+                        let cl = full(c)
+                        let _ = draw(mut c, mut f, 0, 100, "ABCZ\u{4e8}", size, 0xFFFFFF, cl)
+                        let dt = std.sys.Clock.now() - t0
+                        if dt > slowest { slowest = dt }
+                    }
+                    let _ = width(f, "ABCZ", 96)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    // One draw call covers five glyphs; 50 ms per glyph is 250 ms per call.
+    assert slowest < 250000000
+}
+
+// ---- the bundled fonts ----------------------------------------------------------------------
+
+test "bundled: the real fonts parse, map and rasterise" {
+    provide { std.sys.SystemFs } {
+        for path in ["vendor/fonts/sans-regular.ttf", "vendor/fonts/sans-oblique.ttf", "vendor/fonts/mono-regular.ttf"] {
+            let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { assert false; let e: Vec<u8> = Vec.new(); e } }
+            let f = match Face.load(bytes.view_of()) {
+                .Ok(f) => f
+                .Err(_) => { assert false; Face {} }
+            }
+            assert f.upem > 0
+            assert f.num_glyphs > 100
+            // Latin, Latin-1, Latin Extended-A, Greek, Cyrillic, arrows and box
+            // drawing are mapped.
+            assert glyph_of(f, 'A') != 0
+            assert glyph_of(f, 0xE4) != 0          // ä
+            assert glyph_of(f, 0x104) != 0         // Ā
+            assert glyph_of(f, 0x3b1) != 0         // α
+            assert glyph_of(f, 0x436) != 0         // ψ
+            assert glyph_of(f, 0x2192) != 0        // →
+            if path == "vendor/fonts/mono-regular.ttf" {
+                assert glyph_of(f, 0x2500) != 0    // ─, box drawing: mono only
+            }
+            // Advances are positive and whole.
+            let w = width(f, "The quick brown fox", 24)
+            assert w > 100
+            // Rasterise a few glyphs at every size in range.
+            let gid = glyph_of(f, 'A')
+            for size in [8u64, 16, 32, 64, 96] {
+                let g = raster_glyph(f, gid, size)
+                assert g.w > 0 && g.h > 0
+                assert g.advance > 0
+                assert g.alpha.len() == g.w * g.h
+            }
+            // Draw onto a canvas, light on dark and dark on light.
+            let c = canvas(400, 80)
+            let cl = full(c)
+            let end = draw(mut c, mut f, 0, 60, "The quick brown fox", 24, 0xFFFFFF, cl)
+            assert end > 100
+            let _ = draw(mut c, mut f, 0, 60, "The quick brown fox", 24, 0x000000, cl)
+        }
+    }
+}
+
+test "bundled: a page of text draws quickly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let bytes = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { std.sys.IoError { .. } => { assert false; let e: Vec<u8> = Vec.new(); e } }
+        let f = match Face.load(bytes.view_of()) { .Ok(f) => f, .Err(_) => { assert false; Face {} } }
+        let c = canvas(1024, 768)
+        let cl = full(c)
+        let text = "The quick brown fox jumps over the lazy dog. Größe, café, Привет, Ελλάδα. "
+        // Warm the cache with one pass, then time a full page from it.
+        let y = 40i64
+        for _ in 0..30u64 {
+            let _ = draw(mut c, mut f, 0, y, text, 16, 0xFFFFFF, cl)
+            y += 24
+        }
+        let t0 = std.sys.Clock.now()
+        y = 40
+        for _ in 0..30u64 {
+            let _ = draw(mut c, mut f, 0, y, text, 16, 0xFFFFFF, cl)
+            y += 24
+        }
+        let dt = std.sys.Clock.now() - t0
+        // 30 rows of 67 characters is 2010 glyph draws from the cache.
+        assert dt < 2000000000
+    }
+}
+// ---- reference pixels (FreeType, no hinting) ------------------------------------------
+/// k at 16: 8x12, pen offset (1, -12); FreeType, no hinting.
+priv fn ref_k_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "7d69000000000000c4a4000000000000c4a4000000000000c4a400000394a40bc4a40002a4eb2b00c4a4019eed2f0000")
+    hx(mut b, "c4a497ff32000000c4ffffff1b000000c4ed2fe2c8060000c4a40036f9980000c4a4000068ff6100c4a4000000a0f733")
+    b
+}
+/// k at 24: 12x18, pen offset (1, -18); FreeType, no hinting.
+priv fn ref_k_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "10787400000000000000000024fff800000000000000000024fff800000000000000000024fff8000000000000000000")
+    hx(mut b, "24fff80000000000061c1c0a24fff80000000008bbffc90e24fff800000006b5ffce100024fff8000004afffd2130000")
+    hx(mut b, "24fff80003a9ffd61600000024fff802a2ffdb190000000024ffffa2ffff2f000000000024ffffffffffb80200000000")
+    hx(mut b, "24ffffa537f7ff840000000024ffff010062fffe4e00000024fff80000009afff025000024fff800000007caffd40b00")
+    hx(mut b, "24fff8000000001debffa90024fff8000000000043fcff73")
+    b
+}
+/// w at 16: 13x9, pen offset (0, -9); FreeType, no hinting.
+priv fn ref_w_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "40bc1b000036bc4d000009ba5116fd63000087ffa5000048ff2c00c6ab0000cdafe9010090de000079ef0315fe33fc2f")
+    hx(mut b, "00d79100002bff3857e100c7721dff43000000dc7c999a007fb361f1050000008fbbd5500036eda0a90000000041fef8")
+    hx(mut b, "0c0002ebfe5b0000000004f2bd000000a4ff120000")
+    b
+}
+/// w at 24: 19x14, pen offset (0, -14); FreeType, no hinting.
+priv fn ref_w_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "041c1c0200000000081c1b00000000000c1c1608f4ff3b0000000073ffff210000000098ffa400b0ff8200000000b9ff")
+    hx(mut b, "ff6700000000dfff560062ffc900000008f6e6ffac00000026fffa0e0016fdfd13000045ff87e3ee0200006effbb0000")
+    hx(mut b, "00c7ff5800008bff47a4ff360000b5ff6d0000007aff9f0000d0fa0c61ff7b0006f5ff1f0000002cffe50015febf001c")
+    hx(mut b, "ffbf003fffd10000000000deff2957ff770000d4f80882ff83000000000091ff6998ff2e00008bff3ec2ff3600000000")
+    hx(mut b, "0044ffa5d3e400000041ff80f8e601000000000005f0e8fd9b00000005f2e8ff9a00000000000000a9ffff5100000000")
+    hx(mut b, "aeffff4c000000000000005bfffa0d0000000065fff509000000")
+    b
+}
+/// x at 16: 9x9, pen offset (0, -9); FreeType, no hinting.
+priv fn ref_x_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "12b56a0000008e9d010078f8280053fe43000003c6bc0ce5940000000025f5d7dc0a0000000000caff61000000000023")
+    hx(mut b, "f4ecc80400000002c4be14ed7f00000076f8280062fb35002bf878000000bad80a")
+    b
+}
+/// x at 24: 13x14, pen offset (0, -14); FreeType, no hinting.
+priv fn ref_x_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "001a1c0e0000000000081c1c02008effda0800000000aeffb6000008d7ff8600000057ffef1b00000035fcfb2d0011ea")
+    hx(mut b, "ff5d000000000084ffc00091ffb100000000000005cfff7efbec18000000000000002dffffff58000000000000000002")
+    hx(mut b, "ffffff06000000000000000075ffffff87000000000000002cf8f328e8fd3b000000000005ceff77005fffdd0c000000")
+    hx(mut b, "0085ffd3060001bdff9b00000038fcfc3400000022f5ff4d000adaff88000000000070ffe915")
+    b
+}
+/// , at 16: 3x5, pen offset (1, -2); FreeType, no hinting.
+priv fn ref_comma_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "39a0217df507a5b500cd6f00bf2600")
+    b
+}
+/// , at 24: 4x8, pen offset (1, -3); FreeType, no hinting.
+priv fn ref_comma_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "00387063009effb100c5ff6b00ecff2515ffde003cff980064ff52001b380800")
+    b
+}
+/// % at 16: 13x13, pen offset (1, -12); FreeType, no hinting.
+priv fn ref_percent_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "0032bac54e000000000e9f2b0009e97b56f823000000a1b2000030ff0900dd58000050eb17000028ff1701eb4f0016ea")
+    hx(mut b, "5300000001c0bda9e50e00b0a300000000000d68711a0061e3100000000000000000001ef04400001304000000000001")
+    hx(mut b, "be93000dc5f5ea3d0000000071d90a0082c80283ca00000029f3370000a28e004aea000004cb8300000082bb0078d100")
+    hx(mut b, "0080ce050000001adedbf34500000000000000000008341500")
+    b
+}
+/// % at 24: 19x19, pen offset (2, -18); FreeType, no hinting.
+priv fn ref_percent_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "000056abb377090000000000000033784200000083ffeadcffc20300000000000ee0f01d000015fbd40a009fff510000")
+    hx(mut b, "0000009fff5d00000043ff8600004aff83000000004effad000000004aff7d000041ff8a00000014e9e9140000000032")
+    hx(mut b, "ffa0000065ff71000000adff4e000000000002d9f9735de4f81f00005eff9e000000000000002ddcfffff15700001df0")
+    hx(mut b, "e00e00000000000000000331380c000001bcfe400000000000000000000000000000006eff8e00000000000000000000")
+    hx(mut b, "000000000027f6d60800001f85a3811a0000000000000003c9fb3300002eeffee9ffe9200000000000007dff7f000000")
+    hx(mut b, "b6ff450059ff9e000000000031facb04000000ede1000001f7d50000000007d4f62800000000f7d4000000ecdf000000")
+    hx(mut b, "008dff6f0000000000e2ee03000dfdc90000003efdbd01000000000091ff9340a3ff7900000ddef11e0000000000000e")
+    hx(mut b, "c0ffffffb006000000000000000000000000000033502e0000")
+    b
+}
+/// & at 16: 11x13, pen offset (0, -12); FreeType, no hinting.
+priv fn ref_amp_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "0000148bb89c2a000000000002d2e284bef01b000000002fff47000bfe640000000025ff560040ff430000000000bada")
+    hx(mut b, "5ef0b100000000000024ffff9705000000000011c7ffff860000230d0000bae22462ff5a0bff550021ff5f00008df783")
+    hx(mut b, "ff2a001cff5b000002c0ffdc000000bbe54c1c48e5ffe608000013aafbfffcb644eca5000000000b220c0000000000")
+    b
+}
+/// & at 24: 15x19, pen offset (1, -18); FreeType, no hinting.
+priv fn ref_amp_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "000000136a948f5b0800000000000000003cebffffffffd71e00000000000006e6ffbe4248c8ffbc00000000000041ff")
+    hx(mut b, "e90700001cffff12000000000054ffcc00000009feff1e00000000002efff818000080ffde01000000000000c8ffac04")
+    hx(mut b, "8afffe47000000000000002ff8fffffffa5b000000000000000000acffffff360000000000000000017dfefffffe2400")
+    hx(mut b, "0000000000000093fffa6eb2ffd70e0001b6b804004afffc4a000cd2ffb60216fff70000a8ff9e0000001fe9ff8b56ff")
+    hx(mut b, "ca0000c0ff6c000000003bf8ffffff7c0000a1ff9600000000005fffffff11000045fff8480000000c8dffffff1c0000")
+    hx(mut b, "0093ffffc9a2b5f3fffbffffcd0a00000060d5fffffff7af300cd2ffa9000000000019332c0800000000000000")
+    b
+}
+/// § at 16: 9x15, pen offset (0, -12); FreeType, no hinting.
+priv fn ref_section_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "0000279cc2a62f0000000fe8c371abf01e000040ff1c0001bc5800001bf86d00000000000008a4ffa71b00000000aaa6")
+    hx(mut b, "3fc1f472000002fa42000054ea8b0000caa805000047fb0c002ae2d2410039f70800001192fbc4d05800000000002bcb")
+    hx(mut b, "cc0700001b34000016fe55000077e91c0031ff5200000ec1f9e0fcb906000000043f5635000000")
+    b
+}
+/// § at 24: 12x22, pen offset (1, -18); FreeType, no hinting.
+priv fn ref_section_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "0000002481a59d700b000000000074fbffffffffe31e00000027fdfd772a31a2ffc200000065ffae00000003d0ff3200")
+    hx(mut b, "005dffac00000000333602000013edfc5600000000000000000043fbffa11800000000000069f3d8e5fff27405000000")
+    hx(mut b, "34feae01087bf3ffd629000083ff5900000019a1fff1340079ff83000000000063ffd30022f5f5480000000000c9ff28")
+    hx(mut b, "0060fcfe9e17000000baff22000043e2fff2760952fcbb000000000980f6ffffee9b0f0000000000001eaeffe2240000")
+    hx(mut b, "0000000000000081ffc20000003d760100000004f7ff100000dcff5100000018feff0f00006afff17c4c63d3ffbb0000")
+    hx(mut b, "00018ffeffffffffc8180000000000296f86783f01000000")
+    b
+}
+/// λ at 16: 11x13, pen offset (0, -12); FreeType, no hinting.
+priv fn ref_lambda_16() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "008dc3700100000000000000478ef87900000000000000000083eb0600000000000000005aff540000000000000000b8")
+    hx(mut b, "ffb6000000000000001cfd77fc1b0000000000007ce904e47a000000000000dc94008bda00000000003fff39002bff3d")
+    hx(mut b, "00000000a0dc000000cba00000000df48100000063f94e1c0063ff2500000003a2ffe9010000000000000000162400")
+    b
+}
+/// λ at 24: 16x19, pen offset (0, -18); FreeType, no hinting.
+priv fn ref_lambda_24() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    hx(mut b, "0014a9b89123000000000000000000000002e9fffff3370000000000000000000000343ca5ffda030000000000000000")
+    hx(mut b, "0000000005dcff520000000000000000000000000077ffb5000000000000000000000000009effff1900000000000000")
+    hx(mut b, "000000000bf3ffff78000000000000000000000060ffa4fed90000000000000000000000c1ff43c4ff3b000000000000")
+    hx(mut b, "00000023fef00571ff9c00000000000000000084ffa2001cfdf20b0000000000000002e2ff470000bbff5f0000000000")
+    hx(mut b, "000046ffe70300005cffc100000000000000a7ff8e00000009f1fe23000000000010f7ff32000000009cff8700000000")
+    hx(mut b, "0069ffd6000000000036fff01e00000000caff7a000000000000b2ffecb281002bfffe1f0000000000000fb3ffffee04")
+    hx(mut b, "00000000000000000000000021422d01")
+    b
+}
+
+/// Appends the bytes of a hex string to `b`.
+@overflow(wrap)
+priv fn hx(mut b: Vec<u8>, s: str) {
+    let i = 0u64
+    while i + 1 < s.len() {
+        b.push((nib(s.byte(i)) * 16 + nib(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+}
+
+priv fn nib(c: u8) -> u64 {
+    if c >= 'a' { c.to_u64() - 'a' + 10 } else { c.to_u64() - '0' }
+}
+
+/// The mean difference over the pixels where either picture has ink, and the
+/// largest difference in a 3x3 neighbourhood, between our bitmap (placed at
+/// ox, oy) and a reference bitmap (placed at rx, ry), both in pen coordinates.
+@overflow(wrap)
+priv fn ink_diff(own: [u8], ow: u64, oh: u64, ox: i64, oy: i64,
+                 ref: [u8], rw: u64, rh: u64, rx: i64, ry: i64) -> (u64, u64) {
+    let x0 = if ox < rx { ox } else { rx }
+    let y0 = if oy < ry { oy } else { ry }
+    let x1 = if ox + ow.to_i64() > rx + rw.to_i64() { ox + ow.to_i64() } else { rx + rw.to_i64() }
+    let y1 = if oy + oh.to_i64() > ry + rh.to_i64() { oy + oh.to_i64() } else { ry + rh.to_i64() }
+    let sum = 0u64
+    let n = 0u64
+    let mx = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let oi = (y - oy) * ow.to_i64() + (x - ox)
+            let ri = (y - ry) * rw.to_i64() + (x - rx)
+            let a = if x >= ox && x < ox + ow.to_i64() && y >= oy && y < oy + oh.to_i64() { own[oi.to_u64()].to_u64() } else { 0 }
+            let b = if x >= rx && x < rx + rw.to_i64() && y >= ry && y < ry + rh.to_i64() { ref[ri.to_u64()].to_u64() } else { 0 }
+            let d = if a > b { a - b } else { b - a }
+            if a > 0 || b > 0 { sum += d; n += 1 }
+            let dy = -1i64
+            while dy <= 1 {
+                let dx = -1i64
+                while dx <= 1 {
+                    let nx = x + dx
+                    let ny = y + dy
+                    let oa = if nx >= ox && nx < ox + ow.to_i64() && ny >= oy && ny < oy + oh.to_i64() { own[((ny - oy) * ow.to_i64() + (nx - ox)).to_u64()].to_u64() } else { 0 }
+                    let ob = if nx >= rx && nx < rx + rw.to_i64() && ny >= ry && ny < ry + rh.to_i64() { ref[((ny - ry) * rw.to_i64() + (nx - rx)).to_u64()].to_u64() } else { 0 }
+                    let nd = if oa > ob { oa - ob } else { ob - oa }
+                    if nd > mx { mx = nd }
+                    dx += 1
+                }
+                dy += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if n == 0 { (0, mx) } else { (sum / n, mx) }
+}
+
+priv fn check_ref(g: Glyph, r: Vec<u8>, rw: u64, rh: u64, rx: i64, ry: i64) {
+    let (mean, mx) = ink_diff(g.alpha.view_of(), g.w, g.h, g.x_off, g.y_off, r.view_of(), rw, rh, rx, ry)
+    assert mean <= 12
+    assert mx <= 64
+}
+
+test "reference pixels: k w x comma percent ampersand section lambda" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("vendor/fonts/sans-regular.ttf")?
+        let f = match Face.load(bytes.view_of()) { .Ok(f) => f, .Err(_) => { assert false; Face {} } }
+        let g = raster_glyph(f, glyph_of(f, 'k'), 16)
+        check_ref(g, ref_k_16(), 8, 12, 1, -12)
+        let g = raster_glyph(f, glyph_of(f, 'k'), 24)
+        check_ref(g, ref_k_24(), 12, 18, 1, -18)
+        let g = raster_glyph(f, glyph_of(f, 'w'), 16)
+        check_ref(g, ref_w_16(), 13, 9, 0, -9)
+        let g = raster_glyph(f, glyph_of(f, 'w'), 24)
+        check_ref(g, ref_w_24(), 19, 14, 0, -14)
+        let g = raster_glyph(f, glyph_of(f, 'x'), 16)
+        check_ref(g, ref_x_16(), 9, 9, 0, -9)
+        let g = raster_glyph(f, glyph_of(f, 'x'), 24)
+        check_ref(g, ref_x_24(), 13, 14, 0, -14)
+        let g = raster_glyph(f, glyph_of(f, ','), 16)
+        check_ref(g, ref_comma_16(), 3, 5, 1, -2)
+        let g = raster_glyph(f, glyph_of(f, ','), 24)
+        check_ref(g, ref_comma_24(), 4, 8, 1, -3)
+        let g = raster_glyph(f, glyph_of(f, '%'), 16)
+        check_ref(g, ref_percent_16(), 13, 13, 1, -12)
+        let g = raster_glyph(f, glyph_of(f, '%'), 24)
+        check_ref(g, ref_percent_24(), 19, 19, 2, -18)
+        let g = raster_glyph(f, glyph_of(f, '&'), 16)
+        check_ref(g, ref_amp_16(), 11, 13, 0, -12)
+        let g = raster_glyph(f, glyph_of(f, '&'), 24)
+        check_ref(g, ref_amp_24(), 15, 19, 1, -18)
+        let g = raster_glyph(f, glyph_of(f, 0xA7), 16)
+        check_ref(g, ref_section_16(), 9, 15, 0, -12)
+        let g = raster_glyph(f, glyph_of(f, 0xA7), 24)
+        check_ref(g, ref_section_24(), 12, 22, 1, -18)
+        let g = raster_glyph(f, glyph_of(f, 0x3BB), 16)
+        check_ref(g, ref_lambda_16(), 11, 13, 0, -12)
+        let g = raster_glyph(f, glyph_of(f, 0x3BB), 24)
+        check_ref(g, ref_lambda_24(), 16, 19, 0, -18)
+    }
+}

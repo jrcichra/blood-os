@@ -355,4 +355,26 @@ stack_top:
 irq_stack_top:
 key_ring: .skip 256
 mouse_ring: .skip 1024
+
+// ---- bundled fonts for bloodos.type ------------------------------------------
+// One blob in .rodata: each font behind its length as a little-endian u32, in the
+// order sans-regular, sans-oblique, mono-regular. The two functions hand Blood the
+// first and the one-past-the-last byte. They live in .text.boot, which the linker
+// script KEEP()s, so the blob stays in the image even while no Blood code refers
+// to it yet (--gc-sections would otherwise drop both).
+.section .text.boot, "ax"
+.global hw_font_blob, hw_font_blob_end
+hw_font_blob:
+    lea font_blob(%rip), %rax
+    ret
+hw_font_blob_end:
+    lea font_blob_end(%rip), %rax
+    ret
+
+.section .rodata.fonts, "a"
+.align 8
+font_blob:
+.incbin "vendor/fonts/bloodos-fonts.bin"
+font_blob_end:
+
 .section .note.GNU-stack, "", @progbits

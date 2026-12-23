@@ -26,7 +26,7 @@ if [ -w /dev/kvm ]; then
     [ -n "$g" ] && kvm="$kvm --group-add $g"
     accel=kvm
     # HTTPS needs RDRAND, so the shot needs a CPU that has it.
-    cpu="-cpu host"
+    cpu="-cpu host,model-id=QEMU-CPU"
 fi
 # A network card: the browser loads real pages.
 net="-netdev user,id=net0 -device e1000,netdev=net0"
