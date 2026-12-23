@@ -1,0 +1,151 @@
+/// Tests for the disk format: round trips, damage, slot choice and size limits.
+/// Pure logic: no hardware, no services.
+namespace bloodos.store
+
+/// A small tree used by the damage tests.
+fn sample() -> bloodos.fs.Fs {
+    let f = bloodos.fs.Fs.new()
+    try {
+        f.mkdir("/a")?
+        f.write("/a/b.txt", "hello")?
+        f.write("/top.txt", "world\n")?
+        f.mkdir("/a/deep")?
+        f.write("/a/deep/c.log", "x")?
+    } catch { _ => {} }
+    f
+}
+
+/// Decodes and reports only whether it failed, so a trap is the only bad outcome.
+fn decode_safe(b: [u8]) -> bool {
+    let r = try { bloodos.store.decode(b)? }
+    match r { .Ok(_) => true, .Err(_) => false }
+}
+
+test "an empty tree round trips" {
+    let f = bloodos.fs.Fs.new()
+    let bytes = encode(f)?
+    let g = decode(bytes.view_of())?
+    assert g.is_dir("/")
+    assert g.list("/")?.len() == 0
+}
+
+test "a tree round trips through bytes" {
+    let f = sample()
+    let bytes = encode(f)?
+    let g = decode(bytes.view_of())?
+    assert g.is_dir("/a")
+    assert g.is_dir("/a/deep")
+    assert g.read("/a/b.txt")? == "hello"
+    assert g.read("/top.txt")? == "world\n"
+    assert g.read("/a/deep/c.log")? == "x"
+    let kids = g.list("/a")?
+    assert kids.len() == 2
+}
+
+test "a packed slot round trips through head and payload" {
+    let f = sample()
+    let payload = encode(f)?
+    let slot = pack(7, payload.view_of())?
+    assert slot.len() == SLOT_BYTES
+    let head_b = slot.view_of()[0..SECTOR]
+    let pl = slot.view_of()[SECTOR..SECTOR + payload.len()]
+    let g = unpack(head_b, pl)?
+    assert g.read("/a/b.txt")? == "hello"
+    let head = head_parse(head_b) ?? Head { seq: 0, length: 0, crc: 0 }
+    assert head.seq == 7
+    assert head.length == payload.len()
+}
+
+test "every truncation of the payload is an error, never a trap" {
+    let payload = encode(sample())?
+    let n = payload.len()
+    for i in 0..=n {
+        let _ = decode_safe(payload.view_of()[0..i])
+    }
+}
+
+test "every flipped payload byte is handled, never a trap" {
+    let payload = encode(sample())?
+    let n = payload.len()
+    for pos in 0..n * 8 {
+        let v = payload.clone()
+        let i = pos / 8
+        v[i] = v[i] ^ (1u8 << (pos % 8).to_u8())
+        let _ = decode_safe(v.view_of())
+    }
+}
+
+test "a damaged header is refused" {
+    let payload = encode(sample())?
+    let head_b = head_pack(3, payload.len(), crc32(payload))
+    // Wrong magic.
+    let bad = head_b.clone()
+    bad[0] = bad[0] ^ 0xFF
+    let r = try { unpack(bad.view_of(), payload.view_of())? }
+    match r { .Err(_) => {}, .Ok(_) => assert false }
+    // Wrong version.
+    let bad2 = head_b.clone()
+    bad2[4] = bad2[4] ^ 0xFF
+    let r2 = try { unpack(bad2.view_of(), payload.view_of())? }
+    match r2 { .Err(_) => {}, .Ok(_) => assert false }
+}
+
+test "both slots damaged picks nothing" {
+    let payload = encode(sample())?
+    let h0 = head_pack(1, payload.len(), 0xAAAA_AAAA) // crc will not match
+    let h1 = head_pack(2, payload.len(), 0xBBBB_BBBB)
+    let empty = Vec.new<u8>()
+    assert pick_index(h0.view_of(), empty.view_of(), h1.view_of(), empty.view_of()) is .None
+    // Also when the headers themselves are garbage.
+    let junk = Vec.new<u8>()
+    assert pick_index(junk.view_of(), empty.view_of(), junk.view_of(), empty.view_of()) is .None
+}
+
+test "the older slot wins when the newer is broken" {
+    let p0 = encode(sample())?
+    let h0 = head_pack(5, p0.len(), crc32(p0)) // slot 0: valid, seq 5
+    let p1 = p0.clone()
+    p1[0] = p1[0] ^ 0xFF // slot 1 payload damaged
+    let h1 = head_pack(7, p1.len(), crc32(p0)) // header claims seq 7 but crc of the old bytes
+    assert pick_index(h0.view_of(), p0.view_of(), h1.view_of(), p1.view_of()) is .Some(0)
+    // Repair slot 1 and the newer one must win.
+    let h1_ok = head_pack(7, p1.len(), crc32(p1))
+    assert pick_index(h0.view_of(), p0.view_of(), h1_ok.view_of(), p1.view_of()) is .Some(1)
+}
+
+test "a tree too large for a slot is refused" {
+    let big = bloodos.fs.Fs.new()
+    for i in 0..20u64 {
+        big.write("/big${i}", std.text.repeat("a", 65536))?
+    }
+    let r = try { encode(big)? }
+    match r { .Err(e) => assert e == .TooBig, .Ok(_) => assert false }
+    let huge = std.bytes.Bytes.new()
+    for _ in 0..MAX_PAYLOAD + 1 { huge.push_byte(0) }
+    let r2 = try { pack(1, huge.view_of())? }
+    match r2 { .Err(e) => assert e == .TooBig, .Ok(_) => assert false }
+}
+
+test "crc32 matches the known zlib value" {
+    // "123456789" has the standard CRC-32 check value 0xCBF43926.
+    let b = std.bytes.of_str("123456789")
+    assert crc32(b.view_of()) == 0xCBF4_3926
+}
+// A chain of nested directories serialises to a payload that grows with the
+// square of the depth, so the slot holds at most ~1000 levels; that is the
+// deepest tree we can store and round-trip. The walk uses an explicit stack,
+// so even a tree deeper than a slot (which encode rejects as TooBig) cannot
+// overflow the 256 KiB kernel stack the way recursion would.
+test "a deeply nested tree round trips (explicit-stack walk)" {
+    let f = bloodos.fs.Fs.new()
+    let path: str = ""
+    let depth: u64 = 1000
+    for i in 0..depth {
+        path = if i == 0 { "d" } else { "${path}/d" }
+        f.mkdir("/${path}")?
+    }
+    let bytes = encode(f)?
+    let g = decode(bytes.view_of())?
+    assert g.is_dir("/${path}")
+    assert g.list("/")?.len() == 1
+}

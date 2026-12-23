@@ -1,0 +1,335 @@
+/// A thin ATA PIO driver for the primary master disk: IDENTIFY to find it and
+/// learn its size, 28-bit LBA reads and writes of 512-byte sectors, and a cache
+/// flush. Every wait has a timeout and checks BSY/DRQ/ERR/DF, so a missing,
+/// foreign or wedged disk never hangs the machine and is never written over.
+namespace bloodos.disk
+
+/// What the disk turned out to be, decided once when it is probed.
+@derive(Eq)
+pub enum Status {
+    /// No disk answered IDENTIFY.
+    NoDisk
+    /// A disk answered but it is too small to hold two slots.
+    TooSmall
+    /// Every sector of both slots is zero: blank, safe to take over.
+    Empty
+    /// One of our slots held a valid tree; it was loaded.
+    Ready
+    /// Our magic is present but no slot validates.
+    Damaged
+    /// Something else lives on the disk; leave it alone.
+    Foreign
+}
+
+/// True when the disk can be read from and written to.
+pub fn usable(s: Status) -> bool {
+    match s { .Empty | .Ready => true, _ => false }
+}
+
+/// What the shell remembers about the disk across commands. Pure data.
+pub struct State {
+    /// Sector count from IDENTIFY; 0 means no disk.
+    pub sectors: u64 = 0
+    /// Sequence number of the newest slot we have seen.
+    pub seq: u64 = 0
+    /// The slot we last wrote or loaded. Starts at 1 so the first save goes to 0.
+    pub slot: u64 = 1
+    /// The verdict from probing; NoDisk until a disk is found.
+    pub status: Status = .NoDisk
+}
+
+// Primary bus ports.
+const DATA: u16 = 0x1F0
+const SECT_CNT: u16 = 0x1F2
+const LBA0: u16 = 0x1F3
+const LBA1: u16 = 0x1F4
+const LBA2: u16 = 0x1F5
+const LBA3: u16 = 0x1F6
+/// 0x1F7 reads status and writes commands.
+const STAT_CMD: u16 = 0x1F7
+
+// Status bits.
+const ERR: u8 = 0x01
+const DF: u8 = 0x20
+const DRQ: u8 = 0x08
+const DRDY: u8 = 0x40
+const BSY: u8 = 0x80
+/// Bits that mean "give up now".
+const BAD: u8 = ERR | DF
+
+// Commands.
+const CMD_IDENTIFY: u8 = 0xEC
+const CMD_READ: u8 = 0x20
+const CMD_WRITE: u8 = 0x30
+const CMD_FLUSH: u8 = 0xE7
+
+/// A generous wait for a real command, in timer ticks (100 Hz): two seconds.
+const TIMEOUT: u64 = 200
+/// How long an all-zero status (no device answering) is tolerated before we
+/// conclude there is no disk. A present drive raises DRQ at once, so this only
+/// delays the no-disk case, keeping it to a couple of hundred ms.
+const DETECT_GRACE: u64 = 20
+
+/// True when a disk is on the primary master; returns its sector count, or 0
+/// when nothing answered. Waits for BSY to clear before issuing IDENTIFY.
+pub fn detect() -> u64 needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.outb(LBA3, 0xE0)
+    let t0 = bloodos.hw.Hw.ticks()
+    if !wait_bsy(t0) { return 0 }
+    bloodos.hw.Hw.outb(STAT_CMD, CMD_IDENTIFY)
+    let t1 = bloodos.hw.Hw.ticks()
+    let answered: bool = loop {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s == 0xFF { break false } // floating bus: nothing there
+        if s & BAD != 0 { break false }
+        if s & BSY == 0 && s & DRQ != 0 { break true } // data ready: a disk answered
+        if s == 0x00 && bloodos.hw.Hw.ticks() - t1 > DETECT_GRACE { break false }
+        if bloodos.hw.Hw.ticks() - t1 > TIMEOUT { break false }
+    }
+    if !answered { return 0 }
+    // Words 60-61 hold the 28-bit LBA sector count.
+    let sectors: u64 = 0
+    for i in 0..256u64 {
+        let w = bloodos.hw.Hw.inw(DATA)
+        if i == 60 { sectors = sectors | w.to_u64() }
+        if i == 61 { sectors = sectors | (w.to_u64() << 16) }
+    }
+    let t2 = bloodos.hw.Hw.ticks()
+    while true {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s & BSY == 0 { break }
+        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { break }
+    }
+    sectors
+}
+
+/// Waits for the device to be idle before a command is issued.
+priv fn wait_bsy(start: u64) -> bool needs { bloodos.hw.Hw } {
+    loop {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if ready_for_command(s) { break true }
+        if s == 0xFF { break false }
+        if bloodos.hw.Hw.ticks() - start > TIMEOUT { break false }
+    }
+}
+
+/// Whether a status byte means the device is idle and a command may be issued.
+/// Only BSY matters here: ERR and DF stay set until the next command completes,
+/// so judging them would let one old error block every later command. 0xFF is
+/// a floating bus: no device is answering.
+pub fn ready_for_command(s: u8) -> bool {
+    s != 0xFF && s & BSY == 0
+}
+
+/// Waits for BSY to clear AND DRQ to rise; DRQ means nothing while BSY is set.
+priv fn wait_drq(start: u64) -> bool needs { bloodos.hw.Hw } {
+    loop {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s == 0xFF { break false }
+        if s & BAD != 0 { break false }
+        if s & BSY == 0 && s & DRQ != 0 { break true }
+        if bloodos.hw.Hw.ticks() - start > TIMEOUT { break false }
+    }
+}
+
+/// Sets up a single-sector LBA command. Call only once BSY is clear.
+priv fn issue(cmd: u8, lba: u64) -> () needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.outb(LBA0, lba.to_u8())
+    bloodos.hw.Hw.outb(LBA1, (lba >> 8).to_u8())
+    bloodos.hw.Hw.outb(LBA2, (lba >> 16).to_u8())
+    bloodos.hw.Hw.outb(LBA3, (0xE0 | ((lba >> 24) & 0x0F)).to_u8())
+    bloodos.hw.Hw.outb(SECT_CNT, 1)
+    bloodos.hw.Hw.outb(STAT_CMD, cmd)
+}
+
+/// Reads one sector, appending its 512 bytes to `out`. Refuses lba past the end.
+priv fn read_sector(lba: u64, limit: u64, mut out: Vec<u8>) -> bool needs { bloodos.hw.Hw } {
+    if lba >= limit { return false }
+    let t0 = bloodos.hw.Hw.ticks()
+    if !wait_bsy(t0) { return false }
+    issue(CMD_READ, lba)
+    let t1 = bloodos.hw.Hw.ticks()
+    if !wait_drq(t1) { return false }
+    for _ in 0..256u64 {
+        let w = bloodos.hw.Hw.inw(DATA)
+        out.push(w.to_u8())
+        out.push((w >> 8).to_u8())
+    }
+    let t2 = bloodos.hw.Hw.ticks()
+    while true {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s & BAD != 0 { return false }
+        if s & BSY == 0 { break }
+        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
+    }
+    true
+}
+
+/// Writes one sector from `data` (exactly 512 bytes). Refuses lba past the end.
+priv fn write_sector(lba: u64, limit: u64, data: [u8]) -> bool needs { bloodos.hw.Hw } {
+    if lba >= limit || data.len() != bloodos.store.SECTOR { return false }
+    let t0 = bloodos.hw.Hw.ticks()
+    if !wait_bsy(t0) { return false }
+    issue(CMD_WRITE, lba)
+    let t1 = bloodos.hw.Hw.ticks()
+    if !wait_drq(t1) { return false }
+    for i in 0..256u64 {
+        let w = data[i * 2].to_u16() | (data[i * 2 + 1].to_u16() << 8)
+        bloodos.hw.Hw.outw(DATA, w)
+    }
+    let t2 = bloodos.hw.Hw.ticks()
+    while true {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s & BAD != 0 { return false }
+        if s & BSY == 0 && s & DRDY != 0 { break }
+        if bloodos.hw.Hw.ticks() - t2 > TIMEOUT { return false }
+    }
+    true
+}
+
+/// Asks the drive to push its cache to the platter.
+pub fn flush() -> bool needs { bloodos.hw.Hw } {
+    let t0 = bloodos.hw.Hw.ticks()
+    if !wait_bsy(t0) { return false }
+    bloodos.hw.Hw.outb(STAT_CMD, CMD_FLUSH)
+    let t1 = bloodos.hw.Hw.ticks()
+    while true {
+        let s = bloodos.hw.Hw.inb(STAT_CMD)
+        if s == 0xFF { return false }
+        if s & BAD != 0 { return false }
+        if s & BSY == 0 && s & DRDY != 0 { break }
+        if bloodos.hw.Hw.ticks() - t1 > TIMEOUT { return false }
+    }
+    true
+}
+
+/// True when every sector of both slots is zero, i.e. the disk is blank.
+/// Reads with an early exit, so a foreign disk is rejected after one sector.
+priv fn is_blank(limit: u64) -> bool needs { bloodos.hw.Hw } {
+    let total = 2 * bloodos.store.SLOT_SECTORS
+    let buf: Vec<u8> = Vec.new()
+    for lba in 0..total {
+        if lba >= limit { return false }
+        buf.clear()
+        if !read_sector(lba, limit, mut buf) { return false }
+        for b in buf.view_of() { if b != 0 { return false } }
+    }
+    true
+}
+
+/// Writes tree `f` into slot `target` with sequence `seq`: data sectors first,
+/// header last (the commit point), then a flush. Never touches the other slot.
+priv fn write_tree(mut st: State, target: u64, seq: u64, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
+    let limit = st.sectors
+    if limit < 2 * bloodos.store.SLOT_SECTORS { return false }
+    let payload = try { bloodos.store.encode(f)? } catch { _ => return false }
+    let length = payload.len()
+    let base = target * bloodos.store.SLOT_SECTORS
+    let data_sectors = (length + bloodos.store.SECTOR - 1) / bloodos.store.SECTOR
+    for i in 0..data_sectors {
+        let from = i * bloodos.store.SECTOR
+        let chunk: Vec<u8> = Vec.new()
+        for j in from..from + bloodos.store.SECTOR {
+            chunk.push(if j < length { payload[j] } else { 0 })
+        }
+        if !write_sector(base + 1 + i, limit, chunk.view_of()) { return false }
+    }
+    let head = bloodos.store.head_pack(seq, length, bloodos.store.crc32(payload))
+    if !write_sector(base, limit, head.view_of()) { return false }
+    flush()
+}
+
+/// Probes the disk recorded in `st` (whose `sectors` is already set) and returns
+/// the tree when one slot validates. Sets `st.status` and, on success, `st.seq`
+/// and `st.slot`. A blank disk is Empty; foreign and damaged disks are left be.
+pub fn load(mut st: State) -> Option<bloodos.fs.Fs> needs { bloodos.hw.Hw } {
+    let limit = st.sectors
+    if limit < 2 * bloodos.store.SLOT_SECTORS { st.status = .TooSmall; return .None }
+    let heads: Vec<Vec<u8>> = Vec.new()
+    let payloads: Vec<Vec<u8>> = Vec.new()
+    let any_ours = false
+    for slot in 0..2u64 {
+        let base = slot * bloodos.store.SLOT_SECTORS
+        let head_b: Vec<u8> = Vec.new()
+        if !read_sector(base, limit, mut head_b) { heads.push(Vec.new()); payloads.push(Vec.new()); continue }
+        let head = match bloodos.store.head_parse(head_b.view_of()) { .Some(h) => h, .None => { heads.push(head_b); payloads.push(Vec.new()); continue } }
+        any_ours = true // this slot's header carries our magic and version
+        let data_sectors = (head.length + bloodos.store.SECTOR - 1) / bloodos.store.SECTOR
+        let data: Vec<u8> = Vec.new()
+        let ok = true
+        for i in 0..data_sectors {
+            if !read_sector(base + 1 + i, limit, mut data) { ok = false; break }
+        }
+        if !ok { heads.push(head_b); payloads.push(Vec.new()); continue }
+        if data.len() > head.length { data.truncate(head.length) }
+        heads.push(head_b)
+        payloads.push(data)
+    }
+    if any_ours {
+        let chosen = match bloodos.store.pick_index(
+            heads[0].view_of(), payloads[0].view_of(),
+            heads[1].view_of(), payloads[1].view_of(),
+        ) { .Some(i) => i, .None => { st.status = .Damaged; return .None } }
+        let tree = try { bloodos.store.unpack(heads[chosen].view_of(), payloads[chosen].view_of())? } catch { _ => { st.status = .Damaged; return .None } }
+        let head = match bloodos.store.head_parse(heads[chosen].view_of()) { .Some(h) => h, .None => { st.status = .Damaged; return .None } }
+        st.seq = head.seq
+        st.slot = chosen
+        st.status = .Ready
+        return .Some(tree)
+    }
+    // Neither slot is ours: blank, or someone else's data.
+    if is_blank(limit) { st.status = .Empty; return .None }
+    st.status = .Foreign
+    .None
+}
+
+/// Saves `f` into the slot we did not last use. Only runs on a usable disk;
+/// returns false (leaving the older copy intact) on any failure.
+pub fn save(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
+    if !usable(st.status) { return false }
+    let target = 1 - st.slot
+    let seq = st.seq + 1
+    if !write_tree(mut st, target, seq, f) { return false }
+    st.seq = seq
+    st.slot = target
+    true
+}
+
+/// Takes the disk over after the user confirmed: writes `f` into slot 0 with a
+/// sequence above every one the disk holds, then erases the other slot's
+/// header so an old slot can never win a pick again. Bypasses the Empty or
+/// Foreign verdict on purpose.
+pub fn format(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
+    if st.sectors < 2 * bloodos.store.SLOT_SECTORS { return false }
+    // A header that does not parse can never win, so only parseable headers
+    // count; the new sequence sits above all of them (saturated, so a
+    // garbage header claiming the maximum cannot trap the arithmetic).
+    let top = top_seq(st)
+    let seq = if top == 0xFFFF_FFFF_FFFF_FFFF { top } else { top + 1 }
+    if !write_tree(mut st, 0, seq, f) { return false }
+    // The new slot is committed and flushed. Erase the other slot's header:
+    // without it an old slot with a higher sequence would come back.
+    let blank: Vec<u8> = Vec.new()
+    for _ in 0..bloodos.store.SECTOR { blank.push(0) }
+    if !write_sector(bloodos.store.SLOT_SECTORS, st.sectors, blank.view_of()) { return false }
+    st.status = .Ready
+    st.seq = seq
+    st.slot = 0
+    true
+}
+
+/// The highest sequence number in either slot's header that parses, or 0 when
+/// neither does. Reads only the two header sectors.
+priv fn top_seq(st: State) -> u64 needs { bloodos.hw.Hw } {
+    let limit = st.sectors
+    let top: u64 = 0
+    for slot in 0..2u64 {
+        let b: Vec<u8> = Vec.new()
+        if read_sector(slot * bloodos.store.SLOT_SECTORS, limit, mut b) {
+            if bloodos.store.head_parse(b.view_of()) is .Some(h) {
+                if h.seq > top { top = h.seq }
+            }
+        }
+    }
+    top
+}

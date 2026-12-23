@@ -67,6 +67,27 @@ struct Slot {
     browser: bloodos.browser.Browser,
 }
 
+/// The question a shutdown asks before the machine goes.
+@derive(Copy, Eq)
+enum Ask {
+    /// No question pending.
+    None,
+    /// An editor window with unsaved changes; the window's id.
+    Editor(u64),
+    /// The final save failed; asking whether to turn off anyway.
+    SaveFailed,
+}
+
+/// A shutdown in progress: the way out (`power`: true for a power off, false
+/// for a restart), whether one is under way, the question, if any, that is up,
+/// and the button the keyboard has selected.
+struct Going {
+    power: bool = false,
+    active: bool = false,
+    ask: Ask = .None,
+    sel: u64 = 0,
+}
+
 /// Runs the desktop until Restart or Power off is chosen: the text console does
 /// not come back once the adapter has been on, so those are the way out.
 pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
@@ -99,8 +120,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let was_left = false
     let clock: str = ""
     let clock_at: u64 = 0
+    // The shutdown in progress, if any.
+    let going = Going { power: false, active: false, ask: .None, sel: 0 }
 
-    draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y)
+    draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
     let _ = flush(mut canvas, mut prev, at)
     while true {
         // Every packet in the ring counts: a press and a release that arrive
@@ -116,44 +139,49 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 }
             }
             if mouse.left && !was_left {
-                let items = menu_items()
-                let act = bloodos.wm.WM.hit(wm, mouse.x, mouse.y, menu_open, items.len())
-                match act {
-                    .None => menu_open = false,
-                    .Menu => { menu_open = !menu_open; menu_sel = 0 }
-                    .MenuItem(i) => {
-                        menu_open = false
-                        let items = menu_items()
-                        if i < items.len() { choose_item(mut wm, mut slots, mut sys, items[i].clone()) }
-                    }
-                    .Focus(id) => {
-                        bloodos.wm.WM.focus(mut wm, id)
-                        menu_open = false
-                        relist(mut slots, mut sys, id)
-                        if click_app(mut sys, mut slots, mut wm, id, mouse.x, mouse.y) is .Some(open) {
-                            open_app(mut wm, mut slots, mut sys, open.0, open.1)
+                if asking(going.ask) {
+                    // A shutdown question is on screen; a click answers it.
+                    if shut_click(going.ask, mouse.x, mouse.y) is .Some(btn) { shut_choose(mut sys, mut slots, mut going, btn) }
+                } else {
+                    let items = menu_items()
+                    let act = bloodos.wm.WM.hit(wm, mouse.x, mouse.y, menu_open, items.len())
+                    match act {
+                        .None => menu_open = false,
+                        .Menu => { menu_open = !menu_open; menu_sel = 0 }
+                        .MenuItem(i) => {
+                            menu_open = false
+                            let items = menu_items()
+                            if i < items.len() { choose_item(mut wm, mut slots, mut sys, items[i].clone(), mut going) }
                         }
-                    }
-                    .Close(id) => { ask_close(mut slots, mut wm, id); menu_open = false }
-                    .Minimize(id) => { bloodos.wm.WM.minimize(mut wm, id); menu_open = false }
-                    .Drag(id) => {
-                        bloodos.wm.WM.focus(mut wm, id)
-                        menu_open = false
-                        if bloodos.wm.WM.window(wm, id) is .Some(win) {
-                            drag = .Some((id, mouse.x - win.rect.x, mouse.y - win.rect.y))
+                        .Focus(id) => {
+                            bloodos.wm.WM.focus(mut wm, id)
+                            menu_open = false
+                            relist(mut slots, mut sys, id)
+                            if click_app(mut sys, mut slots, mut wm, id, mouse.x, mouse.y) is .Some(open) {
+                                open_app(mut wm, mut slots, mut sys, open.0, open.1)
+                            }
                         }
-                    }
-                    .Resize(id) => {
-                        bloodos.wm.WM.focus(mut wm, id)
-                        grip = .Some(id)
-                        menu_open = false
-                    }
-                    .TaskWindow(id) => {
-                        if bloodos.wm.WM.is_minimized(wm, id) { bloodos.wm.WM.restore(mut wm, id) }
-                        else if bloodos.wm.WM.focused_id(wm) == .Some(id) { bloodos.wm.WM.minimize(mut wm, id) }
-                        else { bloodos.wm.WM.focus(mut wm, id) }
-                        if !bloodos.wm.WM.is_minimized(wm, id) { relist(mut slots, mut sys, id) }
-                        menu_open = false
+                        .Close(id) => { ask_close(mut slots, mut wm, id); menu_open = false }
+                        .Minimize(id) => { bloodos.wm.WM.minimize(mut wm, id); menu_open = false }
+                        .Drag(id) => {
+                            bloodos.wm.WM.focus(mut wm, id)
+                            menu_open = false
+                            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                                drag = .Some((id, mouse.x - win.rect.x, mouse.y - win.rect.y))
+                            }
+                        }
+                        .Resize(id) => {
+                            bloodos.wm.WM.focus(mut wm, id)
+                            grip = .Some(id)
+                            menu_open = false
+                        }
+                        .TaskWindow(id) => {
+                            if bloodos.wm.WM.is_minimized(wm, id) { bloodos.wm.WM.restore(mut wm, id) }
+                            else if bloodos.wm.WM.focused_id(wm) == .Some(id) { bloodos.wm.WM.minimize(mut wm, id) }
+                            else { bloodos.wm.WM.focus(mut wm, id) }
+                            if !bloodos.wm.WM.is_minimized(wm, id) { relist(mut slots, mut sys, id) }
+                            menu_open = false
+                        }
                     }
                 }
             }
@@ -187,14 +215,23 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         while keys {
             if sys.keys.poll() is .Some(k) {
                 event = true
-                if menu_open {
+                if asking(going.ask) {
+                    // A shutdown question is on screen; keys answer it.
+                    match k {
+                        .Escape => { going.active = false; going.ask = .None }
+                        .Enter => { let sel = going.sel; shut_choose(mut sys, mut slots, mut going, sel) }
+                        .Left => if going.sel > 0 { going.sel -= 1 },
+                        .Right => { let n = shut_labels(going.ask).len(); if going.sel + 1 < n { going.sel += 1 } },
+                        _ => {}
+                    }
+                } else if menu_open {
                     let items = menu_items()
                     match k {
                         .Up => { if menu_sel > 0 { menu_sel -= 1 } }
                         .Down => { if menu_sel + 1 < items.len() { menu_sel += 1 } }
                         .Enter => {
                             menu_open = false
-                            if menu_sel < items.len() { choose_item(mut wm, mut slots, mut sys, items[menu_sel].clone()) }
+                            if menu_sel < items.len() { choose_item(mut wm, mut slots, mut sys, items[menu_sel].clone(), mut going) }
                         }
                         .Escape => menu_open = false,
                         _ => {}
@@ -222,7 +259,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             clock_at = t
         }
         if event {
-            draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y)
+            draw(mut canvas, font, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going)
             let _ = flush(mut canvas, mut prev, at)
         }
         if !event { bloodos.hw.Hw.wait() }
@@ -248,12 +285,151 @@ priv fn menu_items() -> Vec<str> {
     items
 }
 
-/// What a menu entry does. The text console cannot be restored once the adapter
-/// has been on, so the way out is a restart or a power off.
-priv fn choose_item(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, item: str) -> () needs { bloodos.hw.Hw } {
-    if item == "Restart" { bloodos.hw.reboot() }
-    else if item == "Power off" { bloodos.hw.poweroff() }
+/// What a menu entry does. Restart and Power off begin a shutdown (which saves
+/// first and asks before going); anything else opens its window.
+priv fn choose_item(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, item: str, mut going: Going) -> () needs { bloodos.hw.Hw } {
+    if item == "Restart" { begin_shutdown(mut sys, mut slots, mut going, false) }
+    else if item == "Power off" { begin_shutdown(mut sys, mut slots, mut going, true) }
     else { open_app(mut wm, mut slots, mut sys, item, "") }
+}
+
+/// True when a shutdown question is on screen.
+priv fn asking(ask: Ask) -> bool {
+    match ask { .None => false, _ => true }
+}
+
+/// Starts a shutdown. Editor windows with unsaved changes are asked about
+/// first; with none, the tree is saved and the machine goes (or the failed
+/// save is asked about).
+priv fn begin_shutdown(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going, power: bool) -> () needs { bloodos.hw.Hw } {
+    going.power = power
+    going.active = true
+    going.sel = 0
+    match first_unsaved(slots) {
+        .Some(id) => { going.ask = .Editor(id); going.sel = shut_default(.Editor(id)) }
+        .None => save_and_go(mut sys, mut going),
+    }
+}
+
+/// The id of the first editor window with unsaved changes, if any.
+priv fn first_unsaved(slots: Vec<Slot>) -> Option<u64> {
+    for s in slots {
+        if s.kind == .Editor && s.editor.buf.modified { return .Some(s.id) }
+    }
+    .None
+}
+
+/// Saves the tree when something changed. Saved (or nothing to save) and the
+/// machine goes; a failed save puts the "turn off anyway?" question up.
+priv fn save_and_go(mut sys: bloodos.shell.System, mut going: Going) -> () needs { bloodos.hw.Hw } {
+    let ok = if sys.dirty { touch_and_save(mut sys) } else { true }
+    if ok { go_now(going.power) } else { going.ask = .SaveFailed; going.sel = shut_default(.SaveFailed) }
+}
+
+/// Marks the tree changed and saves it to disk; true when saved or not
+/// applicable. The desktop reports in its own windows, so nothing goes to the
+/// text console.
+priv fn touch_and_save(mut sys: bloodos.shell.System) -> bool needs { bloodos.hw.Hw } {
+    sys.dirty = true
+    if !bloodos.disk.usable(sys.disk.status) { sys.dirty = false; return true }
+    let ok = bloodos.disk.save(mut sys.disk, sys.files)
+    if ok { sys.dirty = false }
+    ok
+}
+
+/// Powers the machine off or restarts it; never returns.
+priv fn go_now(power: bool) -> () needs { bloodos.hw.Hw } {
+    if power { bloodos.hw.poweroff() } else { bloodos.hw.reboot() }
+}
+
+/// Answers a press on a shutdown-dialog button.
+priv fn shut_choose(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
+    match going.ask {
+        .Editor(_) => answer_editor(mut sys, mut slots, mut going, btn),
+        .SaveFailed => answer_failed(mut going, btn),
+        .None => {}
+    }
+}
+
+/// Answers the unsaved-editor question: Save writes the buffer and the tree,
+/// Discard drops the changes, Cancel calls the shutdown off. After Save or
+/// Discard the next unsaved editor is asked about, or the tree is saved.
+priv fn answer_editor(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
+    if btn == 2 { going.active = false; going.ask = .None; return }
+    let id = match going.ask { .Editor(id) => id, _ => 0 }
+    for s in mut slots {
+        if s.id == id && s.kind == .Editor {
+            if btn == 0 { save_editor(mut s, mut sys) } else { s.editor.buf.modified = false }
+            break
+        }
+    }
+    match first_unsaved(slots) {
+        .Some(nid) => { going.ask = .Editor(nid); going.sel = shut_default(.Editor(nid)) }
+        .None => save_and_go(mut sys, mut going),
+    }
+}
+
+/// Answers the failed-save question: going ahead lets the machine go despite
+/// the save; Cancel (the default) calls the shutdown off.
+priv fn answer_failed(mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
+    if btn == 0 { go_now(going.power) } else { going.active = false; going.ask = .None }
+}
+
+/// The button index that is the default for `ask`: Cancel in both questions,
+/// so an accidental Enter never loses work or powers off unexpectedly.
+priv fn shut_default(ask: Ask) -> u64 {
+    match ask { .Editor(_) => 2, .SaveFailed => 1, .None => 0 }
+}
+
+/// The buttons of the shutdown dialog for `ask`, left to right.
+priv fn shut_labels(ask: Ask) -> Vec<str> {
+    let b: Vec<str> = Vec.new()
+    match ask {
+        .Editor(_) => { b.push("Save"); b.push("Discard"); b.push("Cancel") }
+        .SaveFailed => { b.push("Turn off anyway"); b.push("Cancel") }
+        .None => {}
+    }
+    b
+}
+
+/// The question the shutdown dialog asks for `ask`.
+priv fn shut_question(slots: Vec<Slot>, ask: Ask) -> str {
+    match ask {
+        .Editor(id) => {
+            for s in slots { if s.id == id { return "Unsaved changes in ${s.editor.path}." } }
+            "There are unsaved changes."
+        }
+        .SaveFailed => "Could not save. Turn off anyway?"
+        .None => ""
+    }
+}
+
+/// The centred dialog box for `n` buttons.
+priv fn shut_box(n: u64) -> bloodos.gfx.Rect {
+    let bw: i64 = if n > 2 { 480 } else { 420 }
+    let bh: i64 = 150
+    bloodos.gfx.Rect { x: (W.to_i64() - bw) / 2, y: (H.to_i64() - bh) / 2, w: bw, h: bh }
+}
+
+/// Button `i` of `n` in the dialog box `bx`: evenly spread along the bottom.
+priv fn shut_button(bx: bloodos.gfx.Rect, i: u64, n: u64) -> bloodos.gfx.Rect {
+    let bw: i64 = 132
+    let gap: i64 = 12
+    let total: i64 = n.to_i64() * (bw + gap) - gap
+    let x = bx.x + (bx.w - total) / 2 + i.to_i64() * (bw + gap)
+    let y = bx.y + bx.h - 48
+    bloodos.gfx.Rect { x: x, y: y, w: bw, h: 30 }
+}
+
+/// Which button (if any) a click at (x, y) hits in the `ask` dialog.
+priv fn shut_click(ask: Ask, x: i64, y: i64) -> Option<u64> {
+    let n = shut_labels(ask).len()
+    if n == 0 { return .None }
+    let bx = shut_box(n)
+    for i in 0..n {
+        if shut_button(bx, i, n).contains(x, y) { return .Some(i) }
+    }
+    .None
 }
 
 /// One ASCII character as text.
@@ -487,10 +663,17 @@ priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i6
         "echo" => push_text(mut t, rest.clone(), cols),
         "write" => {
             let (name, text) = bloodos.shell.split(rest)
-            try { sys.files.write(bloodos.fs.resolve(t.cwd, name), "$text\n")? } catch { e => t.lines.push(bloodos.shell.explain(e)) }
+            let ok: bool = try { sys.files.write(bloodos.fs.resolve(t.cwd, name), "$text\n")?; true } catch { e => { t.lines.push(bloodos.shell.explain(e)); false } }
+            if ok { let _ = touch_and_save(mut sys) }
         }
-        "mkdir" => { try { sys.files.mkdir(path)? } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) } }
-        "rm" => { try { sys.files.remove(path)? } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) } }
+        "mkdir" => {
+            let ok: bool = try { sys.files.mkdir(path)?; true } catch { e => { push_text(mut t, bloodos.shell.explain(e), cols); false } }
+            if ok { let _ = touch_and_save(mut sys) }
+        }
+        "rm" => {
+            let ok: bool = try { sys.files.remove(path)?; true } catch { e => { push_text(mut t, bloodos.shell.explain(e), cols); false } }
+            if ok { let _ = touch_and_save(mut sys) }
+        }
         "basic" => {
             if rest.len() == 0 {
                 t.basic = true
@@ -658,8 +841,9 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
     open
 }
 
-/// Writes the editor's buffer to its file, unless it was never loaded.
-priv fn save_editor(mut s: Slot, mut sys: bloodos.shell.System) {
+/// Writes the editor's buffer to its file, unless it was never loaded, marks
+/// the tree changed and saves it to disk. The result shows in the status line.
+priv fn save_editor(mut s: Slot, mut sys: bloodos.shell.System) needs { bloodos.hw.Hw } {
     if !s.editor.loaded {
         s.editor.msg = "save refused: ${s.editor.path} was not loaded"
         return
@@ -669,7 +853,8 @@ priv fn save_editor(mut s: Slot, mut sys: bloodos.shell.System) {
     try {
         sys.files.write(path, text)?
         s.editor.buf.modified = false
-        s.editor.msg = "saved $path"
+        if touch_and_save(mut sys) { s.editor.msg = "saved $path" }
+        else { s.editor.msg = "save failed: could not write the disk" }
     } catch { e => s.editor.msg = "save failed: ${bloodos.shell.explain(e)}" }
 }
 
@@ -710,7 +895,7 @@ priv fn editor_close_rect(win: bloodos.wm.Window) -> bloodos.gfx.Rect {
 // ---- drawing ----------------------------------------------------------------
 
 /// One frame of the desktop into the back-buffer canvas.
-priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64) needs { bloodos.hw.Hw } {
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going) needs { bloodos.hw.Hw } {
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, BG_TOP, BG_BOT)
     let focused = bloodos.wm.WM.focused_id(wm)
@@ -720,7 +905,25 @@ priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, wm: bloodos.wm.WM, 
     }
     draw_taskbar(mut c, f, wm, menu_open, clock)
     if menu_open { draw_menu(mut c, f, wm, menu_sel) }
+    if asking(going.ask) { draw_shutdown(mut c, f, slots, going) }
     pointer(mut c, mx, my)
+}
+
+/// The shutdown dialog: a dimmed screen, a centred box, the question and its
+/// buttons. The keyboard-selected button is highlighted.
+priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, slots: Vec<Slot>, going: Going) {
+    let labels = shut_labels(going.ask)
+    let n = labels.len()
+    if n == 0 { return }
+    c.blend(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, 0x000000u32, 130)
+    let bx = shut_box(n)
+    c.round(bx, 6, POP)
+    let _ = c.text(f, bx.x + 16, bx.y + 18, shut_question(slots, going.ask), TEXT)
+    for i in 0..n {
+        let br = shut_button(bx, i, n)
+        c.round(br, 4, if i == going.sel { ACCENT } else { BAR_BTN })
+        let _ = c.text(f, br.x + 8, br.y + 7, labels[i], TEXT)
+    }
 }
 
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.

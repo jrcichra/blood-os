@@ -12,3 +12,21 @@ test "the demo files are there and the program runs" {
     assert out.starts_with("2 3 5 7 11 13 ")
     assert out.ends_with("89 97 \n")
 }
+
+test "a failed shutdown save only goes ahead when the same command is repeated" {
+    // The old rule went ahead on `force` alone, so after one failed save any
+    // later off skipped the save attempt even with new changes. The rule now:
+    // every off/reboot tries to save, and a failed save lets the machine go
+    // ahead only when that same command is repeated right after.
+    // Nothing remembered: a failed save stops the shutdown.
+    assert !shutdown_retry(false, "", "off")
+    // `off` failed to save; repeating `off` goes ahead, a different one does not.
+    assert shutdown_retry(true, "off", "off")
+    assert !shutdown_retry(true, "off", "reboot")
+    // Any other command clears the memory, so the rule starts over; the failed
+    // command itself leaves it alone.
+    assert shutdown_clears(true, "off", "ls")
+    assert shutdown_clears(true, "off", "reboot")
+    assert !shutdown_clears(true, "off", "off")
+    assert shutdown_clears(false, "", "off")
+}

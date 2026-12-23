@@ -10,17 +10,27 @@ pub struct System {
     /// Earlier command lines, oldest first.
     history: Vec<str> = []
     heap: u64
+    /// The disk to save to, and whether the tree changed since the last save.
+    disk: bloodos.disk.State
+    dirty: bool = false
+    /// Set when off/reboot could not save; `force_cmd` names the command that
+    /// failed. Repeating that same command goes ahead; any other command
+    /// clears both.
+    force: bool = false
+    force_cmd: str = ""
 }
 
 const HELP: str = """
   ls [DIR]  cd DIR  pwd  mkdir DIR       look around
-  cat FILE  write FILE TEXT  rm PATH     files (kept in memory until power off)
+  cat FILE  write FILE TEXT  rm PATH     files (saved to disk when there is one)
   edit FILE                              full-screen editor
   basic [FILE]                           BASIC, or run a program from a file
   snake                                  you know this one
   desktop                                windowed desktop, mouse and menu
   net  ping HOST  get URL [FILE]         network: addresses, ping, fetch
   echo TEXT  clear  date  uptime  mem  cpu
+  sync                                   write the files to disk now
+  format                                 take a foreign or damaged disk over
   crash  reboot  off
 """
 
@@ -100,13 +110,65 @@ priv fn System.online_ready(mut sys: System) -> bool needs { bloodos.hw.Hw, std.
     sys.online.started
 }
 
+/// Saves the tree to disk, reporting any failure loudly. When the disk is not
+/// usable (absent, foreign, damaged, too small) there is nothing to do and that
+/// is not a failure. Returns true when saved or not applicable.
+pub fn System.save_tree(mut sys: System) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    if !bloodos.disk.usable(sys.disk.status) { sys.dirty = false; return true }
+    if bloodos.disk.save(mut sys.disk, sys.files) { sys.dirty = false; true }
+    else { sys.screen.color(.LightRed, "save failed\n"); false }
+}
+
+/// True when a failed shutdown save may be ignored: the user repeated the same
+/// command right after it failed. The old rule went ahead on `force` alone, so
+/// a different command (or a new change of files) could ride on a stale failure.
+/// Pure, so the rule is testable.
+pub fn shutdown_retry(force: bool, force_cmd: str, cmd: str) -> bool {
+    force && force_cmd == cmd
+}
+
+/// True when `cmd` clears the memory of a failed shutdown save: any command
+/// but the one that failed.
+pub fn shutdown_clears(force: bool, force_cmd: str, cmd: str) -> bool {
+    !force || cmd != force_cmd
+}
+
+/// Saves before shutting down. Every off and reboot tries to save whenever
+/// something changed. A failed save stops the shutdown and is remembered
+/// (`force`, `force_cmd`); only repeating that same command goes ahead anyway
+/// (`shutdown_retry`). Any other command clears the memory (`shutdown_clears`).
+priv fn System.shutdown(mut sys: System, power: bool, cmd: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if sys.dirty {
+        if !sys.save_tree() {
+            if shutdown_retry(sys.force, sys.force_cmd, cmd) {
+                // The same command, repeated right after it failed: go ahead.
+            } else {
+                sys.screen.color(.LightRed, "save failed; repeat the command to proceed anyway\n")
+                sys.force = true
+                sys.force_cmd = cmd.clone()
+                return
+            }
+        } else {
+            sys.force = false
+            sys.force_cmd = ""
+        }
+    }
+    if power { bloodos.hw.poweroff() } else { bloodos.hw.reboot() }
+}
+
 /// Runs one command line and records it.
 pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let (cmd, rest) = split(line)
     if cmd.len() == 0 { return }
+    // Any command other than the one whose save last failed clears the memory
+    // of that failure, so the insistence to shut down starts over.
+    if shutdown_clears(sys.force, sys.force_cmd, cmd) { sys.force = false; sys.force_cmd = "" }
     if sys.history.len() >= 50 { let _ = try sys.history.remove(0) }
     sys.history.push(line.clone())
     try { sys.command(cmd, rest)? } catch { e => sys.screen.color(.LightRed, "$cmd: ${explain(e)}\n") }
+    // Commands that changed the files save automatically; failures are reported.
+    // `sync`, `off` and `reboot` handle saving themselves.
+    if sys.dirty && cmd != "sync" && cmd != "off" && cmd != "reboot" { let _ = sys.save_tree() }
 }
 
 pub fn explain(e: bloodos.fs.FsError) -> str {
@@ -135,16 +197,39 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                 else { sys.screen.println("  ${e.name}  ${e.size}") }
             }
         }
-        "mkdir" => sys.files.mkdir(path)?,
-        "rm" => sys.files.remove(path)?,
+        "mkdir" => { sys.files.mkdir(path)?; sys.dirty = true }
+        "rm" => { sys.files.remove(path)?; sys.dirty = true }
         "cat" => { let t = sys.files.read(path)?; sys.screen.print(t); if !t.ends_with("\n") { sys.screen.print("\n") } }
         "write" => {
             let (name, text) = split(rest)
             sys.files.write(bloodos.fs.resolve(sys.cwd, name), "$text\n")?
+            sys.dirty = true
         }
         "edit" => {
             let old = try { sys.files.read(path)? } catch { bloodos.fs.FsError.NotFound => "", _ => ? }
-            if bloodos.edit.edit(mut sys, path, old) is .Some(text) { sys.files.write(path, text)? }
+            if bloodos.edit.edit(mut sys, path, old) is .Some(text) { sys.files.write(path, text)?; sys.dirty = true }
+        }
+        "sync" => {
+            match sys.disk.status {
+                .NoDisk => sys.screen.color(.Yellow, "sync: no disk\n")
+                .Foreign => sys.screen.color(.Yellow, "sync: foreign disk; files are memory only\n")
+                .Damaged => sys.screen.color(.Yellow, "sync: disk is damaged; files are memory only\n")
+                .TooSmall => sys.screen.color(.Yellow, "sync: disk is too small; files are memory only\n")
+                _ => { if sys.save_tree() { sys.screen.color(.LightGreen, "sync: saved\n") } }
+            }
+        }
+        "format" => {
+            sys.screen.println("This erases the disk's BloodOS slots. Type YES to take over:")
+            if sys.read_line().trim() == "YES" {
+                if bloodos.disk.format(mut sys.disk, sys.files) {
+                    sys.screen.color(.LightGreen, "format: disk taken over\n")
+                    sys.dirty = false
+                } else {
+                    sys.screen.color(.LightRed, "format: failed\n")
+                }
+            } else {
+                sys.screen.color(.Yellow, "format: cancelled\n")
+            }
         }
         "basic" => if rest.len() == 0 { sys.basic() } else { let t = sys.files.read(path)?; sys.screen.print(run_basic(t)) }
         "snake" => { let n = bloodos.snake.play(mut sys); sys.screen.println("You scored $n.") }
@@ -224,8 +309,8 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)
             sys.screen.println("read ${p.read()}")
         }
-        "reboot" => bloodos.hw.reboot(),
-        "off" => bloodos.hw.poweroff(),
+        "reboot" => sys.shutdown(false, "reboot")
+        "off" => sys.shutdown(true, "off")
         _ => sys.screen.color(.LightRed, "unknown command: $cmd (try help)\n"),
     }
 }

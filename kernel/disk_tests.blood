@@ -1,0 +1,17 @@
+/// Tests for the ATA status decoding: pure decisions about a status byte, so
+/// no hardware is touched.
+namespace bloodos.disk
+
+test "a stale error bit does not block the next command" {
+    // Before a command is issued only BSY matters: ERR and DF stay set until
+    // the next command completes, so one old error must not make every later
+    // command fail. 0xFF is a floating bus: no device is answering.
+    assert ready_for_command(0x50) // DRDY | DRQ, idle: ready
+    assert !ready_for_command(0xD0) // BSY set: still busy
+    assert !ready_for_command(0xFF) // floating bus: no device
+    // The bug: ERR (0x01) or DF (0x20) left over from a failed command made
+    // every later command fail. With only BSY judged, these are ready.
+    assert ready_for_command(0x51) // DRDY | stale ERR
+    assert ready_for_command(0x71) // DRDY | DF | stale ERR
+    assert ready_for_command(0x21) // stale DF | stale ERR, idle
+}

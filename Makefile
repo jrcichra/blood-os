@@ -22,14 +22,19 @@ $(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld
 $(B)/bloodos.elf: $(B)/bloodos64.elf
 	objcopy -O elf32-i386 --strip-debug $< $@
 
+# A 16 MiB raw disk for `make run`: created when missing, kept (with its files) otherwise.
+$(B)/disk.img:
+	@mkdir -p $(B)
+	truncate -s 16M $@
+
 # Without a local QEMU, use one from a small container (text mode, in the terminal).
 ifneq ($(shell command -v qemu-system-x86_64),)
-run: all
-	qemu-system-x86_64 $(QEMU_ARGS)
+run: all $(B)/disk.img
+	qemu-system-x86_64 $(QEMU_ARGS) -drive file=$(B)/disk.img,format=raw,if=ide,index=0,media=disk
 else
-run: all qemu-image
-	docker run --rm -it $(if $(wildcard /dev/kvm),--device /dev/kvm) -v $(CURDIR)/$(B):/$(B):ro -w / bloodos-qemu \
-	  qemu-system-x86_64 $(QEMU_ARGS) -display curses
+run: all $(B)/disk.img qemu-image
+	docker run --rm -it $(if $(wildcard /dev/kvm),--device /dev/kvm) -v $(CURDIR)/$(B):/$(B) -w / bloodos-qemu \
+	  qemu-system-x86_64 $(QEMU_ARGS) -drive file=/$(B)/disk.img,format=raw,if=ide,index=0,media=disk -display curses
 endif
 
 qemu-image:
@@ -40,6 +45,7 @@ test: all
 	BLOOD_CPU=generic $(BLOOD) test
 	sh test/boot.sh session
 	sh test/boot.sh crash 6
+	sh test/persist.sh
 
 clean:
 	rm -rf $(B)

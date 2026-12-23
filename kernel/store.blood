@@ -1,0 +1,235 @@
+/// Turns a whole file tree into bytes and back, and frames those bytes for the
+/// two disk slots. Pure logic: no hardware, and hostile bytes only ever produce
+/// an error, never a trap.
+namespace bloodos.store
+
+@derive(Eq, Show)
+pub enum StoreError { BadCrc, BadData, TooBig }
+
+/// One node as it appears on disk: a path, whether it is a directory, and the
+/// file's text when it is not.
+struct Rec { path: str, dir: bool, text: str }
+
+/// Geometry. A slot is a whole number of 512-byte sectors: one header sector,
+/// then the payload in sector-aligned sectors.
+pub const SECTOR: u64 = 512
+pub const SLOT_SECTORS: u64 = 2048
+pub const SLOT_BYTES: u64 = SLOT_SECTORS * SECTOR
+/// The most payload bytes a slot can hold: everything after the header sector.
+pub const MAX_PAYLOAD: u64 = (SLOT_SECTORS - 1) * SECTOR
+
+/// The four bytes that mark a slot as ours, and the format version.
+pub const MAGIC: u32 = 0x534F4C42 // "BLOS"
+pub const VERSION: u32 = 1
+/// Bytes of header: magic u32, version u32, seq u64, length u64, crc32 u32.
+pub const HEAD_LEN: u64 = 28
+
+/// The fixed part of a slot's header.
+pub struct Head { pub seq: u64, pub length: u64, pub crc: u32 }
+
+/// The standard reflected CRC32 (polynomial 0xEDB88320), as used by zlib.
+/// A 256-entry table turns the per-bit inner loop into one lookup per byte, so
+/// a 500 KiB payload costs one pass instead of eight. The table is built here
+/// rather than stored, which keeps the function pure and stateless.
+pub fn crc32(b: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        let c: u32 = i.to_u32()
+        for _ in 0..8u64 {
+            if c & 1 != 0 { c = (c >> 1) ^ 0xEDB8_8320 } else { c >>= 1 }
+        }
+        table.push(c)
+    }
+    let crc: u32 = 0xFFFF_FFFF
+    for byte in b {
+        let idx = (crc ^ byte.to_u32()) & 0xFF
+        crc = table[idx.to_u64()] ^ (crc >> 8)
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Builds a full header sector (512 bytes) from the fields.
+pub fn head_pack(seq: u64, length: u64, crc: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(VERSION)
+    b.push_u64_le(seq)
+    b.push_u64_le(length)
+    b.push_u32_le(crc)
+    while b.len() < SECTOR { b.push_byte(0) }
+    b.into_vec()
+}
+
+/// Reads a header sector. None when it is too short, not ours, the wrong
+/// version, or the length could never fit a slot.
+pub fn head_parse(b: [u8]) -> Option<Head> {
+    if b.len() < HEAD_LEN { return .None }
+    if (r_u32(b, 0) ?? 0) != MAGIC { return .None }
+    if (r_u32(b, 4) ?? 0) != VERSION { return .None }
+    let seq = r_u64(b, 8) ?? 0
+    let length = r_u64(b, 16) ?? 0
+    let crc = r_u32(b, 24) ?? 0
+    if length > MAX_PAYLOAD { return .None }
+    .Some(Head { seq, length, crc })
+}
+
+/// Builds the complete bytes of one slot: a header sector, then the payload,
+/// zero padded to a whole slot. Fails TooBig when the payload does not fit.
+pub fn pack(seq: u64, payload: [u8]) -> Vec<u8> fails { StoreError } {
+    if payload.len() > MAX_PAYLOAD { fail .TooBig }
+    let head = head_pack(seq, payload.len(), crc32(payload))
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(head.view_of())
+    b.push_bytes(payload)
+    while b.len() < SLOT_BYTES { b.push_byte(0) }
+    b.into_vec()
+}
+
+/// Checks a header sector's crc and length against the payload and decodes the
+/// tree. Any damage is a StoreError, never a trap.
+pub fn unpack(head_b: [u8], payload: [u8]) -> bloodos.fs.Fs fails { StoreError } {
+    let head = match head_parse(head_b) { .Some(h) => h, .None => fail .BadData }
+    if head.length != payload.len() { fail .BadData }
+    if crc32(payload) != head.crc { fail .BadCrc }
+    decode(payload)?
+}
+
+/// True when a slot's header parses and its crc and length match the payload.
+priv fn slot_ok(head_b: [u8], payload: [u8]) -> bool {
+    match head_parse(head_b) {
+        .None => false,
+        .Some(h) => h.length == payload.len() && crc32(payload) == h.crc,
+    }
+}
+
+/// Chooses between two slots by sequence number, ignoring any that fail the
+/// crc and length check. Returns the index (0 or 1) of the newest valid slot,
+/// or None when neither validates. Pure, so the power-cut rule is testable.
+pub fn pick_index(h0: [u8], p0: [u8], h1: [u8], p1: [u8]) -> Option<u64> {
+    let ok0 = slot_ok(h0, p0)
+    let ok1 = slot_ok(h1, p1)
+    if !ok0 && !ok1 { return .None }
+    if ok0 && !ok1 { return .Some(0) }
+    if !ok0 && ok1 { return .Some(1) }
+    let s0 = match head_parse(h0) { .Some(h) => h.seq, .None => 0 }
+    let s1 = match head_parse(h1) { .Some(h) => h.seq, .None => 0 }
+    if s1 > s0 { .Some(1) } else { .Some(0) }
+}
+
+/// Serialises the whole tree under `f` into payload bytes. Fails TooBig when
+/// the tree does not fit in a slot.
+pub fn encode(f: bloodos.fs.Fs) -> Vec<u8> fails { StoreError } {
+    let out: Vec<Rec> = Vec.new()
+    walk(f, mut out)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(out.len())
+    for n in out {
+        b.push_byte(if n.dir { 1 } else { 0 })
+        b.push_u32_le(n.path.len().to_u32())
+        b.push_str(n.path)
+        if !n.dir {
+            b.push_u32_le(n.text.len().to_u32())
+            b.push_str(n.text)
+        }
+    }
+    if b.len() > MAX_PAYLOAD { fail .TooBig }
+    b.into_vec()
+}
+
+/// Rebuilds a file system from payload bytes. Directories are created before
+/// files and in path order, so every parent exists when its child is made.
+pub fn decode(payload: [u8]) -> bloodos.fs.Fs fails { StoreError } {
+    let b = payload
+    let at: u64 = 0
+    let count = take_u64(b, mut at)?
+    let dirs: Vec<Rec> = Vec.new()
+    let files: Vec<Rec> = Vec.new()
+    for _ in 0..count {
+        let kind = take_u8(b, mut at)?
+        let path = take_str(b, mut at)?
+        if kind == 1 {
+            dirs.push(Rec { path, dir: true, text: "" })
+        } else {
+            let text = take_str(b, mut at)?
+            files.push(Rec { path, dir: false, text })
+        }
+    }
+    let f = bloodos.fs.Fs.new()
+    dirs.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for d in dirs {
+        if d.path == "/" { continue }
+        try { f.mkdir(d.path)? } catch { _ => fail .BadData }
+    }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for t in files {
+        try { f.write(t.path, t.text)? } catch { _ => fail .BadData }
+    }
+    f
+}
+
+/// Collects every node under "/" depth-first with an explicit stack, so nesting
+/// as deep as the user likes cannot overflow the kernel stack. Uses only the
+/// public file system API. `list` is sorted by name and children are pushed in
+/// reverse, so the walk visits nodes in the same order a recursion would.
+priv fn walk(f: bloodos.fs.Fs, mut out: Vec<Rec>) {
+    let stack: Vec<str> = Vec.new()
+    stack.push("/")
+    while stack.len() > 0 {
+        let path = try { stack.pop()? } catch { _ => "" }
+        let dir = f.is_dir(path)
+        let text = if dir { "" } else { try { f.read(path)? } catch { _ => "" } }
+        out.push(Rec { path: path.clone(), dir, text })
+        if dir {
+            let kids = try { f.list(path)? } catch { _ => Vec.new() }
+            let n = kids.len()
+            for i in 0..n {
+                let e = kids[n - 1 - i]
+                let child = if path == "/" { "/${e.name}" } else { "${path}/${e.name}" }
+                stack.push(child)
+            }
+        }
+    }
+}
+
+// --- bounded readers: every one returns None instead of trapping ------------
+
+priv fn r_u8(b: [u8], at: u64) -> Option<u8> {
+    if at < b.len() { .Some(b[at]) } else { .None }
+}
+
+priv fn r_u32(b: [u8], at: u64) -> Option<u32> {
+    if at >= b.len() || b.len() - at < 4 { return .None }
+    .Some(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+priv fn r_u64(b: [u8], at: u64) -> Option<u64> {
+    if at >= b.len() || b.len() - at < 8 { return .None }
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | (b[at + i].to_u64() << (i * 8)) }
+    .Some(v)
+}
+
+/// Reads a u8, advancing `at`.
+priv fn take_u8(b: [u8], mut at: u64) -> u8 fails { StoreError } {
+    let v = match r_u8(b, at) { .Some(v) => v, .None => fail .BadData }
+    at += 1
+    v
+}
+
+/// Reads a u64, advancing `at`.
+priv fn take_u64(b: [u8], mut at: u64) -> u64 fails { StoreError } {
+    let v = match r_u64(b, at) { .Some(v) => v, .None => fail .BadData }
+    at += 8
+    v
+}
+
+/// Reads a length-prefixed UTF-8 string, advancing `at`.
+priv fn take_str(b: [u8], mut at: u64) -> str fails { StoreError } {
+    let n = match r_u32(b, at) { .Some(v) => v, .None => fail .BadData }
+    at += 4
+    let n64 = n.to_u64()
+    if n64 > MAX_PAYLOAD || at + n64 > b.len() { fail .BadData }
+    let text = try { std.text.from_utf8_slice(b[at..at + n64])? } catch { _ => fail .BadData }
+    at += n64
+    text
+}

@@ -184,10 +184,11 @@ irq_ignore:
     iretq
 
 // ---- the hardware primitives Blood calls (extern service Hw) -----------------
-.global hw_outb, hw_inb, hw_outw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy, hw_load, hw_store
+.global hw_outb, hw_inb, hw_outw, hw_inw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy, hw_load, hw_store
 hw_outb:  mov %edi, %edx; mov %esi, %eax; outb %al, %dx; ret
 hw_inb:   mov %edi, %edx; xor %eax, %eax; inb %dx, %al; ret
 hw_outw:  mov %edi, %edx; mov %esi, %eax; outw %ax, %dx; ret
+hw_inw:   mov %edi, %edx; xor %eax, %eax; inw %dx, %ax; ret
 hw_outl:  mov %edi, %edx; mov %esi, %eax; outl %eax, %dx; ret
 hw_inl:   mov %edi, %edx; inl %dx, %eax; ret
 hw_ticks: mov ticks(%rip), %rax; ret

@@ -3,11 +3,11 @@
 A small operating system that boots in QEMU, written in [Blood](https://github.com/anomalyco/blood).
 There is no Linux underneath: it drives the screen, keyboard, serial port, timer and clock itself.
 
-It has a shell with history, an in-memory file system, a full-screen text editor, a BASIC interpreter, Snake,
+It has a shell with history, a file system that is saved to disk, a full-screen text editor, a BASIC interpreter, Snake,
 a desktop with a mouse (movable windows, a terminal, a file browser and an editor; type `desktop`), and its own
 TCP/IP stack: `net`, `ping` and `get http://...` work on the real internet.
 
-**In progress:** saving files to disk, HTTPS, and a small web browser. The goal is an operating
+**In progress:** HTTPS and a small web browser. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
@@ -33,6 +33,9 @@ make run     # Ctrl-Alt-2 then `quit`, or type `off`, to leave
 make test    # unit tests, then boot it headless and drive the shell
 ```
 
+`make run` boots with a 16 MiB disk at `build/disk.img` and keeps it between runs, so the files you save
+(`write`, the editor, `sync`) are still there at the next boot. Without a disk the files live in memory only.
+
 You need Blood 0.0.19, Clang and GNU binutils. If QEMU isn't installed, `make run` uses one from a small
 Docker image and draws the screen in your terminal. For a real window on Arch:
 `sudo pacman -S qemu-system-x86 qemu-ui-gtk`.
@@ -51,6 +54,7 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 ## Limits
 
 - One program at a time: no processes, user mode or memory protection.
-- Files live in memory and are gone after a power off.
+- Files are saved to the first disk when there is one and restored at the next boot; with no disk they live
+  in memory only and are gone after a power off.
 - A Blood trap (overflow, bad index) or a CPU fault halts the machine with a message.
 - `BLOOD_CPU=generic` is required, because the boot code turns on SSE but not AVX.

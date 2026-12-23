@@ -12,10 +12,24 @@ priv fn boot(heap: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     bloodos.hw.init()
     let sys = bloodos.shell.System {
         screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
+        disk: bloodos.disk.State { sectors: 0, seq: 0, slot: 1, status: .NoDisk },
     }
     sys.screen.clear()
     sys.screen.color(.LightRed, "BloodOS")
     sys.screen.println(" 0.1, written in Blood. ${heap / 1048576} MiB free. Type help.")
+    // Look for a disk, work out what it is, and bring any saved files back.
+    sys.disk.sectors = bloodos.disk.detect()
+    let loaded: Option<bloodos.fs.Fs> = if sys.disk.sectors == 0 { Option.None } else { bloodos.disk.load(mut sys.disk) }
+    let note: str = match sys.disk.status {
+        .NoDisk => "no disk; files live in memory only",
+        .TooSmall => "disk is too small; files are memory only",
+        .Empty => "disk is empty; starting fresh",
+        .Ready => "restored files from disk",
+        .Damaged => "disk is damaged; files are memory only",
+        .Foreign => "foreign disk; files are memory only",
+    }
+    match loaded { .Some(f) => { sys.files = f }, .None => {} }
+    sys.screen.color(.LightGreen, "$note\n")
     while true {
         sys.screen.color(.LightGreen, "\n> ")
         let line = sys.read_line()
