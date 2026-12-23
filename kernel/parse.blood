@@ -1471,6 +1471,22 @@ priv fn in_svg(p: P) -> bool {
     false
 }
 
+/// The names svg writes with capitals, which the tokenizer made small.
+priv fn svg_case(n: str) -> str {
+    for w in ["viewBox", "preserveAspectRatio", "linearGradient", "radialGradient", "gradientUnits", "gradientTransform", "spreadMethod",
+        "clipPath", "clipPathUnits", "maskUnits", "maskContentUnits", "patternUnits", "patternTransform", "patternContentUnits",
+        "textPath", "textLength", "pathLength", "markerWidth", "markerHeight", "markerUnits", "refX", "refY", "foreignObject"] {
+        if w.len() == n.len() && bloodos.css.lower(w) == n { return w.clone() }
+    }
+    n.clone()
+}
+
+priv fn svg_attrs(l: Vec<Attr>) -> Vec<Attr> {
+    let out: Vec<Attr> = Vec.new()
+    for a in l { out.push(Attr { name: svg_case(a.name), value: a.value.clone() }) }
+    out
+}
+
 /// Start tags that end svg or math content when they appear in it.
 priv fn breaks_out(n: str) -> bool {
     is_heading(n) || n == "b" || n == "big" || n == "blockquote" || n == "body" || n == "br" || n == "center"
@@ -1538,7 +1554,7 @@ priv fn body_start(mut p: P, tok: Tok) {
     let name = tok.name
     if in_svg(p) {
         if !breaks_out(name) {
-            let e = insert_el(mut p, name.clone(), tok.attrs.clone(), false)
+            let e = insert_el(mut p, svg_case(name), svg_attrs(tok.attrs), false)
             if e != NONE && !tok.self_closing { push_el(mut p, e) }
             return
         }
@@ -1630,7 +1646,7 @@ priv fn body_start(mut p: P, tok: Tok) {
     if name == "xmp" { close_p_if_open(mut p) }
     reconstruct(mut p)
     if name == "nobr" && has_in_scope(p, "nobr", false, false) { let _ = adoption_agency(mut p, "nobr"); reconstruct(mut p) }
-    let e = open_el(mut p, if name == "image" { "img" } else { name }, tok.attrs.clone())
+    let e = open_el(mut p, if name == "image" { "img" } else { name }, if name == "svg" { svg_attrs(tok.attrs) } else { tok.attrs.clone() })
     if e == NONE { return }
     if (name == "svg" || name == "math") && tok.self_closing { pop_top(mut p) }
     if is_formatting(name) { push_fmt(mut p, e) }

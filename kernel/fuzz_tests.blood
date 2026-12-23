@@ -14,9 +14,11 @@ priv fn pick(mut s: u64, l: Vec<str>) -> str { let k = next(mut s, l.len()); l[k
 
 priv fn a_len(mut s: u64) -> str {
     let units = "px px px em % % rem vw vh pt fr ch q".split(" ")
-    match next(mut s, 12) {
+    match next(mut s, 16) {
         0 => "auto", 1 => "0", 2 => "-5px", 3 => "99999999999px", 4 => "calc(100% - ${next(mut s, 300)}px)", 5 => "min(50%, ${next(mut s, 900)}px)",
         6 => "inherit", 7 => "max-content", 8 => "0.05px",
+        9 => "1e30", 10 => "nan", 11 => "-99999px", 12 => "", 13 => "1234567890123456789012345678901234567890",
+        14 => "1e-9",
         _ => "${next(mut s, 200)}${pick(mut s, units)}",
     }
 }
@@ -31,8 +33,54 @@ priv fn a_decl(mut s: u64) -> str {
         3 => "grid-template-areas:'a b' 'c c'",
         4 => "border:${a_len(mut s)} solid red",
         5 | 6 | 7 => "${pick(mut s, lens)}:${a_len(mut s)}",
+        8 => "border-radius:${pick(mut s, "4px;50%;0;99999999999px;-5px;1e30;4px / 8px;20px 10px 5px;nan;9px 9px / ".split(";"))}",
+        9 => "box-shadow:${pick(mut s, "2px 2px 4px black;inset 0 0 8px #f00;-99999px -99999px 32px rgba(0,0,0,.5);0 0 1e30px 99999999999px #0f0;none;2px;2px 2px 2px 2px 2px 2px;0px 0px 0px 0px inset".split(";"))}",
+        10 => pick(mut s, "background:linear-gradient(30deg,#f00,#00f 60%,#0f0);background-image:url(data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='8'%20height='8'%3E%3Crect%20width='8'%20height='8'%20fill='%2300f'/%3E%3C/svg%3E);background-position:3px 4px;background-size:5px;background-repeat:no-repeat;background-color:rgba(0,0,255,0.5);background:linear-gradient(99999999999deg,nan,#000);background-image:url(broken".split(";")),
+        11 => pick(mut s, "transform:translate(3px,4px);transform:scale(2) rotate(30deg) skewX(10deg);transform:matrix(1,2,3,4,5,6);transform:translateX(50%) translateY(-50%);transform:scale(1e30);transform:rotate(nan);transform:translate(,);transform:scale(".split(";")),
+        12 => pick(mut s, "list-style-type:circle;list-style-type:square;list-style-type:none;list-style:disc inside;counter-reset:x 3;counter-increment:y -2;counter-reset:99999999999;text-decoration-color:#0f0;text-decoration-line:underline overline;letter-spacing:3px;letter-spacing:-99999px;letter-spacing:1e30;letter-spacing:nan;text-overflow:ellipsis;text-overflow:'x y z';text-overflow:".split(";")),
+        13 => pick(mut s, "position:sticky;top:3px;mask-image:url(data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='8'%20height='8'%3E%3Ccircle%20cx='4'%20cy='4'%20r='4'/%3E%3C/svg%3E);mask-image:linear-gradient(#000,#fff);mask-image:url(broken;placeholder-color:#00f;placeholder:'';caret-color:red;resize:both;accent-color:#0f0".split(";")),
         _ => pick(mut s, words),
     }
+}
+
+/// An inline svg of every shape and command the rasterizer holds, damaged
+/// now and then: it must neither trap nor take long.
+priv fn a_svg(mut s: u64, big: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg width=\"${next(mut s, 600)}\" height=\"${next(mut s, 600)}\" viewBox=\"${pick(mut s, "-5 0 10 10;a;0 0 1e30 1e30;,.5.5;".split(";"))}\" xmlns=\"http://www.w3.org/2000/svg\"")
+    if next(mut s, 3) == 0 { out.push_str(" opacity=\"0.5\"") }
+    out.push_str(">")
+    out.push_str("<defs><linearGradient id=\"g\"><stop stop-color=\"#f00\"/><stop stop-color=\"#00f\" offset=\".5\"/></linearGradient><g id=\"u\"><use href=\"#u\" x=\"1\"/></g></defs>")
+    let deep = big && next(mut s, 4) == 0
+    let many = big && next(mut s, 4) == 0
+    if deep { for _ in 0..1000 { out.push_str("<g transform=\"rotate(30)\">") } }
+    if many {
+        for _ in 0..5000 { out.push_str("<rect x=\"${next(mut s, 40)}\" y=\"1\" width=\"3\" height=\"3\" fill=\"#0f0\"/>") }
+    }
+    match next(mut s, 12) {
+        0 => out.push_str("<rect x=\"-5\" y=\"2.5\" width=\"10-5\" height=\".5.5\" rx=\"2\" fill=\"url(#g)\" fill-rule=\"evenodd\"/>"),
+        1 => out.push_str("<circle cx=\"4\" cy=\"4\" r=\"1e1\" fill-rule=\"evenodd\" fill-opacity=\"0.4\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/>"),
+        2 => out.push_str("<ellipse cx=\".5\" cy=\"5\" rx=\"3e1\" ry=\"2\" style=\"fill:#00f;stroke-opacity:.5\"/>"),
+        3 => out.push_str("<line x1=\"0\" y1=\"0\" x2=\"10\" y2=\"10\" stroke=\"#0f0\" stroke-dasharray=\"2 2\"/>"),
+        4 => out.push_str("<polyline points=\"0,0 10-5 ,5.5\" fill=\"none\" stroke=\"black\"/>"),
+        5 => out.push_str("<polygon points=\"96,50 110,50 103,38\" fill=\"#00f\" transform=\"translate(2px,3px) scale(2)\"/>"),
+        6 => out.push_str("<path d=\"M1 1 C 3 3, 5 5 7 7 Q 9 9 11 11 A 2 2 0 01 13 13 L 15 15 Z\" fill=\"url(#g)\" stroke-linejoin=\"round\"/>"),
+        7 => out.push_str("<path d=\"m1 1 l4 0 0 4 -4 0 z m1 1 l2 0 0 2 -2 0 z\" fill-rule=\"evenodd\"/>"),
+        8 => out.push_str("<path d=\"M1,1h4v4h-4z M2,2h2v2h-2z\" transform=\"matrix(1,2,3,4,5,6) skewY(10)\" fill=\"currentColor\" color=\"#f00\"/>"),
+        9 => out.push_str("<use href=\"#u\" width=\"10\" height=\"10\" transform=\"rotate(45)\"/>"),
+        10 => out.push_str("<path d=\"a1 1 0 01 2 3 M0 0 e1e2 -2e-2 3 3\" stroke=\"#000\" fill=\"none\"/>"),
+        _ => out.push_str("<rect width=\"99999999999\" height=\"-5\" fill=\"nan\" transform=\"translate(9e99)\">"),
+    }
+    if deep { for _ in 0..1000 { out.push_str("</g>") } }
+    out.push_str("</svg>")
+    let t = out.to_str() ?? ""
+    let v: Vec<u8> = Vec.new()
+    for c in std.bytes.of_str(t) { v.push(c) }
+    // Now and then a byte of the svg is wrong.
+    if v.len() > 0 && next(mut s, 3) == 0 { for _ in 0..next(mut s, 6) { let k = next(mut s, v.len()); v[k] = next(mut s, 256).to_u8() } }
+    let o = std.bytes.Bytes.new()
+    for c in v { o.push_byte(c) }
+    o.to_str() ?? ""
 }
 
 priv fn a_style(mut s: u64) -> str {
@@ -55,8 +103,9 @@ priv fn a_page(mut s: u64) -> Vec<u8> {
     }
     out.push_str("</style>")
     for _ in 0..next(mut s, 60) + 3 {
-        match next(mut s, 5) {
+        match next(mut s, 6) {
             0 | 1 | 2 => out.push_str("<${pick(mut s, tags)} class='${pick(mut s, "a b c a_b".split(" "))}' colspan=${next(mut s, 400)} rowspan=${next(mut s, 9)} width=${a_len(mut s)} height=${next(mut s, 99)} href=x style=\"${a_style(mut s)}\">"),
+            4 => out.push_str(a_svg(mut s, false)),
             3 => out.push_str("</${pick(mut s, tags)}>"),
             _ => out.push_str(pick(mut s, "word;two words ;é ü 漢字;averyveryveryveryveryveryveryverylongword; ;\n;x&nbsp;y&hellip;".split(";"))),
         }
@@ -173,6 +222,65 @@ test "fuzz: Unicode pages, damaged, with faces" {
             let page = uni_page(mut s)
             let w = match next(mut s, 3) { 0 => 160, 1 => 688, _ => next(mut s, 1200).to_i64() }
             let _ = render_fonts(page.view_of(), w, Vec.new(), fonts.clone(), 700)
+        }
+    }
+}
+
+test "fuzz: hostile pages with svgs, drawn through the browser" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        for row in 0..12u64 { glyphs[0x74u64 * 16 + row] = 0xFF }
+        let f = bloodos.gfx.Font.new(glyphs)
+        let s0 = 0x5EEDF00D12345678
+        let s = s0
+        let sizes: Vec<bloodos.gfx.Rect> = Vec.new()
+        sizes.push(bloodos.gfx.Rect { x: 0, y: 0, w: 1, h: 1 })
+        sizes.push(bloodos.gfx.Rect { x: 0, y: 0, w: 8, h: 8 })
+        sizes.push(bloodos.gfx.Rect { x: 0, y: 0, w: 320, h: 240 })
+        sizes.push(bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 })
+        for i in 0..60u64 {
+            let page = a_page(mut s)
+            try { fs.write("/doc.txt", std.text.from_utf8_slice(page.view_of())?)? } catch { _ => {} }
+            let r = sizes[next(mut s, 4)]
+            let b = bloodos.browser.Browser.new()
+            bloodos.browser.open(mut b, fs, "file:///doc.txt", r)
+            for k in 0..3u64 {
+                if k == 1 { bloodos.browser.key(mut b, bloodos.keyboard.Key.PageDown, r, fs) }
+                if k == 2 { bloodos.browser.key(mut b, bloodos.keyboard.Key.End, r, fs) }
+                let c = bloodos.gfx.Canvas.new(if r.w > 0 { r.w.to_u64() } else { 1u64 }, if r.h > 0 { r.h.to_u64() } else { 1u64 })
+                bloodos.browser.draw(mut c, f, r, b)
+            }
+        }
+    }
+}
+
+test "fuzz: svgs of 5000 elements and 1000 nesting stand" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        let s0 = 0xBADF00D0DEADBEEF
+        let s = s0
+        for i in 0..24u64 {
+            let svg = a_svg(mut s, true)
+            let head = std.bytes.Bytes.new()
+            head.push_str("<!doctype html><div>")
+            head.push_str(svg)
+            head.push_str("</div>")
+            let page = std.bytes.of_str(head.to_str() ?? "")
+            let _ = render_with(page.view_of(), 688, Vec.new())
+            let _ = bloodos.svg.rasterize(page.view_of())
+        }
+    }
+}
+
+test "fuzz: 5000 damaged svgs straight into the rasterizer" {
+    provide { std.sys.Host } {
+        let s0 = 0xFEEDFACE0BADF00D
+        let s = s0
+        for i in 0..5000u64 {
+            let svg = a_svg(mut s, false)
+            let _ = bloodos.svg.rasterize(std.bytes.of_str(svg))
         }
     }
 }

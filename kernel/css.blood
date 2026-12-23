@@ -1263,6 +1263,29 @@ pub fn weight_bold(v: str) -> bool {
 }
 // ---------------------------------------------------------------- computed style
 
+/// One box-shadow: where it stands from the box, how far it blurs, how much
+/// it grows beyond the border, and its colour.
+@derive(Eq) pub struct Shadow { dx: i64, dy: i64, blur: u64, spread: i64, col: u32 }
+
+/// One colour stop of a linear-gradient: where it stands -- hundredths of a
+/// percent where `pct` says so, or pixels -- and its colour.
+@derive(Eq) pub struct Stop { at: i64, pct: bool, col: u32 }
+
+/// A linear-gradient background: the direction it runs in, in degrees from
+/// the top of the box clockwise, and its stops in the order the page wrote
+/// them.
+@derive(Eq) pub struct Grad { angle: i64, stops: Vec<Stop> }
+
+/// One transform function as written. `Move` stands for translate(x, y): its
+/// values in thousandths of a pixel or of a percent, each with its own flag;
+/// the two singles stand alone; `Scale` is a plain factor in thousandths.
+@derive(Eq) pub enum XForm {
+    Move(i64, bool, i64, bool),
+    MoveX(i64, bool),
+    MoveY(i64, bool),
+    Scale(i64),
+}
+
 /// The style one element computes: the inherited properties of its parent,
 /// then every declaration that matches it in cascade order. 0, false and -1
 /// mean "not set", and the renderer draws its own default then.
@@ -1393,6 +1416,24 @@ pub fn weight_bold(v: str) -> bool {
     nowrap: bool = false,
     /// The bullet of a list item: 0 disc, 1 circle, 2 square, 3 none.
     bullet: u64 = 0,
+    /// The numbering of an ordered list item: 0 decimal, 1 lower-alpha,
+    /// 2 upper-alpha, 3 lower-roman, 4 upper-roman.
+    lst: u64 = 0,
+    /// True when the page asked for a line through the text.
+    strike: bool = false,
+    /// The colour of the decoration; 0 stands for the text's own colour.
+    deco_col: u32 = 0,
+    /// Letter spacing in pixels; 0 when not set.
+    letter: i64 = 0,
+    /// 0 clip, 1 ellipsis: what text-overflow asks for.
+    tover: u64 = 0,
+    /// The mask the page asked for, as written: a `url()` or a `data:`. Empty
+    /// when it asked for none.
+    mask: str = "",
+    /// The counters the element resets, and the ones it increments, with the
+    /// step each moves by.
+    crst: Vec<(str, i64)> = Vec.new(),
+    cinc: Vec<(str, i64)> = Vec.new(),
     /// The border of each side, top, right, bottom and left: the width in
     /// pixels, 0 for none, and the colour.
     bt: i64 = 0,
@@ -1403,6 +1444,27 @@ pub fn weight_bold(v: str) -> bool {
     bcr: u32 = NO_COLOR,
     bcb: u32 = NO_COLOR,
     bcl: u32 = NO_COLOR,
+    /// The four corner radii of border-radius, top-left, top-right,
+    /// bottom-right, bottom-left, as written: pixels, or hundredths of a
+    /// percent where `radp` says so. 0 when not set.
+    rad: [i64; 4] = [0, 0, 0, 0],
+    radp: [bool; 4] = [false, false, false, false],
+    /// The box shadows of the page, in order; none when empty.
+    shadows: Vec<Shadow> = Vec.new(),
+    /// A linear-gradient background, when the page asked for one.
+    grad: Option<Grad> = .None,
+    /// The picture of a background-image url(), as written.
+    bgi: str = "",
+    /// background-position, background-size and background-repeat as written.
+    bg_pos: str = "",
+    bg_size: str = "",
+    /// 0 repeat, 1 no-repeat, 2 repeat-x, 3 repeat-y.
+    bg_rep: u64 = 0,
+    /// The transform functions of the page, in order; empty when it said
+    /// nothing or named only functions the engine does not know.
+    xf: Vec<XForm> = Vec.new(),
+    /// opacity as 0..255; 255 when the page said nothing.
+    alpha: u64 = 255,
     /// align-self, as align_i; 9 when not set.
     align_s: u64 = 9,
     mt_auto: bool = false,
@@ -1464,7 +1526,7 @@ priv fn same_as(mut c: Computed, parent: Computed, prop: str) -> bool {
         "font-style" => { c.italic = parent.italic }
         "font-family" => { c.mono = parent.mono }
         "line-height" => { c.line_pct = parent.line_pct; c.line_abs = parent.line_abs }
-        "text-decoration" => { c.underline = parent.underline }
+        "text-decoration" => { c.underline = parent.underline; c.strike = parent.strike; c.deco_col = parent.deco_col }
         "box-sizing" => { c.box_sizing = parent.box_sizing }
         "background" | "background-color" => { c.bg = parent.bg }
         "visibility" => { c.invis = parent.invis }
@@ -1610,6 +1672,10 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
         mono: parent.mono,
         align: parent.align,
         underline: parent.underline,
+        strike: parent.strike,
+        deco_col: parent.deco_col,
+        lst: parent.lst,
+        letter: parent.letter,
         display: 0,
         mt: UNSET,
         mr: UNSET,
@@ -1697,9 +1763,40 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
                 if x is .Some(y) { c.color = y; c.color_set = true }
                 else if lower(v.trim()) == "inherit" { c.color = parent.color; c.color_set = parent.color_set }
             }
-            "background" | "background-color" => {
+            "background-color" => {
                 let x = color_of(v)
                 if x is .Some(y) { c.bg = y; c.bg_set = true }
+            }
+            "background" | "background-image" => {
+                let t = v.trim()
+                let lt = lower(t)
+                if lt.contains("linear-gradient(") { if grad_of(t) is .Some(g) { c.grad = .Some(g) } }
+                if lt.contains("url(") {
+                    let open = t.find("url(") ?? 0
+                    let close = t.find(")") ?? 0
+                    if close > open + 4 {
+                        let raw = t[open + 4..close].trim()
+                        let u = if raw.len() >= 2 && (raw.starts_with("\"") || raw.starts_with("'")) && raw.len() > 1 { raw[1..raw.len() - 1].clone() } else { raw }
+                        if u.len() > 0 { c.bgi = u }
+                    }
+                }
+                if d.prop == "background" {
+                    // The shorthand also carries a colour and a repeat.
+                    let x = color_of(t)
+                    if x is .Some(y) { c.bg = y; c.bg_set = true }
+                    if lt.contains("repeat-x") { c.bg_rep = 2 }
+                    else if lt.contains("repeat-y") { c.bg_rep = 3 }
+                    else if lt.contains("no-repeat") { c.bg_rep = 1 }
+                }
+            }
+            "background-position" => { c.bg_pos = v.trim() }
+            "background-size" => { c.bg_size = v.trim() }
+            "background-repeat" => {
+                let t = lower(v.trim())
+                c.bg_rep = if t == "no-repeat" { 1 } else if t == "repeat-x" { 2 } else if t == "repeat-y" { 3 } else { 0 }
+            }
+            "transform" | "-webkit-transform" | "-moz-transform" => {
+                c.xf = xform_list(v)
             }
             "font" => {
                 // The rest of the shorthand: weight, style and family. What it
@@ -1739,7 +1836,27 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
                 let t = lower(v)
                 c.align = if t.starts_with("center") { 1 } else if t.starts_with("right") || t == "end" { 2 } else if t == "-webkit-center" { 3 } else if t == "inherit" { parent.align } else { 0 }
             }
-            "text-decoration" | "text-decoration-line" => { c.underline = v.contains("underline") }
+            "text-decoration" | "text-decoration-line" => {
+                let t = lower(v)
+                c.underline = t.contains("underline")
+                c.strike = t.contains("line-through")
+            }
+            "text-decoration-color" => {
+                let x = color_of(v)
+                if x is .Some(y) { c.deco_col = y }
+            }
+            "letter-spacing" => {
+                let t = v.trim()
+                if t == "normal" || t == "inherit" { c.letter = if t == "inherit" { parent.letter } else { 0 } }
+                else if t.ends_with("px") { c.letter = std.num.min(std.num.max(num_of(t[..t.len() - 2].trim()), -100), 100) }
+                else { let x = num_of(t); if x != 0 { c.letter = std.num.min(std.num.max(x, -100), 100) } }
+            }
+            "text-overflow" => {
+                let t = lower(v.trim())
+                c.tover = if t == "ellipsis" { 1 } else { 0 }
+            }
+            "counter-reset" => { c.crst = ctr_list(v, 0) }
+            "counter-increment" => { c.cinc = ctr_list(v, 1) }
             "text-indent" => { let x = length_of(v, own, root, own, vw, vh); if x != -1 { c.text_indent = x } }
             "display" => {
                 let t = lower(v)
@@ -1762,7 +1879,16 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
             // The renderer has no room for an invisible box that still takes
             // its place, so hidden shows nothing, as it always has.
             "visibility" => { let t = lower(v.trim()); c.invis = t == "hidden" || t == "collapse" }
-            "opacity" => { let t = v.trim(); c.clear = t == "0" || t == "0%" || t == "0.0" }
+            "opacity" => {
+                let t = v.trim()
+                c.clear = t == "0" || t == "0%" || t == "0.0"
+                let a = opacity_of(t)
+                if a >= 0 { c.alpha = a.to_u64() }
+            }
+            "box-shadow" | "-webkit-box-shadow" => {
+                let t = v.trim()
+                if lower(t) == "none" { c.shadows = Vec.new() } else { c.shadows = shadow_list(t, own, root, containing, vw, vh) }
+            }
             "order" => { let x = whole_of(v.trim()); if x != UNSET { c.order = std.num.max(std.num.min(x, 100000), -100000) } }
             "grid-template-rows" => { c.grid_rows = lower(v.trim()) }
             "grid-template-areas" => { c.grid_areas = v.trim() }
@@ -1869,6 +1995,26 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
             "border-bottom-color" => { if lower(v.trim()) == "transparent" { c.bcb = CLEAR } else if color_of(v) is .Some(y) { c.bcb = y } }
             "border-left-color" => { if lower(v.trim()) == "transparent" { c.bcl = CLEAR } else if color_of(v) is .Some(y) { c.bcl = y } }
             "border-collapse" => { c.collapse = lower(v.trim()) == "collapse" }
+            "border-radius" | "-webkit-border-radius" | "-moz-border-radius" => {
+                let (vals, pcts) = radius_list(v, own, root, containing, vw, vh)
+                file_radii(mut c, vals, pcts, -1)
+            }
+            "border-top-left-radius" | "-webkit-border-top-left-radius" => {
+                let (vals, pcts) = radius_list(v, own, root, containing, vw, vh)
+                file_radii(mut c, vals, pcts, 0)
+            }
+            "border-top-right-radius" | "-webkit-border-top-right-radius" => {
+                let (vals, pcts) = radius_list(v, own, root, containing, vw, vh)
+                file_radii(mut c, vals, pcts, 1)
+            }
+            "border-bottom-right-radius" | "-webkit-border-bottom-right-radius" => {
+                let (vals, pcts) = radius_list(v, own, root, containing, vw, vh)
+                file_radii(mut c, vals, pcts, 2)
+            }
+            "border-bottom-left-radius" | "-webkit-border-bottom-left-radius" => {
+                let (vals, pcts) = radius_list(v, own, root, containing, vw, vh)
+                file_radii(mut c, vals, pcts, 3)
+            }
             "text-transform" => {
                 let t = lower(v.trim())
                 c.transform = if t == "uppercase" { 1 } else if t == "lowercase" { 2 } else if t == "capitalize" { 3 } else { 0 }
@@ -1908,7 +2054,11 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
                 c.no_h = x == 0
             }
             "min-height" => { c.min_height = if v.trim().ends_with("%") { 0 } else { size_of(v, own, root, 0, vw, vh) } }
-            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => { let t = lower(v.trim()); c.masked = t.len() > 0 && t != "none" }
+            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+                let t = lower(v.trim())
+                c.masked = t.len() > 0 && t != "none"
+                c.mask = if c.masked { v.trim() } else { "" }
+            }
             "caption-side" => { c.cap_low = lower(v.trim()) == "bottom" }
             "box-sizing" => { c.box_sizing = lower(v) == "border-box" }
             "float" => {
@@ -1921,7 +2071,7 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
             }
             "position" => {
                 let t = lower(v)
-                c.pos = if t == "relative" { 1 } else if t == "absolute" { 2 } else if t == "fixed" { 3 } else { 0 }
+                c.pos = if t == "relative" { 1 } else if t == "absolute" { 2 } else if t == "fixed" { 3 } else if t == "sticky" { 4 } else { 0 }
             }
             "top" => { c.top = offset_of(v, own, root, containing, vw, vh) }
             "right" => { c.right = offset_of(v, own, root, containing, vw, vh) }
@@ -2022,6 +2172,8 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
             "list-style" | "list-style-type" => {
                 let t = lower(v)
                 c.bullet = if t.contains("circle") { 1 } else if t.contains("square") { 2 } else if t.contains("none") { 3 } else { 0 }
+                c.lst = if t.contains("lower-alpha") { 1 } else if t.contains("upper-alpha") { 2 } else if t.contains("lower-roman") { 3 }
+                    else if t.contains("upper-roman") { 4 } else { 0 }
             }
             _ => {}
         }
@@ -2041,9 +2193,307 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
     if c.bcr == NO_COLOR { c.bcr = ink }
     if c.bcb == NO_COLOR { c.bcb = ink }
     if c.bcl == NO_COLOR { c.bcl = ink }
+    // A shadow with no colour named is the ink's, as the standard says.
+    for s in mut c.shadows { if s.col == NO_COLOR { s.col = ink } }
     c.border_w = std.num.max(std.num.max(c.bt, c.br), std.num.max(c.bb, c.bl)).to_u64()
     c.border_col = if c.bt > 0 { c.bct } else if c.br > 0 { c.bcr } else if c.bb > 0 { c.bcb } else { c.bcl }
     c
+}
+
+/// opacity as 0..255: a share of one, or a percentage of it; -1 when the
+/// value is not one.
+priv fn opacity_of(v: str) -> i64 {
+    let t = lower(v.trim())
+    let pct = t.ends_with("%")
+    let num = if pct { t[0..t.len() - 1].clone() } else { t.clone() }
+    let acc: i64 = 0
+    let places = 0u64
+    let dot = false
+    let seen = false
+    for i in 0..num.len() {
+        let c = num.byte(i)
+        if c == '.' && !dot { dot = true; continue }
+        if c < '0' || c > '9' { return -1 }
+        if dot {
+            if places < 3 { places += 1; acc = acc * 10 + (c - 48).to_i64() }
+        } else {
+            acc = acc * 10 + (c - 48).to_i64()
+            if acc > 100000 { acc = 100000 }
+        }
+        seen = true
+    }
+    if !seen { return -1 }
+    let scale = 1i64
+    let k = 0u64
+    while k < places { scale *= 10; k += 1 }
+    let a = if pct { acc * 255 / (scale * 100) } else { acc * 255 / scale }
+    std.num.min(std.num.max(a, 0), 255)
+}
+
+/// The direction a `to <side-or-corner>` gradient runs in, in degrees from
+/// the top clockwise; -1 when `t` is not one.
+priv fn to_deg(t: str) -> i64 {
+    let vert: i64 = -1
+    let horiz: i64 = -1
+    for part in t.split(" ") {
+        let p = lower(part.trim())
+        if p == "to" { continue }
+        if p == "top" { vert = 0; continue }
+        if p == "bottom" { vert = 1; continue }
+        if p == "left" { horiz = 0; continue }
+        if p == "right" { horiz = 1; continue }
+        return -1
+    }
+    if vert >= 0 && horiz >= 0 {
+        // A corner: forty-five degrees between the two sides.
+        if vert == 0 && horiz == 1 { return 45 }
+        if vert == 0 && horiz == 0 { return 315 }
+        if vert == 1 && horiz == 1 { return 135 }
+        return 225
+    }
+    if vert == 0 { return 0 }
+    if vert == 1 { return 180 }
+    if horiz == 1 { return 90 }
+    if horiz == 0 { return 270 }
+    -1
+}
+
+/// An angle as written -- deg, grad, rad or turn -- in degrees; -1 when it is
+/// not one.
+priv fn angle_deg(t: str) -> i64 {
+    let s = lower(t.trim())
+    if s.ends_with("deg") { return milli(s[0..s.len() - 3].clone()) / 1000 }
+    if s.ends_with("grad") { return milli(s[0..s.len() - 4].clone()) * 9 / 10000 }
+    if s.ends_with("turn") { return milli(s[0..s.len() - 4].clone()) * 360 / 1000 }
+    if s.ends_with("rad") {
+        let x = milli(s[0..s.len() - 3].clone())
+        return if x < 0 { -1 } else { x * 18 / 314 }
+    }
+    -1
+}
+
+/// A whole or decimal number in thousandths: 90 is 90000, .5 is 500; -1 when
+/// it is not one.
+priv fn milli(t: str) -> i64 {
+    let s = t.trim()
+    if s.len() == 0 { return -1 }
+    let neg = s.byte(0) == '-'
+    let acc: i64 = 0
+    let places = 0u64
+    let dot = false
+    let seen = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' && !dot { dot = true; continue }
+        if c < '0' || c > '9' { return -1 }
+        if dot { if places < 3 { places += 1; acc = acc * 10 + (c - 48).to_i64() } }
+        else { acc = acc * 10 + (c - 48).to_i64(); if acc > 10000000 { acc = 10000000 } }
+        seen = true
+    }
+    if !seen { return -1 }
+    let scale = 1i64
+    let k = 0u64
+    while k < places { scale *= 10; k += 1 }
+    let v = acc * 1000 / scale
+    if neg { -v } else { v }
+}
+
+/// The gradient of a `linear-gradient(...)` value, or none when the value is
+/// not one: an angle or a `to` direction, then colour stops with their
+/// positions, spread evenly when a stop names none.
+priv fn grad_of(v: str) -> Option<Grad> {
+    let t = v.trim()
+    let lt = lower(t)
+    if !lt.starts_with("linear-gradient(") || !t.ends_with(")") { return .None }
+    let inner = t[16..t.len() - 1].clone()
+    let parts = commas(inner)
+    if parts.len() == 0 || parts.len() > 16 { return .None }
+    let angle: i64 = 180
+    let first = 0u64
+    let head = parts[0].trim()
+    let hl = lower(head)
+    if hl.starts_with("to ") {
+        let d = to_deg(head)
+        if d >= 0 { angle = d; first = 1 }
+    } else if parts.len() > 1 {
+        // The head is the angle: 90deg, .5turn, 1.2rad or a bare number.
+        let cut = head.find("deg") ?? 0
+        let d = if cut > 0 { angle_deg(head[0..cut + 3].clone()) } else { angle_deg(head) }
+        let d2 = if d >= 0 { d } else { milli(head) / 1000 }
+        if d2 >= 0 { angle = d2; first = 1 }
+    }
+    let stops: Vec<Stop> = Vec.new()
+    let n = parts.len()
+    for i in first..n {
+        let s = parts[i].trim()
+        if s.len() == 0 { continue }
+        // A stop is a colour, and may carry its position behind it.
+        let pos_at: i64 = -1
+        let pos_pct = false
+        let col_txt = s.clone()
+        let words = s.split(" ")
+        if words.len() >= 2 {
+            let last = words[words.len() - 1]
+            let ll = lower(last)
+            if ll.ends_with("%") || ll.ends_with("px") {
+                let cut = if ll.ends_with("%") { last[0..last.len() - 1].clone() } else { last[0..last.len() - 2].clone() }
+                let x = milli(cut)
+                if x >= 0 { pos_at = if ll.ends_with("%") { x / 10 } else { x / 1000 }; pos_pct = ll.ends_with("%"); col_txt = s[0..s.len() - last.len()].trim() }
+            }
+        }
+        let col = color_of(col_txt)
+        if col is .None { continue }
+        if pos_at < 0 {
+            // Evenly spread: the i'th of the stops that name none.
+            let even = stops.len().to_i64()
+            let total = (n - first).to_i64()
+            pos_at = if total > 1 { even * 10000 / (total - 1) } else { 0 }
+            pos_pct = true
+        }
+        if col is .Some(z) { stops.push(Stop { at: pos_at, pct: pos_pct, col: z }) }
+    }
+    if stops.len() == 0 { return .None }
+    .Some(Grad { angle: angle, stops: stops })
+}
+
+/// One number of a transform function: its value in thousandths, as pixels or
+/// as a share of a percent; (-1, false) when it is not one.
+priv fn xf_num(v: str) -> (i64, bool) {
+    let t = v.trim()
+    if t.len() == 0 { return (-1, false) }
+    let neg = t.byte(0) == '-'
+    let i: u64 = if neg || t.byte(0) == '+' { 1 } else { 0 }
+    let acc: i64 = 0
+    let places = 0u64
+    let dot = false
+    let seen = false
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' && !dot { dot = true; i += 1; continue }
+        if c < '0' || c > '9' { break }
+        if dot { if places < 3 { places += 1; acc = acc * 10 + (c - 48).to_i64() } } else { acc = acc * 10 + (c - 48).to_i64(); if acc > 1000000 { acc = 1000000 } }
+        seen = true
+        i += 1
+    }
+    if !seen { return (-1, false) }
+    let unit = t[i..t.len()].clone()
+    let pct = unit == "%"
+    if unit != "%" && unit != "px" && unit.len() > 0 { return (-1, false) }
+    let scale = 1i64
+    let k = 0u64
+    while k < places { scale *= 10; k += 1 }
+    let v2 = acc * 1000 / scale
+    let out = if neg { -v2 } else { v2 }
+    (std.num.min(std.num.max(out, -100000000), 100000000), pct)
+}
+
+/// The transform functions of a `transform` value: translate, translateX,
+/// translateY and scale, in order; anything else is dropped, and never past
+/// eight of them.
+priv fn xform_list(v: str) -> Vec<XForm> {
+    let out: Vec<XForm> = Vec.new()
+    let t = v.trim()
+    let i: u64 = 0
+    while i < t.len() && out.len() < 8 {
+        let c = t.byte(i)
+        if c == ' ' || c == ',' || c == '\t' { i += 1; continue }
+        // A function: its name, then its args in brackets.
+        let s = i
+        while i < t.len() && ((t.byte(i) >= 'a' && t.byte(i) <= 'z') || (t.byte(i) >= 'A' && t.byte(i) <= 'Z') || t.byte(i) == '-') { i += 1 }
+        let name = lower(t[s..i].clone())
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+        if i >= t.len() || t.byte(i) != '(' { i = s + 1; continue }
+        let close = t.find_from(")", i) ?? t.len()
+        let args = t[i + 1..close].clone()
+        i = close + 1
+        let parts = commas(args)
+        if name == "translate" {
+            if parts.len() >= 1 {
+                let (x, px) = xf_num(parts[0])
+                let (y, py) = if parts.len() >= 2 { xf_num(parts[1]) } else { (0i64, false) }
+                if x > -100000000 && x < 100000000 { out.push(.Move(x, px, y, py)) }
+            }
+        } else if name == "translatex" {
+            if parts.len() >= 1 { let (x, p) = xf_num(parts[0]); if x > -100000000 && x < 100000000 { out.push(.MoveX(x, p)) } }
+        } else if name == "translatey" {
+            if parts.len() >= 1 { let (y, p) = xf_num(parts[0]); if y > -100000000 && y < 100000000 { out.push(.MoveY(y, p)) } }
+        } else if name == "scale" {
+            if parts.len() >= 1 {
+                let (n, _) = xf_num(parts[0])
+                if n > -10000 && n < 10000 { out.push(.Scale(n)) }
+            }
+        }
+    }
+    out
+}
+
+/// A whole number with an optional sign; 0 when it is not one.
+priv fn num_of(t: str) -> i64 {
+    let neg = t.starts_with("-")
+    let acc: i64 = 0
+    let i: u64 = if neg || t.starts_with("+") { 1 } else { 0 }
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        acc = std.num.min(acc * 10 + (t.byte(i) - 48).to_i64(), 1000000)
+        i += 1
+    }
+    if neg { -acc } else { acc }
+}
+
+/// The counters of a `counter-reset` or `counter-increment` value: each name
+/// in turn, with the step after it or `step` when it has none.
+priv fn ctr_list(v: str, step: i64) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = Vec.new()
+    let t = v.trim()
+    let i: u64 = 0
+    while i < t.len() && out.len() < 8 {
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == ',') { i += 1 }
+        if i >= t.len() { break }
+        let s = i
+        while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '\t' && t.byte(i) != ',' { i += 1 }
+        let name = t[s..i].clone()
+        if name.len() == 0 { continue }
+        let step2 = step
+        let j = i
+        while j < t.len() && (t.byte(j) == ' ' || t.byte(j) == '\t') { j += 1 }
+        let s2 = j
+        while j < t.len() && ((t.byte(j) >= '0' && t.byte(j) <= '9') || t.byte(j) == '-') { j += 1 }
+        if j > s2 { step2 = std.num.max(std.num.min(num_of(t[s2..j].clone()), -1000), 1000) }
+        out.push((name, step2))
+        i = j
+    }
+    out
+}
+
+/// The shadows of a box-shadow value: up to four, each a colour and up to
+/// four lengths -- x, y, blur and spread. An `inset` one is dropped: the
+/// engine does not draw shadows inside a box.
+priv fn shadow_list(v: str, own: u64, root: u64, containing: u64, vw: i64, vh: i64) -> Vec<Shadow> {
+    let out: Vec<Shadow> = Vec.new()
+    for part in commas(v) {
+        if out.len() >= 4 { break }
+        let t = part.trim()
+        if t.len() == 0 { continue }
+        let inset = false
+        let col = NO_COLOR
+        let lens: Vec<i64> = Vec.new()
+        for word in t.split(" ") {
+            let w = word.trim()
+            if w.len() == 0 { continue }
+            let lw = lower(w)
+            if lw == "inset" { inset = true; continue }
+            if lw == "transparent" { col = NO_COLOR; continue }
+            if color_of(w) is .Some(z) { col = z; continue }
+            let x = length_of(w, own, root, containing, vw, vh)
+            if x >= 0 && lens.len() < 4 { lens.push(x) }
+        }
+        if inset { continue }
+        let dx = if lens.len() > 0 { std.num.min(lens[0], 1000) } else { 0 }
+        let dy = if lens.len() > 1 { std.num.min(lens[1], 1000) } else { 0 }
+        let blur = if lens.len() > 2 { std.num.min(lens[2].to_u64(), 32) } else { 0 }
+        let spread = if lens.len() > 3 { std.num.min(lens[3], 100) } else { 0 }
+        out.push(Shadow { dx: dx, dy: dy, blur: blur, spread: spread, col: col })
+    }
+    out
 }
 
 /// One offset of a positioned element: its pixels, or UNSET for auto.
@@ -2052,6 +2502,76 @@ priv fn offset_of(v: str, own: u64, root: u64, containing: u64, vw: i64, vh: i64
     if t == "auto" { return UNSET }
     let x = length_of(v, own, root, containing, vw, vh)
     if x == -1 { UNSET } else { x }
+}
+
+/// The radii of one border-radius value: up to four of them, each a length
+/// in pixels, or a percentage in hundredths of a percent where the bit says
+/// so. The part after a `/` stands as its first value: the engine draws one
+/// radius per corner.
+priv fn radius_list(v: str, own: u64, root: u64, containing: u64, vw: i64, vh: i64) -> (Vec<i64>, Vec<bool>) {
+    let vals: Vec<i64> = Vec.new()
+    let pcts: Vec<bool> = Vec.new()
+    let t = v.trim()
+    let cut = t.find("/") ?? t.len()
+    for part in t[0..cut].trim().split(" ") {
+        if vals.len() >= 4 { break }
+        let p = part.trim()
+        if p.len() == 0 { continue }
+        if p.ends_with("%") {
+            // A share of the box, to hundredths of a percent: 12.5% is 1250.
+            let num = p[0..p.len() - 1].trim()
+            let acc: i64 = 0
+            let places = 0u64
+            let dot = false
+            let seen = false
+            for i in 0..num.len() {
+                let ch = num.byte(i)
+                if ch == '.' && !dot { dot = true; continue }
+                if ch < '0' || ch > '9' { break }
+                if dot {
+                    if places < 2 { places += 1; acc = acc * 10 + (ch - 48).to_i64() }
+                } else {
+                    acc = acc * 10 + (ch - 48).to_i64()
+                    if acc > 100000 { acc = 100000 }
+                }
+                seen = true
+            }
+            if !seen { continue }
+            let hundredths = acc * 100
+            let k = 0u64
+            while k < places { hundredths /= 10; k += 1 }
+            vals.push(std.num.min(hundredths, 10000000))
+            pcts.push(true)
+            continue
+        }
+        let x = length_of(p, own, root, containing, vw, vh)
+        if x < 0 { continue }
+        vals.push(std.num.min(x, 100000))
+        pcts.push(false)
+    }
+    (vals, pcts)
+}
+
+/// Files the radii of a border-radius declaration into `c`: one value stands
+/// for all four corners, two for the pairs, three and four corner by corner;
+/// `corner` of 0..3 files one corner alone, -1 the shorthand.
+priv fn file_radii(mut c: Computed, vals: Vec<i64>, pcts: Vec<bool>, corner: i64) {
+    let n = vals.len()
+    if n == 0 { return }
+    if corner >= 0 {
+        c.rad[corner.to_u64()] = vals[0]
+        c.radp[corner.to_u64()] = pcts[0]
+        return
+    }
+    for i in 0..4u64 {
+        let k = if n == 1 { 0 }
+            else if n == 2 { if i % 2 == 0 { 0 } else { 1 } }
+            else if n == 3 { if i == 1 { 1 } else if i == 2 { 2 } else { 0 } }
+            else { i }
+        let q = std.num.min(k, n - 1)
+        c.rad[i] = vals[q]
+        c.radp[i] = pcts[q]
+    }
 }
 
 /// How far apart two 0xRRGGBB colours look, on the 0..255 scale a screen

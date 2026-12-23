@@ -249,6 +249,389 @@ fn isqrt(n: i64) -> i64 {
     y
 }
 
+/// The square root of `n * 4096`, so the result stands in 64ths of a pixel.
+fn isqrt64(n: i64) -> i64 {
+    isqrt(n * 4096)
+}
+
+/// Clamps the four corner radii to the rectangle, and scales them down
+/// together when two on a side would overlap, as the CSS standard says.
+fn scale_radii(r: Rect, rad: [i64; 4]) -> [i64; 4] {
+    let cap = min_i64(max_i64(r.w, 0) / 2, max_i64(r.h, 0) / 2)
+    let out: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        out[i] = min_i64(max_i64(rad[i], 0), cap)
+    }
+    // Two radii on one side together more than the side: all scale by the
+    // smallest share, in 64ths.
+    let f = 64i64
+    let sides: [(i64, i64); 4] = [(out[0] + out[1], r.w), (out[1] + out[2], r.h), (out[2] + out[3], r.w), (out[3] + out[0], r.h)]
+    for s in sides {
+        if s.0 > s.1 && s.1 > 0 { f = min_i64(f, s.1 * 64 / s.0) }
+    }
+    if f < 64 { for i in 0..4u64 { out[i] = out[i] * f / 64 } }
+    out
+}
+
+/// The x extent of the rounded rectangle at row `y`, in 64ths of a pixel:
+/// the left and right edges of the row, or None when the row is outside.
+/// `rad` stands for the four corners: top-left, top-right, bottom-right,
+/// bottom-left.
+fn round_span(r: Rect, rad: [i64; 4], y: i64) -> Option<(i64, i64)> {
+    if y < r.y || y >= r.y + r.h { return .None }
+    let xl = r.x * 64
+    let xr = (r.x + r.w) * 64
+    if rad[0] > 0 && y < r.y + rad[0] {
+        // The top-left arc: one row into the corner.
+        let dy = r.y + rad[0] - y
+        let dx = isqrt64(rad[0] * rad[0] - dy * dy)
+        xl = max_i64(xl, (r.x + rad[0]) * 64 - dx)
+    }
+    if rad[1] > 0 && y < r.y + rad[1] {
+        let dy = r.y + rad[1] - y
+        let dx = isqrt64(rad[1] * rad[1] - dy * dy)
+        xr = min_i64(xr, (r.x + r.w - rad[1]) * 64 + dx)
+    }
+    if rad[3] > 0 && y >= r.y + r.h - rad[3] {
+        let dy = y - (r.y + r.h - rad[3])
+        let dx = isqrt64(rad[3] * rad[3] - dy * dy)
+        xl = max_i64(xl, (r.x + rad[3]) * 64 - dx)
+    }
+    if rad[2] > 0 && y >= r.y + r.h - rad[2] {
+        let dy = y - (r.y + r.h - rad[2])
+        let dx = isqrt64(rad[2] * rad[2] - dy * dy)
+        xr = min_i64(xr, (r.x + r.w - rad[2]) * 64 + dx)
+    }
+    if xr <= xl { return .None }
+    .Some((xl, xr))
+}
+
+/// Blends one pixel with `color` at alpha `a` (0..255).
+fn blend_a(mut c: Canvas, x: i64, y: i64, color: u32, a: i64) {
+    if a <= 0 { return }
+    let d = c.get(x, y)
+    let sr = ((color >> 16) & 0xFF).to_i64()
+    let sg = ((color >> 8) & 0xFF).to_i64()
+    let sb = (color & 0xFF).to_i64()
+    let dr = ((d >> 16) & 0xFF).to_i64()
+    let dg = ((d >> 8) & 0xFF).to_i64()
+    let db = (d & 0xFF).to_i64()
+    let aa = if a > 255 { 255 } else { a }
+    let nr = (sr * aa + dr * (255 - aa) + 127) / 255
+    let ng = (sg * aa + dg * (255 - aa) + 127) / 255
+    let nb = (sb * aa + db * (255 - aa) + 127) / 255
+    c.pixel(x, y, (nr.to_u32() << 16) | (ng.to_u32() << 8) | nb.to_u32())
+}
+
+/// Blends one pixel with a coverage of 0..64 sixty-fourths at `alpha`.
+fn blend_cov(mut c: Canvas, x: i64, y: i64, color: u32, cov: i64, alpha: u64) {
+    if cov <= 0 { return }
+    blend_a(mut c, x, y, color, cov * 4 * alpha.to_i64() / 255)
+}
+
+/// Fills the span [xl, xr) of one row, in 64ths of a pixel, with anti
+/// aliasing at both ends and the whole at `alpha`: the pixels whole inside
+/// the span, the two at the ends by how much of them lies inside.
+fn span_fill(mut c: Canvas, y: i64, xl: i64, xr: i64, color: u32, alpha: u64) {
+    if xr <= xl { return }
+    let i0 = if xl >= 0 { xl / 64 } else { -((63 - xl) / 64) }
+    let i1 = if xr - 1 >= 0 { (xr - 1) / 64 } else { -((63 - (xr - 1)) / 64) }
+    let x = i0
+    while x <= i1 {
+        let a = max_i64(x * 64, xl)
+        let b = min_i64(x * 64 + 63, xr - 1)
+        let cov = b - a + 1
+        if cov >= 64 {
+            if alpha >= 255 { c.pixel(x, y, color) } else { blend_cov(mut c, x, y, color, 64, alpha) }
+        } else { blend_cov(mut c, x, y, color, cov, alpha) }
+        x += 1
+    }
+}
+
+/// Fills the rounded rectangle with anti-aliased edges at `alpha`. A corner
+/// with a radius of 0 stays square; all four zero is a plain fill.
+pub fn Canvas.rafill(mut c: Canvas, r: Rect, rad: [i64; 4], color: u32, alpha: u64) {
+    let r = clamp_rect(r)
+    if r.w <= 0 || r.h <= 0 { return }
+    if alpha == 0 { return }
+    if rad[0] <= 0 && rad[1] <= 0 && rad[2] <= 0 && rad[3] <= 0 {
+        if alpha >= 255 { c.fill(r, color) } else { c.blend(r, color, alpha) }
+        return
+    }
+    let rad = scale_radii(r, rad)
+    let y0 = max_i64(r.y, c.clip.y)
+    let y1 = min_i64(r.y + r.h, c.clip.y + c.clip.h)
+    let y = y0
+    while y < y1 {
+        let sp = round_span(r, rad, y)
+        if sp is .Some(t) { span_fill(mut c, y, t.0, t.1, color, alpha) }
+        y += 1
+    }
+}
+
+/// The border band of a rounded rectangle: between its curve and the same
+/// curve inset by `w` pixels, anti-aliased at both edges, at `alpha`.
+pub fn Canvas.rframe(mut c: Canvas, r: Rect, rad: [i64; 4], w: i64, color: u32, alpha: u64) {
+    let r = clamp_rect(r)
+    if r.w <= 0 || r.h <= 0 || w <= 0 { return }
+    if alpha == 0 { return }
+    if rad[0] <= 0 && rad[1] <= 0 && rad[2] <= 0 && rad[3] <= 0 { c.frame_a(r, color, alpha); return }
+    let rad = scale_radii(r, rad)
+    let ir = Rect.inset(r, w)
+    let irad: [i64; 4] = [max_i64(rad[0] - w, 0), max_i64(rad[1] - w, 0), max_i64(rad[2] - w, 0), max_i64(rad[3] - w, 0)]
+    let y0 = max_i64(r.y, c.clip.y)
+    let y1 = min_i64(r.y + r.h, c.clip.y + c.clip.h)
+    let y = y0
+    while y < y1 {
+        let os = round_span(r, rad, y)
+        if os is .Some(t) {
+            let inner = if ir.w > 0 && ir.h > 0 { round_span(ir, irad, y) } else { Option<(i64, i64)>.None }
+            if inner is .Some(it) {
+                // The band is what the outer span leaves of the inner one.
+                span_fill(mut c, y, t.0, it.0, color, alpha)
+                span_fill(mut c, y, it.1, t.1, color, alpha)
+            } else {
+                // The row is all band.
+                span_fill(mut c, y, t.0, t.1, color, alpha)
+            }
+        }
+        y += 1
+    }
+}
+
+/// A 1 pixel outline of r, blended at `alpha`.
+pub fn Canvas.frame_a(mut c: Canvas, r: Rect, color: u32, alpha: u64) {
+    if alpha >= 255 { c.frame(r, color); return }
+    let r = clamp_rect(r)
+    if r.w <= 0 || r.h <= 0 || alpha == 0 { return }
+    let xe = r.x + r.w
+    let ye = r.y + r.h
+    for x in r.x..xe {
+        blend_cov(mut c, x, r.y, color, 64, alpha)
+        blend_cov(mut c, x, ye - 1, color, 64, alpha)
+    }
+    for y in r.y..ye {
+        blend_cov(mut c, r.x, y, color, 64, alpha)
+        blend_cov(mut c, r.x + r.w - 1, y, color, 64, alpha)
+    }
+}
+
+/// The sine and cosine of `deg` degrees, in 64ths of a unit: the direction
+/// a gradient runs in. From the series, so no library is wanted.
+pub fn dir64(deg: i64) -> (i64, i64) {
+    let d = deg % 360
+    if d < 0 { d += 360 }
+    let r = d.to_f64() * 0.017453292519943295
+    let s = sin_f(r)
+    let c = cos_f(r)
+    let sr = if s >= 0.0 { s * 64.0 + 0.5 } else { s * 64.0 - 0.5 }
+    let cr = if c >= 0.0 { c * 64.0 + 0.5 } else { c * 64.0 - 0.5 }
+    (sr.to_i64(), cr.to_i64())
+}
+
+priv fn sin_f(x: f64) -> f64 {
+    let v = x
+    while v > 3.141592653589793 { v -= 6.283185307179586 }
+    while v < -3.141592653589793 { v += 6.283185307179586 }
+    let x2 = v * v
+    let term = v
+    let acc = v
+    let n: f64 = 1.0
+    while n <= 6.0 {
+        term = -term * x2 / ((2.0 * n) * (2.0 * n + 1.0))
+        acc += term
+        n += 1.0
+    }
+    acc
+}
+
+priv fn cos_f(x: f64) -> f64 {
+    let v = x
+    while v > 3.141592653589793 { v -= 6.283185307179586 }
+    while v < -3.141592653589793 { v += 6.283185307179586 }
+    let x2 = v * v
+    let term = 1.0
+    let acc = 1.0
+    let n: f64 = 1.0
+    while n <= 6.0 {
+        term = -term * x2 / ((2.0 * n - 1.0) * (2.0 * n))
+        acc += term
+        n += 1.0
+    }
+    acc
+}
+
+/// The colour at `t` pixels along the gradient line, in 64ths: the stops
+/// stand in order, the pixels between two of them mix, and the ends stand as
+/// they are.
+priv fn stop_at(stops: [(i64, u32)], t: i64) -> u32 {
+    let n = stops.len()
+    if n == 0 { return 0 }
+    if t <= stops[0].0 { return stops[0].1 }
+    if t >= stops[n - 1].0 { return stops[n - 1].1 }
+    let i = 0u64
+    while i + 1 < n && stops[i + 1].0 <= t { i += 1 }
+    let (p0, c0) = stops[i]
+    let (p1, c1) = stops[i + 1]
+    if p1 <= p0 { return c1 }
+    let f = (t - p0) * 255 / (p1 - p0)
+    let ar = ((c0 >> 16) & 0xFF).to_i64()
+    let br = ((c1 >> 16) & 0xFF).to_i64()
+    let ag = ((c0 >> 8) & 0xFF).to_i64()
+    let bg = ((c1 >> 8) & 0xFF).to_i64()
+    let ab = (c0 & 0xFF).to_i64()
+    let bb = (c1 & 0xFF).to_i64()
+    let r = std.num.min(std.num.max(ar + (br - ar) * f / 255, 0), 255)
+    let g = std.num.min(std.num.max(ag + (bg - ag) * f / 255, 0), 255)
+    let bl = std.num.min(std.num.max(ab + (bb - ab) * f / 255, 0), 255)
+    ((r.to_u32() << 16) | (g.to_u32() << 8) | bl.to_u32())
+}
+
+/// The colour of the linear gradient at one pixel: `angle` degrees from the
+/// top of the box clockwise, and the colour stops as pixels along the
+/// gradient line, in 64ths of a pixel, from its start.
+pub fn grad_at(r: Rect, angle: i64, stops: [(i64, u32)], x: i64, y: i64) -> u32 {
+    if stops.len() == 0 { return 0 }
+    let (si, co) = dir64(angle)
+    let l64 = (r.w.abs() * si).abs() + (r.h.abs() * co).abs()
+    if l64 <= 0 { return 0 }
+    let cx = (r.x * 2 + r.w) * 32
+    let cy = (r.y * 2 + r.h) * 32
+    let half = l64 / 2
+    let dx = x * 64 - cx
+    let dy = y * 64 - cy
+    let t = (dx * si - dy * co) / 64 + half
+    stop_at(stops, t)
+}
+
+/// Fills `r` with a linear gradient, cut round at its corners and as opaque as
+/// `alpha` says.
+pub fn Canvas.lingrad(mut c: Canvas, r: Rect, rad: [i64; 4], alpha: u64, angle: i64, stops: [(i64, u32)]) {
+    let r = clamp_rect(r)
+    let rad = scale_radii(r, rad)
+    let round = rad[0] > 0 || rad[1] > 0 || rad[2] > 0 || rad[3] > 0
+    if r.w <= 0 || r.h <= 0 || stops.len() == 0 { return }
+    let (si, co) = dir64(angle)
+    // The gradient line runs through the centre, as long as the box reaches
+    // across in the direction.
+    let l64 = (r.w.abs() * si).abs() + (r.h.abs() * co).abs()
+    if l64 <= 0 { return }
+    let cx = (r.x * 2 + r.w) * 32
+    let cy = (r.y * 2 + r.h) * 32
+    let half = l64 / 2
+    let x0 = max_i64(r.x, c.clip.x)
+    let y0 = max_i64(r.y, c.clip.y)
+    let x1 = min_i64(r.x + r.w, c.clip.x + c.clip.w)
+    let y1 = min_i64(r.y + r.h, c.clip.y + c.clip.h)
+    let y = y0
+    while y < y1 {
+        let dy = y * 64 - cy
+        let x = x0
+        while x < x1 {
+            let dx = x * 64 - cx
+            let t = (dx * si - dy * co) / 64 + half
+            let cov = if round { min_i64(max_i64(32 - sdf_round(r, rad, x, y), 0), 64) * alpha.to_i64() / 64 } else { alpha.to_i64() }
+            if cov >= 255 { c.pixel(x, y, stop_at(stops, t)) }
+            else if cov > 0 { c.blend(Rect { x: x, y: y, w: 1, h: 1 }, stop_at(stops, t), cov.to_u64()) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// The distance from (x, y) to the rounded rectangle, in 64ths of a pixel:
+/// negative inside, positive outside. The radius of the corner the point
+/// stands beside stands for all four.
+priv fn sdf_round(r: Rect, rad: [i64; 4], x: i64, y: i64) -> i64 {
+    let cx = (r.x * 2 + r.w) * 32
+    let cy = (r.y * 2 + r.h) * 32
+    let dx = x * 64 - cx
+    let dy = y * 64 - cy
+    let rr64 = (if dx < 0 { if dy < 0 { rad[0] } else { rad[3] } } else { if dy < 0 { rad[1] } else { rad[2] } }) * 64
+    let hw = r.w * 32
+    let hh = r.h * 32
+    let qx = if dx < 0 { -dx } else { dx }
+    let qy = if dy < 0 { -dy } else { dy }
+    let ax = qx - (hw - rr64)
+    let ay = qy - (hh - rr64)
+    let mx = if ax > 0 { ax } else { 0 }
+    let my = if ay > 0 { ay } else { 0 }
+    let len = isqrt(mx * mx + my * my)
+    let mq = if ax > ay { ax } else { ay }
+    let inn = if mq < 0 { mq } else { 0 }
+    len + inn - rr64
+}
+
+/// The shadow a box casts: the rounded rectangle `r` blurred by `blur`
+/// pixels (never past 32), blended over what is already on the canvas. The
+/// edge falls from full at the border to nothing half a blur out, so the
+/// shadow is soft as a real one.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, rad: [i64; 4], blur: u64, color: u32, alpha: u64) {
+    if alpha == 0 { return }
+    let r = clamp_rect(r)
+    if r.w <= 0 || r.h <= 0 { return }
+    let bl = if blur > 32 { 32 } else { blur.to_i64() }
+    let band = (bl / 2 + 1) * 64
+    let x0 = max_i64(r.x - bl / 2 - 1, c.clip.x)
+    let y0 = max_i64(r.y - bl / 2 - 1, c.clip.y)
+    let x1 = min_i64(r.x + r.w + bl / 2 + 1, c.clip.x + c.clip.w)
+    let y1 = min_i64(r.y + r.h + bl / 2 + 1, c.clip.y + c.clip.h)
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let d = sdf_round(r, rad, x, y)
+            // A shadow of no blur stands hard at its edge, as Chromium's does.
+            let t = if bl == 0 { if d <= 0 { 255 } else { 0 } }
+                else if d <= -band { 255 } else if d >= band { 0 } else { (band - d) * 255 / (band * 2) }
+            let a = t * alpha.to_i64() / 255
+            if a > 0 { blend_a(mut c, x, y, color, a) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Paints the four corner squares of a rounded rectangle where the curve
+/// leaves them: what an overflow:hidden box with a radius shows outside its
+/// children. The edge at the curve is anti-aliased.
+pub fn Canvas.corner_cover(mut c: Canvas, r: Rect, rad: [i64; 4], color: u32) {
+    let r = clamp_rect(r)
+    if r.w <= 0 || r.h <= 0 { return }
+    let rad = scale_radii(r, rad)
+    let y0 = max_i64(r.y, c.clip.y)
+    let y1 = min_i64(r.y + r.h, c.clip.y + c.clip.h)
+    let y = y0
+    while y < y1 {
+        // Top-left corner: the cover is what lies left of the arc.
+        if rad[0] > 0 && y < r.y + rad[0] {
+            let dy = r.y + rad[0] - y
+            let dx = isqrt64(rad[0] * rad[0] - dy * dy)
+            let edge = (r.x + rad[0]) * 64 - dx
+            if edge > r.x * 64 { span_fill(mut c, y, r.x * 64, edge, color, 255) }
+        }
+        if rad[1] > 0 && y < r.y + rad[1] {
+            let dy = r.y + rad[1] - y
+            let dx = isqrt64(rad[1] * rad[1] - dy * dy)
+            let edge = (r.x + r.w - rad[1]) * 64 + dx
+            if edge < (r.x + r.w) * 64 { span_fill(mut c, y, edge, (r.x + r.w) * 64, color, 255) }
+        }
+        if rad[3] > 0 && y >= r.y + r.h - rad[3] {
+            let dy = y - (r.y + r.h - rad[3])
+            let dx = isqrt64(rad[3] * rad[3] - dy * dy)
+            let edge = (r.x + rad[3]) * 64 - dx
+            if edge > r.x * 64 { span_fill(mut c, y, r.x * 64, edge, color, 255) }
+        }
+        if rad[2] > 0 && y >= r.y + r.h - rad[2] {
+            let dy = y - (r.y + r.h - rad[2])
+            let dx = isqrt64(rad[2] * rad[2] - dy * dy)
+            let edge = (r.x + r.w - rad[2]) * 64 + dx
+            if edge < (r.x + r.w) * 64 { span_fill(mut c, y, edge, (r.x + r.w) * 64, color, 255) }
+        }
+        y += 1
+    }
+}
+
 /// Draws the segment (x0, y0)-(x1, y1) with Bresenham. Endpoints are clamped first, so the
 /// loop runs at most 200001 steps even for far-off endpoints; every pixel goes through pixel(),
 /// which clips.

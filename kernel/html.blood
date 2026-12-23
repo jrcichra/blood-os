@@ -37,6 +37,12 @@ pub struct Item {
     style: Style,
     scale: u64,
     link: i64,
+    /// The mark of a list item as a shape: 1 a disc, 2 a ring, 3 a square;
+    /// 0 when the text stands for it.
+    mark: i64 = 0,
+    /// The index into `Page.groups` of the faint box this stands in, -1 for
+    /// none.
+    grp: i64 = -1,
     /// TrueType layout: the font size in pixels (0 when the pixel font lays
     /// the run out), the mono face, weight and slant beyond the style, the
     /// colour and background, the measured width and height, the ascent,
@@ -50,20 +56,99 @@ pub struct Item {
     color: u32 = 0,
     bg: u32 = bloodos.css.NO_COLOR,
     underline: bool = false,
+    /// True when the page asked for a line through the text.
+    strike: bool = false,
+    /// The colour of the decoration; 0 stands for the run's own colour.
+    deco_col: u32 = 0,
+    /// Letter spacing in pixels, between two glyphs.
+    letter: i64 = 0,
     w: i64 = 0,
     h: i64 = 0,
     asc: i64 = 0,
     base: i64 = 0,
+    /// The opacity of the box the run stands in, 0..255.
+    alpha: u64 = 255,
+    /// True for a position:fixed run: it stays with the window when the page
+    /// scrolls.
+    fixed: bool = false,
+    /// The index into `Page.sticks` of the sticky box the run stands in, -1
+    /// for none.
+    stick: i64 = -1,
 }
+
+/// A box the page made faint: everything in it stands drawn at full into a
+/// buffer of its own, and the window blends the whole of it over the paper
+/// once, so a child over its own group's background is never blended twice.
+pub struct GroupRec {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    alpha: u64,
+}
+
+/// A mask over a box: the rectangle it cuts and the picture that does it,
+/// either stood in `svgs` or to be fetched by `src`.
+pub struct MaskRec { x: i64, y: i64, w: i64, h: i64, src: str, local: i64 = -1 }
 
 /// A block's background and solid border, drawn under its text.
 @derive(Copy)
-pub struct BoxDeco { x: i64, y: i64, w: i64, h: i64, bg: u32 = bloodos.css.NO_COLOR, border_col: u32 = bloodos.css.NO_COLOR, border_w: u64 = 0 }
+pub struct BoxDeco { x: i64, y: i64, w: i64, h: i64, bg: u32 = bloodos.css.NO_COLOR, border_col: u32 = bloodos.css.NO_COLOR, border_w: u64 = 0,
+    /// The four corner radii in pixels, top-left, top-right, bottom-right,
+    /// bottom-left; all 0 for square corners.
+    rad: [i64; 4] = [0, 0, 0, 0],
+    /// True for a position:fixed box: it stays with the viewport when the
+    /// page scrolls.
+    fixed: bool = false,
+    /// The opacity of the box and everything above it, 0..255.
+    alpha: u64 = 255,
+    /// The index into `Page.grads` of its linear-gradient background, -1 for
+    /// none; the background colour, if any, stands under it.
+    grad: i64 = -1,
+    /// The index into `Page.sticks` of the sticky box it stands in, -1 for
+    /// none.
+    stick: i64 = -1,
+    /// The index into `Page.masks` of the mask over its background, -1 for
+    /// none.
+    mask: i64 = -1,
+    /// The index into `Page.groups` of the faint box this stands in, -1 for
+    /// none.
+    grp: i64 = -1,
+}
+
+/// A linear-gradient of the page: the rectangle it fills, the direction it
+/// runs in, and its colour stops as pixels along the gradient line, from its
+/// start, in 64ths of a pixel.
+pub struct GradRec { x: i64, y: i64, w: i64, h: i64, angle: i64, stops: Vec<(i64, u32)> }
+
+/// One box-shadow of the page: the shape it casts -- the box's rectangle
+/// stood at its offset and grown by its spread -- with the curve of its
+/// corners, how far it blurs, and its colour.
+@derive(Copy)
+pub struct ShadowRec { x: i64, y: i64, w: i64, h: i64, rad: [i64; 4], blur: u64, col: u32, alpha: u64 = 255 }
+
+/// A rounded clip: an overflow:hidden box with a radius cuts its children at
+/// its curve. `cover` is the colour the corners outside the curve show.
+@derive(Copy)
+pub struct RoundClip { x: i64, y: i64, w: i64, h: i64, rad: [i64; 4], cover: u32 }
 
 /// A horizontal line, as drawn by `hr`.
-pub struct Rule { x: i64, y: i64, w: i64 }
+pub struct Rule { x: i64, y: i64, w: i64, alpha: u64 = 255, fixed: bool = false, stick: i64 = -1 }
+
+/// How far a sticky box has stood off from its place while the page scrolls:
+/// the box keeps its place until the window's top passes it, then sticks to
+/// the offset the page named, and no further than its containing block lets.
+pub fn stick_shift(p: Page, k: i64, top: i64) -> i64 {
+    if k < 0 || k.to_u64() >= p.sticks.len() { return 0 }
+    let s = p.sticks[k.to_u64()]
+    std.num.max(s.0, std.num.min(top + s.2, s.1)) - s.0
+}
 
 /// A laid out page: title, text items, rules, pictures, anchors and link targets.
+/// The pixels one page may rasterize or buffer in all -- eight megabytes of
+/// them at four bytes each: inline svgs, masks and fetched pictures together.
+pub const PX_BUDGET: u64 = 2 * 1024 * 1024
+
 pub struct Page {
     title: str,
     items: Vec<Item>,
@@ -79,6 +164,24 @@ pub struct Page {
     forms: Vec<Form>,
     /// Block backgrounds and borders, under the text.
     boxes: Vec<BoxDeco> = Vec.new(),
+    /// The rounded clips of the page, over everything inside them.
+    rounds: Vec<RoundClip> = Vec.new(),
+    /// The shadows the page's boxes cast, under every box.
+    shadows: Vec<ShadowRec> = Vec.new(),
+    /// The linear-gradients of the page's boxes.
+    grads: Vec<GradRec> = Vec.new(),
+    /// The sticky boxes of the page: the y they stand at, the y the bottom of
+    /// their containing block lets them reach, and the offset from the top of
+    /// the window they stick to.
+    sticks: Vec<(i64, i64, i64)> = Vec.new(),
+    /// The pictures of the inline `<svg>` elements, by index in `Picture`.
+    svgs: Vec<bloodos.image.Image> = Vec.new(),
+    /// The masks of the page's boxes, under the boxes they cut.
+    masks: Vec<MaskRec> = Vec.new(),
+    /// The faint boxes of the page, and the alpha of each of them.
+    groups: Vec<GroupRec> = Vec.new(),
+    /// The pixels the page rasterized itself, against the budget.
+    px: u64 = 0,
     /// The hrefs of the page's external stylesheets, in the order the page
     /// asks for them: `<link rel=stylesheet>` and every `@import`, so the
     /// window can fetch them and lay the page out again with them.
@@ -99,6 +202,32 @@ pub struct Picture {
     w: i64,
     h: i64,
     link: i64,
+    /// The opacity of the box the picture stands in, 0..255.
+    alpha: u64 = 255,
+    /// 1 for a background-image picture: tiled or stood over the rectangle
+    /// `bx, by, bw, bh` at the tile `tw, th`, from the offset `ox, oy`, as
+    /// `rep` says. 0 for an `<img>` of its own.
+    mode: u64 = 0,
+    bx: i64 = 0,
+    by: i64 = 0,
+    bw: i64 = 0,
+    bh: i64 = 0,
+    ox: i64 = 0,
+    oy: i64 = 0,
+    tw: i64 = 0,
+    /// The index into `Page.masks` of the mask over the box the picture
+    /// stands in, -1 for none.
+    mask: i64 = -1,
+    /// The index into `Page.sticks` of the sticky box the picture stands in,
+    /// -1 for none.
+    stick: i64 = -1,
+    /// True for a position:fixed picture: it stays with the window.
+    fixed: bool = false,
+    /// The index into `Page.svgs` of an inline `<svg>`: -1 for a picture the
+    /// window fetches.
+    local: i64 = -1,
+    th: i64 = 0,
+    rep: u64 = 0,
 }
 
 /// What a form field is, and how the window draws and edits it.
@@ -149,6 +278,30 @@ pub struct Field {
     /// False when the page has more fields or forms than the browser will use:
     /// it is drawn, but not typed in and not sent.
     usable: bool,
+    /// The look the page's CSS gave the field. NO_COLOR and 0 stand for "the
+    /// machine's own look": a plain field of the window's colours.
+    bg: u32 = bloodos.css.NO_COLOR,
+    border_col: u32 = bloodos.css.NO_COLOR,
+    border_w: u64 = 0,
+    /// The four corner radii in pixels, top-left, top-right, bottom-right,
+    /// bottom-left.
+    rad: [i64; 4] = [0, 0, 0, 0],
+    /// The text colour and size, 0 for the window's own.
+    color: u32 = 0,
+    fsize: u64 = 0,
+    /// The words shown while the field is empty.
+    placeholder: str = "",
+    /// How far the text keeps from the left, right and top edge: border and
+    /// padding when the page said, the window's own insets when it did not.
+    padl: i64 = 4,
+    /// True for a field of a position:fixed box: it stays with the window.
+    fixed: bool = false,
+    /// The index into `Page.sticks` of the sticky box the field stands in.
+    stick: i64 = -1,
+    padr: i64 = 4,
+    padt: i64 = 2,
+    /// The opacity of the box the field stands in, 0..255.
+    alpha: u64 = 255,
 }
 
 /// One `<form>` of the page: where it sends and how.
@@ -1502,25 +1655,33 @@ pub fn render(html: [u8], width: i64) -> Page { render_with(html, width, Vec.new
 
 /// The index of the picture under the point (x, y), or .None; a picture whose
 /// link is not -1 is a link the window can follow.
-pub fn Page.image_at(p: Page, x: i64, y: i64) -> Option<u64> {
+pub fn Page.image_at(p: Page, x: i64, y: i64, top: i64) -> Option<u64> {
     for i in 0..p.images.len() {
         let im = p.images[i]
-        if x >= im.x && x < im.x + im.w && y >= im.y && y < im.y + im.h { return .Some(i) }
+        // The picture stands where it is drawn: with the window when fixed,
+        // with its sticky box, and with the page otherwise.
+        let dy = if im.fixed { top } else { stick_shift(p, im.stick, top) }
+        let iy = y - dy
+        if x >= im.x && x < im.x + im.w && iy >= im.y && iy < im.y + im.h { return .Some(i) }
     }
     .None
 }
 
 /// The link target under the point (x, y), or .None. Items are 8x16 pixels at
 /// their scale; link runs answer with their target.
-pub fn Page.link_at(p: Page, x: i64, y: i64) -> Option<str> {
+pub fn Page.link_at(p: Page, x: i64, y: i64, top: i64) -> Option<str> {
     for it in p.items {
         if it.link < 0 { continue }
-        if x < it.x || y < it.y { continue }
+        // The run stands where it is drawn: with the window when fixed, with
+        // its sticky box, and with the page otherwise.
+        let dy = if it.fixed { top } else { stick_shift(p, it.stick, top) }
+        let iy = y - dy
+        if x < it.x || iy < it.y { continue }
         // The run's own measured width and height, or the pixel font's box.
         let iw: i64 = if it.w > 0 { it.w } else { char_count(it.text).to_i64() * 8 * it.scale.to_i64() }
         let ih: i64 = if it.h > 0 { it.h } else { 16 * it.scale.to_i64() }
         if x >= it.x + iw { continue }
-        if y >= it.y + ih { continue }
+        if iy >= it.y + ih { continue }
         if it.link.to_u64() >= p.links.len() { continue }
         return .Some(p.links[it.link.to_u64()].clone())
     }

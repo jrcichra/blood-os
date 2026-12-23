@@ -1,0 +1,745 @@
+/// Tests for the visual details the browser draws: radii, styled fields,
+/// shadows, opacity, gradients, pictures behind, transforms, list marks and
+/// placed boxes. They lay pages out with `render_fonts` and check the numbers
+/// the engine files, and the drawing side on a plain canvas.
+///
+/// The speed bench at the end pins the rule that redrawing a page must not
+/// get slower than 20 per cent: it writes its timings to build/perf-style.txt.
+namespace bloodos.html
+
+/// The bytes of `s`, for the render helpers.
+priv fn slb(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "style: border-radius files the four corners" {
+    // One value stands for all four.
+    let p = render_with(slb("<div style=\"border-radius:10px;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p.boxes.len() == 1
+    assert p.boxes[0].rad[0] == 10
+    assert p.boxes[0].rad[1] == 10
+    assert p.boxes[0].rad[2] == 10
+    assert p.boxes[0].rad[3] == 10
+    // Two values: the pairs, top-left with bottom-right.
+    let p2 = render_with(slb("<div style=\"border-radius:10px 20px;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p2.boxes[0].rad[0] == 10
+    assert p2.boxes[0].rad[1] == 20
+    assert p2.boxes[0].rad[2] == 10
+    assert p2.boxes[0].rad[3] == 20
+    // Four values, corner by corner.
+    let p3 = render_with(slb("<div style=\"border-radius:1px 2px 3px 4px;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p3.boxes[0].rad[0] == 1
+    assert p3.boxes[0].rad[1] == 2
+    assert p3.boxes[0].rad[2] == 3
+    assert p3.boxes[0].rad[3] == 4
+    // One corner alone.
+    let p4 = render_with(slb("<div style=\"border-top-left-radius:5px;border-bottom-right-radius:7px;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p4.boxes[0].rad[0] == 5
+    assert p4.boxes[0].rad[1] == 0
+    assert p4.boxes[0].rad[2] == 7
+    assert p4.boxes[0].rad[3] == 0
+    // The slash form stands as its first value.
+    let p5 = render_with(slb("<div style=\"border-radius:12px / 30px;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p5.boxes[0].rad[0] == 12
+}
+
+test "style: a percentage radius stands for its share of the width" {
+    let p = render_with(slb("<div style=\"border-radius:10%;width:200px;height:80px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    // 10% of 200 is 20.
+    assert p.boxes[0].rad[0] == 20
+    assert p.boxes[0].rad[2] == 20
+    // A hostile share cannot trap: it is clamped, and the drawing scales it.
+    let p2 = render_with(slb("<div style=\"border-radius:500%;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p2.boxes[0].rad[0] <= 100000
+}
+
+test "style: overflow hidden with a radius cuts the children" {
+    let p = render_with(slb("<body style=\"background:#00ff00\"><div style=\"overflow:hidden;border-radius:20px;width:100px;height:40px;background:#ffeeee\"><div style=\"width:200px;height:80px;background:#0000ff\"></div></div></body>"), 320, Vec.new())
+    assert p.rounds.len() == 1
+    assert p.rounds[0].rad[0] == 20
+    assert p.rounds[0].w == 100
+    // The corners show the colour behind the box: the page's green.
+    assert p.rounds[0].cover == 0x00FF00
+    // Without a radius there is no round clip.
+    let p2 = render_with(slb("<div style=\"overflow:hidden;width:100px;height:40px\"><div style=\"width:200px;height:80px\"></div></div>"), 320, Vec.new())
+    assert p2.rounds.len() == 0
+}
+
+test "style: the rounded fill cuts the corners and softens them" {
+    let c = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.gfx.Canvas.rafill(mut c, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, [20, 20, 20, 20], 0xFF0000, 255)
+    // The very corner is off the curve, the middle is on.
+    assert c.get(0, 0) == 0x000000
+    assert c.get(32, 32) == 0xFF0000
+    // A pixel halfway along the curve is blended, not full: the edge is smooth.
+    let px = c.get(5, 6)
+    assert px != 0x000000
+    assert px != 0xFF0000
+    // The far corner is cut the same way, and the middle of an edge is full.
+    assert c.get(63, 63) == 0x000000
+    assert c.get(32, 1) == 0xFF0000
+    // A radius of zero is the plain fill.
+    let c2 = bloodos.gfx.Canvas.new(16, 16)
+    bloodos.gfx.Canvas.rafill(mut c2, bloodos.gfx.Rect { x: 0, y: 0, w: 16, h: 16 }, [0, 0, 0, 0], 0x00FF00, 255)
+    assert c2.get(0, 0) == 0x00FF00
+    assert c2.get(15, 15) == 0x00FF00
+}
+
+test "style: the rounded border is a band, and the cover paints the corners" {
+    let c = bloodos.gfx.Canvas.new(64, 64)
+    // A 2px border band on a radius-16 box: the corner is off, the band is on.
+    bloodos.gfx.Canvas.rframe(mut c, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, [16, 16, 16, 16], 2, 0x0000FF, 255)
+    assert c.get(0, 0) == 0x000000
+    assert c.get(32, 0) == 0x0000FF
+    assert c.get(0, 32) == 0x0000FF
+    assert c.get(32, 32) == 0x000000
+    // The cover paints what the curve leaves at the corners.
+    let c2 = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.gfx.Canvas.corner_cover(mut c2, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, [16, 16, 16, 16], 0xFFFFFF)
+    assert c2.get(0, 0) == 0xFFFFFF
+    assert c2.get(20, 20) == 0x000000
+    assert c2.get(32, 32) == 0x000000
+}
+
+/// A busy styled page: cards with borders and padding, words, a list, a
+/// table and a form, the kind of page the browser spends its time on.
+priv fn bench_page() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+<!doctype html><html><head><style>
+body{margin:8px;font-family:sans-serif}
+.card{border:1px solid #cccccc;padding:8px;margin:6px;background:#fafafa}
+.card p{margin:4px 0}
+.head{background:#204060;color:#ffffff;padding:6px;margin:0 0 6px 0}
+ul{margin:4px 0;padding-left:24px}
+td{padding:2px}
+</style></head><body>
+<div class="head"><h1 style="margin:0;font-size:20px">The evening post</h1></div>
+""")
+    for i in 1..40u64 {
+        b.push_str("<div class=\"card\"><p>Card ")
+        b.push_u64(i)
+        b.push_str(" — a paragraph of words long enough to wrap over two\nlines of the window now and then, so the line breaking has work to do.</p>\n")
+        b.push_str("<ul><li>One thing</li><li>Another thing</li><li>A third thing</li></ul>\n")
+        b.push_str("<table border=\"0\"><tr><th>Name</th><th>Value</th></tr><tr><td>alpha</td><td>1</td></tr><tr><td>beta</td><td>2</td></tr></table>\n")
+        b.push_str("<p><a href=\"/somewhere\">A link in the card</a> and some more words after it.</p>\n</div>\n")
+    }
+    b.push_str("</body></html>")
+    b.to_str() ?? ""
+}
+
+test "style: a form field takes the page's look" {
+    let p = render_with(slb("<form><input style=\"background:#ff0000;border:3px solid #0000ff;border-radius:6px;padding:5px;width:120px;height:30px;color:#00ff00;font-size:14px\" placeholder=\"type here\"></form>"), 320, Vec.new())
+    assert p.fields.len() == 1
+    let fd = p.fields[0]
+    assert fd.bg == 0xFF0000
+    assert fd.border_w == 3
+    assert fd.border_col == 0x0000FF
+    assert fd.rad[0] == 6
+    // The width and the height stand for the content, as box-sizing says.
+    assert fd.w == 136
+    assert fd.h == 46
+    assert fd.color == 0x00FF00
+    assert fd.fsize == 14
+    assert fd.placeholder == "type here"
+    // The text keeps the border and the padding away from the edge.
+    assert fd.padl == 8
+    assert fd.padr == 8
+    assert fd.padt == 8
+    // A textarea and a button take it too.
+    let p2 = render_with(slb("<form><textarea style=\"background:#101010;color:#00ff00\"></textarea><button style=\"background:#202080;color:#ffffff;border-radius:4px\">go</button></form>"), 320, Vec.new())
+    assert p2.fields.len() == 2
+    assert p2.fields[0].bg == 0x101010
+    assert p2.fields[0].color == 0x00FF00
+    assert p2.fields[1].bg == 0x202080
+    assert p2.fields[1].rad[0] == 4
+}
+
+test "style: a field the page left alone keeps the machine's look" {
+    let p = render_with(slb("<form><input name=q></form>"), 320, Vec.new())
+    let fd = p.fields[0]
+    assert fd.bg == bloodos.css.NO_COLOR
+    assert fd.border_w == 0
+    assert fd.rad[0] == 0
+    assert fd.rad[1] == 0
+    assert fd.rad[2] == 0
+    assert fd.rad[3] == 0
+    assert fd.color == 0
+    assert fd.fsize == 0
+    assert fd.placeholder == ""
+    assert fd.padl == 4
+    assert fd.padr == 4
+    assert fd.padt == 2
+    // A check box and a radio keep the machine's look even when styled.
+    let p2 = render_with(slb("<form><input type=checkbox style=\"background:#ff0000;border:4px solid #000000\"></form>"), 320, Vec.new())
+    assert p2.fields[0].bg == bloodos.css.NO_COLOR
+    assert p2.fields[0].border_w == 0
+}
+
+test "style: the browser draws a field the page styled" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/f.html", "<form><input style=\"background:#ff0000;border:2px solid #0000ff;width:100px;height:24px\" value=\"AB\"><input style=\"width:100px\" placeholder=\"AB\"></form>")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    for row in 0..16u64 {
+        glyphs[0x41u64 * 16 + row] = 0xFF
+        glyphs[0x42u64 * 16 + row] = 0xFF
+    }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = bloodos.browser.Browser.new()
+    bloodos.browser.open(mut b, fs, "file:///f.html", r)
+    assert b.page.fields.len() == 2
+    bloodos.browser.draw(mut c, f, r, b)
+    let p = bloodos.browser.page_rect(r)
+    let fd = b.page.fields[0]
+    let bx = bloodos.gfx.Rect { x: p.x + 4 + fd.x, y: p.y + fd.y - b.scroll, w: fd.w, h: fd.h }
+    // The page's red fills it and its blue border frames it.
+    assert c.get(bx.x + 24, bx.y + 22) == 0xFF0000
+    assert c.get(bx.x, bx.y) == 0x0000FF
+    // The second field is empty: its placeholder shows in grey.
+    let fd2 = b.page.fields[1]
+    let bx2 = bloodos.gfx.Rect { x: p.x + 4 + fd2.x, y: p.y + fd2.y - b.scroll, w: fd2.w, h: fd2.h }
+    let grey = false
+    for y in bx2.y..bx2.y + bx2.h {
+        for x in bx2.x + fd2.padl..bx2.x + fd2.padl + 32 {
+            if c.get(x, y) == 0x808080 { grey = true }
+        }
+    }
+    assert grey
+}
+
+test "style: box-shadow and opacity are computed" {
+    let p = render_with(slb("<div style=\"box-shadow:4px 6px 8px #000000, 0 0 2px red;width:100px;height:40px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p.shadows.len() == 2
+    // The first shadow stands at its offset over the box's own rectangle.
+    assert p.shadows[0].x == 12
+    assert p.shadows[0].y == 14
+    assert p.shadows[0].w == 100
+    assert p.shadows[0].h == 40
+    assert p.shadows[0].blur == 8
+    assert p.shadows[0].col == 0x000000
+    assert p.shadows[1].blur == 2
+    assert p.shadows[1].col == 0xFF0000
+    // `none` takes them away, and a spread grows the shape.
+    let p2 = render_with(slb("<div style=\"box-shadow:0 0 0 4px #000000;width:40px;height:20px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p2.shadows.len() == 1
+    assert p2.shadows[0].x == 4
+    assert p2.shadows[0].w == 48
+    let p3 = render_with(slb("<div style=\"box-shadow:2px 2px #000000;box-shadow:none;width:40px;height:20px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p3.shadows.len() == 0
+    // Opacity stands as 0..255 and fades the box and its children with it.
+    let p4 = render_with(slb("<div style=\"opacity:0.5;width:100px;height:40px;background:#ff0000\"><p style=\"margin:0\">hi</p></div>"), 320, Vec.new())
+    assert p4.boxes[0].alpha == 127
+    let faded = 0u64
+    for it in p4.items { if it.alpha == 127 { faded += 1 } }
+    assert faded == 1
+    // Two opacities above one box stand one under the other.
+    let p5 = render_with(slb("<div style=\"opacity:0.5\"><div style=\"opacity:0.5;background:#ff0000;width:20px;height:10px\"></div></div>"), 320, Vec.new())
+    assert p5.boxes[0].alpha == 127 * 127 / 255
+}
+
+test "style: the shadow is soft at its edge" {
+    let c = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.gfx.Canvas.fill(mut c, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, 0xFFFFFF)
+    bloodos.gfx.Canvas.shadow(mut c, bloodos.gfx.Rect { x: 16, y: 16, w: 32, h: 32 }, [0, 0, 0, 0], 8, 0x000000, 255)
+    // Inside the shape: full; a pixel at the edge: blended; far away: nothing.
+    assert c.get(32, 32) == 0x000000
+    let e = c.get(48, 32)
+    assert e != 0x000000
+    assert e != 0xFFFFFF
+    assert c.get(8, 8) == 0xFFFFFF
+    // A rounded shape blurs its corners the same way.
+    let c2 = bloodos.gfx.Canvas.new(64, 64)
+    bloodos.gfx.Canvas.fill(mut c2, bloodos.gfx.Rect { x: 0, y: 0, w: 64, h: 64 }, 0xFFFFFF)
+    bloodos.gfx.Canvas.shadow(mut c2, bloodos.gfx.Rect { x: 16, y: 16, w: 32, h: 32 }, [8, 8, 8, 8], 0, 0x000000, 255)
+    assert c2.get(32, 32) == 0x000000
+    assert c2.get(17, 17) == 0xFFFFFF
+}
+
+test "style: the browser fades a see-through box" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/op.html", "<div style=\"opacity:0.5;background:#ff0000;width:100px;height:40px\"></div>")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = bloodos.browser.Browser.new()
+    bloodos.browser.open(mut b, fs, "file:///op.html", r)
+    bloodos.browser.draw(mut c, f, r, b)
+    let p = bloodos.browser.page_rect(r)
+    // Half red over the white paper.
+    assert c.get(p.x + 4 + 20, p.y + 20) == 0xFF8080
+}
+
+test "style: a linear-gradient is computed and filed" {
+    let p = render_with(slb("<div style=\"background:linear-gradient(to right, red, blue);width:100px;height:20px\">x</div>"), 320, Vec.new())
+    assert p.grads.len() == 1
+    let g = p.grads[0]
+    assert g.angle == 90
+    assert g.stops.len() == 2
+    // To right: the line runs across the 100px box; the stops stand at 0 and 100px.
+    assert g.stops[0].0 == 0
+    assert g.stops[1].0 == 6400
+    // The box's deco points at the gradient.
+    let found = false
+    for bd in p.boxes { if bd.grad == 0 { found = true } }
+    assert found
+    // An angle and percentage stops: 45deg on a 100px square runs 9000 in 64ths.
+    let p2 = render_with(slb("<div style=\"background:linear-gradient(45deg, #ff0000 30%, #0000ff 70%);width:100px;height:100px\">x</div>"), 320, Vec.new())
+    assert p2.grads[0].angle == 45
+    assert p2.grads[0].stops[0].0 == 2700
+    assert p2.grads[0].stops[1].0 == 6300
+    // `to top` runs upwards, and a bare number is an angle.
+    let p3 = render_with(slb("<div style=\"background:linear-gradient(180deg, red, blue);width:20px;height:64px\">x</div>"), 320, Vec.new())
+    assert p3.grads[0].angle == 180
+    assert p3.grads[0].stops[1].0 == 64 * 64
+}
+
+test "style: a background-image is filed as a picture to fetch" {
+    let p = render_with(slb("<div style=\"background-image:url(tile.png);background-repeat:no-repeat;background-position:center;width:100px;height:40px\">x</div>"), 320, Vec.new())
+    assert p.images.len() == 1
+    let im = p.images[0]
+    assert im.mode == 1
+    assert im.src == "tile.png"
+    assert im.rep == 1
+    // An unknown size: the tile stands as the box, and centring leaves no offset.
+    assert im.tw == 100
+    assert im.th == 40
+    assert im.ox == 0
+    assert im.oy == 0
+    // Once the window knows the picture: auto keeps its size, centring offsets.
+    let sz: Vec<(str, u64, u64)> = Vec.new()
+    sz.push(("tile.png", 20, 10))
+    let p2 = render_with(slb("<div style=\"background-image:url(tile.png);background-position:center;width:100px;height:40px\">x</div>"), 320, sz)
+    assert p2.images[0].tw == 20
+    assert p2.images[0].th == 10
+    assert p2.images[0].ox == 40
+    assert p2.images[0].oy == 15
+    // Cover grows the tile past the box on one side.
+    let p3 = render_with(slb("<div style=\"background-image:url(tile.png);background-size:cover;width:100px;height:40px\">x</div>"), 320, sz)
+    assert p3.images[0].tw == 100
+    assert p3.images[0].th == 50
+    // Repeat stands all over the box.
+    let p4 = render_with(slb("<div style=\"background-image:url(tile.png);width:100px;height:40px\">x</div>"), 320, sz)
+    assert p4.images[0].rep == 0
+    assert p4.images[0].tw == 20
+}
+
+test "style: the browser paints a gradient" {
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/g.html", "<div style=\"background:linear-gradient(to right, #ff0000, #0000ff);width:200px;height:40px\"></div>")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = bloodos.browser.Browser.new()
+    bloodos.browser.open(mut b, fs, "file:///g.html", r)
+    bloodos.browser.draw(mut c, f, r, b)
+    let p = bloodos.browser.page_rect(r)
+    let left = c.get(p.x + 4 + 10, p.y + 20)
+    let right = c.get(p.x + 4 + 8 + 197, p.y + 20)
+    // Red at the start, blue at the end.
+    assert (left >> 16) > (left & 0xFF)
+    assert (right & 0xFF) > (right >> 16)
+    // The middle is a mix of the two.
+    let mid = c.get(p.x + 4 + 8 + 100, p.y + 20)
+    assert ((mid >> 16) & 0xFF) > 100
+    assert (mid & 0xFF) > 100
+}
+
+test "style: transform moves and scales a box" {
+    // A plain translate in pixels.
+    let p = render_with(slb("<div style=\"transform:translate(20px,30px);width:40px;height:20px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p.boxes[0].x == 28
+    assert p.boxes[0].y == 38
+    assert p.boxes[0].w == 40
+    // Percentages stand for a share of the box itself.
+    let p2 = render_with(slb("<div style=\"transform:translate(50%,100%);width:40px;height:20px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p2.boxes[0].x == 28
+    assert p2.boxes[0].y == 28
+    // A scale grows the box about its middle.
+    let p3 = render_with(slb("<div style=\"transform:scale(2);width:40px;height:20px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p3.boxes[0].w == 80
+    assert p3.boxes[0].h == 40
+    assert p3.boxes[0].x == -12
+    assert p3.boxes[0].y == -2
+    // The children go with it, doubled away from their place. The body has a
+    // rect of its own now, so the divs are picked out by their tag.
+    let (_, er) = render_rects(slb("<div style=\"transform:scale(2);width:40px;height:40px;background:#eeeeee\"><div style=\"width:10px;height:10px;background:#0000ff\"></div></div>"), 320, Vec.new(), Fonts { sans: .None, mono: .None }, 480)
+    let divs: Vec<bloodos.layout.ERec> = Vec.new()
+    for e in er { if e.tag == "div" { divs.push(e.clone()) } }
+    assert divs.len() == 2
+    assert divs[1].x == -12
+    assert divs[1].y == -12
+    assert divs[1].w == 20
+    assert divs[1].h == 20
+    // translateX and translateY stand alone; an unknown function is dropped.
+    let p4 = render_with(slb("<div style=\"transform:translateX(10px) rotate(3deg) translateY(5px);width:10px;height:10px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p4.boxes[0].x == 18
+    assert p4.boxes[0].y == 13
+    // A box the page left alone stands where it stood.
+    let p6 = render_with(slb("<div style=\"width:10px;height:10px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p6.boxes[0].x == 8
+    assert p6.boxes[0].y == 8
+    assert p6.boxes[0].w == 10
+}
+
+/// The bullet a list-style-type declaration asks for.
+priv fn bullet_of(d: str) -> u64 { bloodos.css.apply(bloodos.css.parse_decls(d), bloodos.css.Computed.base(), 16, 1000, 320, 480).bullet }
+
+/// The numbering a list-style-type declaration asks for.
+priv fn lst_of(d: str) -> u64 { bloodos.css.apply(bloodos.css.parse_decls(d), bloodos.css.Computed.base(), 16, 1000, 320, 480).lst }
+
+/// True when the page files a run of exactly these words.
+priv fn has_item(p: bloodos.html.Page, t: str) -> bool {
+    for it in p.items { if it.text == t { return true } }
+    false
+}
+
+test "style: list marks follow the page's list-style-type" {
+    // An ordered list numbers in the style the page named.
+    let p = render_with(slb("<ol style=\"list-style-type:lower-alpha\"><li>a<li>b<li>c</ol>"), 320, Vec.new())
+    assert has_item(p, "a.")
+    assert has_item(p, "b.")
+    assert has_item(p, "c.")
+    assert !has_item(p, "1.")
+    let p2 = render_with(slb("<ol style=\"list-style-type:upper-alpha\"><li>a<li>b</ol>"), 320, Vec.new())
+    assert has_item(p2, "A.")
+    assert has_item(p2, "B.")
+    let p3 = render_with(slb("<ol style=\"list-style-type:lower-roman\"><li>a<li>b<li>c<li>d</ol>"), 320, Vec.new())
+    assert has_item(p3, "i.")
+    assert has_item(p3, "ii.")
+    assert has_item(p3, "iv.")
+    let p4 = render_with(slb("<ol style=\"list-style-type:upper-roman\"><li>a<li>b<li>c<li>d</ol>"), 320, Vec.new())
+    assert has_item(p4, "IV.")
+    // Decimal is what an ordered list does when the page says nothing.
+    let p5 = render_with(slb("<ol><li>a<li>b</ol>"), 320, Vec.new())
+    assert has_item(p5, "1.")
+    assert has_item(p5, "2.")
+    // None leaves no mark at all.
+    let p6 = render_with(slb("<ol style=\"list-style-type:none\"><li>a</ol>"), 320, Vec.new())
+    assert !has_item(p6, "1.")
+    // An unordered list keeps its mark: the pixel font stands in with a star.
+    let p7 = render_with(slb("<ul><li>a</ul>"), 320, Vec.new())
+    assert has_item(p7, "*")
+    assert !has_item(p6, "*")
+    // And the face's own marks are what the style asks for.
+    assert bullet_of("list-style-type:disc") == 0
+    assert bullet_of("list-style-type:circle") == 1
+    assert bullet_of("list-style-type:square") == 2
+    assert bullet_of("list-style-type:none") == 3
+    assert lst_of("list-style-type:decimal") == 0
+    assert lst_of("list-style-type:lower-alpha") == 1
+    assert lst_of("list-style-type:upper-alpha") == 2
+    assert lst_of("list-style-type:lower-roman") == 3
+    assert lst_of("list-style-type:upper-roman") == 4
+}
+
+test "style: counters number a list from the page's own counting" {
+    let p = render_with(slb("<style>ol{counter-reset:s}li{counter-increment:s}li::before{content:counter(s) \"-\"}</style><ol><li>one<li>two<li>three</ol>"), 320, Vec.new())
+    assert has_item(p, "1-")
+    assert has_item(p, "2-")
+    assert has_item(p, "3-")
+    // The style of a counter is what the page asks for in the function.
+    let p2 = render_with(slb("<style>ol{counter-reset:i}li{counter-increment:i}li::before{content:counter(i, lower-roman) \"-\"}</style><ol><li>one<li>two</ol>"), 320, Vec.new())
+    assert has_item(p2, "i-")
+    assert has_item(p2, "ii-")
+    // A counter the page never resets stands at nothing.
+    let p3 = render_with(slb("<style>li::before{content:counter(z)}</style><ol><li>one</ol>"), 320, Vec.new())
+    assert has_item(p3, "0")
+}
+
+test "style: letter-spacing, decoration and text-overflow" {
+    // Letter spacing widens a run by the space between its glyphs.
+    let a = render_with(slb("<div style=\"width:300px\">aaaa</div>"), 320, Vec.new())
+    let b = render_with(slb("<div style=\"width:300px;letter-spacing:4px\">aaaa</div>"), 320, Vec.new())
+    assert b.items[0].w > a.items[0].w
+    assert b.items[0].w - a.items[0].w >= 12
+    assert b.items[0].letter == 4
+    // The gap between two words stands the spacing after its space too.
+    let g = render_with(slb("<div style=\"letter-spacing:4px\">a b</div>"), 320, Vec.new())
+    let h = render_with(slb("<div>a b</div>"), 320, Vec.new())
+    let gap_b = g.items[1].x - g.items[0].x - g.items[0].w
+    let gap_a = h.items[1].x - h.items[0].x - h.items[0].w
+    assert gap_b >= gap_a + 4
+    // A line through the text, in the colour the page chose for it.
+    let c = render_with(slb("<div style=\"text-decoration:line-through;text-decoration-color:#ff0000\">x</div>"), 320, Vec.new())
+    assert c.items[0].strike
+    assert c.items[0].deco_col == 0xFF0000
+    let d = render_with(slb("<div style=\"text-decoration:underline\">x</div>"), 320, Vec.new())
+    assert d.items[0].underline
+    assert !d.items[0].strike
+    // text-overflow cuts the run and stands an ellipsis in its place.
+    let e = render_with(slb("<div style=\"width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis\">aaaa bbbb cccc dddd eeee</div>"), 320, Vec.new())
+    assert has_item(e, "…")
+    let f = render_with(slb("<div style=\"width:60px;overflow:hidden;white-space:nowrap\">aaaa bbbb cccc dddd eeee</div>"), 320, Vec.new())
+    assert !has_item(f, "…")
+}
+
+test "style: sticky and fixed boxes keep their places while scrolling" {
+    // A sticky box stands in the flow at its place, and the window moves it
+    // once the page scrolls past it -- no further than its block lets.
+    let p = render_with(slb("<div style=\"height:30px\">a</div><div style=\"position:sticky;top:4px;height:20px;background:#eeeeee\">head</div><div style=\"height:200px\">x</div>"), 320, Vec.new())
+    assert p.sticks.len() == 1
+    let y0 = p.sticks[0].0
+    assert y0 == 38
+    assert p.sticks[0].2 == 4
+    // At no scroll it stands at its place; scrolled, it follows the window.
+    assert bloodos.browser.stick_shift(p, 0, 0) == 0
+    assert bloodos.browser.stick_shift(p, 0, 100) == 66
+    // Its own background carries the index of the sticky box.
+    assert p.boxes[0].stick == 0
+    // A sticky box with no top offset sticks to the top of the window.
+    let p2 = render_with(slb("<div style=\"position:sticky;height:20px;background:#eeeeee\">h</div><div style=\"height:100px\">x</div>"), 320, Vec.new())
+    assert p2.sticks[0].2 == 0
+    // A fixed box leaves the flow and stands with the window.
+    let p3 = render_with(slb("<div style=\"height:60px\">a</div><div style=\"position:fixed;top:0;height:20px;background:#eeeeee\">f</div>"), 320, Vec.new())
+    let fixed_box = false
+    for bd in p3.boxes { if bd.fixed { fixed_box = true } }
+    assert fixed_box
+    let fixed_run = false
+    for it in p3.items { if it.fixed { fixed_run = true } }
+    assert fixed_run
+    // The fixed box adds nothing to the page's height.
+    let p4 = render_with(slb("<div style=\"height:60px\">a</div><div style=\"position:fixed;top:0;height:20px;background:#eeeeee\">f</div>"), 320, Vec.new())
+    let p5 = render_with(slb("<div style=\"height:60px\">a</div>"), 320, Vec.new())
+    assert p4.height == p5.height
+}
+
+test "style: svg pictures stand in the page, and masks cut behind them" {
+    // An inline `<svg>` is rasterized once and filed as a picture of its own.
+    let p = render_with(slb("<svg width=\"30\" height=\"20\"><rect width=\"30\" height=\"20\" fill=\"#00ff00\"/></svg>"), 320, Vec.new())
+    assert p.svgs.len() == 1
+    assert p.svgs[0].width == 30
+    assert p.svgs[0].height == 20
+    let local = -2i64
+    for im in p.images { if im.src.len() == 0 { local = im.local } }
+    assert local == 0
+    // An `<img>` of an svg decodes like any other picture.
+    let svg = std.bytes.of_str("<svg width=\"8\" height=\"6\"><circle cx=\"4\" cy=\"3\" r=\"3\" fill=\"#ff0000\"/></svg>")
+    match bloodos.browser.decode_picture(svg) {
+        .Ok(i) => { assert i.width == 8; assert i.height == 6 }
+        .Err(_) => { assert false }
+    }
+    // A mask of a data: svg is rasterized at once; a mask of a url() stands
+    // for the window to fetch.
+    let mask = "url(data:image/svg+xml,%3Csvg%20width=%2220%22%20height=%2220%22%3E%3Ccircle%20cx=%2210%22%20cy=%2210%22%20r=%229%22%20fill=%22%23ffffff%22/%3E%3C/svg%3E)"
+    let p2 = render_with(slb("<div style=\"width:40px;height:20px;background:#ff0000;mask-image:${mask}\">x</div>"), 320, Vec.new())
+    assert p2.masks.len() == 1
+    assert p2.masks[0].local >= 0
+    assert p2.boxes[0].mask == 0
+    let p3 = render_with(slb("<div style=\"width:40px;height:20px;background:#ff0000;mask-image:url(shape.svg)\">x</div>"), 320, Vec.new())
+    assert p3.masks.len() == 1
+    assert p3.masks[0].src == "shape.svg"
+    assert p3.masks[0].local == -1
+    // A box with no mask carries none.
+    let p4 = render_with(slb("<div style=\"width:40px;height:20px;background:#ff0000\">x</div>"), 320, Vec.new())
+    assert p4.masks.len() == 0
+    assert p4.boxes[0].mask == -1
+}
+
+test "style: a fixed or sticky box and everything in it stand together" {
+    // The box, its words and its links all carry the fixed mark.
+    let p = render_with(slb("<div style=\"position:fixed;top:10px;left:10px;height:20px;background:#eeeeee\"><a href=\"/x\">link</a></div><div style=\"height:100px\">x</div>"), 320, Vec.new())
+    let fixed_box = false
+    for bd in p.boxes { if bd.fixed { fixed_box = true } }
+    assert fixed_box
+    let link_y = -1i64
+    let link_x = -1i64
+    for it in p.items {
+        if it.fixed {
+            assert it.link >= 0
+            link_y = it.y
+            link_x = it.x
+        }
+    }
+    assert link_y >= 0
+    // A click finds the link where it stands, at any scroll.
+    assert bloodos.html.Page.link_at(p, link_x + 1, link_y + 200, 200) is .Some("/x")
+    assert bloodos.html.Page.link_at(p, link_x + 1, link_y + 200, 0) is .None
+    // The field of a fixed box carries the mark; of a sticky one its index.
+    let p2 = render_with(slb("<div style=\"position:fixed;top:0\"><form><input name=a></form></div>"), 320, Vec.new())
+    let ff = false
+    for fd in p2.fields { if fd.fixed { ff = true } }
+    assert ff
+    let p3 = render_with(slb("<div style=\"position:sticky;top:0\"><form><input name=a></form></div><div style=\"height:80px\">x</div>"), 320, Vec.new())
+    let stk = -2i64
+    for fd in p3.fields { stk = fd.stick }
+    assert stk == 0
+    // A rule and a picture of a fixed box stand with the window too.
+    let p4 = render_with(slb("<div style=\"position:fixed;top:0\"><hr></div>"), 320, Vec.new())
+    let fr = false
+    for ru in p4.rules { if ru.fixed { fr = true } }
+    assert fr
+}
+
+test "style: the redraw speed baseline" {
+    provide { std.sys.Host } {
+        let page = bench_page()
+        let pb = std.bytes.of_str(page)
+        let fonts = Fonts { sans: .None, mono: .None }
+        // Laying the page out, as a load or a resize does it.
+        let t0 = std.sys.Clock.now()
+        for _ in 0..20u64 { let _ = render_fonts(pb.view_of(), 688, Vec.new(), fonts.clone(), 480) }
+        let lay = (std.sys.Clock.now() - t0) / 20000
+        let lay2 = lay
+        // Drawing it, as every frame does.
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/bench.html", page)? } catch { _ => {} }
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        for row in 0..16u64 {
+            glyphs[0x41u64 * 16 + row] = 0xFF
+            glyphs[0x42u64 * 16 + row] = 0xFF
+        }
+        let f = bloodos.gfx.Font.new(glyphs)
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        let b = bloodos.browser.Browser.new()
+        bloodos.browser.open(mut b, fs, "file:///bench.html", r)
+        let t1 = std.sys.Clock.now()
+        for _ in 0..300u64 { bloodos.browser.draw(mut c, f, r, b) }
+        let drw = (std.sys.Clock.now() - t1) / 300000
+        let out = std.bytes.Bytes.new()
+        out.push_str("layout us per page: $lay2\ndraw us per frame: $drw\n")
+        try { std.sys.Fs.write("build/perf-style.txt", out.into_vec())? } catch { _ => {} }
+    }
+}
+test "style: fields take Chromium's own padding and stand cut to their radius" {
+    // A textarea and a select with no padding of their own stand the two
+    // pixels Chromium gives them; a text input keeps its four.
+    let html = "<form><input style=\"width:40px;height:20px\"><textarea style=\"width:40px;height:20px\"></textarea><select style=\"width:40px;height:20px\"><option>a</option></select></form>"
+    let p = render_with(slb(html), 320, Vec.new())
+    assert p.fields.len() >= 3
+    let t = -1i64
+    let s = -1i64
+    let i = -1i64
+    let k = 0u64
+    while k < p.fields.len() {
+        let fd = p.fields[k]
+        if fd.kind == bloodos.html.FieldKind.TextArea { t = k.to_i64() }
+        if fd.kind == bloodos.html.FieldKind.Select { s = k.to_i64() }
+        if fd.kind == bloodos.html.FieldKind.Text { i = k.to_i64() }
+        k += 1
+    }
+    assert t >= 0 && s >= 0 && i >= 0
+    assert p.fields[t.to_u64()].padl == 2
+    assert p.fields[s.to_u64()].padl == 2
+    assert p.fields[i.to_u64()].padl == 4
+}
+
+test "style: the ellipsis ends inside the padding edge of its box" {
+    let html = "<div style=\"width:200px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border:1px solid #cccccc;padding:1px 4px\">this line is much too long for its box and the ellipsis stands in for the tail</div>"
+    let p = render_with(slb(html), 320, Vec.new())
+    let n = 0u64
+    let k = 0u64
+    while k < p.items.len() {
+        let it = p.items[k]
+        if it.text == "…" {
+            // The ellipsis ends at the padding edge: the border and the
+            // padding stand outside it, the body's margin outside those.
+            assert it.x + it.w <= 8 + 1 + 4 + 200
+            n += 1
+        }
+        k += 1
+    }
+    assert n == 1
+}
+
+test "style: a scaled box grows its glyphs, and a rotate stands as none" {
+    // A scaled box draws its words at the scaled size.
+    let p = render_with(slb("<div style=\"width:90px;height:46px;transform:scale(2)\">ab</div>"), 320, Vec.new())
+    assert p.items.len() >= 1
+    let n = 0u64
+    let k = 0u64
+    while k < p.items.len() {
+        if p.items[k].text == "ab" { n += 1 }
+        k += 1
+    }
+    assert n == 1
+    // The words of the scaled box stand at twice the size of the plain one.
+    let p2 = render_with(slb("<div style=\"width:90px;height:46px\">ab</div>"), 320, Vec.new())
+    let w1 = 0i64
+    let w2 = 0i64
+    let k = 0u64
+    while k < p.items.len() {
+        if p.items[k].text == "ab" { w1 = p.items[k].w }
+        k += 1
+    }
+    let k = 0u64
+    while k < p2.items.len() {
+        if p2.items[k].text == "ab" { w2 = p2.items[k].w }
+        k += 1
+    }
+    assert w1 > w2
+    // A box with a rotate stands exactly as if there were no transform.
+    let a = render_with(slb("<div style=\"width:90px;height:46px;text-align:center\">rotate ignored</div>"), 320, Vec.new())
+    let b = render_with(slb("<div style=\"width:90px;height:46px;text-align:center;transform:rotate(20deg)\">rotate ignored</div>"), 320, Vec.new())
+    assert a.items.len() == b.items.len()
+    let k = 0u64
+    while k < a.items.len() {
+        assert a.items[k].x == b.items[k].x
+        assert a.items[k].y == b.items[k].y
+        assert a.items[k].text == b.items[k].text
+        assert a.items[k].w == b.items[k].w
+        k += 1
+    }
+}
+
+test "style: a hostile viewBox ends and stands the picture" {
+    // A negative glued to its digits once kept the scan of the viewBox from
+    // ever ending; now the page stands with its svg in it.
+    let p = render_with(slb("<svg viewBox=\"-5 0 10 10\" width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg><div>x</div>"), 320, Vec.new())
+    assert p.svgs.len() == 1
+    let q = render_with(slb("<svg viewBox=\"a\" width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg><div>y</div>"), 320, Vec.new())
+    assert q.svgs.len() == 1
+}
+
+test "style: the pixels a page rasterizes stay inside the budget" {
+    // Sixteen full-size svgs ask for sixty-four megabytes; the budget stands
+    // eight, so only the first eight of them stand and the rest are left out.
+    let html = std.bytes.Bytes.new()
+    html.push_str("<div>")
+    for _ in 0..16u64 { html.push_str("<svg width=\"512\" height=\"512\"><rect width=\"512\" height=\"512\" fill=\"#00ff00\"/></svg>") }
+    html.push_str("</div>")
+    let p = render_with(slb(html.to_str() ?? ""), 320, Vec.new())
+    assert p.svgs.len() >= 1 && p.svgs.len() <= 8
+    // A mask of a huge box would rasterize far past the budget too.
+    let big = "<div style=\"width:20000px;height:20000px;mask-image:url(&quot;data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle%20cx='4'%20cy='4'%20r='4'/%3E%3C/svg%3E&quot;)\">x</div>"
+    let q = render_with(slb(big), 320, Vec.new())
+    assert q.masks.len() >= 1
+    assert q.masks[0].local == -1
+}
+
+test "style: a page of many effects stays quick" {
+    provide { std.sys.Host } {
+    // Two thousand rounded, shadowed and grained boxes, and one of them as
+    // big as the eye can imagine: the layout and the draw of it must both
+    // stand under half a second, computing only what the window can see.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><style>div{border-radius:8px;box-shadow:2px 2px 32px #000000;background:linear-gradient(#ff0000,#0000ff);width:100px;height:40px}</style>")
+    for _ in 0..2000u64 { b.push_str("<div>x</div>") }
+    b.push_str("<div style=\"border-radius:40px;box-shadow:0 0 32px #000000;background:linear-gradient(#00ff00,#000000);width:20000px;height:20000px\">y</div>")
+    let t0 = std.sys.Clock.now()
+    let p = render_with(slb(b.to_str() ?? ""), 688, Vec.new())
+    let lay = std.sys.Clock.now() - t0
+    assert lay < 500000000
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", b.to_str() ?? "")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    for row in 0..12u64 { glyphs[0x78u64 * 16 + row] = 0xFF }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let br = bloodos.browser.Browser.new()
+    bloodos.browser.open(mut br, fs, "file:///doc.txt", r)
+    let t1 = std.sys.Clock.now()
+    bloodos.browser.draw(mut c, f, r, br)
+    let drw = std.sys.Clock.now() - t1
+    assert drw < 500000000
+    assert p.boxes.len() >= 2001
+    }
+}

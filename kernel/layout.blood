@@ -43,6 +43,11 @@ const R_OTHER: u64 = 3
 const P_RELATIVE: u64 = 1
 const P_ABSOLUTE: u64 = 2
 const P_FIXED: u64 = 3
+const P_STICKY: u64 = 4
+
+/// True for a box taken out of the flow, placed against its containing block
+/// or against the window. A sticky box stays in the flow.
+priv fn placed(pos: u64) -> bool { pos == P_ABSOLUTE || pos == P_FIXED }
 
 /// The browser's own default sheet, in front of the page's rules so the page
 /// always wins over it. What an attribute may override (the padding of a
@@ -108,6 +113,8 @@ priv struct Box {
     /// The natural size of a K_REPL box.
     nw: i64 = 0,
     nh: i64 = 0,
+    /// The index into `Page.svgs` of an inline `<svg>`: -1 for none.
+    pic_local: i64 = -1,
     /// True when a K_BLOCK, table, flex or grid stands in a line.
     inl: bool = false,
     /// True when nothing inside takes room: its margins fall together.
@@ -235,6 +242,23 @@ priv struct Ctx {
     bancs: Vec<bloodos.css.ElInfo> = Vec.new(),
     /// The number the next item of each list has, by the list's node.
     li_next: std.Map<u64, u64> = std.Map.new(),
+    /// The counters the page reset and incremented so far, in the page's order.
+    counters: Vec<(str, i64)> = Vec.new(),
+    /// The sticky boxes, by index in `Page.sticks`, and the one each box
+    /// stands in, by box.
+    sticks: Vec<(i64, i64, i64)> = Vec.new(),
+    stick_of: Vec<i64> = Vec.new(),
+    /// The fixed box each box stands in, by box: a fixed box and everything
+    /// in it stand with the window.
+    fix_of: Vec<i64> = Vec.new(),
+    /// The pictures of the inline `<svg>` elements and the masks of the boxes.
+    svgs: Vec<bloodos.image.Image> = Vec.new(),
+    masks: Vec<bloodos.html.MaskRec> = Vec.new(),
+    /// The faint boxes of the page, and which box stands in which of them.
+    grps: Vec<bloodos.html.GroupRec> = Vec.new(),
+    grp_of: Vec<i64> = Vec.new(),
+    /// The pixels rasterized so far, against the page's budget.
+    px: u64 = 0,
     // Sizing.
     runs: Vec<Run> = Vec.new(),
     frags: Vec<Frag> = Vec.new(),
@@ -255,6 +279,9 @@ priv struct Ctx {
     forms: Vec<bloodos.html.Form> = Vec.new(),
     form_nodes: Vec<u64> = Vec.new(),
     decos: Vec<bloodos.html.BoxDeco> = Vec.new(),
+    rounds: Vec<bloodos.html.RoundClip> = Vec.new(),
+    shadows: Vec<bloodos.html.ShadowRec> = Vec.new(),
+    grads: Vec<bloodos.html.GradRec> = Vec.new(),
     page_bg: u32 = bloodos.css.NO_COLOR,
     height: i64 = 0,
     erecs: Vec<ERec> = Vec.new(),
@@ -308,6 +335,14 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         fields: ctx.fields,
         forms: ctx.forms,
         boxes: ctx.decos,
+        rounds: ctx.rounds,
+        shadows: ctx.shadows,
+        grads: ctx.grads,
+        sticks: ctx.sticks,
+        svgs: ctx.svgs,
+        masks: ctx.masks,
+        groups: ctx.grps,
+        px: ctx.px,
         page_bg: ctx.page_bg,
         sheets: hrefs,
         height: ctx.height,
@@ -335,7 +370,7 @@ priv fn tag_block(name: str) -> bool {
 
 /// True when the element's content is skipped: head and its friends.
 priv fn tag_skip(name: str) -> bool {
-    match name { "script" | "svg" | "noscript" | "template" | "head" | "title" | "meta" | "link" | "base" | "style" => true, _ => false }
+    match name { "script" | "noscript" | "template" | "head" | "title" | "meta" | "link" | "base" | "style" => true, _ => false }
 }
 
 /// True when the tag is a heading, and which level it is.
@@ -814,8 +849,13 @@ priv fn src_match(loaded: str, src: str) -> bool {
     if loaded == src { return true }
     if src.len() == 0 || loaded.len() < src.len() { return false }
     let k = loaded.len() - src.len()
-    let tail = loaded[k..loaded.len()].clone() == src
-    if !tail { return false }
+    // Compared byte by byte: the cut may stand inside a character, and a
+    // slice there would halt the machine.
+    let j = 0u64
+    while j < src.len() {
+        if loaded.byte(k + j) != src.byte(j) { return false }
+        j += 1
+    }
     loaded.byte(k) == '/' || (k > 0 && loaded.byte(k - 1) == '/')
 }
 
@@ -1338,6 +1378,10 @@ priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
     let itype = if tag == "input" { lower_of(attr(ctx, node, "type")) } else { "" }
     let (c1, c2) = style_node(mut ctx, node, tag)
     ctx.styles[node] = file_style(mut ctx, c1.clone())
+    // The counters the element resets and increments, in the page's order: a
+    // list item's own number counts the item itself.
+    for k in c1.crst.clone() { set_counter(mut ctx, k.0, k.1) }
+    for k in c1.cinc.clone() { set_counter(mut ctx, k.0, counter_of(ctx, k.0) + k.1) }
     if tag == "input" && itype == "hidden" {
         // It shows nothing, but its form sends it.
         let b = new_box(mut ctx, p.to_i64(), K_REPL, node)
@@ -1375,7 +1419,7 @@ priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
         push_kids(mut ctx, node, p, depth + 1)
         return
     }
-    let out = c1.flt != 0 || c1.pos >= P_ABSOLUTE
+    let out = c1.flt != 0 || placed(c1.pos)
     let blk = kind != K_INLINE && kind != K_REPL && !inl
     // A picture or field may ask to be a block of its own.
     let whole = kind == K_REPL && (c1.display == 2 || (c1.display >= 5 && c1.display <= 7 && !c1.inl))
@@ -1422,7 +1466,7 @@ priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
 priv fn kind_of(tag: str, c: bloodos.css.Computed) -> u64 {
     match tag {
         "br" => { return K_BR }
-        "img" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "iframe" | "embed" => { return K_REPL }
+        "img" | "svg" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "iframe" | "embed" => { return K_REPL }
         _ => {}
     }
     match c.display {
@@ -1519,6 +1563,33 @@ priv fn set_li(mut ctx: Ctx, b: u64, node: u64) {
 /// Finds out what the replaced element shows and how large it would like to
 /// be. One that cannot show itself becomes a run of text.
 priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
+    if tag == "svg" {
+        // The inline picture: rasterized once, at the size it asks for.
+        let w = std.num.min(attr_num(attr(ctx, node, "width")).to_i64(), 512)
+        let h = std.num.min(attr_num(attr(ctx, node, "height")).to_i64(), 512)
+        let vb = attr(ctx, node, "viewBox")
+        if (w == 0 || h == 0) && vb.len() > 0 {
+            let raw = bloodos.svg.nums_whole(vb)
+            if raw.len() == 4 && raw[2] > 0 && raw[3] > 0 {
+                if w == 0 { w = std.num.min(raw[2], 512) }
+                if h == 0 { h = std.num.min(raw[3], 512) }
+            }
+        }
+        if w <= 0 { w = 300 }
+        if h <= 0 { h = 150 }
+        let cost = w.to_u64() * h.to_u64()
+        let local = if ctx.svgs.len() < 64 && ctx.px + cost <= bloodos.html.PX_BUDGET {
+            match bloodos.svg.rasterize(std.bytes.of_str(svg_markup(ctx, node))) {
+                .Ok(img) => { ctx.px += img.width * img.height; ctx.svgs.push(img); ctx.svgs.len().to_i64() - 1 }
+                .Err(_) => -1
+            }
+        } else { -1 }
+        ctx.boxes[b].repl = R_IMG
+        ctx.boxes[b].pic_local = local
+        ctx.boxes[b].nw = w
+        ctx.boxes[b].nh = h
+        return
+    }
     if tag == "img" {
         let src = attr(ctx, node, "src")
         let label = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, node, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, node, "alt")) }
@@ -1568,6 +1639,14 @@ priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
         return
     }
     let (v, w, h) = field_face(ctx, node, kind)
+    // The page's font size stands for the field's own words, and so for the
+    // room they ask for: a 24px field of 20 characters is wider than a 15px one.
+    let st = ctx.comps[ctx.boxes[b].cx]
+    if kind != bloodos.html.FieldKind.Checkbox && kind != bloodos.html.FieldKind.Radio && st.font_px > 0 && st.font_px != 15 {
+        let f = std.num.min(st.font_px.to_i64(), 96)
+        w = w * f / 15
+        h = h * f / 15
+    }
     ctx.boxes[b].text = v
     ctx.boxes[b].repl = R_FIELD
     ctx.boxes[b].nw = w
@@ -1659,7 +1738,7 @@ priv fn is_hr(ctx: Ctx, b: u64) -> bool {
 }
 
 /// True when the box is out of the flow: a float, or placed absolutely.
-priv fn is_out(ctx: Ctx, b: u64) -> bool { ctx.comps[ctx.boxes[b].cx].flt != 0 || ctx.comps[ctx.boxes[b].cx].pos >= P_ABSOLUTE }
+priv fn is_out(ctx: Ctx, b: u64) -> bool { ctx.comps[ctx.boxes[b].cx].flt != 0 || placed(ctx.comps[ctx.boxes[b].cx].pos) }
 
 /// True when the box starts a formatting context of its own: floats outside
 /// do not reach into it, and it encloses its own.
@@ -1713,6 +1792,24 @@ priv fn content_of(ctx: Ctx, n: u64, v: str) -> Option<str> {
         let c = t.byte(i)
         if c == '/' { break }
         if c != 34 && c != 39 {
+            if t[i..t.len()].starts_with("counter(") {
+                let s = i + 8
+                let e2 = s
+                while e2 < t.len() && t.byte(e2) != ')' { e2 += 1 }
+                let args = t[s..e2].clone()
+                i = if e2 < t.len() { e2 + 1 } else { t.len() }
+                let ci = args.find_from(",", 0) ?? args.len()
+                if ci < args.len() {
+                    let name = args[..ci].trim()
+                    let w = bloodos.css.lower(args[ci + 1..args.len()].trim())
+                    let style = if w.starts_with("lower-alpha") { 1 } else if w.starts_with("upper-alpha") { 2 }
+                        else if w.starts_with("lower-roman") { 3 } else if w.starts_with("upper-roman") { 4 } else { 0 }
+                    out.push_str(count_str(counter_of(ctx, name), style))
+                } else {
+                    out.push_str(count_str(counter_of(ctx, args.trim()), 0))
+                }
+                continue
+            }
             if t[i..t.len()].starts_with("attr(") {
                 let s = i + 5
                 while i < t.len() && t.byte(i) != ')' { i += 1 }
@@ -1775,7 +1872,7 @@ priv fn build_pseudo(mut ctx: Ctx, n: u64, p: u64, pse: u64) {
     if share { c2 = .Some(bloodos.css.apply(decls, parent, ppx, 2 * PROBE, ctx.width.to_u64(), ctx.vp_h)) }
     let kind = kind_of("span", c)
     let inl = c.inl || c.display == 4
-    let out = c.flt != 0 || c.pos >= P_ABSOLUTE
+    let out = c.flt != 0 || placed(c.pos)
     let blk = kind != K_INLINE && !inl
     let pk = ctx.boxes[p].kind
     if out || pk == K_FLEX || pk == K_GRID {
@@ -1966,6 +2063,8 @@ priv struct Font {
     ow: u64,
     /// word-break: 0 normal, 1 break-all, 2 keep-all.
     wb: u64,
+    /// Letter spacing in 64ths of a pixel, between two glyphs.
+    letter: i64 = 0,
 }
 
 /// The font of the text in box `b`.
@@ -1978,6 +2077,8 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
     let (mono, bold, italic, nowrap, pre) = (c.mono, c.bold, c.italic, c.nowrap, c.pre)
     let lh = if c.line_abs > 0 { c.line_abs.to_i64() * 64 } else if c.line_pct > 0 { q.to_i64() * c.line_pct.to_i64() / 100 } else { 0 }
     let f = Font { size: size, q: q, mono: mono, bold: bold, italic: italic, asc: 16, desc: 4, up: 16, dn: 4, lh: 0, scale: 1, space: 512, nowrap: nowrap, pre: pre, ow: c.owrap, wb: c.wbreak }
+    let f = Font { size: size, q: q, mono: mono, bold: bold, italic: italic, asc: 16, desc: 4, up: 16, dn: 4, lh: 0, scale: 1, space: 512, nowrap: nowrap, pre: pre, ow: c.owrap, wb: c.wbreak }
+    f.letter = c.letter * 64
     match face_for(ctx, mono, run_kind(bold, italic)) {
         .Some(face) => {
             let (asc, desc) = bloodos.type.metrics_q(face, q)
@@ -1987,7 +2088,7 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
             f.lh = if lh > 0 { lh } else { own * 64 }
             f.up = asc + (f.lh / 64 - own) / 2
             f.dn = f.lh / 64 - f.up
-            f.space = text_w(mut ctx, face, run_kind(bold, italic) + if mono { 4 } else { 0 }, " ", q).to_i64()
+            f.space = text_w(mut ctx, face, run_kind(bold, italic) + if mono { 4 } else { 0 }, " ", q).to_i64() + f.letter
         }
         .None => {
             f.scale = if hd == 1 { 3 } else if hd == 2 { 2 } else { 1 }
@@ -1995,7 +2096,7 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
             f.up = if lh > 0 { std.num.max(lh / 64 - 4, 4) } else { f.asc }
             f.lh = std.num.max(lh, 0)
             if f.lh == 0 { f.lh = (f.up + f.dn) * 64 }
-            f.space = 512 * f.scale
+            f.space = 512 * f.scale + f.letter
         }
     }
     f
@@ -2003,10 +2104,68 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
 
 /// The width of `t` in the font `f`, in 64ths of a pixel.
 priv fn width_of(mut ctx: Ctx, f: Font, t: str) -> i64 {
-    match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
+    let base = match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
         .Some(face) => text_w(mut ctx, face, run_kind(f.bold, f.italic) + if f.mono { 4 } else { 0 }, t, f.q).to_i64(),
         .None => bloodos.html.char_count(t).to_i64() * 512 * f.scale,
     }
+    // The spacing stands after every glyph, the space between words included,
+    // as Chromium counts it.
+    if f.letter != 0 && t.len() > 0 { base + f.letter * bloodos.html.char_count(t).to_i64() } else { base }
+}
+
+/// The value of a counter by name: 0 when the page never reset it.
+priv fn counter_of(ctx: Ctx, name: str) -> i64 {
+    for k in ctx.counters { if k.0 == name { return k.1 } }
+    0
+}
+
+/// Sets a counter by name to `v`.
+priv fn set_counter(mut ctx: Ctx, name: str, v: i64) {
+    let i = 0u64
+    while i < ctx.counters.len() {
+        if ctx.counters[i].0 == name { ctx.counters[i].1 = v; return }
+        i += 1
+    }
+    ctx.counters.push((name.clone(), v))
+}
+
+const ROMAN_V: [i64; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+const ROMAN_W: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+
+/// The number of bytes of the character that starts at `t[i]`.
+priv fn char_w(t: str, i: u64) -> u64 {
+    let b = t.byte(i)
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+/// A counter's number in the style the page named: 0 decimal, 1 lower-alpha,
+/// 2 upper-alpha, 3 lower-roman, 4 upper-roman.
+priv fn count_str(n: i64, style: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if style == 1 || style == 2 {
+        let v = std.num.max(n, 1)
+        let base = if style == 1 { 97 } else { 65 }
+        let dig: Vec<u64> = Vec.new()
+        while v > 0 { dig.push((base + (v - 1) % 26).to_u64()); v = (v - 1) / 26 }
+        let i = dig.len()
+        let k = i
+        while k > 0 { k -= 1; out.push_byte(dig[k].to_u8()) }
+    } else if style == 3 || style == 4 {
+        let v = std.num.max(n, 1)
+        let k = 0u64
+        while k < 13 && v > 0 {
+            let cnt = v / ROMAN_V[k]
+            if cnt > 0 {
+                v -= cnt * ROMAN_V[k]
+                let j = 0i64
+                while j < cnt { out.push_str(ROMAN_W[k]); j += 1 }
+            }
+            k += 1
+        }
+    } else {
+        out.push_i64(n)
+    }
+    if style == 3 { bloodos.css.lower(out.to_str() ?? "") } else { out.to_str() ?? "" }
 }
 
 /// A word: its bytes in the text, whether white space or a line end stands
@@ -2141,7 +2300,7 @@ priv fn flat(ctx: Ctx, b: u64) -> Vec<(u64, u64)> {
             k -= 1
             let c = ctx.boxes[cur].children[k]
             let kind = ctx.boxes[c].kind
-            let what = if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE { I_ABS }
+            let what = if placed(ctx.comps[ctx.boxes[c].cx].pos) { I_ABS }
                 else if ctx.comps[ctx.boxes[c].cx].flt != 0 { I_FLOAT }
                 else if kind == K_TEXT { I_TEXT }
                 else if kind == K_INLINE { I_OPEN }
@@ -2219,7 +2378,7 @@ priv fn intr_block(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
     let n = ctx.boxes[b].children.len()
     for k in 0..n {
         let c = ctx.boxes[b].children[k]
-        if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE { continue }
+        if placed(ctx.comps[ctx.boxes[c].cx].pos) { continue }
         let (a, z) = intr_m(mut ctx, c, d + 1)
         mn = std.num.max(mn, a)
         if ctx.comps[ctx.boxes[c].cx].flt != 0 {
@@ -2302,7 +2461,7 @@ priv fn items_of(ctx: Ctx, b: u64) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
     let turn = false
     for c in ctx.boxes[b].children {
-        if ctx.comps[ctx.boxes[c].cx].pos < P_ABSOLUTE { out.push(c); if ctx.comps[ctx.boxes[c].cx].order != 0 { turn = true } }
+        if !placed(ctx.comps[ctx.boxes[c].cx].pos) { out.push(c); if ctx.comps[ctx.boxes[c].cx].order != 0 { turn = true } }
     }
     if turn {
         // Boxes are numbered in the page's order, which settles a tie.
@@ -2516,7 +2675,7 @@ priv fn lay_block(mut ctx: Ctx, b: u64, iw: i64, bx: i64, by: i64, d: u64) -> i6
     for k in 0..ctx.boxes[b].children.len() {
         let c = ctx.boxes[b].children[k]
         ctx.boxes[c].cbx = b.to_i64()
-        if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE {
+        if placed(ctx.comps[ctx.boxes[c].cx].pos) {
             ctx.boxes[c].x = x0
             ctx.boxes[c].y = y + m.0 + m.1
             continue
@@ -3701,7 +3860,7 @@ priv fn side(ctx: Ctx, b: u64, which: u64, of: i64) -> i64 {
 priv fn out_of_flow(mut ctx: Ctx) {
     for b in 0..ctx.boxes.len() {
         let pos = ctx.comps[ctx.boxes[b].cx].pos
-        if pos < P_ABSOLUTE || ctx.boxes[b].sty != b { continue }
+        if !placed(pos) || ctx.boxes[b].sty != b { continue }
         // The box it is placed in: the nearest one that is placed itself.
         let a = ctx.boxes[b].parent
         let k = 0u64
@@ -3783,6 +3942,8 @@ priv struct Clip { x0: i64, y0: i64, x1: i64, y1: i64 }
 priv fn emit(mut ctx: Ctx) {
     let ax: Vec<i64> = Vec.new()
     let ay: Vec<i64> = Vec.new()
+    let scx: Vec<i64> = Vec.new()
+    let alph: Vec<u64> = Vec.new()
     let show: Vec<bool> = Vec.new()
     // True for what keeps its room but is not drawn.
     let dark: Vec<bool> = Vec.new()
@@ -3794,84 +3955,134 @@ priv fn emit(mut ctx: Ctx) {
         let p = ctx.boxes[b].parent
         let up = if p >= 0 { p.to_u64() } else { 0 }
         let hidden = kind == K_REPL && ctx.boxes[b].repl == R_FIELD && !ctx.boxes[b].laid
-        if hidden { file_field(mut ctx, b, 0, 0, true) }
+        if hidden { file_field(mut ctx, b, 0, 0, 0, 0, true, 255) }
         let vis = ctx.boxes[b].laid && (p < 0 || show[up])
         // An inline box has no place of its own, only what moves its content.
         let inside = p >= 0 && ctx.boxes[up].kind == K_INLINE
+        // The transform of the box, and the scale of everything above it.
+        let (txo, tyo, tsx, tsy, tf) = transform_of(ctx.comps[ctx.boxes[b].cx].xf, ctx.boxes[b].w, ctx.boxes[b].h)
+        let spc = if p >= 0 { scx[up] } else { 64 }
+        let own = tf && kind != K_INLINE && kind != K_TEXT
+        let (dxl, dyl) = if own {
+            let ow = ctx.boxes[b].w / 2
+            let oh = ctx.boxes[b].h / 2
+            ((ow * (64 - tsx) + txo) / 64, (oh * (64 - tsy) + tyo) / 64)
+        } else { (0i64, 0i64) }
+        let sb = if own { spc * tsx / 64 } else { spc }
         let (nx, ny) = nudge(ctx, b)
-        let x = nx + if inside { ax[up] } else { 0 }
-        let y = ny + if inside { ay[up] } else { 0 }
+        let x = nx + (if inside { ax[up] } else { 0 })
+        let y = ny + (if inside { ay[up] } else { 0 })
         if kind != K_INLINE && kind != K_TEXT {
-            x += ctx.boxes[b].x
-            y += ctx.boxes[b].y
+            x += (ctx.boxes[b].x * spc) / 64 + (spc * dxl) / 64
+            y += (ctx.boxes[b].y * spc) / 64 + (spc * dyl) / 64
             let o = ctx.boxes[b].cbx
             if o >= 0 && o.to_u64() < b { x += ax[o.to_u64()]; y += ay[o.to_u64()] }
         }
+        // A sticky box stands off the top of the window while the page
+        // scrolls: everything it holds carries what it takes to move it.
+        let st = if p >= 0 { ctx.stick_of[up] } else { -1 }
+        let csx = ctx.comps[ctx.boxes[b].cx]
+        if csx.pos == P_STICKY && ctx.sticks.len() < 64 {
+            let o = ctx.boxes[b].cbx
+            let lo = if o >= 0 && o.to_u64() < b { ay[o.to_u64()] + ctx.boxes[o.to_u64()].h - ctx.boxes[o.to_u64()].bb } else { y + 100000 }
+            ctx.sticks.push((y, std.num.max(lo, y), if csx.top != bloodos.css.UNSET { csx.top } else { 0 }))
+            st = ctx.sticks.len().to_i64() - 1
+        }
+        ctx.stick_of.push(st)
+        let fxb = if p >= 0 { ctx.fix_of[up] } else { -1 }
+        ctx.fix_of.push(if csx.pos == P_FIXED { b.to_i64() } else { fxb })
         ax.push(x)
         ay.push(y)
+        scx.push(sb)
         show.push(vis)
         let faint = p >= 0 && dark[up] || ctx.comps[ctx.boxes[b].cx].clear
         dark.push(faint)
+        // The opacity of the box and of everything above it, in 0..255.
+        let al = ctx.comps[ctx.boxes[b].cx].alpha
+        let ab = if p >= 0 { alph[up] * al / 255 } else { al }
+        alph.push(ab)
+        // A faint box stands its whole inside into a buffer of its own: the
+        // records under it carry the group, and the window blends them once.
+        let grp = if al < 255 && kind != K_INLINE && ctx.grps.len() < 64 {
+            ctx.grps.push(bloodos.html.GroupRec { x: x, y: y, w: ctx.boxes[b].w, h: ctx.boxes[b].h, alpha: ab })
+            ctx.grps.len().to_i64() - 1
+        } else if p >= 0 { ctx.grp_of[up] } else { -1 }
+        ctx.grp_of.push(grp)
         let gone = faint || ctx.comps[ctx.boxes[ctx.boxes[b].sty].cx].invis
         let ci = if p >= 0 { clip_of[up] } else { 0 }
         if ctx.comps[ctx.boxes[b].cx].pos == P_FIXED { ci = 0 }
         let clip = clips[ci]
-        let w = ctx.boxes[b].w
-        let h = ctx.boxes[b].h
+        let w = (ctx.boxes[b].w * sb) / 64
+        let h = (ctx.boxes[b].h * sb) / 64
+        let bl = (ctx.boxes[b].bl * sb) / 64
+        let br = (ctx.boxes[b].br * sb) / 64
+        let bt = (ctx.boxes[b].bt * sb) / 64
+        let bb = (ctx.boxes[b].bb * sb) / 64
         if vis && b > 1 && (ctx.comps[ctx.boxes[b].cx].overflow == 1 || small_pane(ctx, ctx.comps[ctx.boxes[b].cx])) && kind != K_INLINE && kind != K_REPL {
             let c2 = Clip {
-                x0: std.num.max(clip.x0, x + ctx.boxes[b].bl), y0: std.num.max(clip.y0, y + ctx.boxes[b].bt),
-                x1: std.num.min(clip.x1, x + w - ctx.boxes[b].br), y1: std.num.min(clip.y1, y + h - ctx.boxes[b].bb),
+                x0: std.num.max(clip.x0, x + bl), y0: std.num.max(clip.y0, y + bt),
+                x1: std.num.min(clip.x1, x + w - br), y1: std.num.min(clip.y1, y + h - bb),
             }
             clips.push(c2)
             ci = clips.len() - 1
+            // A radius cuts the children at its curve too: the corners the
+            // curve leaves are filed for the window to cover.
+            if ctx.comps[ctx.boxes[b].cx].overflow == 1 && ctx.rounds.len() < 256 {
+                let rc = radii_of(ctx.comps[ctx.boxes[b].cx], w, h)
+                if any_rad(rc) { ctx.rounds.push(bloodos.html.RoundClip { x: x, y: y, w: w, h: h, rad: rc, cover: cover_under(ctx, b) }) }
+            }
         }
         clip_of.push(ci)
         if !vis { continue }
         if kind == K_TEXT {
-            if !gone { emit_text(mut ctx, b, x, y, clip, ax, ay) }
+            if !gone { emit_text(mut ctx, b, x, y, clip, ax, ay, ab, scx, b < ctx.fix_of.len() && ctx.fix_of[b] >= 0) }
             continue
         }
         if kind == K_INLINE {
-            emit_inline(mut ctx, b, x, y, clip, ax, ay, gone)
+            emit_inline(mut ctx, b, x, y, clip, ax, ay, gone, ab, scx)
             continue
         }
         if kind == K_LINES { continue }
         file_rect(mut ctx, b, x, y, w, h)
         if y + h > ctx.height && ctx.comps[ctx.boxes[b].cx].pos != P_FIXED && y < clip.y1 { ctx.height = std.num.min(y + h, clip.y1) }
+        // A masked background is drawn through its mask by the window, not
+        // here; the mask stands once for the whole box.
+        let mc = ctx.comps[ctx.boxes[b].cx]
+        let mi = if mc.mask.len() > 0 && w > 0 && h > 0 && ctx.masks.len() < 64 { mask_rec(mut ctx, mc, x, y, w, h) } else { -1 }
         if ctx.boxes[b].node == NO_NODE {
             // `::before` and its like are drawn, but are no element.
-            if b > 1 && ctx.boxes[b].sty == b && !gone { file_deco(mut ctx, b, x, y, w, h, clip) }
+            if b > 1 && ctx.boxes[b].sty == b && !gone { file_deco(mut ctx, b, x, y, w, h, clip, ab, mi) }
             continue
         }
         if ctx.anchors.len() < MAX_ANCHORS { file_anchor(mut ctx, b, y) }
         if gone {
             // A field nobody sees still belongs to its form.
-            if kind == K_REPL && ctx.boxes[b].repl == R_FIELD { file_field(mut ctx, b, -10000, y, false) }
+            if kind == K_REPL && ctx.boxes[b].repl == R_FIELD { file_field(mut ctx, b, -10000, y, w, h, false, ab) }
             continue
         }
         if is_hr(ctx, b) && ctx.boxes[b].bt + ctx.boxes[b].bb == 0 && ctx.comps[ctx.boxes[b].cx].bg == bloodos.css.NO_COLOR {
-            if ctx.rules.len() < MAX_RULES { ctx.rules.push(bloodos.html.Rule { x: x, y: y, w: w }) }
+            if ctx.rules.len() < MAX_RULES { ctx.rules.push(bloodos.html.Rule { x: x, y: y, w: w, alpha: ab, fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0, stick: ctx.stick_of[b] }) }
             continue
         }
-        if kind != K_REPL || ctx.boxes[b].repl != R_FIELD { file_deco(mut ctx, b, x, y, w, h, clip) }
+        if kind != K_REPL || ctx.boxes[b].repl != R_FIELD { file_deco(mut ctx, b, x, y, w, h, clip, ab, mi) }
+        if kind != K_REPL { file_bgpic(mut ctx, b, x, y, w, h, ab, mi) }
         if kind == K_REPL {
             let shown = x < clip.x1 && x + w > clip.x0 && y < clip.y1 && y + h > clip.y0
-            if ctx.boxes[b].repl == R_FIELD { if shown { file_field(mut ctx, b, x, y, false) } }
+            if ctx.boxes[b].repl == R_FIELD { if shown { file_field(mut ctx, b, x, y, w, h, false, ab) } }
             else if ctx.boxes[b].repl == R_IMG && shown {
-                let ix = x + ctx.boxes[b].bl + ctx.boxes[b].pl
-                let iy = y + ctx.boxes[b].bt + ctx.boxes[b].pt
-                let (iw, ih) = (std.num.max(w - hedge(ctx, b), 0), std.num.max(h - vedge(ctx, b), 0))
-                file_image(mut ctx, b, ix, iy, iw, ih)
+                let ix = x + bl + (ctx.boxes[b].pl * sb) / 64
+                let iy = y + bt + (ctx.boxes[b].pt * sb) / 64
+                let (iw, ih) = (std.num.max(w - (hedge(ctx, b) * sb) / 64, 0), std.num.max(h - (vedge(ctx, b) * sb) / 64, 0))
+                file_image(mut ctx, b, ix, iy, iw, ih, ab, mi)
             }
         }
-        if ctx.boxes[b].is_li { file_marker(mut ctx, b, x, y, clip) }
+        if ctx.boxes[b].is_li { file_marker(mut ctx, b, x, y, clip, ab, sb) }
     }
     ctx.height = std.num.max(ctx.height, 0)
 }
 
 /// Files the words of a text box.
-priv fn emit_text(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>) {
+priv fn emit_text(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>, al: u64, scx: Vec<i64>, fix: bool) {
     let r = ctx.boxes[b].r0
     if r < 0 { return }
     let f = font_of(mut ctx, b)
@@ -3892,21 +4103,68 @@ priv fn emit_text(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i6
     while r >= 0 && ctx.items.len() < MAX_ITEMS {
         let u = ctx.runs[r.to_u64()]
         let (s, e, w, sh, rup, line_h, base, next) = (u.s, u.e, u.w, u.sh, u.up, u.h, u.base, u.next)
-        let x = u.x + dx + ax[u.lb]
-        let top = u.y + dy + ay[u.lb]
-        let bl = base + dy + ay[u.lb] + sh
+        let sc = scx[u.lb]
+        // The glyphs of a scaled box grow with it: the run stands at the
+        // scaled size, and the line's alignment stands over the scaled width.
+        let w2 = w * sc / 64
+        let rup2 = rup * sc / 64
+        let lh2 = line_h * sc / 64
+        let fs2 = if faces { std.num.max((f.size.to_i64() * sc) / 64, 1).to_u64() } else { 0 }
+        let xadj = if c.align == 1 || c.align == 3 { (w2 - w) / 2 } else if c.align == 2 { w2 - w } else { 0 }
+        let x = u.x * sc / 64 + dx + ax[u.lb] + xadj
+        let top = u.y * sc / 64 + dy + ay[u.lb]
+        let bl = base * sc / 64 + dy + ay[u.lb] + sh
         r = next
-        let cut = x >= clip.x1 || x + w <= clip.x0 || bl - rup / 2 >= clip.y1 || bl <= clip.y0
+        let cut = x >= clip.x1 || x + w2 <= clip.x0 || bl - rup2 / 2 >= clip.y1 || bl <= clip.y0
         let text = if cut { "" } else { ctx.boxes[b].text[s..e].clone() }
         if f.pre && !cut { text = detab(text) }
+        // text-overflow: ellipsis cuts the run where the last glyph that fits
+        // ends, and stands the ellipsis in the tail's place.
+        let ell_at = -1i64
+        let ell_w = 0i64
+        if !cut && c.tover == 1 && c.overflow == 1 && f.nowrap && x + w > clip.x1 {
+            let ew = px_of(width_of(mut ctx, f, "…")) * sc / 64
+            // The ellipsis ends at the padding edge of the box, not at the
+            // border: the padding stands inside the clip.
+            let room = clip.x1 - x - ew - ctx.boxes[b].pr - ctx.boxes[b].br
+            let acc = 0i64
+            let i = 0u64
+            while i < text.len() {
+                let nb = char_w(text, i)
+                let cw = px_of(width_of(mut ctx, f, text[i..i + nb].clone()))
+                if acc + cw > room { break }
+                acc += cw
+                i += nb
+            }
+            text = text[0..i].clone()
+            w = acc + ew
+            ell_w = ew
+            // The ellipsis ends at the padding edge of the box: a run that
+            // starts past it stands the ellipsis there, not beyond.
+            ell_at = std.num.min(x + acc, clip.x1 - ctx.boxes[b].pr - ctx.boxes[b].br - ell_w)
+        }
         if faces {
-            ctx.items.push(bloodos.html.Item { x: x, y: top, text: text, style: style, scale: 1, link: link, size: f.size, q: f.q, mono: f.mono,
-                bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: w, h: line_h, asc: rup, base: bl })
+            ctx.items.push(bloodos.html.Item { x: x, y: top, text: text, style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
+                bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: w2, h: lh2, asc: rup2, base: bl, alpha: al, grp: ctx.grp_of[b],
+                strike: c.strike, deco_col: c.deco_col, letter: c.letter,
+                fixed: fix, stick: ctx.stick_of[b] })
         } else {
-            let h = 16 * f.scale
-            let y = bl - rup
-            ctx.items.push(bloodos.html.Item { x: x, y: y, text: text, style: style, scale: f.scale.to_u64(), link: link, color: color, bg: bg,
-                underline: under, w: w, h: h, asc: h, base: y + h })
+            let h = (16 * f.scale * sc) / 64
+            let y = bl - rup2
+            ctx.items.push(bloodos.html.Item { x: x, y: y, text: text, style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
+                underline: under, w: w2, h: h, asc: h, base: y + h, alpha: al, grp: ctx.grp_of[b],
+                strike: c.strike, deco_col: c.deco_col, letter: c.letter,
+                fixed: fix, stick: ctx.stick_of[b] })
+        }
+        if ell_at >= 0 {
+            if faces {
+                ctx.items.push(bloodos.html.Item { x: ell_at, y: top, text: "…", style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
+                    bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: ell_w, h: lh2, asc: rup2, base: bl, alpha: al })
+            } else {
+                let h = (16 * f.scale * sc) / 64
+                ctx.items.push(bloodos.html.Item { x: ell_at, y: bl - rup2, text: "…", style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
+                    underline: under, w: ell_w, h: h, asc: h, base: bl, alpha: al })
+            }
         }
         // A page is as high as its lowest word, wherever a box put it.
         if !cut && top + line_h > ctx.height && ctx.comps[ctx.boxes[b].cx].pos != P_FIXED { ctx.height = std.num.min(top + line_h, clip.y1) }
@@ -3940,7 +4198,7 @@ priv fn has_edges(ctx: Ctx, b: u64) -> bool { hedge(ctx, b) > 0 || vedge(ctx, b)
 
 /// Files the rect of an inline box, which is all of its pieces together, and
 /// the backgrounds of those pieces.
-priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>, gone: bool) {
+priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>, gone: bool, al: u64, scx: Vec<i64>) {
     let r = ctx.boxes[b].r0
     let (x0, y0, x1, y1) = (BIG * 100, BIG * 100, -BIG * 100, -BIG * 100)
     let edges_ = has_edges(ctx, b)
@@ -3949,12 +4207,13 @@ priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<
     while r >= 0 {
         let f = ctx.frags[r.to_u64()]
         let (fw, fh, deco, next) = (f.w, f.h, f.deco, f.next)
-        let x = f.x + dx + ax[f.lb]
-        let y = f.y + dy + ay[f.lb]
+        let sc = scx[f.lb]
+        let x = f.x * sc / 64 + dx + ax[f.lb]
+        let y = f.y * sc / 64 + dy + ay[f.lb]
         r = next
         if first && ctx.boxes[b].repl == R_IMG && !gone {
             // A picture that is not loaded yet: the window fetches it.
-            file_image(mut ctx, b, std.num.max(x, 0), y, 0, 0)
+            file_image(mut ctx, b, std.num.max(x, 0), y, 0, 0, al, -1)
         }
         first = false
         // A piece with nothing in it says nothing about where the box is,
@@ -3962,7 +4221,7 @@ priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<
         if any && fw == 0 { continue }
         if !any || (x1 == x0 && fw > 0) { x0 = x; y0 = y; x1 = x + fw; y1 = y + fh; any = true }
         else { x0 = std.num.min(x0, x); y0 = std.num.min(y0, y); x1 = std.num.max(x1, x + fw); y1 = std.num.max(y1, y + fh) }
-        if deco && edges_ && fw > 0 && !gone { file_deco(mut ctx, b, x, y, fw, fh, clip) }
+        if deco && edges_ && fw > 0 && !gone { file_deco(mut ctx, b, x, y, fw, fh, clip, al, -1) }
     }
     if !any { return }
     file_rect(mut ctx, b, x0, y0, x1 - x0, y1 - y0)
@@ -3988,71 +4247,333 @@ priv fn file_anchor(mut ctx: Ctx, b: u64, y: i64) {
 }
 
 /// Files a filled rectangle, cut at the clip.
-priv fn fill(mut ctx: Ctx, x: i64, y: i64, w: i64, h: i64, color: u32, clip: Clip) {
+priv fn fill(mut ctx: Ctx, x: i64, y: i64, w: i64, h: i64, color: u32, clip: Clip, al: u64, stick: i64, fixed: bool, mask: i64, grp: i64) {
     let x0 = std.num.max(x, clip.x0)
     let y0 = std.num.max(y, clip.y0)
     let x1 = std.num.min(x + w, clip.x1)
     let y1 = std.num.min(y + h, clip.y1)
     if x1 <= x0 || y1 <= y0 || ctx.decos.len() >= MAX_DECOS { return }
-    ctx.decos.push(bloodos.html.BoxDeco { x: x0, y: y0, w: x1 - x0, h: y1 - y0, bg: color })
+    ctx.decos.push(bloodos.html.BoxDeco { x: x0, y: y0, w: x1 - x0, h: y1 - y0, bg: color, alpha: al, stick: stick, fixed: fixed, mask: mask, grp: grp })
+}
+
+/// The transform the style's functions add up to, in order: its translation
+/// in 64ths of a pixel and its scale in 64ths, and whether the page named
+/// anything it knows.
+priv fn transform_of(xf: Vec<bloodos.css.XForm>, w: i64, h: i64) -> (i64, i64, i64, i64, bool) {
+    let ox = 0i64
+    let oy = 0i64
+    let sx = 64i64
+    let sy = 64i64
+    let any = false
+    for op in xf {
+        any = true
+        match op {
+            .Move(x, px, y, py) => {
+                let tx = if px { x * w / 100000 } else { x / 1000 }
+                let ty = if py { y * h / 100000 } else { y / 1000 }
+                ox += sx * tx
+                oy += sy * ty
+            }
+            .MoveX(x, px) => { let tx = if px { x * w / 100000 } else { x / 1000 }; ox += sx * tx }
+            .MoveY(y, py) => { let ty = if py { y * h / 100000 } else { y / 1000 }; oy += sy * ty }
+            .Scale(n) => { sx = sx * n / 1000; sy = sy * n / 1000 }
+        }
+    }
+    (ox, oy, sx, sy, any)
+}
+
+/// The four corner radii of style `c` in pixels for a box `w` by `h`: a
+/// percentage stands for its share of the width, in hundredths.
+priv fn radii_of(c: bloodos.css.Computed, w: i64, h: i64) -> [i64; 4] {
+    let out: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        let v = c.rad[i]
+        if v <= 0 { continue }
+        out[i] = if c.radp[i] { std.num.min(v * std.num.max(w, 0) / 10000, 100000) } else { std.num.min(v, 100000) }
+    }
+    out
+}
+
+/// True when any corner is rounded.
+priv fn any_rad(rad: [i64; 4]) -> bool {
+    rad[0] > 0 || rad[1] > 0 || rad[2] > 0 || rad[3] > 0
+}
+
+/// The colour a rounded clip's corners show: the nearest background above
+/// the box, or the page's, or the paper.
+priv fn cover_under(ctx: Ctx, b: u64) -> u32 {
+    let cur = ctx.boxes[b].parent
+    let k = 0u64
+    while cur >= 0 && k < 200 {
+        let u = cur.to_u64()
+        let c = ctx.comps[ctx.boxes[u].cx]
+        if c.bg != bloodos.css.NO_COLOR { return c.bg }
+        cur = ctx.boxes[u].parent
+        k += 1
+    }
+    if ctx.page_bg != bloodos.css.NO_COLOR { return ctx.page_bg }
+    0xFFFFFF
 }
 
 /// Files the background and the borders of a box.
-priv fn file_deco(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, clip: Clip) {
+priv fn file_deco(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, clip: Clip, al: u64, mi: i64) {
     let c = ctx.comps[ctx.boxes[b].cx]
-    let (bg, bt, br, bb, bl) = (if c.masked { bloodos.css.NO_COLOR } else { c.bg }, c.bt, c.br, c.bb, c.bl)
+    let (bg, bt, br, bb, bl) = (c.bg, c.bt, c.br, c.bb, c.bl)
     let (ct, cr, cb, cl) = (c.bct, c.bcr, c.bcb, c.bcl)
+    let rad = radii_of(c, w, h)
+    let rounded = any_rad(rad)
+    let fx = b < ctx.fix_of.len() && ctx.fix_of[b] >= 0
+    // The shadows the page gave the box, under all of it.
+    for s in c.shadows {
+        if ctx.shadows.len() >= 4096 { break }
+        let sp = s.spread
+        ctx.shadows.push(bloodos.html.ShadowRec {
+            x: x + s.dx - sp, y: y + s.dy - sp,
+            w: std.num.max(w + 2 * sp, 0), h: std.num.max(h + 2 * sp, 0),
+            rad: [std.num.max(rad[0] + sp, 0), std.num.max(rad[1] + sp, 0), std.num.max(rad[2] + sp, 0), std.num.max(rad[3] + sp, 0)],
+            blur: s.blur, col: s.col, alpha: al,
+        })
+    }
     let whole = x >= clip.x0 && y >= clip.y0 && x + w <= clip.x1 && y + h <= clip.y1
+    // A linear-gradient background: its stops as pixels along the line.
+    let gi = -1i64
+    if c.grad is .Some(g) && w > 0 && h > 0 && ctx.grads.len() < 4096 {
+        let (si, co) = bloodos.gfx.dir64(g.angle)
+        let l64 = (w.abs() * si).abs() + (h.abs() * co).abs()
+        let stops: Vec<(i64, u32)> = Vec.new()
+        for s in g.stops {
+            let at = if s.pct { s.at * l64 / 10000 } else { s.at * 64 }
+            stops.push((std.num.min(std.num.max(at, -l64), l64 * 2), s.col))
+        }
+        if stops.len() > 1 {
+            stops.sort_by { a, b =>
+                if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+            }
+        }
+        ctx.grads.push(bloodos.html.GradRec { x: x, y: y, w: w, h: h, angle: g.angle, stops: stops })
+        gi = ctx.grads.len().to_i64() - 1
+    }
     if whole && bt > 0 && bt == br && br == bb && bb == bl && ct != bloodos.css.CLEAR && ct == cr && cr == cb && cb == cl {
         if w > 0 && h > 0 && ctx.decos.len() < MAX_DECOS {
-            ctx.decos.push(bloodos.html.BoxDeco { x: x, y: y, w: w, h: h, bg: bg, border_col: ct, border_w: bt.to_u64() })
+            ctx.decos.push(bloodos.html.BoxDeco { x: x, y: y, w: w, h: h, bg: bg, border_col: ct, border_w: bt.to_u64(), rad: rad, fixed: fx, alpha: al, grad: gi, stick: ctx.stick_of[b], mask: mi, grp: ctx.grp_of[b] })
         }
         return
     }
-    if bg != bloodos.css.NO_COLOR { fill(mut ctx, x, y, w, h, bg, clip) }
+    if bg != bloodos.css.NO_COLOR {
+        if rounded && w > 0 && h > 0 && ctx.decos.len() < MAX_DECOS {
+            ctx.decos.push(bloodos.html.BoxDeco { x: x, y: y, w: w, h: h, bg: bg, rad: rad, fixed: fx, alpha: al, grad: gi, stick: ctx.stick_of[b], mask: mi, grp: ctx.grp_of[b] })
+        } else {
+            fill(mut ctx, x, y, w, h, bg, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b])
+        }
+    } else if gi >= 0 && ctx.decos.len() < MAX_DECOS {
+        ctx.decos.push(bloodos.html.BoxDeco { x: x, y: y, w: w, h: h, rad: rad, grad: gi, fixed: fx, alpha: al, mask: mi, grp: ctx.grp_of[b], stick: ctx.stick_of[b] })
+    }
     let none = bloodos.css.CLEAR
-    if bt > 0 && ct != none { fill(mut ctx, x, y, w, bt, ct, clip) }
-    if bb > 0 && cb != none { fill(mut ctx, x, y + h - bb, w, bb, cb, clip) }
-    if bl > 0 && cl != none { fill(mut ctx, x, y, bl, h, cl, clip) }
-    if br > 0 && cr != none { fill(mut ctx, x + w - br, y, br, h, cr, clip) }
+    if bt > 0 && ct != none { fill(mut ctx, x, y, w, bt, ct, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b]) }
+    if bb > 0 && cb != none { fill(mut ctx, x, y + h - bb, w, bb, cb, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b]) }
+    if bl > 0 && cl != none { fill(mut ctx, x, y, bl, h, cl, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b]) }
+    if br > 0 && cr != none { fill(mut ctx, x + w - br, y, br, h, cr, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b]) }
 }
 
-priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
+priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, al: u64, mi: i64) {
     if ctx.images.len() >= MAX_PICS { return }
     let n = ctx.boxes[b].node
+    let loc = ctx.boxes[b].pic_local
+    if loc >= 0 {
+        ctx.images.push(bloodos.html.Picture { src: "", alt: attr(ctx, n, "alt"), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link, alpha: al, local: loc, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0 })
+        return
+    }
     let src = attr(ctx, n, "src")
     if src.len() == 0 { return }
     let alt = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, n, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, n, "alt")) }
-    ctx.images.push(bloodos.html.Picture { src: src, alt: alt, x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
+    ctx.images.push(bloodos.html.Picture { src: src, alt: alt, x: x, y: y, w: w, h: h, link: ctx.boxes[b].link, alpha: al, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0 })
+}
+
+/// One value of background-size: a share of the box, a length, or the word
+/// `auto`; -1 when it is none of them.
+priv fn bg_one(v: str, w: i64, h: i64) -> i64 {
+    let t = lower_of(v.trim())
+    if t.len() == 0 || t == "auto" { return -1 }
+    let x = bloodos.css.length_of(t, 16, 16, w.to_u64(), 0, 0)
+    if x < 0 { -1 } else { x }
+}
+
+/// The tile of a background-image: background-size over the box `w` by `h`,
+/// with the picture's own proportions kept when only one side is said.
+priv fn bg_size_of(v: str, w: i64, h: i64, nw: i64, nh: i64) -> (i64, i64) {
+    let t = lower_of(v.trim())
+    let tw: i64 = -1
+    let th: i64 = -1
+    if t == "cover" && nw > 0 && nh > 0 {
+        return (std.num.max(w, nw * h / nh), std.num.max(h, nh * w / nw))
+    }
+    if t == "contain" && nw > 0 && nh > 0 {
+        return (std.num.min(w, nw * h / nh), std.num.min(h, nh * w / nw))
+    }
+    for word in t.split(" ") {
+        let p = word.trim()
+        if p.len() == 0 || p == "auto" || p == "cover" || p == "contain" { continue }
+        let x = bg_one(p, w, h)
+        if x <= 0 { continue }
+        if tw < 0 { tw = x } else if th < 0 { th = x }
+    }
+    if tw < 0 && th < 0 { return (if nw > 0 { nw } else { w }, if nh > 0 { nh } else { h }) }
+    if tw < 0 { tw = if nh > 0 { th * nw / nh } else { w } }
+    if th < 0 { th = if nw > 0 { tw * nh / nw } else { h } }
+    (std.num.max(tw, 1), std.num.max(th, 1))
+}
+
+/// One value of background-position: a length, a share of the room left, or
+/// one of the words; (-1, -1) when it is none of them.
+priv fn bg_pos_word(v: str) -> (i64, bool) {
+    let t = lower_of(v.trim())
+    if t == "left" || t == "top" { return (0, true) }
+    if t == "right" || t == "bottom" { return (100, true) }
+    if t == "center" { return (50, true) }
+    if t.ends_with("%") {
+        let x = bloodos.css.length_of(t, 16, 16, 100, 0, 0)
+        return if x < 0 { (-1, false) } else { (x, true) }
+    }
+    let x = bloodos.css.length_of(t, 16, 16, 0, 0, 0)
+    if x < 0 { (-1, false) } else { (x, false) }
+}
+
+/// Where the first tile of a background-image stands in the box `w` by `h`:
+/// background-position over the tile `tw` by `th`.
+priv fn bg_pos_of(v: str, w: i64, h: i64, tw: i64, th: i64) -> (i64, i64) {
+    let ox: i64 = 0
+    let oy: i64 = 0
+    let seen = 0u64
+    for word in v.split(" ") {
+        let p = word.trim()
+        if p.len() == 0 { continue }
+        let (x, pct) = bg_pos_word(p)
+        if x < 0 { continue }
+        if seen == 0 { ox = if pct { (w - tw) * x / 100 } else { x } } else { oy = if pct { (h - th) * x / 100 } else { x } }
+        seen += 1
+        if seen == 2 { break }
+    }
+    // One value stands for the width; the height stands centred, as CSS says.
+    if seen == 1 { oy = (h - th) * 50 / 100 }
+    (ox, oy)
+}
+
+/// Files the picture of a background-image: the tile it stands in, where it
+/// stands and how often it repeats, over the rectangle `w` by `h` at `x`, `y`.
+priv fn file_bgpic(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, al: u64, mi: i64) {
+    let c = ctx.comps[ctx.boxes[b].cx]
+    if c.bgi.len() == 0 || w <= 0 || h <= 0 { return }
+    if ctx.images.len() >= MAX_PICS { return }
+    // The picture's own size, when the window has loaded it.
+    let nw: i64 = 0
+    let nh: i64 = 0
+    for z in ctx.sizes {
+        if src_match(z.0, c.bgi) { nw = std.num.min(z.1.to_i64(), MAX_DIM.to_i64()); nh = std.num.min(z.2.to_i64(), MAX_DIM.to_i64()); break }
+    }
+    let (tw, th) = bg_size_of(c.bg_size, w, h, nw, nh)
+    let (ox, oy) = bg_pos_of(c.bg_pos, w, h, tw, th)
+    ctx.images.push(bloodos.html.Picture { src: c.bgi.clone(), alt: "", x: x, y: y, w: tw, h: th, link: -1, alpha: al,
+        mode: 1, bx: x, by: y, bw: w, bh: h, ox: ox, oy: oy, tw: tw, th: th, rep: c.bg_rep, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0 })
+}
+
+/// The markup of the node `n` and its children, as text for the svg parser.
+priv fn svg_markup(ctx: Ctx, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    markup_at(ctx, n, mut out)
+    out.to_str() ?? ""
+}
+
+/// Files one element and its children into `out`.
+priv fn markup_at(ctx: Ctx, n: u64, mut out: std.bytes.Bytes) {
+    if n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return }
+    let tag = bloodos.dom.Doc.tag_of(ctx.doc, n)
+    out.push_str("<")
+    out.push_str(tag)
+    for a in bloodos.dom.Doc.attrs_of(ctx.doc, n) {
+        out.push_str(" ")
+        out.push_str(a.0)
+        out.push_str("=\"")
+        out.push_str(a.1)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    for k in bloodos.dom.Doc.children_of(ctx.doc, n) {
+        if bloodos.dom.Doc.is_element(ctx.doc, k) { markup_at(ctx, k, mut out) } else { out.push_str(bloodos.dom.Doc.own_text(ctx.doc, k)) }
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">")
+}
+
+/// Files the mask of a box and returns its index: a `data:` is rasterized at
+/// once, a `url()` stands for the window to fetch.
+priv fn mask_rec(mut ctx: Ctx, c: bloodos.css.Computed, x: i64, y: i64, w: i64, h: i64) -> i64 {
+    let spec0 = c.mask
+    // A `url()` stands for a source of its own; the rest is the source itself.
+    let spec = if spec0.starts_with("url(") {
+        let close = spec0.find_from(")", 0) ?? spec0.len()
+        let inner = spec0[4..close].trim()
+        let q = inner
+        if q.starts_with("\"") || q.starts_with("'") { q[1..q.len()].clone() } else { q.clone() }
+    } else { spec0.clone() }
+    let local = -1i64
+    let src = ""
+    if spec.starts_with("data:") {
+        let comma = spec.find_from(",", 0) ?? spec.len()
+        if comma + 1 < spec.len() {
+            let head = spec[5..comma].clone()
+            let payload = spec[comma + 1..spec.len()].clone()
+            let bytes = if head.contains("base64") {
+                try { std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)? } catch { _ => Vec.new() }
+            } else { bloodos.svg.pct_decode(payload) }
+            let cost = (if w > 0 { w.to_u64() } else { 0 }) * (if h > 0 { h.to_u64() } else { 0 })
+            if bytes.len() > 0 && ctx.px + cost <= bloodos.html.PX_BUDGET {
+                match bloodos.svg.rasterize_at(bytes.view_of(), w, h) {
+                    .Ok(img) => { ctx.px += img.width * img.height; ctx.svgs.push(img); local = ctx.svgs.len().to_i64() - 1 }
+                    .Err(_) => {}
+                }
+            }
+        }
+    } else {
+        src = spec
+    }
+    ctx.masks.push(bloodos.html.MaskRec { x: x, y: y, w: w, h: h, src: src, local: local })
+    ctx.masks.len().to_i64() - 1
 }
 
 /// Files the bullet or the number of a list item, in the room before it.
-priv fn file_marker(mut ctx: Ctx, b: u64, x: i64, y: i64, clip: Clip) {
+priv fn file_marker(mut ctx: Ctx, b: u64, x: i64, y: i64, clip: Clip, al: u64, sb: i64) {
     let how = ctx.comps[ctx.boxes[b].cx].bullet
     if how == 3 || ctx.items.len() >= MAX_ITEMS { return }
     let num = ctx.boxes[b].li_num
     let lvl = ctx.boxes[b].li_level
     let faces = ctx.fonts.on()
-    let t = if num > 0 { "${num}." } else if !faces { "*" } else if how == 1 { "○" } else if how == 2 { "▪" }
+    let lst = ctx.comps[ctx.boxes[b].cx].lst
+    let gt = if num > 0 { "${count_str(num.to_i64(), lst)}." } else if !faces { "*" } else if how == 1 { "○" } else if how == 2 { "▪" }
         else if lvl == 0 { "•" } else if lvl == 1 { "◦" } else { "▪" }
+    // A circle and a square stand as shapes, not as glyphs the font may not
+    // hold: the window draws them, and the glyph's width keeps the place.
+    let mark = if num > 0 || !faces { 0i64 } else if how == 1 { 2i64 } else if how == 2 { 3i64 } else if lvl == 1 { 2i64 } else if lvl > 1 { 3i64 } else { 0i64 }
+    let t = if mark > 0 { "" } else { gt }
     let f = font_of(mut ctx, b)
-    let w = px_of(width_of(mut ctx, f, t))
-    let at = x + ctx.boxes[b].bl + ctx.boxes[b].pl
+    let w = px_of(width_of(mut ctx, f, gt))
+    let at = x + ((ctx.boxes[b].bl + ctx.boxes[b].pl) * sb) / 64
     let mx = if num > 0 { at - 8 - w } else if faces { at - 8 - w } else { at - 24 }
-    let base = y + if ctx.boxes[b].base >= 0 { ctx.boxes[b].base } else { ctx.boxes[b].bt + ctx.boxes[b].pt + f.up }
+    let bb = if ctx.boxes[b].base >= 0 { (ctx.boxes[b].base * sb) / 64 } else { ((ctx.boxes[b].bt + ctx.boxes[b].pt) * sb) / 64 + f.up }
+    let base = y + bb
     if base <= clip.y0 || base - f.up / 2 >= clip.y1 || mx >= clip.x1 || mx + w <= clip.x0 { return }
     let c = ctx.comps[ctx.boxes[b].cx].color
     if faces {
-        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, size: f.size, q: f.q, mono: f.mono,
-            bold: f.bold, italic: f.italic, color: c, w: w, h: f.up + f.dn, asc: f.up, base: base })
+        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], size: f.size, q: f.q, mono: f.mono,
+            bold: f.bold, italic: f.italic, color: c, w: w, h: f.up + f.dn, asc: f.up, base: base, alpha: al, stick: ctx.stick_of[b] })
     } else {
-        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, color: c, w: w, h: 16, asc: 16, base: base - f.up + 16 })
+        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], color: c, w: w, h: 16, asc: 16, base: base - f.up + 16, alpha: al, stick: ctx.stick_of[b] })
     }
 }
 
 /// Files a form field, and its form the first time. A field of no form is not
 /// one of the page's fields.
-priv fn file_field(mut ctx: Ctx, b: u64, x: i64, y: i64, hidden: bool) {
+priv fn file_field(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, hidden: bool, al: u64) {
     let n = ctx.boxes[b].node
     let form = form_node(ctx, n)
     if form == 0 || ctx.fields.len() >= MAX_FIELDS * 2 { return }
@@ -4072,11 +4593,30 @@ priv fn file_field(mut ctx: Ctx, b: u64, x: i64, y: i64, hidden: bool) {
     let chosen = 0u64
     if tag == "select" { let (o, c) = select_options(ctx, n); opts = o; chosen = c }
     let value = if hidden { attr(ctx, n, "value") } else { ctx.boxes[b].text.clone() }
-    let (w, h) = if hidden { (0i64, 0i64) } else { (ctx.boxes[b].w, ctx.boxes[b].h) }
+    // The look the page's CSS gave it: a check box and a radio keep the
+    // machine's own.
+    let st = ctx.comps[ctx.boxes[b].cx]
+    let plain = kind == bloodos.html.FieldKind.Checkbox || kind == bloodos.html.FieldKind.Radio
+    let bw = if plain { 0 } else { std.num.max(std.num.max(st.bt, st.br), std.num.max(st.bb, st.bl)).to_u64() }
+    let bcol = if plain { bloodos.css.NO_COLOR }
+        else if st.bt > 0 { st.bct } else if st.br > 0 { st.bcr } else if st.bb > 0 { st.bcb } else { st.bcl }
     ctx.fields.push(bloodos.html.Field {
         form: fi, name: attr(ctx, n, "name"), kind: kind, x: x, y: y, w: w, h: h, value: value,
         on: bloodos.dom.Doc.has_attr(ctx.doc, n, "checked"),
         chosen: if chosen < opts.len() { chosen } else { 0 }, options: opts, usable: usable,
+        bg: if plain || !st.bg_set { bloodos.css.NO_COLOR } else { st.bg },
+        border_col: bcol,
+        border_w: bw,
+        rad: if plain { [0, 0, 0, 0] } else { radii_of(st, w, h) },
+        color: if plain || !st.color_set { 0 } else { st.color },
+        fsize: if plain { 0 } else { st.font_px },
+        placeholder: if plain { "" } else { attr(ctx, n, "placeholder") },
+        padl: if plain { 4 } else if st.pl > 0 || st.bl > 0 { st.bl + st.pl } else { if kind == bloodos.html.FieldKind.TextArea || kind == bloodos.html.FieldKind.Select { 2 } else { 4 } },
+        fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0,
+        stick: if b < ctx.stick_of.len() { ctx.stick_of[b] } else { -1 },
+        padr: if plain { 4 } else if st.pr > 0 || st.br > 0 { st.br + st.pr } else { if kind == bloodos.html.FieldKind.TextArea || kind == bloodos.html.FieldKind.Select { 2 } else { 4 } },
+        padt: if plain { 2 } else if st.pt_ > 0 || st.bt > 0 { st.bt + st.pt_ } else { 2 },
+        alpha: al,
     })
 }
 

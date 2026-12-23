@@ -1,0 +1,1158 @@
+namespace bloodos.svg
+
+// Small, safe SVG pictures: the shapes a page is likely to draw, flattened to
+// lines and rasterized anti-aliased into a picture of the machine's own.
+// Nothing here traps: every number a page writes is clamped, every unknown
+// element or attribute is skipped, and the whole picture is bounded by 512 by
+// 512 pixels and 5000 segments. The shapes are collected first -- as points in
+// the svg's own units, with their transform and the viewBox's scale folded
+// into one matrix -- and then painted: each shape's fill under its stroke,
+// each at its own coverage.
+
+/// The most segments a whole picture may hold.
+pub const MAX_SEGS: u64 = 5000
+/// The most pixels a picture stands across.
+pub const MAX_DIM: f64 = 512.0
+
+/// One path: its points in order, and whether it closes.
+priv struct Path { closed: bool, pts: Vec<(f64, f64)> }
+
+/// One shape as the page wrote it, in pixels: its fills and strokes with the
+/// share of each pixel they cover, its caps and joins, and its fill rule.
+priv struct Shape {
+    fill: bool,
+    fc: u32,
+    fo: f64,
+    stroke: bool,
+    sc: u32,
+    so: f64,
+    sw: i64,
+    cap: bool,
+    join: bool,
+    rule: u64,
+    paths: Vec<Path>,
+}
+
+/// The paint a group passes to its children: its matrix, its colours and
+/// widths, the current colour, and the shares of coverage in play.
+priv struct Paint {
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+    tx: f64,
+    ty: f64,
+    fill: bool,
+    fc: u32,
+    fo: f64,
+    stroke: bool,
+    sc: u32,
+    so: f64,
+    sw: i64,
+    cap: bool,
+    join: bool,
+    rule: u64,
+    col: u32,
+    op: f64,
+}
+
+/// The whole picture: its size and the shapes in it.
+priv struct Doc { w: i64, h: i64, shapes: Vec<Shape>, segs: u64 }
+
+/// The paint every picture starts with: black fills, no strokes, unit matrix.
+priv fn base_paint() -> Paint {
+    Paint {
+        m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 0.0, ty: 0.0,
+        fill: true, fc: 0x000000, fo: 1.0, stroke: false, sc: 0x000000, so: 1.0, sw: 1,
+        cap: true, join: false, rule: 0, col: 0x000000, op: 1.0,
+    }
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// True for the bytes of a number: digits, a point, a sign, an exponent.
+priv fn is_num_at(t: [u8], i: u64) -> bool {
+    let c = t[i]
+    (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+'
+}
+
+/// The number at `t[i]`, and the position after it: 0 and `i` when it is not
+/// one. An exponent stands after an e; a point stands for a fraction; two
+/// numbers may stand glued together ("10-5", ".5.5").
+priv fn num_at(t: [u8], i: u64) -> (f64, u64) {
+    let j = i
+    let neg = j < t.len() && t[j] == '-'
+    if j < t.len() && (t[j] == '-' || t[j] == '+') { j += 1 }
+    let whole = 0f64
+    let saw = false
+    while j < t.len() && t[j] >= '0' && t[j] <= '9' { whole = whole * 10.0 + (t[j] - 48).to_f64(); saw = true; j += 1 }
+    let frac = 0f64
+    let div = 1f64
+    if j < t.len() && t[j] == '.' {
+        j += 1
+        while j < t.len() && t[j] >= '0' && t[j] <= '9' { frac = frac * 10.0 + (t[j] - 48).to_f64(); div *= 10.0; saw = true; j += 1 }
+    }
+    if !saw { return (0.0, if j > i { j } else { i }) }
+    let v = whole + frac / div
+    // An exponent: e, its sign and its digits, moving the point.
+    if j + 1 < t.len() && (t[j] == 'e' || t[j] == 'E') {
+        let k = j + 1
+        let eneg = k < t.len() && (t[k] == '-' || t[k] == '+')
+        if k < t.len() && (t[k] == '-' || t[k] == '+') { k += 1 }
+        let ex = 0f64
+        let esaw = false
+        while k < t.len() && t[k] >= '0' && t[k] <= '9' { ex = ex * 10.0 + (t[k] - 48).to_f64(); esaw = true; k += 1 }
+        if esaw {
+            v = v * pow10(if eneg { -ex } else { ex })
+            j = k
+        }
+    }
+    (if neg { -v } else { v }, j)
+}
+
+/// The whole numbers of `t` in order, for a viewBox or the like: whatever the
+/// reader cannot use stands as one skipped byte, so the scan always moves on,
+/// and a number too big for a whole stands at the edge of the range.
+pub fn nums_whole(t: str) -> Vec<i64> {
+    let b = std.bytes.of_str(t)
+    let out: Vec<i64> = Vec.new()
+    let hi = 9223372036854775807f64
+    let lo = -9223372036854775808f64
+    let i = 0u64
+    while i < b.len() {
+        let (v, j) = num_at(b, i)
+        if j <= i { i += 1; continue }
+        i = j
+        let v = if v > hi { hi } else if v < lo { lo } else { v }
+        out.push(v.to_i64())
+    }
+    out
+}
+
+/// Ten to the power n, for the exponents of numbers.
+priv fn pow10(n: f64) -> f64 {
+    let v: f64 = 1.0
+    let i = 0u64
+    let neg = n < 0.0
+    let m = if neg { -n } else { n }
+    while i < 30 && m > 0.0 {
+        if m >= 1.0 { v *= 10.0 }
+        m -= 1.0
+        i += 1
+    }
+    if neg { 1.0 / v } else { v }
+}
+
+/// The list of numbers in `t[i..e]`, in order.
+priv fn nums(t: [u8], i: u64, e: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let j = i
+    while j < e {
+        let k = j
+        while k < e && (t[k] == ' ' || t[k] == '\t' || t[k] == '\n' || t[k] == '\r' || t[k] == ',') { k += 1 }
+        if k >= e { break }
+        if !is_num_at(t, k) { j = k + 1; continue }
+        let (v, nx) = num_at(t, k)
+        out.push(v)
+        // A number the reader could not take stands for one byte, so the scan
+        // always moves on.
+        j = if nx > k { nx } else { k + 1 }
+    }
+    out
+}
+
+/// The bytes of `s`, for the parsers below.
+priv fn by(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The bytes `t[i..j]` as text.
+priv fn str_of(t: [u8], i: u64, j: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    // A scan that overshot the bytes stands for what is there, not for a trap.
+    let i = std.num.min(i, t.len())
+    let j = std.num.min(std.num.max(j, i), t.len())
+    let k = i
+    while k < j { b.push_byte(t[k]); k += 1 }
+    b.to_str() ?? ""
+}
+
+/// The position of the first `c` at or after `j`: `t.len()` when there is none.
+priv fn find_at(t: [u8], c: u8, j: u64) -> u64 {
+    let k = j
+    while k < t.len() && t[k] != c { k += 1 }
+    k
+}
+
+/// The attribute value of `name` in `t[i..e]`, or `.None`.
+/// Whether a byte stands in a name.
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == ':'
+}
+
+priv fn attr_at(t: [u8], i: u64, e: u64, name: str) -> Option<str> {
+    let nb = name.len()
+    let j = i
+    while j < e {
+        // A name, then white space, then `=`, then a quoted value. A name
+        // stands whole: one in the middle of a longer one is not it.
+        if j > i && is_name_byte(t[j - 1]) {
+            j += 1
+            continue
+        }
+        let s = j
+        while j < e && is_name_byte(t[j]) { j += 1 }
+        if j - s != nb { j = s + 1; continue }
+        let got = str_of(t, s, j) == name
+        while j < e && (t[j] == ' ' || t[j] == '\t' || t[j] == '\n' || t[j] == '\r') { j += 1 }
+        if j >= e || t[j] != '=' { continue }
+        j += 1
+        while j < e && (t[j] == ' ' || t[j] == '\t' || t[j] == '\n' || t[j] == '\r') { j += 1 }
+        if j >= e { return .None }
+        let q = t[j]
+        if q != '"' && q != '\'' { j += 1; continue }
+        j += 1
+        let s2 = j
+        while j < e && t[j] != q { j += 1 }
+        let v = str_of(t, s2, j)
+        if got { return .Some(v) }
+        j += 1
+    }
+    .None
+}
+
+/// The number one attribute holds: 0 when it is not there.
+priv fn num_of_attr(attrs: [u8], name: str) -> f64 {
+    if attr_at(attrs, 0, attrs.len(), name) is .Some(v) {
+        let (n, _) = num_at(by(v), 0)
+        n
+    } else { 0.0 }
+}
+
+/// The colour an attribute names: `.Some` for a colour the machine has, `.None`
+/// for `none` and for anything unknown.
+priv fn paint_of(v: str) -> Option<u32> {
+    let t = v.trim()
+    if t == "none" || t.len() == 0 { return .None }
+    if t == "black" { return .Some(0x000000) }
+    if t == "white" { return .Some(0xFFFFFF) }
+    if t == "red" { return .Some(0xFF0000) }
+    if t == "lime" || t == "green" { return .Some(0x008000) }
+    if t == "blue" { return .Some(0x0000FF) }
+    if t == "yellow" { return .Some(0xFFFF00) }
+    if t == "gray" || t == "grey" { return .Some(0x808080) }
+    bloodos.css.color_of(v)
+}
+
+/// The stroke width an attribute names, in pixels: 1 when it is not a number.
+priv fn stroke_w(v: str) -> i64 {
+    let (n, _) = num_at(by(v.trim()), 0)
+    let w = n.to_i64()
+    if w <= 0 { 0 } else { std.num.min(w, 64) }
+}
+
+/// The share of a pixel an opacity attribute stands for: 1 when it is not a
+/// number between 0 and 1.
+priv fn share_of(v: str) -> f64 {
+    let (n, _) = num_at(by(v.trim()), 0)
+    if n < 0.0 { 0.0 } else if n > 1.0 { 1.0 } else { n }
+}
+
+/// The angle an attribute names, in radians: deg by default, and grad, rad
+/// and turn for the others.
+priv fn angle_of(v: str) -> f64 {
+    let t = by(v)
+    let (n, nx) = num_at(t, 0)
+    let rest = str_of(t, nx, t.len()).trim()
+    if rest == "grad" { return n * 3.141592653589793 / 200.0 }
+    if rest == "rad" { return n }
+    if rest == "turn" { return n * 6.283185307179586 }
+    n * 3.141592653589793 / 180.0
+}
+
+// ---------------------------------------------------------------- matrices
+
+/// One matrix as a function: the point (x, y) seen through it.
+priv fn put_pt(p: Paint, x: f64, y: f64) -> (f64, f64) {
+    (p.m00 * x + p.m01 * y + p.tx, p.m10 * x + p.m11 * y + p.ty)
+}
+
+/// The matrix of one transform function, in the order the page wrote them.
+priv fn fold_tr(p: Paint, v: str) -> Paint {
+    let t = by(v)
+    let i: u64 = 0
+    let out = p
+    while i < t.len() {
+        // White space and commas stand between the functions.
+        while i < t.len() && (t[i] == ' ' || t[i] == ',' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r') { i += 1 }
+        if i >= t.len() { break }
+        let s = i
+        while i < t.len() && t[i] != '(' && t[i] != ' ' && t[i] != ',' { i += 1 }
+        let name = bloodos.css.lower(str_of(t, s, i))
+        while i < t.len() && t[i] != '(' { i += 1 }
+        if i >= t.len() { break }
+        i += 1
+        let j = i
+        while j < t.len() && t[j] != ')' { j += 1 }
+        let args = nums(t, i, j)
+        i = j + 1
+        let a = if args.len() > 0 { args[0] } else { 0.0 }
+        let b = if args.len() > 1 { args[1] } else { 0.0 }
+        let c = if args.len() > 2 { args[2] } else { 0.0 }
+        let d = if args.len() > 3 { args[3] } else { 0.0 }
+        let e = if args.len() > 4 { args[4] } else { 0.0 }
+        let f = if args.len() > 5 { args[5] } else { 0.0 }
+        // The function's own matrix, applied after the ones in place.
+        let q = out.clone()
+        if name == "translate" {
+            q.tx += out.m00 * a + out.m01 * b
+            q.ty += out.m10 * a + out.m11 * b
+        } else if name == "scale" {
+            let sy = if args.len() > 1 { b } else { a }
+            q.m00 *= a
+            q.m01 *= a
+            q.m10 *= sy
+            q.m11 *= sy
+        } else if name == "rotate" {
+            // The angle, with its unit if it carries one.
+            let ue = i
+            while ue < t.len() && t[ue] != ',' && t[ue] != ')' { ue += 1 }
+            let an = angle_of(str_of(t, s + name.len() + 1, ue))
+            let ca = an.cos()
+            let sa = an.sin()
+            q.m00 = out.m00 * ca + out.m01 * sa
+            q.m01 = out.m01 * ca - out.m00 * sa
+            q.m10 = out.m10 * ca + out.m11 * sa
+            q.m11 = out.m11 * ca - out.m10 * sa
+        } else if name == "matrix" {
+            // a b c d e f: the two by two and the shift.
+            let g = a
+            let h = b
+            let k = c
+            let l = d
+            let m = e
+            let n = f
+            q.m00 = out.m00 * g + out.m01 * h
+            q.m01 = out.m00 * k + out.m01 * l
+            q.m10 = out.m10 * g + out.m11 * h
+            q.m11 = out.m10 * k + out.m11 * l
+            q.tx = out.m00 * m + out.m01 * n + out.tx
+            q.ty = out.m10 * m + out.m11 * n + out.ty
+        } else if name == "skewx" || name == "skewy" {
+            let an = args[0] * 3.141592653589793 / 180.0
+            let tk = an.sin() / an.cos()
+            if name == "skewx" {
+                q.m01 += out.m00 * tk
+                q.m11 += out.m10 * tk
+            } else {
+                q.m00 += out.m01 * tk
+                q.m10 += out.m11 * tk
+            }
+        }
+        out = q
+    }
+    out
+}
+
+// ---------------------------------------------------------------- paths
+
+/// Stands one path in `d`, flattened to lines: a cubic for eight of them and
+/// an arc for sixteen, and the count kept under MAX_SEGS.
+priv fn path_of(mut d: Doc, t: [u8], p: Paint) -> Vec<Path> {
+    let out: Vec<Path> = Vec.new()
+    let cur: Vec<(f64, f64)> = Vec.new()
+    let x = 0f64
+    let y = 0f64
+    // The control point the last smooth command left, for S and T.
+    let rx = 0f64
+    let ry = 0f64
+    let j: u64 = 0
+    while j < t.len() {
+        let c = t[j]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' { j += 1; continue }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { j += 1; continue }
+        let low = if c >= 'A' && c <= 'Z' { c | 32 } else { c }
+        let upper = c >= 'A' && c <= 'Z'
+        j += 1
+        if low == 'z' {
+            if cur.len() > 1 { out.push(Path { closed: true, pts: cur.clone() }) }
+            cur = Vec.new()
+            continue
+        }
+        // The arguments of the command: a cubic takes six, the smooth ones
+        // and the quadratics four, an arc seven, the rest two.
+        let n = if low == 'h' || low == 'v' { 1 } else if low == 'c' { 6 } else if low == 's' || low == 'q' || low == 't' { 4 } else if low == 'a' { 7 } else { 2 }
+        let k = j
+        let got = 0u64
+        let a: Vec<f64> = Vec.new()
+        while got < n && k < t.len() {
+            if low == 'a' && (got == 3 || got == 4) {
+                // The two flags are one digit each, and may stand glued to
+                // the rest ("01").
+                let m = k
+                while m < t.len() && (t[m] == ' ' || t[m] == '\t' || t[m] == ',') { m += 1 }
+                if m < t.len() && (t[m] == '0' || t[m] == '1') {
+                    a.push(if t[m] == '1' { 1.0 } else { 0.0 })
+                    k = m + 1
+                    got += 1
+                    continue
+                }
+            }
+            let m = k
+            while m < t.len() && (t[m] == ' ' || m == t.len() || (t[m] == '\t' || t[m] == '\n' || t[m] == '\r' || t[m] == ',')) { m += 1 }
+            if m >= t.len() || !is_num_at(t, m) { break }
+            let (v, nx) = num_at(t, m)
+            a.push(v)
+            got += 1
+            k = nx
+        }
+        j = k
+        if low == 'm' {
+            if cur.len() > 0 { out.push(Path { closed: false, pts: cur.clone() }) }
+            if a.len() >= 2 {
+                x = if upper { a[0] } else { a[0] + x }
+                y = if upper { a[1] } else { a[1] + y }
+            }
+            cur = Vec.new()
+            cur.push((x, y))
+            // A second pair after M is a line.
+            let q = 2u64
+            while q + 1 < a.len() {
+                x = if upper { a[q] } else { a[q] + x }
+                y = if upper { a[q + 1] } else { a[q + 1] + y }
+                cur.push((x, y))
+                q += 2
+            }
+        } else if low == 'l' || low == 'h' || low == 'v' {
+            if low == 'h' && a.len() > 0 { x = if upper { a[0] } else { a[0] + x } }
+            else if low == 'v' && a.len() > 0 { y = if upper { a[0] } else { a[0] + y } }
+            else if a.len() >= 2 {
+                x = if upper { a[0] } else { a[0] + x }
+                y = if upper { a[1] } else { a[1] + y }
+            }
+            cur.push((x, y))
+        } else if low == 'c' || low == 's' {
+            let (x1, y1, x2, y2) = if low == 'c' && a.len() >= 6 {
+                (if upper { a[0] } else { a[0] + x }, if upper { a[1] } else { a[1] + y },
+                 if upper { a[2] } else { a[2] + x }, if upper { a[3] } else { a[3] + y })
+            } else if low == 's' && a.len() >= 4 {
+                (2.0 * x - rx, 2.0 * y - ry, if upper { a[0] } else { a[0] + x }, if upper { a[1] } else { a[1] + y })
+            } else { (x, y, x, y) }
+            let x3 = if a.len() >= 2 { if upper { a[a.len() - 2] } else { a[a.len() - 2] + x } } else { x }
+            let y3 = if a.len() >= 2 { if upper { a[a.len() - 1] } else { a[a.len() - 1] + y } } else { y }
+            let q = 1u64
+            while q <= 8 {
+                let tt = q.to_f64() / 8.0
+                let u = 1.0 - tt
+                cur.push((u * u * u * x + 3.0 * u * u * tt * x1 + 3.0 * u * tt * tt * x2 + tt * tt * tt * x3,
+                          u * u * u * y + 3.0 * u * u * tt * y1 + 3.0 * u * tt * tt * y2 + tt * tt * tt * y3))
+                q += 1
+            }
+            rx = x2
+            ry = y2
+            x = x3
+            y = y3
+            cur.push((x, y))
+        } else if low == 'q' || low == 't' {
+            let (x1, y1) = if low == 'q' && a.len() >= 4 {
+                (if upper { a[0] } else { a[0] + x }, if upper { a[1] } else { a[1] + y })
+            } else { (2.0 * x - rx, 2.0 * y - ry) }
+            let x3 = if a.len() >= 2 { if upper { a[a.len() - 2] } else { a[a.len() - 2] + x } } else { x }
+            let y3 = if a.len() >= 2 { if upper { a[a.len() - 1] } else { a[a.len() - 1] + y } } else { y }
+            // A quadratic stands for a cubic of its own, close enough here.
+            let cx1 = x + (x1 - x) * (2.0 / 3.0)
+            let cy1 = y + (y1 - y) * (2.0 / 3.0)
+            let cx2 = x3 + (x1 - x3) * (2.0 / 3.0)
+            let cy2 = y3 + (y1 - y3) * (2.0 / 3.0)
+            let q = 1u64
+            while q <= 8 {
+                let tt = q.to_f64() / 8.0
+                let u = 1.0 - tt
+                cur.push((u * u * u * x + 3.0 * u * u * tt * cx1 + 3.0 * u * tt * tt * cx2 + tt * tt * tt * x3,
+                          u * u * u * y + 3.0 * u * u * tt * cy1 + 3.0 * u * tt * tt * cy2 + tt * tt * tt * y3))
+                q += 1
+            }
+            rx = x1
+            ry = y1
+            x = x3
+            y = y3
+            cur.push((x, y))
+        } else if low == 'a' && a.len() >= 7 {
+            let x4 = if upper { a[5] } else { a[5] + x }
+            let y4 = if upper { a[6] } else { a[6] + y }
+            let q = 1u64
+            while q <= 16 { arc_pt(mut cur, x, y, a[0], a[1], a[3] > 0.5, a[4] > 0.5, x4, y4, q); q += 1 }
+            x = x4
+            y = y4
+            cur.push((x, y))
+        }
+    }
+    if cur.len() > 1 { out.push(Path { closed: false, pts: cur }) }
+    // The transform and the viewBox's scale fold into every point.
+    let i = 0u64
+    while i < out.len() {
+        let j2 = 0u64
+        while j2 < out[i].pts.len() {
+            let (px, py) = out[i].pts[j2]
+            out[i].pts[j2] = put_pt(p, px, py)
+            j2 += 1
+        }
+        d.segs += out[i].pts.len()
+        i += 1
+    }
+    out
+}
+
+/// The q'th point of the arc from (x0, y0) to (x1, y1), pushed onto `cur`.
+priv fn arc_pt(mut cur: Vec<(f64, f64)>, x0: f64, y0: f64, rx0: f64, ry0: f64, large: bool, sweep: bool, x1: f64, y1: f64, q: u64) {
+    if rx0 <= 0.0 || ry0 <= 0.0 { if q == 1 { cur.push((x1, y1)) }; return }
+    let rx = std.num.min(rx0, MAX_DIM)
+    let ry = std.num.min(ry0, MAX_DIM)
+    let dx = (x0 - x1) / 2.0
+    let dy = (y0 - y1) / 2.0
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let dx2 = dx * dx
+    let dy2 = dy * dy
+    let lam = dx2 / rx2 + dy2 / ry2
+    if lam > 1.0 {
+        let s = lam.sqrt()
+        rx2 *= lam
+        ry2 *= lam
+    }
+    let num = rx2 * ry2 - rx2 * dy2 - ry2 * dx2
+    let den = rx2 * dy2 + ry2 * dx2
+    if den == 0.0 { cur.push((x1, y1)); return }
+    let co = std.num.max(num / den, 0.0).sqrt()
+    let sg = if large == sweep { 1.0 } else { -1.0 }
+    let cx = sg * co * (rx * dy / ry) + (x0 + x1) / 2.0
+    let cy = sg * co * (-ry * dx / rx) + (y0 + y1) / 2.0
+    let a0 = ang_of(1.0, 0.0, (x0 - cx) / rx, (y0 - cy) / ry)
+    let da = ang_of((x0 - cx) / rx, (y0 - cy) / ry, (x1 - cx) / rx, (y1 - cy) / ry)
+    let swp = da
+    if !sweep && swp > 0.0 { swp -= 6.283185307179586 }
+    if sweep && swp < 0.0 { swp += 6.283185307179586 }
+    // The large-arc flag picks the long way round when the short one stands
+    // in the way.
+    if large {
+        swp = if sweep { 6.283185307179586 - swp } else { -6.283185307179586 - swp }
+    }
+    let t = a0 + swp * q.to_f64() / 16.0
+    cur.push((cx + rx * t.cos(), cy + ry * t.sin()))
+}
+
+/// The angle between two vectors, in radians, with its sign.
+priv fn ang_of(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dp = (ux * vx + uy * vy) / ((ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt())
+    let a = std.num.max(std.num.min(dp, 1.0), -1.0).acos()
+    if ux * vy - uy * vx < 0.0 { -a } else { a }
+}
+
+// ---------------------------------------------------------------- raster
+
+/// The picture being painted: its pixels, 0xAARRGGBB over nothing.
+priv struct Raster { w: i64, h: i64, px: Vec<u32> }
+
+/// Blends `col` over the pixel at coverage `cov` (0..255).
+priv fn put(mut r: Raster, x: i64, y: i64, col: u32, cov: i64) {
+    if x < 0 || y < 0 || x >= r.w || y >= r.h || cov <= 0 { return }
+    let c = std.num.min(cov, 255)
+    let i = (y * r.w + x).to_u64()
+    let old = r.px[i]
+    let oa = ((old >> 24) & 0xFF).to_i64()
+    let na = std.num.min(oa + (255 - oa) * c / 255, 255)
+    if na == 0 { return }
+    let or = ((old >> 16) & 0xFF).to_i64()
+    let og = ((old >> 8) & 0xFF).to_i64()
+    let ob = (old & 0xFF).to_i64()
+    let cr = ((col >> 16) & 0xFF).to_i64()
+    let cg = ((col >> 8) & 0xFF).to_i64()
+    let cb = (col & 0xFF).to_i64()
+    // Source over destination, then destination over nothing.
+    let sc = c.to_f64() / 255.0
+    let ar = cr.to_f64() * sc + or.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
+    let ag = cg.to_f64() * sc + og.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
+    let ab = cb.to_f64() * sc + ob.to_f64() * oa.to_f64() / 255.0 * (1.0 - sc)
+    let rr = std.num.min(std.num.max(ar.to_i64(), 0), 255)
+    let gg = std.num.min(std.num.max(ag.to_i64(), 0), 255)
+    let bb = std.num.min(std.num.max(ab.to_i64(), 0), 255)
+    r.px[i] = ((na << 24) | (rr << 16) | (gg << 8) | bb).to_u32()
+}
+
+/// The distance from (x, y) to the segment (x0, y0)-(x1, y1), and the share
+/// of the segment the nearest point stands at, before the clamp.
+priv fn dist_t(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = dx * dx + dy * dy
+    if len == 0.0 {
+        let ex = x - x0
+        let ey = y - y0
+        return ((ex * ex + ey * ey).sqrt(), 0.0)
+    }
+    let raw = ((x - x0) * dx + (y - y0) * dy) / len
+    let t = std.num.max(std.num.min(raw, 1.0), 0.0)
+    let ex = x - x0 - t * dx
+    let ey = y - y0 - t * dy
+    ((ex * ex + ey * ey).sqrt(), raw)
+}
+
+/// The distance from (x, y) to the segment (x0, y0)-(x1, y1).
+priv fn dist(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    dist_t(x, y, x0, y0, x1, y1).0
+}
+
+/// Stamps the stroke of one path into `r`.
+priv fn stamp(mut r: Raster, pa: Path, sh: Shape) {
+    let half = sh.sw.to_f64() / 2.0 + 0.5
+    let n = pa.pts.len()
+    if n < 2 { return }
+    let k = 0u64
+    while k < n - 1 {
+        let (x0, y0) = pa.pts[k]
+        let (x1, y1) = pa.pts[k + 1]
+        let lo_x = (std.num.min(x0, x1) - half - 1.0).to_i64()
+        let hi_x = (std.num.max(x0, x1) + half + 1.0).to_i64()
+        let lo_y = (std.num.min(y0, y1) - half - 1.0).to_i64()
+        let hi_y = (std.num.max(y0, y1) + half + 1.0).to_i64()
+        let y = lo_y
+        while y <= hi_y {
+            let x = lo_x
+            while x <= hi_x {
+                let (d, tt) = dist_t(x.to_f64() + 0.5, y.to_f64() + 0.5, x0, y0, x1, y1)
+                // A butt cap stops the stroke at the end of the segment.
+                let cov = if !pa.closed && !sh.cap && (tt < 0.0 || tt > 1.0) { 0.0 } else { (half - d) * 255.0 }
+                put(mut r, x, y, sh.sc, std.num.max(std.num.min(cov, 255.0) * sh.so, 0.0).to_i64())
+                x += 1
+            }
+            y += 1
+        }
+        k += 1
+    }
+    // A cap at each end when it is open, a joint at every point when the
+    // page asked for round joins.
+    let caps = !pa.closed && sh.cap
+    let joints = sh.join
+    let i0 = if caps { 0u64 } else { 1 }
+    let i1 = if caps || joints { n } else { n - 1 }
+    let j = i0
+    while j < i1 {
+        let (px, py) = pa.pts[j]
+        let lo_x = (px - half - 1.0).to_i64()
+        let hi_x = (px + half + 1.0).to_i64()
+        let lo_y = (py - half - 1.0).to_i64()
+        let hi_y = (py + half + 1.0).to_i64()
+        let y = lo_y
+        while y <= hi_y {
+            let x = lo_x
+            while x <= hi_x {
+                let ex = x.to_f64() + 0.5 - px
+                let ey = y.to_f64() + 0.5 - py
+                let d = (ex * ex + ey * ey).sqrt()
+                put(mut r, x, y, sh.sc, std.num.max(std.num.min((half - d) * 255.0, 255.0) * sh.so, 0.0).to_i64())
+                x += 1
+            }
+            y += 1
+        }
+        j += 1
+    }
+}
+
+/// Fills one path into `r`, anti-aliased over two samples a row, by the rule
+/// the page named.
+priv fn fill(mut r: Raster, paths: Vec<Path>, sh: Shape) {
+    let lo_x = 1000000i64
+    let hi_x = -1000000i64
+    let lo_y = 1000000i64
+    let hi_y = -1000000i64
+    let pi = 0u64
+    while pi < paths.len() {
+        let n = paths[pi].pts.len()
+        let k = 0u64
+        while k < n {
+            let (x, y) = paths[pi].pts[k]
+            lo_x = std.num.min(lo_x, x.to_i64())
+            hi_x = std.num.max(hi_x, x.to_i64())
+            lo_y = std.num.min(lo_y, y.to_i64())
+            hi_y = std.num.max(hi_y, y.to_i64())
+            k += 1
+        }
+        pi += 1
+    }
+    if lo_x > hi_x { return }
+    lo_y = std.num.max(lo_y, 0)
+    hi_y = std.num.min(hi_y, r.h - 1)
+    if hi_x - lo_x > 600 { hi_x = lo_x + 600 }
+    let y = lo_y
+    while y <= hi_y {
+        let cov: Vec<i64> = Vec.new()
+        let z = 0u64
+        while z <= (hi_x - lo_x + 1).to_u64() { cov.push(0); z += 1 }
+        let s = 0u64
+        while s < 2 {
+            let sy = y.to_f64() + if s == 0 { 0.25 } else { 0.75 }
+            let xs: Vec<(f64, i64)> = Vec.new()
+            let pi2 = 0u64
+            while pi2 < paths.len() {
+                let n = paths[pi2].pts.len()
+                if n < 2 { pi2 += 1; continue }
+                let k2 = 0u64
+                let end = if paths[pi2].closed { n } else { n - 1 }
+                while k2 < end {
+                    let (x0, y0) = paths[pi2].pts[k2]
+                    let (x1, y1) = paths[pi2].pts[(k2 + 1) % n]
+                    if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
+                        let x = x0 + (x1 - x0) * (sy - y0) / (y1 - y0)
+                        xs.push((x, if y0 <= sy { 1 } else { -1 }))
+                    }
+                    k2 += 1
+                }
+                pi2 += 1
+            }
+            if xs.len() == 0 { s += 1; continue }
+            // Sorted by x, the spans between them wind one way or the other.
+            let ord: Vec<u64> = Vec.new()
+            let o = 0u64
+            while o < xs.len() { ord.push(o); o += 1 }
+            let i = 0u64
+            while i < ord.len() {
+                let j = i + 1
+                while j < ord.len() && xs[ord[j]].0 < xs[ord[i]].0 {
+                    let t = ord[i]
+                    ord[i] = ord[j]
+                    ord[j] = t
+                    j += 1
+                }
+                i += 1
+            }
+            let wind = 0i64
+            let q = 0u64
+            while q + 1 < ord.len() {
+                let a = ord[q]
+                let b = ord[q + 1]
+                wind += xs[a].1
+                // Even-odd fills every other span; nonzero fills the wound.
+                let in_span = if sh.rule == 1 { q % 2 == 0 } else { wind != 0 }
+                if in_span {
+                    let xa = xs[a].0
+                    let xb = xs[b].0
+                    let x = lo_x
+                    while x <= hi_x {
+                        let over = std.num.min(xb, x.to_f64() + 1.0) - std.num.max(xa, x.to_f64())
+                        if over > 0.0 { cov[(x - lo_x).to_u64()] += (over * 255.0).to_i64() }
+                        x += 1
+                    }
+                }
+                q += 1
+            }
+            s += 1
+        }
+        let x = lo_x
+        while x <= hi_x {
+            let c = cov[(x - lo_x).to_u64()] / 2
+            if c > 0 { put(mut r, x, y, sh.fc, std.num.max(std.num.min(c.to_f64() * sh.fo, 255.0), 0.0).to_i64()) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// The value of one hex digit: -1 when it is not one.
+priv fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - 48).to_i64() } else if c >= 'a' && c <= 'f' { (c - 87).to_i64() } else if c >= 'A' && c <= 'F' { (c - 55).to_i64() } else { -1 }
+}
+
+/// The bytes of a percent-encoded payload.
+pub fn pct_decode(t: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < t.len() && out.len() < 200000 {
+        if t.byte(i) == '%' && i + 2 < t.len() {
+            let hi = hex_val(t.byte(i + 1))
+            let lo = hex_val(t.byte(i + 2))
+            if hi >= 0 && lo >= 0 { out.push(((hi << 4) | lo).to_u8()); i += 3; continue }
+        }
+        out.push(t.byte(i))
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the parse
+
+/// The picture an svg document stands for: an error when it is not one.
+pub fn rasterize(data: [u8]) -> Result<bloodos.image.Image, str> {
+    rasterize_in(data, 0, 0)
+}
+
+/// The picture of an svg at the size it is shown at, so the edges of it stand
+/// smooth at that size.
+pub fn rasterize_at(data: [u8], dw: i64, dh: i64) -> Result<bloodos.image.Image, str> {
+    if dw <= 0 || dh <= 0 { return rasterize(data) }
+    rasterize_in(data, std.num.min(dw.to_f64(), MAX_DIM).to_i64(), std.num.min(dh.to_f64(), MAX_DIM).to_i64())
+}
+
+priv fn rasterize_in(data: [u8], dw: i64, dh: i64) -> Result<bloodos.image.Image, str> {
+    let t = data
+    // Skip what comes before the root element.
+    let i = 0u64
+    while i < t.len() && t[i] != '<' { i += 1 }
+    if i + 5 >= t.len() { return .Err("no svg here") }
+    if t[i + 1] == '?' || t[i + 1] == '!' { return .Err("no svg here") }
+    i += 1
+    let j = i
+    while j < t.len() && ((t[j] >= 'a' && t[j] <= 'z') || (t[j] >= 'A' && t[j] <= 'Z')) { j += 1 }
+    if str_of(t, i, j) != "svg" { return .Err("no svg here") }
+    // The size and the viewBox of the root.
+    let a1 = j
+    while a1 < t.len() && t[a1] != '>' { a1 += 1 }
+    let attrs = t[j..a1]
+    let w = num_of_attr(attrs, "width")
+    let h = num_of_attr(attrs, "height")
+    if w <= 0.0 { w = 300.0 }
+    if h <= 0.0 { h = 150.0 }
+    w = std.num.min(w, MAX_DIM)
+    h = std.num.min(h, MAX_DIM)
+    let p = base_paint()
+    if attr_at(attrs, 0, attrs.len(), "viewBox") is .Some(v) {
+        let raw = nums(by(v), 0, v.len())
+        if raw.len() == 4 && raw[2] > 0.0 && raw[3] > 0.0 {
+            p.m00 = w / raw[2]
+            p.m11 = h / raw[3]
+            p.tx = -raw[0] * p.m00
+            p.ty = -raw[1] * p.m11
+        }
+    }
+    // The scale to the size it is shown at, over the viewBox one.
+    if dw > 0 && dh > 0 {
+        let sx = dw.to_f64() / w
+        let sy = dh.to_f64() / h
+        p.m00 *= sx
+        p.m01 *= sx
+        p.m10 *= sy
+        p.m11 *= sy
+        p.tx *= sx
+        p.ty *= sy
+        w = dw.to_f64()
+        h = dh.to_f64()
+    }
+    let d = Doc { w: w.to_i64(), h: h.to_i64(), shapes: Vec.new(), segs: 0 }
+    walk(mut d, t, p, 0)
+    .Ok(paint(d))
+}
+
+/// Walks the elements of `t[i..]`, one open and close tag at a time: the
+/// shapes they stand for are added to `d`, the groups' paint to the stack.
+/// `depth` counts the `use` elements stood in, five at most.
+priv fn walk(mut d: Doc, t: [u8], p: Paint, depth: u64) {
+    let stack: Vec<Paint> = Vec.new()
+    let j = 0u64
+    while j < t.len() && d.segs < MAX_SEGS {
+        let lt = find_at(t, '<', j)
+        if lt >= t.len() { break }
+        if lt + 1 < t.len() && t[lt + 1] == '/' {
+            // A close: leave the innermost group.
+            let gt = find_at(t, '>', lt)
+            if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+            j = gt + 1
+            continue
+        }
+        if lt + 1 < t.len() && (t[lt + 1] == '!' || t[lt + 1] == '?') {
+            let gt = find_at(t, '>', lt)
+            j = gt + 1
+            continue
+        }
+        // An open tag: its name, its attributes, and whether it closes itself.
+        let i = lt + 1
+        let j2 = i
+        while j2 < t.len() && ((t[j2] >= 'a' && t[j2] <= 'z') || (t[j2] >= 'A' && t[j2] <= 'Z') || t[j2] == '-' || t[j2] == ':') { j2 += 1 }
+        let name = str_of(t, i, j2)
+        let a1 = j2
+        while a1 < t.len() && t[a1] != '>' { a1 += 1 }
+        let attrs = t[j2..a1]
+        let self_close = a1 > j2 && t[a1 - 1] == '/'
+        j = if a1 < t.len() { a1 + 1 } else { t.len() }
+        // The paint in place, and the one this element adds to it.
+        let base = if stack.len() > 0 { stack[stack.len() - 1] } else { p }
+        let q = base
+        // A style attribute stands over the ones in place.
+        if attr_at(attrs, 0, attrs.len(), "style") is .Some(v) {
+            let st = by(v)
+            let si: u64 = 0
+            while si < st.len() {
+                let se = find_at(st, ';', si)
+                let pair = st[si..se]
+                let co = find_at(pair, ':', 0)
+                if co < pair.len() {
+                    let prop = str_of(pair, 0, co).trim()
+                    let val = str_of(pair, co + 1, pair.len()).trim()
+                    apply_style(mut q, prop, val, t)
+                }
+                si = se + 1
+            }
+        }
+        // The colour the page asked for, for currentColor.
+        if attr_at(attrs, 0, attrs.len(), "color") is .Some(v) {
+            if paint_of(v) is .Some(c) { q.col = c }
+        }
+        if attr_at(attrs, 0, attrs.len(), "opacity") is .Some(v) { q.op = share_of(v) }
+        if attr_at(attrs, 0, attrs.len(), "fill-rule") is .Some(v) { q.rule = if v.trim() == "evenodd" { 1 } else { 0 } }
+        if attr_at(attrs, 0, attrs.len(), "stroke-linecap") is .Some(v) { q.cap = v.trim() != "butt" }
+        if attr_at(attrs, 0, attrs.len(), "stroke-linejoin") is .Some(v) { q.join = v.trim() == "round" }
+        if attr_at(attrs, 0, attrs.len(), "stroke-width") is .Some(v) { q.sw = stroke_w(v) }
+        if attr_at(attrs, 0, attrs.len(), "fill-opacity") is .Some(v) { q.fo = q.fo * share_of(v) }
+        if attr_at(attrs, 0, attrs.len(), "stroke-opacity") is .Some(v) { q.so = q.so * share_of(v) }
+        if attr_at(attrs, 0, attrs.len(), "fill") is .Some(v) {
+            if v.trim() == "none" { q.fill = false } else { q.fill = true; q.fc = col_of(v, q, t) }
+        }
+        if attr_at(attrs, 0, attrs.len(), "stroke") is .Some(v) {
+            if v.trim() == "none" { q.stroke = false } else { q.stroke = true; q.sc = col_of(v, q, t) }
+        }
+        if attr_at(attrs, 0, attrs.len(), "transform") is .Some(v) { q = fold_tr(q, v) }
+        if d.segs >= MAX_SEGS { continue }
+        if name == "g" {
+            if !self_close { stack.push(q) }
+            continue
+        }
+        if name == "use" {
+            // A use stands for the element of that id in this document, five
+            // deep at most.
+            if depth >= 5 { continue }
+            let href = attr_at(attrs, 0, attrs.len(), "href") ?? attr_at(attrs, 0, attrs.len(), "xlink:href") ?? ""
+            let id = if href.starts_with("#") { href[1..href.len()].clone() } else { href }
+            let (s, e) = span_of(t, id)
+            if e > s { walk(mut d, t[s..e], q, depth + 1) }
+            continue
+        }
+        if name == "rect" {
+            let x = num_of_attr(attrs, "x")
+            let y = num_of_attr(attrs, "y")
+            let w = num_of_attr(attrs, "width")
+            let h = num_of_attr(attrs, "height")
+            let pts: Vec<(f64, f64)> = Vec.new()
+            pts.push(put_pt(q, x, y))
+            pts.push(put_pt(q, x + w, y))
+            pts.push(put_pt(q, x + w, y + h))
+            pts.push(put_pt(q, x, y + h))
+            d.segs += 4
+            push_shape(mut d, q, true, pts)
+        } else if name == "circle" || name == "ellipse" {
+            let cx = num_of_attr(attrs, "cx")
+            let cy = num_of_attr(attrs, "cy")
+            let r0 = num_of_attr(attrs, "r")
+            let rx = if name == "circle" { r0 } else { num_of_attr(attrs, "rx") }
+            let ry = if name == "circle" { r0 } else { num_of_attr(attrs, "ry") }
+            let pts: Vec<(f64, f64)> = Vec.new()
+            let k = 0u64
+            while k < 24 {
+                let a = k.to_f64() / 24.0 * 6.283185307179586
+                pts.push(put_pt(q, cx + rx * a.cos(), cy + ry * a.sin()))
+                k += 1
+            }
+            d.segs += 24
+            push_shape(mut d, q, true, pts)
+        } else if name == "line" {
+            let pts: Vec<(f64, f64)> = Vec.new()
+            pts.push(put_pt(q, num_of_attr(attrs, "x1"), num_of_attr(attrs, "y1")))
+            pts.push(put_pt(q, num_of_attr(attrs, "x2"), num_of_attr(attrs, "y2")))
+            d.segs += 1
+            let lq = q.clone()
+            lq.fill = false
+            push_shape(mut d, lq, false, pts)
+        } else if name == "polygon" || name == "polyline" {
+            // The points of the points attribute and of nothing else.
+            let raw = if attr_at(attrs, 0, attrs.len(), "points") is .Some(v) { nums(by(v), 0, v.len()) } else { Vec.new() }
+            let pts: Vec<(f64, f64)> = Vec.new()
+            let k = 0u64
+            while k + 1 < raw.len() { pts.push(put_pt(q, raw[k], raw[k + 1])); k += 2 }
+            d.segs += pts.len()
+            push_shape(mut d, q, name == "polygon", pts)
+        } else if name == "path" {
+            if attr_at(attrs, 0, attrs.len(), "d") is .Some(v) {
+                // One shape for the whole d: even-odd counts the holes of it.
+                let paths = path_of(mut d, by(v), q)
+                if paths.len() > 0 {
+                    d.shapes.push(Shape {
+                        fill: q.fill, fc: q.fc, fo: q.fo * q.op,
+                        stroke: q.stroke, sc: q.sc, so: q.so * q.op, sw: q.sw,
+                        cap: q.cap, join: q.join, rule: q.rule, paths: paths,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// One declaration of a style attribute, over the paint in place.
+priv fn apply_style(mut q: Paint, prop: str, val: str, t: [u8]) {
+    if prop == "fill" { if val == "none" { q.fill = false } else { q.fill = true; q.fc = col_of(val, q, t) } }
+    else if prop == "stroke" { if val == "none" { q.stroke = false } else { q.stroke = true; q.sc = col_of(val, q, t) } }
+    else if prop == "stroke-width" { q.sw = stroke_w(val) }
+    else if prop == "fill-opacity" { q.fo = q.fo * share_of(val) }
+    else if prop == "stroke-opacity" { q.so = q.so * share_of(val) }
+    else if prop == "opacity" { q.op = share_of(val) }
+    else if prop == "fill-rule" { q.rule = if val == "evenodd" { 1 } else { 0 } }
+    else if prop == "stroke-linecap" { q.cap = val != "butt" }
+    else if prop == "stroke-linejoin" { q.join = val == "round" }
+    else if prop == "color" { if paint_of(val) is .Some(c) { q.col = c } }
+}
+
+/// The colour a fill or stroke value names: currentColor stands for the
+/// colour in place, and `url(#id)` for the first stop of that gradient.
+priv fn col_of(v: str, q: Paint, t: [u8]) -> u32 {
+    let low = bloodos.css.lower(v.trim())
+    if low == "currentcolor" { return q.col }
+    if low.starts_with("url(") {
+        let close = find_at(by(v), ')', 0)
+        let id = v[4..close]
+        let hash = if id.starts_with("#") { id[1..id.len()].clone() } else { id.clone() }
+        return gradient_color(t, hash)
+    }
+    if paint_of(v) is .Some(c) { c } else { q.col }
+}
+
+/// The colour of the first stop of the gradient of `id`: black when the
+/// document holds no such gradient or no stop in it.
+priv fn gradient_color(t: [u8], id: str) -> u32 {
+    if id.len() == 0 { return 0x000000 }
+    let (s, e) = span_of(t, id)
+    if e <= s { return 0x000000 }
+    let span = t[s..e]
+    let j: u64 = 0
+    while j < span.len() {
+        let lt = find_at(span, '<', j)
+        if lt >= span.len() { break }
+        let i = lt + 1
+        let j2 = i
+        while j2 < span.len() && ((span[j2] >= 'a' && span[j2] <= 'z') || (span[j2] >= 'A' && span[j2] <= 'Z')) { j2 += 1 }
+        let nm = str_of(span, i, j2)
+        let a1 = j2
+        while a1 < span.len() && span[a1] != '>' { a1 += 1 }
+        if nm == "stop" {
+            let attrs = span[j2..a1]
+            if attr_at(attrs, 0, attrs.len(), "stop-color") is .Some(v) {
+                if paint_of(v) is .Some(c) { return c }
+            }
+            return 0x000000
+        }
+        j = a1 + 1
+    }
+    0x000000
+}
+
+/// The span of the element of `id` in `t`: 0, 0 when there is none.
+priv fn span_of(t: [u8], id: str) -> (u64, u64) {
+    if id.len() == 0 { return (0, 0) }
+    let j: u64 = 0
+    while j < t.len() {
+        let lt = find_at(t, '<', j)
+        if lt >= t.len() { break }
+        if lt + 1 < t.len() && (t[lt + 1] == '/' || t[lt + 1] == '!' || t[lt + 1] == '?') {
+            let gt = find_at(t, '>', lt)
+            j = gt + 1
+            continue
+        }
+        // The tag name and its attributes.
+        let i = lt + 1
+        let j2 = i
+        while j2 < t.len() && ((t[j2] >= 'a' && t[j2] <= 'z') || (t[j2] >= 'A' && t[j2] <= 'Z') || t[j2] == '-' || t[j2] == ':') { j2 += 1 }
+        let a1 = j2
+        while a1 < t.len() && t[a1] != '>' { a1 += 1 }
+        let attrs = t[j2..a1]
+        let got = attr_at(attrs, 0, attrs.len(), "id") ?? ""
+        if got == id {
+            // From here to the close of this tag, of the same name.
+            let tag = str_of(t, i, j2)
+            let self_close = a1 > j2 && t[a1 - 1] == '/'
+            if self_close { return (lt, a1 + 1) }
+            let depth = 1u64
+            let k = a1 + 1
+            while k < t.len() && depth > 0 {
+                let nx = find_at(t, '<', k)
+                if nx >= t.len() { break }
+                if nx + 1 < t.len() && t[nx + 1] == '/' {
+                    let gt = find_at(t, '>', nx)
+                    let nm = str_of(t, nx + 2, gt)
+                    if nm == tag { depth -= 1 }
+                    k = gt + 1
+                    continue
+                }
+                let i2 = nx + 1
+                let j3 = i2
+                while j3 < t.len() && ((t[j3] >= 'a' && t[j3] <= 'z') || (t[j3] >= 'A' && t[j3] <= 'Z') || t[j3] == '-' || t[j3] == ':') { j3 += 1 }
+                let nm = str_of(t, i2, j3)
+                let a2 = j3
+                while a2 < t.len() && t[a2] != '>' { a2 += 1 }
+                if nm == tag { depth += 1 }
+                k = a2 + 1
+            }
+            return (lt, k)
+        }
+        j = a1 + 1
+    }
+    (0, 0)
+}
+
+/// Files one path under one shape, in the paint in place.
+priv fn push_shape(mut d: Doc, q: Paint, closed: bool, move pts: Vec<(f64, f64)>) {
+    d.shapes.push(Shape {
+        fill: q.fill, fc: q.fc, fo: q.fo * q.op,
+        stroke: q.stroke, sc: q.sc, so: q.so * q.op, sw: q.sw,
+        cap: q.cap, join: q.join, rule: q.rule, paths: Vec.new(),
+    })
+    d.shapes[d.shapes.len() - 1].paths.push(Path { closed: closed, pts: pts })
+}
+
+/// TEMP: the first shape's shares.
+pub fn dbg_shares(t: [u8]) -> (f64, f64) {
+    let j = 0u64
+    while j < t.len() && t[j] != '<' { j += 1 }
+    j += 1
+    let k = j
+    while k < t.len() && ((t[k] >= 'a' && t[k] <= 'z') || (t[k] >= 'A' && t[k] <= 'Z')) { k += 1 }
+    let a1 = k
+    while a1 < t.len() && t[a1] != '>' { a1 += 1 }
+    let attrs = t[k..a1]
+    let w = num_of_attr(attrs, "width")
+    let h = num_of_attr(attrs, "height")
+    if w <= 0.0 { w = 300.0 }
+    if h <= 0.0 { h = 150.0 }
+    w = std.num.min(w, MAX_DIM)
+    h = std.num.min(h, MAX_DIM)
+    let p = base_paint()
+    let d = Doc { w: w.to_i64(), h: h.to_i64(), shapes: Vec.new(), segs: 0 }
+    walk(mut d, t, p, 0)
+    if d.shapes.len() == 0 { return (-1.0, -1.0) }
+    (d.shapes[0].fo, d.shapes[0].so)
+}
+
+/// The coverage of a mask picture: how much of each pixel it stands in for,
+/// 0..255, from the alpha of its pixels.
+pub fn coverage(img: bloodos.image.Image) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let n = std.num.min(img.width * img.height, 500000)
+    let i = 0u64
+    while i < n { out.push(((img.pixels[i] >> 24) & 0xFF).to_u64()); i += 1 }
+    out
+}
+
+/// Paints the shapes into a picture of the size `d` asks for.
+priv fn paint(d: Doc) -> bloodos.image.Image {
+    let w = std.num.max(d.w, 0)
+    let h = std.num.max(d.h, 0)
+    let px: Vec<u32> = Vec.new()
+    let z = 0u64
+    while z < w.to_u64() * h.to_u64() { px.push(0); z += 1 }
+    let r = Raster { w: w, h: h, px: px }
+    let i = 0u64
+    while i < d.shapes.len() {
+        let sh = d.shapes[i]
+        // The fill takes all the paths at once: even-odd counts the holes.
+        if sh.fill { fill(mut r, sh.paths, sh) }
+        let k = 0u64
+        while k < sh.paths.len() {
+            if sh.stroke && sh.sw > 0 { stamp(mut r, sh.paths[k], sh) }
+            k += 1
+        }
+        i += 1
+    }
+    bloodos.image.Image { width: w.to_u64(), height: h.to_u64(), pixels: r.px }
+}

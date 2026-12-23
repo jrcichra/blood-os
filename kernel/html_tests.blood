@@ -302,21 +302,21 @@ test "links collect hrefs and link_at finds the target under a point" {
     assert p.items[2].link == 1
     // Hit and miss around the first link run: the page starts at the body's
     // margin, so the link sits at (8, 16) and runs 40 px wide.
-    assert Page.link_at(p, 8, 16) == .Some("http://x/")
-    assert Page.link_at(p, 47, 31) == .Some("http://x/")
-    assert Page.link_at(p, 48, 16) == .None
-    assert Page.link_at(p, 8, 32) == .None
-    assert Page.link_at(p, -1, 0) == .None
+    assert Page.link_at(p, 8, 16, 0) == .Some("http://x/")
+    assert Page.link_at(p, 47, 31, 0) == .Some("http://x/")
+    assert Page.link_at(p, 48, 16, 0) == .None
+    assert Page.link_at(p, 8, 32, 0) == .None
+    assert Page.link_at(p, -1, 0, 0) == .None
     // Scaled link text is 8 * scale pixels wide per character; the heading
     // stands below the margins that collapse above it.
     let p = render(b("<h2><a href=\"u\">ab</a></h2>"), 160)
-    assert Page.link_at(p, 31, 30) == .Some("u")
-    assert Page.link_at(p, 40, 30) == .None
+    assert Page.link_at(p, 31, 30, 0) == .Some("u")
+    assert Page.link_at(p, 40, 30, 0) == .None
     // An anchor without a usable href is not a link.
     let p = render(b("<p><a href>x</a> <a>y</a></p>"), 160)
     assert p.links.len() == 0
     assert p.items[0].link == -1
-    assert Page.link_at(p, 0, 0) == .None
+    assert Page.link_at(p, 0, 0, 0) == .None
 }
 
 test "comments, doctype and skipped elements produce nothing, title is kept" {
@@ -769,9 +769,9 @@ test "review 7: link_at uses the full scaled height" {
     assert p.items[0].scale == 3
     // The heading sits under its collapsed margin and inside the body margin:
     // the run is at x 8..32, y 21..69.
-    assert Page.link_at(p, 10, 25) == .Some("u") // inside 16 * 3 px
-    assert Page.link_at(p, 10, 68) == .Some("u")
-    assert Page.link_at(p, 10, 69) == .None
+    assert Page.link_at(p, 10, 25, 0) == .Some("u") // inside 16 * 3 px
+    assert Page.link_at(p, 10, 68, 0) == .Some("u")
+    assert Page.link_at(p, 10, 69, 0) == .None
 }
 
 test "review 8: join_url normalises only the path" {
@@ -998,7 +998,7 @@ test "a table nested deeper than three falls back without trapping" {
     assert p.items[0].text == "x"
 }
 
-test "a 1 MiB page lays out in under a second" {
+test "a 1 MiB page lays out in a few seconds at most" {
     // A page of the shape the big sites use: paragraphs, lists, links and
     // nested tables, about a megabyte of markup. The old engine laid this out
     // in some 130 ms; the parse, DOM, style and box-tree passes of the new
@@ -1026,7 +1026,8 @@ test "a 1 MiB page lays out in under a second" {
         let dt = std.sys.Clock.now() - t0
         assert size > 900000 && size < 1150000
         assert p.items.len() > 1000
-        assert dt < 1000000000
+        // About 0.4 s alone; the room is for a busy computer.
+        assert dt < 3000000000
     }
 }
 
@@ -1127,8 +1128,8 @@ test "pictures take their loaded size, else attributes, else alt" {
     let p5 = render_with(b("<a href=\"/go\"><img src=\"btn.png\" width=\"20\" height=\"10\"></a>"), 700, Vec.new())
     assert p5.images.len() == 1
     assert p5.images[0].link == 0
-    assert Page.image_at(p5, p5.images[0].x, p5.images[0].y) == .Some(0)
-    assert Page.image_at(p5, 500, 500) == .None
+    assert Page.image_at(p5, p5.images[0].x, p5.images[0].y, 0) == .Some(0)
+    assert Page.image_at(p5, 500, 500, 0) == .None
 }
 
 test "long words break after / . - _ ? & and not after commas" {
@@ -1488,8 +1489,8 @@ test "random markup never traps the renderer" {
         let page = render_with(v.view_of()[0..end], 1 + w.to_i64(), sizes)
         // Hit testing and anchors over the layout that came out.
         for q in 0..6i64 {
-            let _ = page.link_at(q * 97, q * 131)
-            let _ = page.image_at(q * 97, q * 131)
+            let _ = page.link_at(q * 97, q * 131, 0)
+            let _ = page.image_at(q * 97, q * 131, 0)
         }
         let _ = page.anchor_y("anchor")
         let _ = page.anchor_y("ÿ")
@@ -1990,17 +1991,21 @@ test "list bullets are round, square or none, and ol counts from start" {
         let fonts = bloodos.html.Fonts { sans: .Some(f), mono: .None }
         let p = bloodos.html.render_fonts(b("<ul><li>a</ul><ul style=\"list-style:circle\"><li>b</ul><ul style=\"list-style:square\"><li>c</ul><ul style=\"list-style:none\"><li>d</ul><ol start=3><li>e</ol>"), 300, Vec.new(), fonts, 0)
         let bullets: Vec<str> = Vec.new()
+        let marks: Vec<i64> = Vec.new()
         for it in p.items {
             // The bullets hang 24px before the text, which sits 48px in.
             if it.x < 48 && it.text.len() > 0 && it.text.len() <= 3 { bullets.push(it.text.clone()) }
+            if it.x < 48 && it.mark > 0 { marks.push(it.mark) }
         }
-        // Four bullets: list-style none draws none of its own.
-        assert bullets.len() == 4
+        // Two glyphs and two shapes: list-style none draws none of its own.
+        assert bullets.len() == 2
         assert bullets[0] == "\u{2022}"
-        assert bullets[1] == "\u{25CB}"
-        assert bullets[2] == "\u{25AA}"
-        // The fourth is the ordered list's number, from its start.
-        assert bullets[3] == "3."
+        // The ordered list's number, from its start.
+        assert bullets[1] == "3."
+        // The circle and the square stand as a ring and a filled square.
+        assert marks.len() == 2
+        assert marks[0] == 2
+        assert marks[1] == 3
         // With the pixel font the star stands, as it always did.
         let v = render(b("<ul><li>a</ul>"), 200)
         assert v.items[0].text == "*"

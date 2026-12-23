@@ -28,6 +28,8 @@ const BUTTON_OFF: u32 = 0xE0E0E0
 const BUTTON_INK_OFF: u32 = 0x9A9A9A
 const FIELD: u32 = 0xFFFFFF
 const FIELD_EDGE: u32 = 0x8A8A8A
+/// The grey of a field's placeholder words.
+const PLACEHOLDER: u32 = 0x808080
 const STATUS_BG: u32 = 0xE0E0E0
 const STATUS_INK: u32 = 0x444444
 const TRACK: u32 = 0xF0F0F0
@@ -538,6 +540,133 @@ pub fn scrollbar_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
     bloodos.gfx.Rect { x: p.x + p.w - SCROLL_W, y: p.y, w: SCROLL_W, h: p.h }
 }
 
+/// The picture of a mask: the inline svg it rasterized to, or the one the
+/// window fetched for it.
+priv fn mask_image(b: Browser, m: bloodos.html.MaskRec) -> bloodos.image.Image {
+    if m.local >= 0 {
+        if m.local.to_u64() < b.page.svgs.len() { return b.page.svgs[m.local.to_u64()].clone() }
+        return bloodos.image.image_empty()
+    }
+    let idx = picture_index(b, m.src)
+    if idx < 0 { return bloodos.image.image_empty() }
+    b.pics[idx.to_u64()].img.clone()
+}
+
+/// The share of the mask at one pixel of the window: the mask pixels under
+/// it blended together, so the edge of the cut stands smooth at any size.
+priv fn mask_cov(mimg: bloodos.image.Image, mrect: bloodos.gfx.Rect, x: i64, y: i64) -> i64 {
+    let iw = mimg.width.to_i64()
+    let ih = mimg.height.to_i64()
+    if iw <= 0 || ih <= 0 || mrect.w <= 0 || mrect.h <= 0 { return 0 }
+    // The place in the mask, in thousandths of a mask pixel.
+    let fx = (x - mrect.x) * 1000 * iw / mrect.w
+    let fy = (y - mrect.y) * 1000 * ih / mrect.h
+    let x0 = std.num.min(std.num.max(fx / 1000, 0), iw - 1)
+    let y0 = std.num.min(std.num.max(fy / 1000, 0), ih - 1)
+    let tx = (fx % 1000).to_f64() / 1000.0
+    let ty = (fy % 1000).to_f64() / 1000.0
+    let x1 = std.num.min(x0 + 1, iw - 1)
+    let y1 = std.num.min(y0 + 1, ih - 1)
+    let a00 = ((mimg.pixels[(y0 * iw + x0).to_u64()] >> 24) & 0xFF).to_f64()
+    let a10 = ((mimg.pixels[(y0 * iw + x1).to_u64()] >> 24) & 0xFF).to_f64()
+    let a01 = ((mimg.pixels[(y1 * iw + x0).to_u64()] >> 24) & 0xFF).to_u64().to_f64()
+    let a11 = ((mimg.pixels[(y1 * iw + x1).to_u64()] >> 24) & 0xFF).to_f64()
+    let v = a00 * (1.0 - tx) * (1.0 - ty) + a10 * tx * (1.0 - ty) + a01 * (1.0 - tx) * ty + a11 * tx * ty
+    std.num.min(std.num.max(v.to_i64(), 0), 255)
+}
+
+/// Draws a picture through a mask: each pixel of it stands with the share of
+/// the mask at that place, over the share of the picture itself.
+priv fn draw_masked_pixels(mut c: bloodos.gfx.Canvas, dx: i64, dy: i64, dw: i64, dh: i64, img: bloodos.image.Image, alpha: u64, mimg: bloodos.image.Image, mrect: bloodos.gfx.Rect) {
+    let iw = img.width.to_i64()
+    let ih = img.height.to_i64()
+    if iw <= 0 || ih <= 0 || dw <= 0 || dh <= 0 { return }
+    let y = 0i64
+    while y < dh {
+        let sy = y * ih / dh
+        let x = 0i64
+        while x < dw {
+            let sx = x * iw / dw
+            let sp = img.pixels[(sy * iw + sx).to_u64()]
+            let cov = mask_cov(mimg, mrect, dx + x, dy + y) * (alpha.to_i64() * ((sp >> 24) & 0xFF).to_i64()) / 255 / 255
+            if cov > 0 { c.blend(bloodos.gfx.Rect { x: dx + x, y: dy + y, w: 1, h: 1 }, sp, cov.to_u64()) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Draws one box of the page: its background, its gradient and its border, at
+/// the scroll `top` of the page area `p` whose left stands at `x0`.
+priv fn draw_deco(mut c: bloodos.gfx.Canvas, b: Browser, bd: bloodos.html.BoxDeco, x0: i64, p: bloodos.gfx.Rect, top: i64) {
+    // A fixed box stands with the window; a sticky one with its offset.
+    let dy = if bd.fixed { top } else { stick_shift(b.page, bd.stick, top) }
+    if bd.y + dy + bd.h <= top || bd.y + dy >= top + p.h { return }
+    let rx = bloodos.gfx.Rect { x: x0 + bd.x, y: p.y + bd.y - top + dy, w: bd.w, h: bd.h }
+    let rounded = bd.rad[0] > 0 || bd.rad[1] > 0 || bd.rad[2] > 0 || bd.rad[3] > 0
+    let al = bd.alpha
+    let hasg = bd.grad >= 0 && bd.grad.to_u64() < b.page.grads.len()
+    if bd.mask >= 0 && bd.mask.to_u64() < b.page.masks.len() && (bd.bg != bloodos.css.NO_COLOR || hasg) {
+        // The background, drawn through the mask's own coverage: one window
+        // pixel at a time, the mask sampled smoothly under it, so the edge of
+        // the cut stands smooth at the size the box is shown at.
+        let m = b.page.masks[bd.mask.to_u64()]
+        let img = mask_image(b, m)
+        let g0: Option<bloodos.html.GradRec> = if hasg { .Some(b.page.grads[bd.grad.to_u64()].clone()) } else { .None }
+        let gr = bloodos.gfx.Rect { x: x0 + (if hasg { b.page.grads[bd.grad.to_u64()].x } else { 0 }), y: p.y + (if hasg { b.page.grads[bd.grad.to_u64()].y } else { 0 }) - top + dy, w: (if hasg { b.page.grads[bd.grad.to_u64()].w } else { 0 }), h: (if hasg { b.page.grads[bd.grad.to_u64()].h } else { 0 }) }
+        let y = std.num.max(rx.y, p.y)
+        let y1 = std.num.min(rx.y + rx.h, p.y + p.h)
+        let x = std.num.max(rx.x, p.x)
+        let x1 = std.num.min(rx.x + rx.w, p.x + p.w)
+        let yy = y
+        while yy < y1 {
+            let xx = x
+            while xx < x1 {
+                let cov = mask_cov(img, rx, xx, yy) * bd.alpha.to_i64() / 255
+                if cov > 0 {
+                    let col = match g0 {
+                        .Some(g) => bloodos.gfx.grad_at(gr, g.angle, g.stops.view_of(), xx, yy),
+                        .None => bd.bg,
+                    }
+                    c.blend(bloodos.gfx.Rect { x: xx, y: yy, w: 1, h: 1 }, col, cov.to_u64())
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    } else if bd.bg != bloodos.css.NO_COLOR {
+        if rounded { c.rafill(rx, bd.rad, bd.bg, al) } else if al >= 255 { c.fill(rx, bd.bg) } else { c.blend(rx, bd.bg, al) }
+    }
+    if bd.grad >= 0 && bd.grad.to_u64() < b.page.grads.len() && bd.mask < 0 {
+        let g = b.page.grads[bd.grad.to_u64()]
+        let gr = bloodos.gfx.Rect { x: x0 + g.x, y: p.y + g.y - top + dy, w: g.w, h: g.h }
+        c.lingrad(gr, bd.rad, al, g.angle, g.stops.view_of())
+    }
+    if bd.border_w > 0 {
+        if rounded {
+            c.rframe(rx, bd.rad, bd.border_w.to_i64(), bd.border_col, al)
+        } else {
+            let k = 0u64
+            while k < bd.border_w {
+                let inset = k.to_i64()
+                let rr = bloodos.gfx.Rect { x: rx.x + inset, y: rx.y + inset, w: rx.w - 2 * inset, h: rx.h - 2 * inset }
+                if rr.w <= 0 || rr.h <= 0 { break }
+                if al >= 255 { c.frame(rr, bd.border_col) } else { c.frame_a(rr, bd.border_col, al) }
+                k += 1
+            }
+        }
+    }
+}
+
+/// How far a sticky box has stood off from its place while the page scrolls:
+/// the box keeps its place until the window's top passes it, then sticks to
+/// the offset the page named, and no further than its containing block lets.
+pub fn stick_shift(p: bloodos.html.Page, k: i64, top: i64) -> i64 {
+    if k < 0 || k.to_u64() >= p.sticks.len() { return 0 }
+    let s = p.sticks[k.to_u64()]
+    std.num.max(s.0, std.num.min(top + s.2, s.1)) - s.0
+}
+
 /// The width page HTML is laid out for: the page area less the scroll bar and
 /// the margins on both sides.
 pub fn page_width(r: bloodos.gfx.Rect) -> i64 {
@@ -601,6 +730,7 @@ pub struct Browser {
     /// The sources of the pictures the page still needs, in the order the page
     /// shows them.
     todo: Vec<str> = Vec.new(),
+    picskip: Vec<str> = Vec.new(),
     /// The sources of the style sheets the page still needs, in the order the
     /// page asks for them.
     stodo: Vec<str> = Vec.new(),
@@ -720,7 +850,12 @@ pub fn Browser.new() -> Browser {
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     b.last_rect = r
     let w = page_width(r)
-    b.page = bloodos.html.render_sheets(std.bytes.of_str(b.html), w, b.sizes.clone(), b.fonts.clone(), r.h, b.sheets.clone())
+    b.page = bloodos.html.render_sheets(std.bytes.of_str(b.html), w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone())
+    // The budget stands over what the page rasterized itself and over the
+    // pictures the window holds, counted together.
+    let used = b.page.px
+    for p in b.pics { used += p.img.width * p.img.height }
+    b.decoded = used
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
     // The boxes moved; what the reader typed stays, and so does the cursor.
@@ -846,6 +981,7 @@ pub fn take_force(mut b: Browser) -> bool {
 /// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
     b.todo = Vec.new()
+    b.picskip = Vec.new()
     b.stodo = Vec.new()
     b.sheet_fetch = false
     if !b.loading { return }
@@ -935,8 +1071,9 @@ const SHEET_BYTES_MAX: u64 = 1048576
 const FIELD_MAX: u64 = 4096
 /// The most bytes one picture may be, however long it runs.
 const PIC_BYTES_MAX: u64 = 4 * 1024 * 1024
-/// The most pixels one page keeps decoded: 16 MiB of them at four bytes each.
-const PIC_PIXELS_MAX: u64 = 4 * 1024 * 1024
+/// The most pixels one page keeps rasterized or decoded: 8 MiB of them at
+/// four bytes each, the inline svgs and masks of the page included.
+const PIC_PIXELS_MAX: u64 = bloodos.html.PX_BUDGET
 
 /// Decodes picture bytes. The format is found in the bytes and never in the
 /// name: PNG and JPEG are decoded, and anything else is refused, so the page
@@ -948,6 +1085,12 @@ pub fn decode_picture(data: [u8]) -> Result<bloodos.image.Image, str> {
     }
     if data.len() > 2 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
         return bloodos.jpeg.decode(data)
+    }
+    // An svg: whatever stands before it is not part of it.
+    let i = 0u64
+    while i < data.len() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') { i += 1 }
+    if i < data.len() && data[i] == '<' {
+        return bloodos.svg.rasterize(data[i..data.len()])
     }
     .Err("this browser cannot decode that picture")
 }
@@ -1022,16 +1165,32 @@ priv fn have_picture(b: Browser, src: str) -> bool {
     false
 }
 
+/// Whether a source was already refused once: it stands no address, so the
+/// window does not ask for it again.
+priv fn in_picskip(b: Browser, src: str) -> bool {
+    for s in b.picskip { if same_picture(s, src) { return true } }
+    false
+}
+
 /// The sources of the pictures the page shows and the window has not, in the
 /// order the page shows them, and no more than PICS_MAX of them.
 priv fn pictures_todo(b: Browser) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for im in b.page.images {
         if out.len() >= PICS_MAX { break }
-        if have_picture(b, im.src) { continue }
+        if have_picture(b, im.src) || in_picskip(b, im.src) { continue }
         let dup = false
         for s in out { if same_picture(s, im.src) { dup = true } }
         if !dup { out.push(im.src.clone()) }
+    }
+    // A mask of a url() is fetched like any other picture.
+    for m in b.page.masks {
+        if out.len() >= PICS_MAX { break }
+        if m.local >= 0 || m.src.len() == 0 { continue }
+        if have_picture(b, m.src) || in_picskip(b, m.src) { continue }
+        let dup = false
+        for s in out { if same_picture(s, m.src) { dup = true } }
+        if !dup { out.push(m.src.clone()) }
     }
     out
 }
@@ -1055,9 +1214,12 @@ priv fn sheets_todo(b: Browser) -> Vec<str> {
     out
 }
 
-/// The size the layout gave a picture, or (0, 0) when it has none.
+/// The size the layout gave a picture, or (0, 0) when it has none: a
+/// background picture stands at its own tile size, drawn from the picture's
+/// own pixels, so it does not scale the one picture to it.
 priv fn picture_box(b: Browser, src: str) -> (u64, u64) {
     for im in b.page.images {
+        if im.mode == 1 { continue }
         if same_picture(im.src, src) { return (im.w.to_u64(), im.h.to_u64()) }
     }
     (0, 0)
@@ -1069,18 +1231,23 @@ priv fn picture_index(b: Browser, src: str) -> i64 {
     -1
 }
 
-/// Draws a picture at the size the layout gave it. The pixels are already that
-/// size, so a pixel is one pixel; a see-through pixel shows the paper.
-priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, im: bloodos.html.Picture, img: bloodos.image.Image) {
+/// Draws a picture at `w` by `h` pixels over what is already on the canvas.
+/// With `scale` the pixels are nearest-neighbour stretched to the box, as a
+/// background tile is; without it a picture never grows past its own pixels
+/// and a see-through one shows the paper.
+priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, w: i64, h: i64, img: bloodos.image.Image, al: u64, scale: bool) {
     let iw = img.width
     let ih = img.height
     if iw == 0 || ih == 0 { return }
-    let w: i64 = if im.w.to_u64() < iw { im.w } else { iw.to_i64() }
-    let h: i64 = if im.h.to_u64() < ih { im.h } else { ih.to_i64() }
-    for y in 0..h {
-        for x in 0..w {
-            let col = img.pixels[((y * iw.to_i64() + x)).to_u64()]
-            let a = ((col >> 24) & 0xFF).to_u64()
+    let ww: i64 = if scale { w } else { if w.to_u64() < iw { w } else { iw.to_i64() } }
+    let hh: i64 = if scale { h } else { if h.to_u64() < ih { h } else { ih.to_i64() } }
+    if ww <= 0 || hh <= 0 { return }
+    for y in 0..hh {
+        let sy = if scale { y * ih.to_i64() / hh } else { y }
+        for x in 0..ww {
+            let sx = if scale { x * iw.to_i64() / ww } else { x }
+            let col = img.pixels[((sy * iw.to_i64() + sx)).to_u64()]
+            let a = ((col >> 24) & 0xFF).to_u64() * al / 255
             if a == 0 { continue }
             if a == 255 {
                 c.pixel(x0 + x, y0 + y, col)
@@ -1115,7 +1282,7 @@ pub fn take_sheet(mut b: Browser) -> str {
         b.stodo = b.stodo.slice(1, b.stodo.len())
         if src.trim().starts_with("data:") { continue }
         let url = picture_url(b.url, src)
-        if url.len() == 0 { continue }
+        if url.len() == 0 { b.picskip.push(src.clone()); continue }
         let known = false
         for s in b.sheet_srcs { if s == url { known = true } }
         if known { continue }
@@ -1142,10 +1309,12 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         if have_picture(b, src) { continue }
         if src.trim().starts_with("data:") {
             inline_picture(mut b, src, r)
+            // A picture it refused stands nowhere: the list does not ask twice.
+            if !have_picture(b, src) { b.picskip.push(src.clone()) }
             continue
         }
         let url = picture_url(b.url, src)
-        if url.len() == 0 { continue }
+        if url.len() == 0 { b.picskip.push(src.clone()); continue }
         b.want = url.clone()
         b.want_from = page_host_of(b)
         b.pic = true
@@ -1153,6 +1322,10 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         b.status = "fetching a picture"
         return url
     }
+    // Nothing left in the list: ask the page once more what it wants, a mask
+    // of a url() being one of the things it may want late.
+    if b.todo.len() == 0 { b.todo = pictures_todo(b) }
+    if b.todo.len() > 0 { return take_picture(mut b, r) }
     // Nothing left to fetch: the status line goes back to what the page earned.
     b.status = b.page_status.clone()
     ""
@@ -1171,6 +1344,8 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         if trimmed.starts_with("data:") {
             b.todo = b.todo.slice(1, b.todo.len())
             inline_picture(mut b, src, r)
+            // A picture it refused stands nowhere: the list does not ask twice.
+            if !have_picture(b, src) { b.picskip.push(src.clone()) }
             continue
         }
         if have_picture(b, src) {
@@ -1179,6 +1354,7 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         }
         let url = picture_url(b.url, src)
         if url.len() == 0 {
+            b.picskip.push(src.clone())
             b.todo = b.todo.slice(1, b.todo.len())
             continue
         }
@@ -1201,6 +1377,12 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         }
         b.todo = b.todo.slice(1, b.todo.len())
         out.push(url)
+    }
+    if out.len() == 0 && b.todo.len() == 0 {
+        // The list ran dry: ask the page once more what it wants, a mask of a
+        // url() being one of the things it may want late.
+        b.todo = pictures_todo(b)
+        if b.todo.len() > 0 { return take_pics(mut b, r, n) }
     }
     if out.len() > 0 {
         b.pic = true
@@ -1242,10 +1424,14 @@ priv fn inline_picture(mut b: Browser, src: str, r: bloodos.gfx.Rect) {
     // No comma, no payload: slicing from 5 up to 0 would halt the machine.
     if comma < 5 || comma + 1 >= t.len() { return }
     let head = t[5..comma].clone()
-    // `image/png;base64,` and nothing else will do.
-    if !head.ends_with(";base64") { return }
     let payload = t[comma + 1..t.len()].clone()
-    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)? } catch { _ => return }
+    // `image/png;base64,` and an svg, encoded or not, will do.
+    let bytes = if head.ends_with(";base64") {
+        try { std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)? } catch { _ => return }
+    } else if head.contains("svg") {
+        bloodos.svg.pct_decode(payload)
+    } else { return }
+    if bytes.len() == 0 { return }
     let a = bloodos.online.Answer {
         ok: true,
         status: 200,
@@ -1648,7 +1834,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             let ly = y - p.y + b.scroll
             // A field of the page takes the cursor, a check box is ticked and a
             // button sends the form.
-            let at = field_at(b.page, lx, ly)
+            let at = field_at(b.page, lx, ly, b.scroll)
             if at >= 0 {
                 let fd = b.page.fields[at.to_u64()]
                 // A field past the limit of the page is shown but not used.
@@ -1674,7 +1860,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             }
             b.focus = -1
             // A picture with a link is that link.
-            if bloodos.html.Page.image_at(b.page, lx, ly) is .Some(at) {
+            if bloodos.html.Page.image_at(b.page, lx, ly, b.scroll) is .Some(at) {
                 let im = b.page.images[at]
                 if im.link >= 0 {
                     let href = b.page.links[im.link.to_u64()]
@@ -1683,7 +1869,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
                     return
                 }
             }
-            if bloodos.html.Page.link_at(b.page, lx, ly) is .Some(href) {
+            if bloodos.html.Page.link_at(b.page, lx, ly, b.scroll) is .Some(href) {
                 let want = bloodos.html.join_url(b.url, href)
                 b.want_from = page_host_of(b)
                 // A link to the page's own #part scrolls to it and reloads nothing.
@@ -1802,11 +1988,15 @@ priv fn reset_fields(mut b: Browser) {
 }
 
 /// The field under the point (lx, ly) of the page, or -1.
-pub fn field_at(page: bloodos.html.Page, lx: i64, ly: i64) -> i64 {
+pub fn field_at(page: bloodos.html.Page, lx: i64, ly: i64, top: i64) -> i64 {
     for i in 0..page.fields.len() {
         let fd = page.fields[i]
         if fd.w <= 0 || fd.h <= 0 { continue }
-        if lx >= fd.x && lx < fd.x + fd.w && ly >= fd.y && ly < fd.y + fd.h { return i.to_i64() }
+        // The field stands where it is drawn: with the window when fixed,
+        // with its sticky box, and with the page otherwise.
+        let dy = if fd.fixed { top } else { bloodos.html.stick_shift(page, fd.stick, top) }
+        let fy = ly - dy
+        if lx >= fd.x && lx < fd.x + fd.w && fy >= fd.y && fy < fd.y + fd.h { return i.to_i64() }
     }
     -1
 }
@@ -2452,43 +2642,36 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         let hh = if b.page.height > p.h { b.page.height } else { p.h }
         c.fill(bloodos.gfx.Rect { x: p.x, y: p.y - top, w: p.w, h: hh }, b.page.page_bg)
     }
+    // The shadows the page's boxes cast, under every box of them.
+    for sh in b.page.shadows {
+        if sh.w <= 0 || sh.h <= 0 { continue }
+        if sh.y + sh.h <= top || sh.y >= top + p.h { continue }
+        let rx = bloodos.gfx.Rect { x: x0 + sh.x, y: p.y + sh.y - top, w: sh.w, h: sh.h }
+        c.shadow(rx, sh.rad, sh.blur, sh.col, sh.alpha)
+    }
     // The boxes the page's CSS asked for: backgrounds first, then solid
-    // borders, under every item of text.
+    // borders, under every item of text -- except the sticky ones, which a
+    // page's flow scrolls under and which therefore stand over the text.
     for bd in b.page.boxes {
-        if bd.w <= 0 || bd.h <= 0 { continue }
-        if bd.y + bd.h <= top || bd.y >= top + p.h { continue }
-        let rx = bloodos.gfx.Rect { x: x0 + bd.x, y: p.y + bd.y - top, w: bd.w, h: bd.h }
-        if bd.bg != bloodos.css.NO_COLOR { c.fill(rx, bd.bg) }
-        if bd.border_w > 0 {
-            let k = 0u64
-            while k < bd.border_w {
-                let inset = k.to_i64()
-                let rr = bloodos.gfx.Rect { x: rx.x + inset, y: rx.y + inset, w: rx.w - 2 * inset, h: rx.h - 2 * inset }
-                if rr.w <= 0 || rr.h <= 0 { break }
-                c.frame(rr, bd.border_col)
-                k += 1
-            }
-        }
+        if bd.w <= 0 || bd.h <= 0 || bd.stick >= 0 { continue }
+        draw_deco(mut c, b, bd, x0, p, top)
     }
     // The form fields: their boxes, what they hold, and the caret in the one the
     // cursor is in. The focused field is marked with a thick frame, so the
-    // reader can see where the next key goes.
-    let fsize: u64 = 15
-    let flh = if fonts.on() {
-        match bloodos.html.Fonts.face(fonts, true) {
-            .Some(fc) => { let m = bloodos.type.metrics(fc, fsize); m.ascent + m.descent + 2 }
-            .None => FIELD_LINE_H,
-        }
-    } else { FIELD_LINE_H }
+    // reader can see where the next key goes. A field the page styled wears
+    // the page's colours, border and font; one it left alone wears the
+    // window's own.
     for fi in 0..b.page.fields.len() {
         let fd = b.page.fields[fi]
         if fd.w <= 0 || fd.h <= 0 { continue }
-        if fd.y + fd.h <= top || fd.y >= top + p.h { continue }
-        let bx = bloodos.gfx.Rect { x: p.x + PAGE_PAD + fd.x, y: p.y + fd.y - top, w: fd.w, h: fd.h }
+        // A field of a fixed or sticky box stands where it is drawn.
+        let dyf = if fd.fixed { top } else { bloodos.html.stick_shift(b.page, fd.stick, top) }
+        if fd.y + dyf + fd.h <= top || fd.y + dyf >= top + p.h { continue }
+        let bx = bloodos.gfx.Rect { x: p.x + PAGE_PAD + fd.x, y: p.y + fd.y - top + dyf, w: fd.w, h: fd.h }
         let held = if fi < b.vals.len() { b.vals[fi].clone() } else { fd.value.clone() }
         let marked = b.focus == fi.to_i64()
         if fd.kind == bloodos.html.FieldKind.Checkbox || bloodos.html.FieldKind.Radio == fd.kind {
-            // A box, and a mark in it when it is ticked.
+            // A box, and a mark in it when it is ticked: the machine's own look.
             c.fill(bx, FIELD)
             c.frame(bx, if marked { INK } else { FIELD_EDGE })
             if fi < b.ticks.len() && b.ticks[fi] {
@@ -2496,8 +2679,48 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
             }
             continue
         }
-        c.fill(bx, FIELD)
-        c.frame(bx, if marked { INK } else { FIELD_EDGE })
+        let fsize: u64 = if fd.fsize > 0 { fd.fsize } else { 15 }
+        let flh = if fonts.on() {
+            match bloodos.html.Fonts.face(fonts, true) {
+                .Some(fc) => { let m = bloodos.type.metrics(fc, fsize); m.ascent + m.descent + 2 }
+                .None => FIELD_LINE_H,
+            }
+        } else { FIELD_LINE_H }
+        let ink = if fd.color != 0 { fd.color } else { INK }
+        let rounded = fd.rad[0] > 0 || fd.rad[1] > 0 || fd.rad[2] > 0 || fd.rad[3] > 0
+        let al = fd.alpha
+        if fd.bg != bloodos.css.NO_COLOR {
+            // The background stands cut to the border's radius, as Chromium
+            // cuts it: square corners under a round border show.
+            if rounded { c.rafill(bx, fd.rad, fd.bg, al) } else if al >= 255 { c.fill(bx, fd.bg) } else { c.blend(bx, fd.bg, al) }
+        } else { c.fill(bx, FIELD) }
+        if fd.border_w > 0 {
+            if rounded { c.rframe(bx, fd.rad, fd.border_w.to_i64(), fd.border_col, al) } else {
+                let k = 0u64
+                while k < fd.border_w {
+                    let inset = k.to_i64()
+                    let rr = bloodos.gfx.Rect { x: bx.x + inset, y: bx.y + inset, w: bx.w - 2 * inset, h: bx.h - 2 * inset }
+                    if rr.w <= 0 || rr.h <= 0 { break }
+                    if al >= 255 { c.frame(rr, fd.border_col) } else { c.frame_a(rr, fd.border_col, al) }
+                    k += 1
+                }
+            }
+            // The focus mark stands inside the page's border.
+            if marked { c.frame(bloodos.gfx.Rect.inset(bx, fd.border_w.to_i64()), INK) }
+        } else {
+            c.frame(bx, if marked { INK } else { FIELD_EDGE })
+        }
+        if fd.kind == bloodos.html.FieldKind.Select {
+            // The arrow at the right of the box, as Chromium draws it: a
+            // triangle standing on its point under the widest row.
+            let ax = bx.x + bx.w - 12
+            let ay = bx.y + (bx.h - 4) / 2
+            let k = 0i64
+            while k < 4 {
+                c.fill(bloodos.gfx.Rect { x: ax + k, y: ay + k, w: 8 - 2 * k, h: 1 }, 0x303030)
+                k += 1
+            }
+        }
         // Text is drawn only inside its box: a very long value, a password or
         // a wide button label never draws over the rest of the page.
         c.set_clip(bloodos.gfx.Rect.intersect(bx, p))
@@ -2506,65 +2729,120 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
             let w = ui_width(fonts, held, fsize, false)
             let lx = bx.x + std.num.max((bx.w - w) / 2, 2)
             let bl = ui_baseline(fonts, bx.y, bx.h, fsize, false)
-            let _ = ui_text(mut c, f, fonts, lx, bl, held, fsize, false, if fd.usable { INK } else { RULE_COL }, bx)
+            let _ = ui_text(mut c, f, fonts, lx, bl, held, fsize, false, if fd.usable { ink } else { RULE_COL }, bx)
             c.set_clip(p)
             continue
         }
         // A text field, a text area or a `<select>`: what it holds, wrapped to
-        // the box and scrolled so the caret is on screen.
+        // the box and scrolled so the caret is on screen. An empty field shows
+        // its placeholder in grey.
         let shown = if fd.kind == bloodos.html.FieldKind.Select { select_shown(b, fi) } else { field_text(fd.kind, held.clone()) }
+        let grey = held.trim().len() == 0 && fd.placeholder.len() > 0 && fd.kind != bloodos.html.FieldKind.Select
+        let words = if grey { fd.placeholder.clone() } else { shown }
         let marked2 = marked && fd.kind != bloodos.html.FieldKind.Select
+        // The padding stands inside the border, as Chromium counts it.
+        let pl = fd.padl + if fd.kind == bloodos.html.FieldKind.Select || fd.kind == bloodos.html.FieldKind.TextArea { fd.border_w.to_i64() } else { 0 }
         if fd.kind != bloodos.html.FieldKind.TextArea {
             // One line: a value wider than the box scrolls so the caret stays
             // visible, the way an input field does.
-            let room = std.num.max(fd.w - 8, 1)
-            let (bi2, caret_x) = caret_scroll(fonts, shown, if marked2 { b.fcaret } else { 0 }, room, fsize, false)
-            let fbl = ui_baseline(fonts, bx.y, flh, fsize, false)
-            let _ = ui_text(mut c, f, fonts, bx.x + 4, fbl, shown[bi2..].clone(), fsize, false, INK, bx)
+            let room = std.num.max(fd.w - fd.padl - fd.padr, 1)
+            let (bi2, caret_x) = caret_scroll(fonts, words, if marked2 { b.fcaret } else { 0 }, room, fsize, false)
+            let text = if grey { words } else { words[bi2..].clone() }
+            let fbl = ui_baseline(fonts, bx.y, bx.h, fsize, false)
+            let _ = ui_text(mut c, f, fonts, bx.x + pl, fbl, text, fsize, false, if grey { PLACEHOLDER } else { ink }, bx)
             if marked2 {
-                let cx = bx.x + 4 + caret_x
-                c.fill(bloodos.gfx.Rect { x: cx, y: bx.y + 2, w: 2, h: bx.h - 4 }, INK)
+                let cx = bx.x + pl + if grey { 0 } else { caret_x }
+                c.fill(bloodos.gfx.Rect { x: cx, y: bx.y + 2, w: 2, h: bx.h - 4 }, ink)
             }
             c.set_clip(p)
             continue
         }
-        let lines = wrap_text_px(fonts, shown, fsize, std.num.max(fd.w - 8, 1), true)
-        let vrows = std.num.max((fd.h - 4) / flh, 1)
+        let room2 = std.num.max(fd.w - fd.padl - fd.padr, 1)
+        let lines = wrap_text_px(fonts, words, fsize, room2, true)
+        let vrows = std.num.max((fd.h - fd.padt * 2) / flh, 1)
         let f_asc = 12i64
         match bloodos.html.Fonts.face(fonts, true) {
             .Some(fc) => { let m = bloodos.type.metrics(fc, fsize); f_asc = m.ascent }
             .None => {}
         }
-        let (row, colx): (i64, i64) = if marked { caret_row_col_px(fonts, held, b.fcaret, std.num.max(fd.w - 8, 1), fsize, true) } else { (0, 0) }
+        let (row, colx): (i64, i64) = if marked { caret_row_col_px(fonts, held, b.fcaret, room2, fsize, true) } else { (0, 0) }
         let last = lines.len().to_i64() - vrows
         let first = if last > 0 { std.num.min(row, last) } else { 0 }
-        let ly = bx.y + 2
+        let ly = bx.y + fd.padt
         for k2 in 0..vrows {
             let idx = first + k2
             if idx < 0 || idx.to_u64() >= lines.len() { break }
             let text = lines[idx.to_u64()].clone()
             let row_bl = ly + (flh + f_asc) / 2
-            let _ = ui_text(mut c, f, fonts, bx.x + 4, row_bl, text, fsize, true, INK, bx)
+            let _ = ui_text(mut c, f, fonts, bx.x + pl, row_bl, text, fsize, true, if grey { PLACEHOLDER } else { ink }, bx)
             if marked && idx == row {
-                let cx = bx.x + 4 + colx
-                c.fill(bloodos.gfx.Rect { x: cx, y: ly, w: 2, h: flh - 2 }, INK)
+                let cx = bx.x + fd.padl + colx
+                c.fill(bloodos.gfx.Rect { x: cx, y: ly, w: 2, h: flh - 2 }, ink)
             }
             ly += flh
         }
         c.set_clip(p)
     }
-    // The pictures the page placed, under the text and over the paper.
+    // The pictures the page placed, under the text and over the paper: the
+    // `<img>` ones at their place, the background ones tiled over their box.
     for pi in 0..b.page.images.len() {
         let im = b.page.images[pi]
-        if im.y + im.h <= top || im.y >= top + p.h { continue }
-        let idx = picture_index(b, im.src)
-        if idx < 0 { continue }
-        let img = b.pics[idx.to_u64()].img
-        draw_pixels(mut c, p.x + im.x, p.y + im.y - top, im, img)
+        let dyi = if im.fixed { top } else { stick_shift(b.page, im.stick, top) }
+        let (iy, ih) = if im.mode == 1 { (im.by + dyi, im.bh) } else { (im.y + dyi, im.h) }
+        if iy + ih <= top || iy >= top + p.h { continue }
+        // An inline `<svg>` is already rasterized; the rest the window fetches.
+        let img = if im.local >= 0 {
+            if im.local.to_u64() >= b.page.svgs.len() { continue }
+            b.page.svgs[im.local.to_u64()]
+        } else {
+            let idx = picture_index(b, im.src)
+            if idx < 0 { continue }
+            b.pics[idx.to_u64()].img
+        }
+        // A masked picture stands through its mask, one pixel at a time.
+        let masked = im.mask >= 0 && im.mask.to_u64() < b.page.masks.len()
+
+        let mimg = if masked { mask_image(b, b.page.masks[im.mask.to_u64()]) } else { bloodos.image.image_empty() }
+        let mrect = if masked {
+            let m = b.page.masks[im.mask.to_u64()]
+            bloodos.gfx.Rect { x: (if im.mode == 1 { p.x + PAGE_PAD } else { p.x }) + m.x, y: p.y + m.y - top + dyi, w: m.w, h: m.h }
+        } else { bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 } }
+        if im.mode == 1 {
+            let tw = if im.tw > 0 { im.tw } else { 1 }
+            let th = if im.th > 0 { im.th } else { 1 }
+            let bx = p.x + PAGE_PAD + im.bx
+            let by = p.y + im.by - top + dyi
+            let boxr = bloodos.gfx.Rect { x: bx, y: by, w: im.bw, h: im.bh }
+            c.set_clip(bloodos.gfx.Rect.intersect(boxr, p))
+            let sx = bx + im.ox
+            let sy = by + im.oy
+            // The tiles that can reach the box, one way or two as `rep` says.
+            let kx0 = if im.rep == 1 || im.rep == 3 { 0 } else if im.ox <= 0 { (0 - im.ox) / tw } else { -((im.ox + tw - 1) / tw) }
+            let ky0 = if im.rep == 1 || im.rep == 2 { 0 } else if im.oy <= 0 { (0 - im.oy) / th } else { -((im.oy + th - 1) / th) }
+            let kx1 = if im.rep == 1 || im.rep == 3 { 1 } else if im.bw - im.ox <= 0 { 0 } else { (im.bw - im.ox - 1) / tw + 1 }
+            let ky1 = if im.rep == 1 || im.rep == 2 { 1 } else if im.bh - im.oy <= 0 { 0 } else { (im.bh - im.oy - 1) / th + 1 }
+            let tiles = 0u64
+            let kx = kx0
+            while kx < kx1 && tiles < 4000 {
+                let tx = sx + kx * tw
+                let ky = ky0
+                while ky < ky1 && tiles < 4000 {
+                    if masked { draw_masked_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, mimg, mrect) } else { draw_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, true) }
+                    tiles += 1
+                    ky += 1
+                }
+                kx += 1
+            }
+            c.set_clip(p)
+            continue
+        }
+        if masked { draw_masked_pixels(mut c, p.x + im.x, p.y + im.y - top + dyi, im.w, im.h, img, im.alpha, mimg, mrect) } else { draw_pixels(mut c, p.x + im.x, p.y + im.y - top + dyi, im.w, im.h, img, im.alpha, false) }
     }
     for ru in b.page.rules {
-        if ru.y + 1 < top || ru.y > top + p.h { continue }
-        c.fill(bloodos.gfx.Rect { x: x0 + ru.x, y: p.y + ru.y - top, w: ru.w, h: 1 }, RULE_COL)
+        let dyr = if ru.fixed { top } else { bloodos.html.stick_shift(b.page, ru.stick, top) }
+        if ru.y + dyr + 1 < top || ru.y + dyr > top + p.h { continue }
+        let rr = bloodos.gfx.Rect { x: x0 + ru.x, y: p.y + ru.y - top + dyr, w: ru.w, h: 1 }
+        if ru.alpha >= 255 { c.fill(rr, RULE_COL) } else { c.blend(rr, RULE_COL, ru.alpha) }
     }
     // Links are underlined as one piece per line: consecutive link items on
     // the same row share a single underline, the spaces between them included.
@@ -2581,9 +2859,35 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     for it in b.page.items {
         nth += 1
         let h = if it.h > 0 { it.h } else { 16 * it.scale.to_i64() }
-        if it.y + h <= top || it.y >= top + p.h { continue }
+        let dy = if it.fixed { top } else { stick_shift(b.page, it.stick, top) }
+        if it.y + dy + h <= top || it.y + dy >= top + p.h { continue }
+        // A sticky run stands over the bar it is in: the pass after the bars
+        // draws those.
+        if it.stick >= 0 { continue }
         let sx = x0 + it.x
-        let sy = p.y + it.y - top
+        let sy = p.y + it.y - top + dy
+        if it.mark > 0 {
+            // The ring and the square stand as shapes, not as glyphs the font
+            // may not hold: the disc keeps its glyph.
+            let cx = sx + it.w / 2
+            let cy = sy + h / 2
+            let col = if it.color != 0 { it.color } else { INK }
+            if it.mark == 3 {
+                c.fill(bloodos.gfx.Rect { x: cx - 2, y: cy - 2, w: 4, h: 4 }, col)
+            } else {
+                let ky = -3i64
+                while ky <= 3 {
+                    let kx = -3i64
+                    while kx <= 3 {
+                        let d2 = kx * kx + ky * ky
+                        if d2 >= 4 && d2 <= 10 { c.blend(bloodos.gfx.Rect { x: cx + kx, y: cy + ky, w: 1, h: 1 }, col, it.alpha) }
+                        kx += 1
+                    }
+                    ky += 1
+                }
+            }
+            continue
+        }
         let is_link = it.style == .Link
         if it.size > 0 {
             // A TrueType run: its own size, face, weight, slant, colour and
@@ -2599,8 +2903,12 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
             }
             let sty = if it.bold { bloodos.type.Style.Bold } else if it.italic { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular }
             let col = if it.color != 0 { it.color } else if is_link { LINK } else { INK }
-            let bl = p.y + it.base - top
-            bloodos.type.draw_q_style(mut c, mut faces[at], sty, sx, bl, it.text, it.q, col)
+            // The baseline stands with the run: a fixed run keeps its place.
+            let bl = p.y + it.base - top + dy
+            bloodos.type.draw_q_style_l_a(mut c, mut faces[at], sty, sx, bl, it.text, it.q, col, it.alpha, it.letter)
+            // The decoration stands in the colour the page chose for it, or
+            // in the run's own when it chose none.
+            let ucol = if it.deco_col != 0 { it.deco_col } else { col }
             if it.underline {
                 // One line under a whole link, the spaces in it included.
                 let uw = it.w
@@ -2608,7 +2916,12 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
                     let z = b.page.items[nth]
                     if z.underline && z.link == it.link && z.base == it.base && z.x > it.x && z.x - it.x - it.w < 24 { uw = z.x - it.x }
                 }
-                c.fill(bloodos.gfx.Rect { x: sx, y: bl + 2, w: uw, h: 1 }, col)
+                let ur = bloodos.gfx.Rect { x: sx, y: bl + 2, w: uw, h: 1 }
+                if it.alpha >= 255 { c.fill(ur, ucol) } else { c.blend(ur, ucol, it.alpha) }
+            }
+            if it.strike {
+                let sr = bloodos.gfx.Rect { x: sx, y: bl - (it.q / 64).to_i64() / 3, w: it.w, h: 1 }
+                if it.alpha >= 255 { c.fill(sr, ucol) } else { c.blend(sr, ucol, it.alpha) }
             }
             continue
         }
@@ -2636,9 +2949,54 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         let col = if is_link { LINK } else { INK }
         let gs = glyphs_of(it.text)
         let _ = c.text_glyphs(ft, sx, sy, gs.view_of(), col, it.scale)
+        if it.strike {
+            let sr = bloodos.gfx.Rect { x: sx, y: sy + h / 2, w: w, h: 1 }
+            if it.alpha >= 255 { c.fill(sr, col) } else { c.blend(sr, col, it.alpha) }
+        }
     }
     if span_x >= 0 {
         c.fill(bloodos.gfx.Rect { x: x0 + span_x, y: p.y + span_y - top + span_h - 1, w: span_w, h: 1 }, LINK)
+    }
+    // The sticky boxes over the text they stand in front of, as a page's
+    // flow scrolls under them, and their own runs over them.
+    for bd in b.page.boxes {
+        if bd.w <= 0 || bd.h <= 0 || bd.stick < 0 { continue }
+        draw_deco(mut c, b, bd, x0, p, top)
+    }
+    for it in b.page.items {
+        if it.stick < 0 { continue }
+        let h = if it.h > 0 { it.h } else { 16 * it.scale.to_i64() }
+        let dy = stick_shift(b.page, it.stick, top)
+        if it.y + dy + h <= top || it.y + dy >= top + p.h { continue }
+        let sx = x0 + it.x
+        let sy = p.y + it.y - top + dy
+        if it.size > 0 {
+            if faces.len() == 0 { continue }
+            let at = if it.mono { faces.len() - 1 } else { 0 }
+            let sty = if it.bold { bloodos.type.Style.Bold } else if it.italic { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular }
+            let col = if it.color != 0 { it.color } else { INK }
+            let bl = p.y + it.base - top + dy
+            bloodos.type.draw_q_style_l_a(mut c, mut faces[at], sty, sx, bl, it.text, it.q, col, it.alpha, it.letter)
+            if it.underline || it.strike {
+                let ucol = if it.deco_col != 0 { it.deco_col } else { col }
+                let ur = bloodos.gfx.Rect { x: sx, y: if it.underline { bl + 2 } else { bl - (it.q / 64).to_i64() / 3 }, w: it.w, h: 1 }
+                if it.alpha >= 255 { c.fill(ur, ucol) } else { c.blend(ur, ucol, it.alpha) }
+            }
+            continue
+        }
+        let w = bloodos.html.char_count(it.text).to_i64() * 8 * it.scale.to_i64()
+        let bolded = it.style == .Bold || it.style == .H1 || it.style == .H2 || it.style == .H3
+        let ft = if bolded { bf } else { f }
+        let col = INK
+        let gs = glyphs_of(it.text)
+        let _ = c.text_glyphs(ft, sx, sy, gs.view_of(), col, it.scale)
+    }
+    // The corners an overflow:hidden box with a radius leaves: whatever got
+    // into them is covered with the colour behind the box.
+    for rc in b.page.rounds {
+        if rc.x + rc.w <= 0 || rc.x >= p.w + PAGE_PAD { continue }
+        if rc.y + rc.h <= top || rc.y >= top + p.h { continue }
+        c.corner_cover(bloodos.gfx.Rect { x: x0 + rc.x, y: p.y + rc.y - top, w: rc.w, h: rc.h }, rc.rad, rc.cover)
     }
     c.reset_clip()
     let sb = scrollbar_rect(r)

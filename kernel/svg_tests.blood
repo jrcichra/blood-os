@@ -1,0 +1,298 @@
+/// Tests for the svg pictures the browser rasterizes: the shapes, the paint,
+/// the viewBox, the bounds, and the picture a data: or a url() mask stands for.
+namespace bloodos.svg
+
+/// The bytes of `s`, for the parsers.
+priv fn slb(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The picture of `s`, or an empty one when it is not one.
+priv fn pic(s: str) -> bloodos.image.Image {
+    match rasterize(slb(s)) {
+        .Ok(i) => i,
+        .Err(_) => bloodos.image.image_empty(),
+    }
+}
+
+/// The pixel at (x, y) of `img`.
+priv fn at(img: bloodos.image.Image, x: u64, y: u64) -> u32 {
+    if x >= img.width || y >= img.height { return 0 }
+    img.pixels[y * img.width + x]
+}
+
+test "svg: the shapes fill and stroke as the page asks" {
+    let img = pic("<svg width=\"40\" height=\"30\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"30\" fill=\"#ff0000\"/><circle cx=\"20\" cy=\"15\" r=\"8\" fill=\"#0000ff\"/></svg>")
+    assert img.width == 40
+    assert img.height == 30
+    // The rect fills the whole picture red.
+    let p = at(img, 5, 5)
+    assert ((p >> 16) & 0xFF) == 0xFF
+    assert (p & 0xFF) == 0
+    assert ((p >> 24) & 0xFF) == 255
+    // The circle stands over it blue.
+    let c = at(img, 20, 15)
+    assert ((c >> 16) & 0xFF) == 0
+    assert (c & 0xFF) == 0xFF
+    // And the corner of the picture is still red, not the circle's.
+    let k = at(img, 1, 29)
+    assert ((k >> 16) & 0xFF) == 0xFF
+    // An ellipse and a polygon: the corners outside stand for nothing.
+    let img2 = pic("<svg width=\"20\" height=\"20\"><ellipse cx=\"10\" cy=\"10\" rx=\"9\" ry=\"4\" fill=\"#00ff00\"/><polygon points=\"0,14 6,14 3,19\" fill=\"#0000ff\"/></svg>")
+    assert at(img2, 10, 10) != 0
+    assert at(img2, 3, 17) != 0
+    // A line strokes, and does not fill.
+    let img3 = pic("<svg width=\"20\" height=\"20\"><line x1=\"0\" y1=\"0\" x2=\"20\" y2=\"20\" stroke=\"#ffff00\" stroke-width=\"2\"/></svg>")
+    let m = at(img3, 10, 10)
+    assert ((m >> 16) & 0xFF) == 0xFF
+    assert ((m >> 8) & 0xFF) == 0xFF
+    assert (m & 0xFF) == 0
+    assert at(img3, 0, 19) == 0
+    // A path with a curve: its inside is filled, its outside is not.
+    let img4 = pic("<svg width=\"40\" height=\"40\"><path d=\"M 5 5 L 35 5 L 20 35 Z\" fill=\"#ff00ff\"/></svg>")
+    assert at(img4, 20, 10) != 0
+    assert at(img4, 2, 2) == 0
+    // A quadratic and an arc stand for curves too, and do not halt.
+    let img5 = pic("<svg width=\"40\" height=\"40\"><path d=\"M 5 20 Q 20 0 35 20 A 10 10 0 0 1 35 30\" fill=\"none\" stroke=\"#000000\" stroke-width=\"2\"/></svg>")
+    assert img5.width == 40
+}
+
+test "svg: the viewBox scales, the bounds hold, the unknown is skipped" {
+    // The viewBox maps its units onto the size the svg asks for.
+    let img = pic("<svg width=\"20\" height=\"10\" viewBox=\"0 0 100 50\"><rect width=\"100\" height=\"50\" fill=\"#ff0000\"/></svg>")
+    assert img.width == 20
+    assert img.height == 10
+    assert ((at(img, 10, 5) >> 16) & 0xFF) == 0xFF
+    // A transform moves and scales what it stands over.
+    let img2 = pic("<svg width=\"40\" height=\"40\"><g transform=\"translate(20,20)\"><rect x=\"-5\" y=\"-5\" width=\"10\" height=\"10\" fill=\"#0000ff\"/></g></svg>")
+    assert at(img2, 20, 20) != 0
+    assert at(img2, 2, 2) == 0
+    // An unknown element and an unknown attribute stand for nothing.
+    let img3 = pic("<svg width=\"10\" height=\"10\"><blah/><rect width=\"10\" height=\"10\" fill=\"#ff0000\"/></svg>")
+    assert img3.width == 10
+    assert ((at(img3, 5, 5) >> 16) & 0xFF) == 0xFF
+    // A huge path is cut at the bound and does not halt the machine.
+    let d = std.bytes.Bytes.new()
+    d.push_str("<svg width=\"64\" height=\"64\"><path d=\"M 0 0")
+    let i = 0u64
+    while i < 900 { d.push_str(" L 10 10"); i += 1 }
+    d.push_str(" Z\"/></svg>")
+    let img4 = pic(d.to_str() ?? "")
+    assert img4.width == 64
+    // A picture too big for the bound stands at the bound.
+    let img5 = pic("<svg width=\"4000\" height=\"4000\"><rect width=\"4000\" height=\"4000\"/></svg>")
+    assert img5.width == 512
+    assert img5.height == 512
+    // What is not an svg is not a picture.
+    assert rasterize(slb("<html>no</html>")) is .Err(_)
+    assert rasterize(slb("")) is .Err(_)
+}
+
+test "svg: a masked background is drawn through the mask" {
+    // A circle of white stands for "show here", and nothing for "not here".
+    let mask = "url(data:image/svg+xml,%3Csvg%20width=%2220%22%20height=%2220%22%3E%3Ccircle%20cx=%2210%22%20cy=%2210%22%20r=%229%22%20fill=%22%23ffffff%22/%3E%3C/svg%3E)"
+    let img = match rasterize(slb("<svg width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"9\" fill=\"#ffffff\"/></svg>")) {
+        .Ok(i) => i,
+        .Err(_) => { assert false; return }
+    }
+    let cov = coverage(img)
+    assert cov.len() == 400
+    // The middle of the circle stands; its corner does not.
+    assert cov[10 * 20 + 10] > 200
+    assert cov[0] == 0
+    // And a data: mask of the same shape rasterizes to the same coverage.
+    let bytes = bloodos.svg.pct_decode("%3Csvg%20width=%2220%22%20height=%2220%22%3E%3Ccircle%20cx=%2210%22%20cy=%2210%22%20r=%229%22%20fill=%22%23ffffff%22/%3E%3C/svg%3E")
+    assert bytes.len() > 0
+    let img2 = match rasterize(bytes) {
+        .Ok(i) => i,
+        .Err(_) => { assert false; return }
+    }
+    assert coverage(img2)[10 * 20 + 10] > 200
+    // The edge of the circle is anti-aliased, between the two.
+    let mid = false
+    let i = 0u64
+    while i < cov.len() { if cov[i] > 0 && cov[i] < 255 { mid = true }; i += 1 }
+    assert mid
+    // A mask the browser fetches stands for a source, not a picture yet.
+    let _ = mask
+}
+/// The pixel at (x, y) of the picture of `svg`: 0 when it is not one.
+priv fn px(svg: str, x: u64, y: u64) -> u32 {
+    match rasterize(slb(svg)) {
+        .Ok(i) => if x < i.width && y < i.height { i.pixels[y * i.width + x] } else { 0 },
+        .Err(_) => 0,
+    }
+}
+
+/// The alpha of the pixel at (x, y).
+priv fn pa(svg: str, x: u64, y: u64) -> u64 {
+    let c = px(svg, x, y)
+    ((c >> 24) & 0xFF).to_u64()
+}
+
+test "svg: coordinates stand as written, in both cases and glued together" {
+    // A triangle of lines, the long way round.
+    let a = "<svg width=\"40\" height=\"40\"><path d=\"M 10 10 L 20 5 L 20 15 Z\" fill=\"#ff0000\"/></svg>"
+    assert pa(a, 15, 11) > 200
+    assert pa(a, 25, 10) == 0
+    // The same in lower case, relative to the last point.
+    let b = "<svg width=\"40\" height=\"40\"><path d=\"m 10 10 l 10 -5 l 0 10 z\" fill=\"#ff0000\"/></svg>"
+    assert pa(b, 15, 11) > 200
+    assert pa(b, 25, 10) == 0
+    // Commas stand for the spaces, and none at all stands for both.
+    let c = "<svg width=\"40\" height=\"40\"><path d=\"M10,10L20,5L20,15Z\" fill=\"#ff0000\"/></svg>"
+    assert pa(c, 15, 11) > 200
+    // A negative glued to the number before it stands for its own.
+    let d = "<svg width=\"40\" height=\"40\"><path d=\"M 10 10 L 20-5 L 20 15 Z\" fill=\"#ff0000\"/></svg>"
+    assert pa(d, 15, 11) > 200
+    assert pa(d, 21, 4) == 0
+    // A point stands for a fraction, and two fractions glue together.
+    let e = "<svg width=\"40\" height=\"40\"><path d=\"M 10 10 H .5\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(e, 5, 10) > 200
+    assert pa(e, 5, 20) == 0
+    let f = "<svg width=\"40\" height=\"40\"><path d=\"M 10 10 L 10.5.5 L 20 10 Z\" fill=\"#ff0000\"/></svg>"
+    assert pa(f, 11, 5) > 200
+    assert pa(f, 9, 5) == 0
+    // The two flags of an arc are one digit each, and may stand glued.
+    let g = "<svg width=\"40\" height=\"40\"><path d=\"M 5 20 a 20 20 0 01 30 0\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    let h = "<svg width=\"40\" height=\"40\"><path d=\"M 5 20 a 20 20 0 0 1 30 0\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    let i = "<svg width=\"40\" height=\"40\"><path d=\"M 5 20 a 20 20 0 1 1 30 0\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    // The glued flags stand the same as the spaced ones, and a different
+    // large-arc flag stands a different arc.
+    let same = 0u64
+    let y = 0u64
+    while y < 40 {
+        let x = 0u64
+        while x < 40 {
+            if pa(g, x, y) == pa(h, x, y) { same += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    assert same > 1500
+    let diff = 0u64
+    let y2 = 0u64
+    while y2 < 40 {
+        let x2 = 0u64
+        while x2 < 40 {
+            if pa(h, x2, y2) != pa(i, x2, y2) { diff += 1 }
+            x2 += 1
+        }
+        y2 += 1
+    }
+    assert diff > 200
+    // Every command in both cases: H, V, S, T, A and Z stand with them.
+    let j = "<svg width=\"60\" height=\"50\"><path d=\"M 10 30 Q 20 10 30 30 T 50 30\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(j, 40, 40) > 200
+    let k = "<svg width=\"60\" height=\"50\"><path d=\"M 10 30 q 10 -20 20 0 t 20 0\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(k, 40, 40) > 200
+    let l = "<svg width=\"60\" height=\"50\"><path d=\"M 10 30 C 15 20 25 20 30 30 S 45 40 50 30\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(l, 40, 37) > 200
+    let m = "<svg width=\"60\" height=\"50\"><path d=\"M 10 30 c 5 -10 15 -10 20 0 s 15 10 20 0\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(m, 40, 37) > 200
+    let n = "<svg width=\"60\" height=\"50\"><path d=\"M 10 10 H 30 V 30\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(n, 20, 10) > 200
+    assert pa(n, 30, 20) > 200
+    let o = "<svg width=\"60\" height=\"50\"><path d=\"M 10 10 h 20 v 20\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/></svg>"
+    assert pa(o, 20, 10) > 200
+    assert pa(o, 30, 20) > 200
+}
+
+test "svg: the things real icons need stand too" {
+    // An exponent stands for a power of ten.
+    let a = "<svg width=\"40\" height=\"40\"><rect x=\"0\" y=\"0\" width=\"1e1\" height=\"1E1\" fill=\"#ff0000\"/></svg>"
+    assert pa(a, 5, 5) > 200
+    assert pa(a, 15, 15) == 0
+    // A rotation stands about the origin, in a list with the others.
+    let b = "<svg width=\"40\" height=\"40\"><g transform=\"translate(20,20) rotate(45)\"><rect x=\"-5\" y=\"-5\" width=\"10\" height=\"10\" fill=\"#ff0000\"/></g></svg>"
+    assert pa(b, 20, 20) > 200
+    assert pa(b, 14, 14) == 0
+    assert pa(b, 20, 24) > 200
+    // A matrix and a skew stand too, and a list of them stands in order.
+    let c = "<svg width=\"40\" height=\"40\"><g transform=\"matrix(2,0,0,2,0,0)\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\" fill=\"#ff0000\"/></g></svg>"
+    assert pa(c, 8, 8) > 200
+    assert pa(c, 12, 12) == 0
+    let d = "<svg width=\"40\" height=\"40\"><g transform=\"skewX(45)\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#ff0000\"/></g></svg>"
+    assert pa(d, 12, 5) > 200
+    assert pa(d, 2, 5) == 0
+    let e = "<svg width=\"40\" height=\"40\"><g transform=\"translate(5,5) scale(2)\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\" fill=\"#ff0000\"/></g></svg>"
+    assert pa(e, 8, 8) > 200
+    assert pa(e, 3, 3) == 0
+    // Even-odd leaves the hole alone; nonzero fills it.
+    let f = "<svg width=\"30\" height=\"30\"><path d=\"M 0 0 H 20 V 20 H 0 Z M 5 5 H 15 V 15 H 5 Z\" fill=\"#ff0000\" fill-rule=\"evenodd\"/></svg>"
+    assert pa(f, 2, 2) > 200
+    assert pa(f, 10, 10) == 0
+    let g = "<svg width=\"30\" height=\"30\"><path d=\"M 0 0 H 20 V 20 H 0 Z M 5 5 H 15 V 15 H 5 Z\" fill=\"#ff0000\"/></svg>"
+    assert pa(g, 10, 10) > 200
+
+    // The shares of a pixel stand: fill-opacity, stroke-opacity and opacity.
+    let h = "<svg width=\"30\" height=\"30\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"0.5\"/></svg>"
+    assert pa(h, 5, 5) > 100
+    assert pa(h, 5, 5) < 180
+    let i = "<svg width=\"30\" height=\"30\"><g opacity=\"0.5\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\"/></g></svg>"
+    assert pa(i, 5, 5) > 100
+    assert pa(i, 5, 5) < 180
+    // currentColor stands for the colour in place, and a style attribute
+    // stands over the ones above it.
+    let j = "<svg width=\"30\" height=\"30\"><rect width=\"10\" height=\"10\" color=\"#0000ff\" fill=\"currentColor\"/></svg>"
+    let c2 = px(j, 5, 5)
+    assert ((c2 >> 16) & 0xFF) == 0
+    assert (c2 & 0xFF) == 255
+    let k = "<svg width=\"30\" height=\"30\"><rect width=\"10\" height=\"10\" style=\"fill:#ff0000;stroke:#000000;stroke-width:2\"/></svg>"
+    let c3 = px(k, 5, 5)
+    assert ((c3 >> 16) & 0xFF) == 255
+    let c4 = px(k, 0, 0)
+    assert ((c4 >> 24) & 0xFF) > 200
+    assert ((c4 >> 16) & 0xFF) == 0
+    // Round caps stand past the ends of a line; butt ones do not.
+    let l = "<svg width=\"40\" height=\"40\"><line x1=\"10\" y1=\"20\" x2=\"20\" y2=\"20\" stroke=\"#000000\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>"
+    let m = "<svg width=\"40\" height=\"40\"><line x1=\"10\" y1=\"20\" x2=\"20\" y2=\"20\" stroke=\"#000000\" stroke-width=\"2\" stroke-linecap=\"butt\"/></svg>"
+    assert pa(l, 9, 20) > 200
+    assert pa(m, 9, 20) == 0
+    // Round joins stand over the corners of a closed stroke.
+    let n = "<svg width=\"40\" height=\"40\"><polygon points=\"10,10 20,10 20,20\" fill=\"none\" stroke=\"#000000\" stroke-width=\"2\" stroke-linejoin=\"round\"/></svg>"
+    assert pa(n, 10, 10) > 0
+    // A use stands for the element of that id, five deep at most.
+    let o = "<svg width=\"40\" height=\"40\"><rect id=\"r\" width=\"10\" height=\"10\" fill=\"#ff0000\"/><g transform=\"translate(20,0)\"><use href=\"#r\"/></g></svg>"
+    assert pa(o, 5, 5) > 200
+    assert pa(o, 25, 5) > 200
+    let p = "<svg width=\"40\" height=\"40\"><rect id=\"q\" width=\"10\" height=\"10\" fill=\"#ff0000\"/><use href=\"#q\"/><use href=\"#q\"/><use href=\"#q\"/><use href=\"#q\"/><use href=\"#q\"/><use href=\"#q\"/></svg>"
+    assert pa(p, 5, 5) > 200
+    // A gradient stands for the colour of its first stop.
+    let q = "<svg width=\"30\" height=\"30\"><defs><linearGradient id=\"g\"><stop stop-color=\"#ff0000\"/><stop stop-color=\"#0000ff\"/></linearGradient></defs><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>"
+    let c5 = px(q, 5, 5)
+    assert ((c5 >> 16) & 0xFF) == 255
+    assert (c5 & 0xFF) == 0
+}
+
+test "svg: the number reader stands hostile viewBoxes" {
+    // A negative glued to its digits and a word that is no number at all both
+    // move on, and a number too big for a whole stands at the edge.
+    let a = bloodos.svg.nums_whole("-5 0 10 10")
+    assert a.len() == 4
+    assert a[0] == -5 && a[1] == 0 && a[2] == 10 && a[3] == 10
+    assert bloodos.svg.nums_whole("a").len() == 0
+    assert bloodos.svg.nums_whole("").len() == 0
+    let b = bloodos.svg.nums_whole("10-5.5e2 ,+7")
+    assert b.len() == 3
+    assert b[0] == 10 && b[1] == -550 && b[2] == 7
+    let e = bloodos.svg.nums_whole("10-5")
+    assert e.len() == 2
+    assert e[0] == 10 && e[1] == -5
+    let c = bloodos.svg.nums_whole("999999999999999999999999999999")
+    assert c.len() == 1
+    assert c[0] == 9223372036854775807
+    let d = bloodos.svg.nums_whole("-999999999999999999999999999999")
+    assert d.len() == 1
+    assert d[0] == -9223372036854775807 - 1
+}
+
+test "a gradient is cut round and fades with its box" {
+    let c = bloodos.gfx.Canvas.new(40, 40)
+    c.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 40, h: 40 }, 0xFFFFFF)
+    let stops: Vec<(i64, u32)> = Vec.new()
+    stops.push((0, 0))
+    stops.push((2560, 0))
+    c.lingrad(bloodos.gfx.Rect { x: 0, y: 0, w: 40, h: 40 }, [20, 20, 20, 20], 128, 180, stops.view_of())
+    assert c.px[0] == 0xFFFFFF
+    let mid = c.px[20 * 40 + 20] & 0xFF
+    assert mid > 100 && mid < 156
+}

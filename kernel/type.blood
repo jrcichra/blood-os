@@ -501,6 +501,17 @@ pub fn metrics_q(face: Face, q: u64) -> (i64, i64) {
 /// Draws `text` at `q` with `face`, already the one of its style, from `x` on.
 /// Every glyph stands at the nearest quarter of a pixel.
 pub fn draw_q(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str, q: u64, color: u32) {
+    draw_q_a(mut c, mut face, x, baseline, text, q, color, 255)
+}
+
+/// Like `draw_q`, with the whole run blended over what is already on the
+/// canvas at `alpha` (0..255), for the opacity of a page's box.
+pub fn draw_q_a(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str, q: u64, color: u32, alpha: u64) {
+    draw_q_l_a(mut c, mut face, x, baseline, text, q, color, alpha, 0)
+}
+
+/// Like `draw_q_a`, with `letter` pixels between two glyphs.
+pub fn draw_q_l_a(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str, q: u64, color: u32, alpha: u64, letter: i64) {
     let q = clamp_q(q)
     let baseline = clamp_pen(baseline)
     let pen = clamp_pen(x) * 64
@@ -518,19 +529,29 @@ pub fn draw_q(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, 
             let g = if gid == 0 { box_glyph(face, (q + 32) / 64) } else { raster_q(face, gid, q, part) }
             cache_put(mut face, key, move g)
         }
-        if face.cache.get_view(key) is .Some(g) { blend_glyph(mut c, clamp_pen(px) + g.x_off, baseline + g.y_off, g, color) }
-        pen = std.num.min(pen + advance_q(face, cp, q).to_i64(), 6400000)
+        if face.cache.get_view(key) is .Some(g) { blend_glyph(mut c, clamp_pen(px) + g.x_off, baseline + g.y_off, g, color, alpha) }
+        pen = std.num.min(pen + advance_q(face, cp, q).to_i64() + letter * 64, 6400000)
     }
 }
 
 /// Draws `text` as `draw_q` does, with the face of its style.
 pub fn draw_q_style(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64, baseline: i64, text: str, q: u64, color: u32) {
+    draw_q_style_a(mut c, mut face, style, x, baseline, text, q, color, 255)
+}
+
+/// Like `draw_q_style`, blended at `alpha`.
+pub fn draw_q_style_a(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64, baseline: i64, text: str, q: u64, color: u32, alpha: u64) {
+    draw_q_style_l_a(mut c, mut face, style, x, baseline, text, q, color, alpha, 0)
+}
+
+/// Like `draw_q_style_a`, with `letter` pixels between two glyphs.
+pub fn draw_q_style_l_a(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64, baseline: i64, text: str, q: u64, color: u32, alpha: u64, letter: i64) {
     match style {
-        .Bold => { if !face.bold.is_empty() { draw_q(mut c, mut face.bold[0], x, baseline, text, q, color); return } }
-        .Italic => { if !face.italic.is_empty() { draw_q(mut c, mut face.italic[0], x, baseline, text, q, color); return } }
+        .Bold => { if !face.bold.is_empty() { draw_q_l_a(mut c, mut face.bold[0], x, baseline, text, q, color, alpha, letter); return } }
+        .Italic => { if !face.italic.is_empty() { draw_q_l_a(mut c, mut face.italic[0], x, baseline, text, q, color, alpha, letter); return } }
         .Regular => {}
     }
-    draw_q(mut c, mut face, x, baseline, text, q, color)
+    draw_q_l_a(mut c, mut face, x, baseline, text, q, color, alpha, letter)
 }
 
 // ---- drawing ----------------------------------------------------------------------
@@ -604,7 +625,7 @@ priv fn draw_run(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i6
         }
         match face.cache.get_view(key) {
             .Some(g) => {
-                blend_glyph(mut c, pen + g.x_off, baseline + g.y_off, g, color)
+                blend_glyph(mut c, pen + g.x_off, baseline + g.y_off, g, color, 255)
                 pen = clamp_pen(pen + g.advance.to_i64())
             }
             .None => { pen = clamp_pen(pen + cell_advance(face, gid, size).to_i64()) }
@@ -661,7 +682,7 @@ priv fn clamp_u(v: u64, lo: u64, hi: u64) -> u64 {
 /// Blends one glyph bitmap over the canvas at (gx, gy), the bitmap's top left.
 /// Pixels outside the clip and the canvas are skipped; the mix is the canvas's own:
 /// out = (src * a + dst * (255 - a) + 127) / 255 per channel.
-priv fn blend_glyph(mut c: bloodos.gfx.Canvas, gx: i64, gy: i64, g: view Glyph, color: u32) {
+priv fn blend_glyph(mut c: bloodos.gfx.Canvas, gx: i64, gy: i64, g: view Glyph, color: u32, alpha: u64) {
     if g.w == 0 || g.h == 0 { return }
     let cw = c.w.to_i64()
     let ch = c.h.to_i64()
@@ -687,7 +708,7 @@ priv fn blend_glyph(mut c: bloodos.gfx.Canvas, gx: i64, gy: i64, g: view Glyph, 
         let abase = (yi - gy).to_u64() * gw
         let cbase = yi.to_u64() * c.w
         for xi in x0..x1 {
-            let a = g.alpha[abase + (xi - gx).to_u64()].to_i64()
+            let a = (g.alpha[abase + (xi - gx).to_u64()].to_i64() * alpha.to_i64()) / 255
             if a == 0 { continue }
             let d = c.px[cbase + xi.to_u64()]
             let dr = ((d >> 16) & 0xFF).to_i64()

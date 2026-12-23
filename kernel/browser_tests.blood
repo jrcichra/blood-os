@@ -2560,3 +2560,94 @@ test "the host a request comes from rides with it" {
     click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
     assert want_from_of(b) == ""
 }
+
+test "style: a mask cuts what stands behind it, smoothly" {
+    let fs = bloodos.fs.Fs.new()
+    let mask = "url(data:image/svg+xml,%3Csvg%20width%3D%2240%22%20height%3D%2220%22%3E%3Ccircle%20cx%3D%2220%22%20cy%3D%2210%22%20r%3D%2210%22%20fill%3D%22%23ffffff%22/%3E%3C/svg%3E)"
+    let pic = "url(data:image/svg+xml,%3Csvg%20width%3D%2240%22%20height%3D%2220%22%3E%3Crect%20width%3D%2240%22%20height%3D%2220%22%20fill%3D%22%23208040%22/%3E%3C/svg%3E)"
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..16u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs.clone())
+    let r = win()
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let p = page_rect(r)
+    // A colour behind the mask: the middle stands the colour, the corner the
+    // paper, and the edge between the two rather than a step.
+    let html1 = "<body style=\"margin:0;background:#ffffff\"><div style=\"position:absolute;left:0;top:0;width:40px;height:20px;background:#c04040;mask-image:${mask};-webkit-mask-image:${mask}\"></div></body>"
+    try { fs.write("/doc.txt", html1)? } catch { _ => {} }
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    let _ = take_pics(mut b, r, 4)
+    draw(mut c, f, r, b)
+    assert c.get(p.x + 24, p.y + 10) == 0xC04040
+    assert c.get(p.x + 5, p.y + 1) == 0xFFFFFF
+    let edge = c.get(p.x + 31, p.y + 16)
+    assert edge != 0xFFFFFF
+    assert edge != 0xC04040
+    // A gradient behind the mask stands masked too.
+    let html2 = "<body style=\"margin:0;background:#ffffff\"><div style=\"position:absolute;left:0;top:0;width:40px;height:20px;background:linear-gradient(90deg,#0000ff,#ff0000);mask-image:${mask};-webkit-mask-image:${mask}\"></div></body>"
+    try { fs.write("/doc.txt", html2)? } catch { _ => {} }
+    let b2 = Browser.new()
+    open(mut b2, fs, "file:///doc.txt", r)
+    let _ = take_pics(mut b2, r, 4)
+    draw(mut c, f, r, b2)
+    let mid = c.get(p.x + 24, p.y + 10)
+    assert ((mid >> 16) & 0xFF) > 100
+    assert (mid & 0xFF) > 100
+    assert c.get(p.x + 5, p.y + 1) == 0xFFFFFF
+    // A picture behind the mask stands masked too.
+    let html3 = "<body style=\"margin:0;background:#ffffff\"><div style=\"position:absolute;left:0;top:0;width:40px;height:20px;background-image:${pic};mask-image:${mask};-webkit-mask-image:${mask}\"></div></body>"
+    try { fs.write("/doc.txt", html3)? } catch { _ => {} }
+    let b3 = Browser.new()
+    open(mut b3, fs, "file:///doc.txt", r)
+    let _ = take_pics(mut b3, r, 4)
+    draw(mut c, f, r, b3)
+    assert c.get(p.x + 24, p.y + 10) == 0x208040
+    assert c.get(p.x + 5, p.y + 1) == 0xFFFFFF
+}
+
+test "style: a field's background stands cut to its radius, and a select shows its arrow" {
+    let fs = bloodos.fs.Fs.new()
+    let html = "<body style=\"margin:0;background:#ffffff\"><form><input style=\"position:absolute;left:0;top:0;width:40px;height:30px;border-radius:15px;border:2px solid #308040;background:#e0f4e0\"><select style=\"position:absolute;left:0;top:40px;width:60px;height:26px\"><option>red</option></select></form></body>"
+    try { fs.write("/doc.txt", html)? } catch { _ => {} }
+    let r = win()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..16u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs.clone())
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    draw(mut c, f, r, b)
+    let p = page_rect(r)
+    // The corner of the round field stands the paper, not the background.
+    assert c.get(p.x + 6, p.y + 2) == 0xFFFFFF
+    assert c.get(p.x + 24, p.y + 15) == 0xE0F4E0
+    // The select shows its arrow at the right of the box.
+    let arrow = c.get(p.x + 55, p.y + 52)
+    assert ((arrow >> 16) & 0xFF) < 100
+    assert ((arrow >> 8) & 0xFF) < 100
+    assert (arrow & 0xFF) < 100
+}
+
+test "style: fetched pictures share the page's pixel budget" {
+    // Twelve full-size data: svgs ask for more than the eight megabytes; the
+    // window keeps what fits and refuses the rest.
+    let html = std.bytes.Bytes.new()
+    html.push_str("<div>")
+    for i in 0..12u64 {
+        html.push_str("<img src=\"data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22512%22%20height=%22512%22%3E%3Crect%20width=%22512%22%20height=%22512%22%20fill=%22rgb(")
+        html.push_u64(i)
+        html.push_str(",0,0)%22/%3E%3C/svg%3E\">")
+    }
+    html.push_str("</div>")
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/doc.txt", html.to_str() ?? "")? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.txt", r)
+    take_pics(mut b, r, 40)
+    let used = 0u64
+    for p in b.pics { used += p.img.width * p.img.height }
+    assert used <= bloodos.html.PX_BUDGET
+    assert used >= bloodos.html.PX_BUDGET / 2
+}

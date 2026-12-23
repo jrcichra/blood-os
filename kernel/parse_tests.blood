@@ -66,7 +66,7 @@ priv fn from_dom(doc: bloodos.dom.Doc, n: u64) -> CN {
         if doc.is_element(k) { kids.push(from_dom(doc, k)) }
         else if doc.is_text(k) { kids.push(.Tx(doc.own_text(k))) }
     }
-    .El(doc.tag_of(n), attrs, kids)
+    .El(bloodos.css.lower(doc.tag_of(n)), attrs, kids)
 }
 
 /// True when two CN shapes are equal: the same name, the same attributes in
@@ -222,4 +222,17 @@ test "a 1 MiB page parses in well under a second" {
         }
         assert best < 600000000
     }
+}
+test "svg gets its capitals back, html does not" {
+    let d = bloodos.parse.parse_html(std.bytes.of_str("<p viewBox=1><svg viewBox='0 0 9 9'><linearGradient id=a gradientUnits=b></linearGradient></svg>").view_of())
+    let seen: u64 = 0
+    for i in 0..d.count() {
+        if !d.is_element(i) { continue }
+        for a in d.attrs_of(i) {
+            if d.tag_of(i) == "svg" && a.0 == "viewBox" { seen += 1 }
+            if d.tag_of(i) == "linearGradient" && a.0 == "gradientUnits" { seen += 1 }
+            if d.tag_of(i) == "p" && a.0 == "viewbox" { seen += 1 }
+        }
+    }
+    assert seen == 3
 }
