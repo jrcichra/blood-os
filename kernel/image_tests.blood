@@ -1408,3 +1408,41 @@ test "decoding a 1000x1000 RGBA picture is fast" {
     assert img.pixels[250 * 1000 + 500] == big1000_corner[2]
     assert spent < 30000000000
 }
+test "the pausable job matches decode, one byte of budget at a time" {
+    let want = must_decode(big1000_png)
+    let v: Vec<u8> = Vec.new()
+    for b in big1000_png { v.push(b) }
+    match job_begin(v) {
+        .Ok(j) => {
+            let ok = true
+            let done = false
+            while !done && ok {
+                match job_step(mut j, 1) { .Ok(d) => done = d, .Err(_) => ok = false }
+            }
+            assert ok
+            // A finished job stays finished, whatever the budget.
+            assert job_step(mut j, 64).is_ok()
+            assert job_step(mut j, 1).is_ok()
+            let got = job_image(move j)
+            assert got.width == want.width
+            assert got.height == want.height
+            assert got.pixels.len() == want.pixels.len()
+            for i in 0..want.pixels.len() { assert got.pixels[i] == want.pixels[i] }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "the pausable job refuses a bad file like decode does" {
+    // A truncated chunk: the walk stops with an error at any budget.
+    let bad: Vec<u8> = Vec.new()
+    for b in big1000_png[0..100] { bad.push(b) }
+    match job_begin(bad) {
+        .Ok(j) => assert job_step(mut j, 1 << 20).is_err()
+        .Err(_) => assert false
+    }
+    // A bad signature never starts.
+    let sig: Vec<u8> = Vec.new()
+    for _ in 0..8 { sig.push(0) }
+    assert job_begin(sig).is_err()
+}

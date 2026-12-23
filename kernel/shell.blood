@@ -61,8 +61,79 @@ pub fn demo_files() -> bloodos.fs.Fs {
         f.write("/welcome.txt", WELCOME)?
         f.mkdir("/demo")?
         f.write("/demo/primes.bas", PRIMES)?
+        // A small landscape drawn by code, for the Pictures window to open.
+        let pic = demo_picture()
+        f.write("/demo/view.png", bloodos.fsbin.encode(bloodos.png_out.encode(160, 120, pic.view_of()).view_of()))?
     } catch { _ => {} }
     f
+}
+
+/// Mixes two 0xRRGGBB colours at the fraction num/den.
+priv fn mix_col(a: u32, b: u32, num: u64, den: u64) -> u32 {
+    let d = if den == 0 { 1 } else { den }
+    let ar = ((a >> 16) & 0xFF).to_i64()
+    let ag = ((a >> 8) & 0xFF).to_i64()
+    let ab = (a & 0xFF).to_i64()
+    let br = ((b >> 16) & 0xFF).to_i64()
+    let bg = ((b >> 8) & 0xFF).to_i64()
+    let bb = (b & 0xFF).to_i64()
+    let n = num.to_i64()
+    let dd = d.to_i64()
+    let rr = ch8(ar + (br - ar) * n / dd)
+    let rg = ch8(ag + (bg - ag) * n / dd)
+    let rb = ch8(ab + (bb - ab) * n / dd)
+    (rr << 16) | (rg << 8) | rb
+}
+
+/// A mixed channel, kept inside 0..255.
+priv fn ch8(v: i64) -> u32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u32() }
+}
+
+/// A small landscape drawn by code: a sky with a sun, two mountains, and
+/// water with the sun's road on it. 160 by 120 pixels, saved as a PNG.
+priv fn demo_picture() -> Vec<u32> {
+    let w: u64 = 160
+    let h: u64 = 120
+    let horizon: u64 = 72
+    let px: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let col = if y < horizon {
+                // The sky, deeper above than at the horizon.
+                let sky = mix_col(0x39608F, 0xC9DCE9, y, horizon)
+                // The sun: a disc with a soft ring around it.
+                let dx = if x >= 112 { x - 112 } else { 112 - x }
+                let dy = if y >= 30 { y - 30 } else { 30 - y }
+                let d2 = dx * dx + dy * dy
+                if d2 <= 121 { 0xFFD24A }
+                else if d2 <= 225 { mix_col(sky, 0xFFD24A, 225 - d2, 104) }
+                else { sky }
+            } else if y < horizon + 2 {
+                // A pale shore line at the water's edge.
+                0x8FA8B8
+            } else {
+                // The water, and the sun's road on it: a band that widens
+                // slowly, broken into ripples.
+                let wy = y - horizon
+                let wat = mix_col(0x2E5580, 0x16294A, wy, h - horizon)
+                let band = 3 + wy / 12
+                let dx = if x >= 112 { x - 112 } else { 112 - x }
+                if dx <= band && wy % 3 != 2 { mix_col(0xE8B840, wat, band + 1 - dx, band + 1) } else { wat }
+            };
+            // Two mountains with their peaks over the sky, the nearer one in
+            // front: each is the space above its two slopes.
+            let col2 = if y < horizon {
+                let d1 = if x >= 40 { x - 40 } else { 40 - x }
+                let d2 = if x >= 118 { x - 118 } else { 118 - x }
+                let on1 = d1 <= 52 && y >= 30 + (d1 * 42) / 52
+                let on2 = d2 <= 62 && y >= 40 + (d2 * 32) / 62
+                if on2 { 0x3E4E68 } else if on1 { 0x5C6E8E } else { col }
+            } else { col };
+            px.push(col2)
+        }
+    }
+    px
 }
 
 /// Splits a line into its first word and the rest, both trimmed.
@@ -88,7 +159,7 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
     while true {
         let next = match sys.keys.next() {
             .Enter => { sys.screen.print("\n"); return line }
-            .Backspace => if line.len() > 0 { line[0..line.len() - 1].clone() } else { "" }
+            .Backspace => bloodos.utf8.cut_last(line)
             .Char(c) => if line.len() < 70 { "$line${char(c)}" } else { line.clone() }
             .Up => { if at > 0 { at -= 1 }; sys.history.get_cloned(at) ?? "" }
             .Down => { if at < sys.history.len() { at += 1 }; sys.history.get_cloned(at) ?? "" }
@@ -325,10 +396,17 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                                 if !shown.ends_with("\n") { sys.screen.print("\n") }
                             }
                         } else {
-                            if binary { sys.screen.color(.LightRed, "get: binary response, cannot save\n") }
-                            else {
-                                let path = bloodos.fs.resolve(sys.cwd, file)
+                            let path = bloodos.fs.resolve(sys.cwd, file)
+                            if binary {
+                                // The file system keeps text; a binary body goes in
+                                // whole through fsbin, so a picture from the
+                                // network can be opened in Pictures.
+                                sys.files.write(path, bloodos.fsbin.encode(body.view_of()))?
+                                sys.dirty = true
+                                sys.screen.println("saved ${body.len()} bytes to ${file}")
+                            } else {
                                 sys.files.write(path, text)?
+                                sys.dirty = true
                             }
                         }
                     }

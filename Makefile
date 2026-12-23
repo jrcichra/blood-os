@@ -44,10 +44,12 @@ qemu-image:
 
 test: all
 	BLOOD_CPU=generic $(BLOOD) test
+	sh test/pngcheck.sh
 	sh test/boot.sh session
 	sh test/boot.sh net
 	sh test/boot.sh crash 6
 	sh test/boot.sh quick
+	sh test/getnet.sh
 	sh test/persist.sh
 
 clean:

@@ -1,0 +1,48 @@
+/// Carrying binary files through the text-only file system. The file system
+/// holds `str`, and a str is checked UTF-8, so a picture's bytes are stored as
+/// the UTF-8 of the code points equal to those bytes: every byte below 128
+/// stays one byte, the rest take two. The result is valid UTF-8, so the
+/// editor, the disk image and the shell never notice, only the size grows.
+/// `decode` is the exact inverse.
+namespace bloodos.fsbin
+
+/// The bytes as a str the file system can hold.
+pub fn encode(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let c = data[i].to_u64()
+        if c < 128 {
+            b.push_byte(c.to_u8())
+        } else {
+            b.push_byte((0xC0 | (c >> 6)).to_u8())
+            b.push_byte((0x80 | (c & 63)).to_u8())
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// The str a file holds, back as the bytes that were stored: `decode` is the
+/// exact inverse of `encode`. A byte sequence this encoder never produces (a
+/// three or four byte UTF-8 sequence, say) is kept as it is, so ASCII text
+/// decodes to itself; other text may lose its wide characters, which only
+/// matters to the binary sniffers, and they look at magic bytes and control
+/// characters, never at those.
+pub fn decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 128 {
+            out.push(c)
+            i += 1
+        } else if c >= 0xC0 && i + 1 < s.len() && (s.byte(i + 1) & 0xC0) == 0x80 {
+            let cp = ((c & 0x1F).to_u64() << 6) | (s.byte(i + 1) & 0x3F).to_u64()
+            out.push((cp & 0xFF).to_u8())
+            i += 2
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}

@@ -1,0 +1,357 @@
+/// A small PNG encoder: 8-bit truecolour, PNG row filters chosen per scan
+/// line, and a zlib stream of fixed-Huffman deflate blocks with a run and
+/// match search; incompressible data falls back to stored blocks. CRC-32 and
+/// Adler-32 are computed here, so the encoder stands alone and can be checked
+/// against ImageMagick. Pure logic, no services, no hardware. The match
+/// search is one hash probe per position with a bounded compare, so the time
+/// is bounded by the picture size.
+namespace bloodos.png_out
+
+/// The largest picture the encoder will take, in pixels. Beyond it `encode`
+/// returns an empty vector rather than allocate.
+pub const MAX_PIXELS: u64 = 16000000
+
+/// The match window, as RFC 1951 sets it.
+const WINDOW: u64 = 32768
+/// The longest match, as RFC 1951 sets it.
+const MAX_MATCH: u64 = 258
+/// The hash table size, in slots.
+const HT_SIZE: u64 = 1 << 14
+
+/// CRC-32 (the zlib polynomial) of `data`, bitwise: a table would cost more
+/// setup than the few chunks of a small picture need.
+priv fn crc(data: [u8]) -> u64 {
+    let c = 0xFFFFFFFFu64
+    for i in 0..data.len() {
+        c = c ^ data[i].to_u64()
+        for _ in 0..8 {
+            if c & 1 == 1 { c = (c >> 1) ^ 0xEDB88320 } else { c = c >> 1 }
+        }
+    }
+    c ^ 0xFFFFFFFF
+}
+
+/// Adler-32 of `data`, as RFC 1950 defines it.
+priv fn adler(data: [u8]) -> u64 {
+    let a = 1u64
+    let b = 0u64
+    for i in 0..data.len() {
+        a = (a + data[i].to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+/// Pushes n as four bytes, most significant first.
+priv fn push_be(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(((n >> 24) & 0xFF).to_u8())
+    b.push_byte(((n >> 16) & 0xFF).to_u8())
+    b.push_byte(((n >> 8) & 0xFF).to_u8())
+    b.push_byte((n & 0xFF).to_u8())
+}
+
+/// One chunk: its length, type, data, and the CRC over type and data.
+priv fn push_chunk(mut b: std.bytes.Bytes, kind: str, data: [u8]) {
+    push_be(mut b, data.len())
+    let t = std.bytes.Bytes.new()
+    for i in 0..4 { t.push_byte(kind.byte(i)) }
+    for i in 0..4 { b.push_byte(kind.byte(i)) }
+    for i in 0..data.len() {
+        t.push_byte(data[i])
+        b.push_byte(data[i])
+    }
+    push_be(mut b, crc(t.view_of()))
+}
+
+// ---------------------------------------------------------------- row filters
+
+/// The three bytes of pixel `x` of row `y`, filter input.
+priv fn px_at(pixels: [u32], w: u64, x: u64, y: u64) -> (u64, u64, u64) {
+    let p = pixels[(y * w + x)]
+    (((p >> 16) & 0xFF).to_u64(), ((p >> 8) & 0xFF).to_u64(), (p & 0xFF).to_u64())
+}
+
+/// The Paeth predictor from RFC 2083 section 3.
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// One row's filtered bytes for filter `f`: the five filters of RFC 2083,
+/// `cur` the row, `prev` the row above (all zero for the first).
+priv fn filter_row(f: u64, cur: [u64], prev: [u64], mut out: Vec<u64>) {
+    let n = cur.len()
+    let bpp: u64 = 3
+    out.clear()
+    for i in 0..n {
+        let left = if i >= bpp { cur[(i - bpp)] } else { 0 }
+        // The first row has no previous row: zeros, as RFC 2083 says.
+        let up = if i < prev.len() { prev[i] } else { 0 }
+        let upleft = if i >= bpp && i - bpp < prev.len() { prev[(i - bpp)] } else { 0 }
+        // Encoding subtracts the predictor, mod 256; the decoder adds it.
+        let v = match f {
+            0 => cur[i],
+            1 => ((cur[i].to_i64() - left.to_i64()) & 0xFF).to_u64(),
+            2 => ((cur[i].to_i64() - up.to_i64()) & 0xFF).to_u64(),
+            3 => ((cur[i].to_i64() - (left.to_i64() + up.to_i64()) / 2) & 0xFF).to_u64(),
+            _ => ((cur[i].to_i64() - paeth(left.to_i64(), up.to_i64(), upleft.to_i64())) & 0xFF).to_u64()
+        }
+        out.push(v & 0xFF)
+    }
+}
+
+/// The heuristic score of a filtered row: the sum of the absolute values of
+/// its bytes as signed, the usual PNG encoder's pick.
+priv fn row_score(f: [u64]) -> i64 {
+    let s: i64 = 0
+    for b in f {
+        let v = b.to_i64()
+        let signed = if v >= 128 { v - 256 } else { v }
+        s += if signed < 0 { -signed } else { signed }
+    }
+    s
+}
+
+/// The filtered scan lines: each row filtered by whichever of the five
+/// filters scores best, a filter byte and the bytes of the row.
+priv fn filter_rows(w: u64, h: u64, pixels: [u32]) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity((1 + w * 3) * h)
+    let cur: Vec<u64> = Vec.with_capacity(w * 3)
+    let prev: Vec<u64> = Vec.with_capacity(w * 3)
+    let cand: Vec<u64> = Vec.with_capacity(w * 3)
+    let best: Vec<u64> = Vec.with_capacity(w * 3)
+    for y in 0..h {
+        cur.clear()
+        for x in 0..w {
+            let (r, g, b) = px_at(pixels, w, x, y)
+            cur.push(r)
+            cur.push(g)
+            cur.push(b)
+        }
+        // The best-scoring filter of the five.
+        let best_f: u64 = 0
+        let best_s: i64 = row_score(cur.view_of())
+        for f in 1..5u64 {
+            filter_row(f, cur.view_of(), prev.view_of(), mut cand)
+            let s = row_score(cand.view_of())
+            if s < best_s {
+                best_s = s
+                best_f = f
+            }
+        }
+        filter_row(best_f, cur.view_of(), prev.view_of(), mut best)
+        raw.push(best_f.to_u8())
+        for i in 0..best.len() { raw.push(best[i].to_u8()) }
+        // The row becomes the previous row for the one below.
+        prev.clear()
+        for i in 0..cur.len() { prev.push(cur[i]) }
+    }
+    raw
+}
+
+// ---------------------------------------------------------------- deflate
+
+/// A bit writer: bits go into bytes least significant first, as RFC 1951
+/// packs them.
+priv struct BitW {
+    b: Vec<u8>,
+    cur: u64,
+    nbits: u64,
+}
+
+priv fn bw_new() -> BitW { BitW { b: Vec.new(), cur: 0, nbits: 0 } }
+
+priv fn bw_bit(mut w: BitW, bit: u64) {
+    w.cur = w.cur | ((bit & 1) << w.nbits)
+    w.nbits += 1
+    if w.nbits == 8 {
+        w.b.push_byte(w.cur.to_u8())
+        w.cur = 0
+        w.nbits = 0
+    }
+}
+
+/// A value's low `n` bits, least significant first, as extra bits go.
+priv fn bw_bits(mut w: BitW, val: u64, n: u64) {
+    for i in 0..n { bw_bit(mut w, (val >> i) & 1) }
+}
+
+/// A Huffman code, most significant bit first, as Huffman codes go.
+priv fn bw_code(mut w: BitW, code: u64, len: u64) {
+    let i: i64 = len.to_i64() - 1
+    while i >= 0 {
+        bw_bit(mut w, (code >> i.to_u64()) & 1)
+        i -= 1
+    }
+}
+
+priv fn bw_flush(mut w: BitW) {
+    while w.nbits > 0 { bw_bit(mut w, 0) }
+}
+
+/// The fixed literal/length code of RFC 1951 section 3.2.6: code and length.
+priv fn lit_code(sym: u64) -> (u64, u64) {
+    if sym < 144 { (0x30 + sym, 8) }
+    else if sym < 256 { (0x190 + sym - 144, 9) }
+    else if sym < 280 { (sym - 256, 7) }
+    else { (0xC0 + sym - 280, 8) }
+}
+
+/// Length and distance extra-bit tables from RFC 1951 section 3.2.5.
+priv const LEN_BASE: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+priv const LEN_EXTRA: [u64; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+priv const DIST_BASE: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+    769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+priv const DIST_EXTRA: [u64; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+
+/// The length symbol and extra bits of a length of 3..=258.
+priv fn length_sym(l: u64) -> (u64, u64) {
+    for i in 0..29u64 {
+        let base = LEN_BASE[i]
+        let extra = LEN_EXTRA[i]
+        let span = 1 << extra
+        if l >= base && l < base + span { return (257 + i, l - base) }
+    }
+    (284, 0)
+}
+
+/// The distance symbol and extra bits of a distance of 1..=32768.
+priv fn distance_sym(d: u64) -> (u64, u64) {
+    for i in 0..30u64 {
+        let base = DIST_BASE[i]
+        let extra = DIST_EXTRA[i]
+        let span = 1 << extra
+        if d >= base && d < base + span { return (i, d - base) }
+    }
+    (0, 0)
+}
+
+/// The three bytes at `at` as one hash slot.
+priv fn hash3(data: [u8], at: u64) -> u64 {
+    ((data[at].to_u64() << 10) | (data[(at + 1)].to_u64() << 5) | data[(at + 2)].to_u64()) & (HT_SIZE - 1)
+}
+
+/// `data` as a fixed-Huffman deflate stream: one final block, literals and
+/// length/distance pairs from a greedy run and match search with one hash
+/// probe per position and a bounded compare, so the time is bounded by the
+/// size of the data.
+priv fn deflate_fixed(data: [u8]) -> Vec<u8> {
+    let w = bw_new()
+    // The block header: final, fixed codes.
+    bw_bit(mut w, 1)
+    bw_bits(mut w, 1, 2)
+    // An empty slot holds a number no position can reach.
+    let empty: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let table: Vec<u64> = Vec.with_capacity(HT_SIZE)
+    for _ in 0..HT_SIZE { table.push(empty) }
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        // A match starts with three bytes and a slot that holds one: the
+        // slot is read as it stands, then this position goes into it, so the
+        // search never finds itself.
+        let placed = false
+        if i + 3 <= n {
+            let h = hash3(data, i)
+            let p = table[h]
+            table[h] = i
+            if p < i && p + WINDOW >= i {
+                // Compare, bounded by the match length and the data.
+                let k: u64 = 0
+                let limit = if n - i < MAX_MATCH { n - i } else { MAX_MATCH }
+                while k < limit && data[(p + k)] == data[(i + k)] { k += 1 }
+                if k >= 3 {
+                    let (ls, le) = length_sym(k)
+                    let (lc, ll) = lit_code(ls)
+                    bw_code(mut w, lc, ll)
+                    bw_bits(mut w, le, LEN_EXTRA[ls - 257])
+                    let (ds, de) = distance_sym(i - p)
+                    bw_code(mut w, ds, 5)
+                    bw_bits(mut w, de, DIST_EXTRA[ds])
+                    i += k
+                    placed = true
+                }
+            }
+        }
+        if !placed {
+            let (lc, ll) = lit_code(data[i].to_u64())
+            bw_code(mut w, lc, ll)
+            i += 1
+        }
+    }
+    // The end-of-block code, then the byte boundary.
+    bw_code(mut w, 0, 7)
+    bw_flush(mut w)
+    w.b
+}
+
+/// Appends the zlib stream of `data`: the header, the smaller of the fixed
+/// Huffman stream and stored blocks, and the Adler-32 trailer.
+priv fn zlib(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_byte(0x78)
+    b.push_byte(0x01)
+    let fixed = deflate_fixed(data)
+    let n = data.len()
+    let blocks = if n == 0 { 1 } else { (n + 65534) / 65535 }
+    let stored = 2 + blocks * 5 + n + 4
+    if fixed.len() + 6 < stored {
+        for x in fixed { b.push_byte(x) }
+    } else {
+        let at: u64 = 0
+        while true {
+            let left = n - at
+            let take = if left > 65535 { 65535 } else { left }
+            let last = at + take >= n
+            b.push_byte(if last { 1 } else { 0 })
+            b.push_byte((take & 0xFF).to_u8())
+            b.push_byte(((take >> 8) & 0xFF).to_u8())
+            let nlen = take ^ 0xFFFF
+            b.push_byte((nlen & 0xFF).to_u8())
+            b.push_byte(((nlen >> 8) & 0xFF).to_u8())
+            for k in 0..take { b.push_byte(data[(at + k)]) }
+            at += take
+            if last { break }
+        }
+    }
+    push_be(mut b, adler(data))
+}
+
+/// The PNG file bytes for a w x h picture: 8-bit RGB, the best row filter
+/// per scan line, deflate. `pixels` holds w * h values, row major, as
+/// 0xRRGGBB; an alpha byte, if any, is dropped. A zero or too large size
+/// gives an empty vector.
+pub fn encode(w: u64, h: u64, pixels: [u32]) -> Vec<u8> {
+    if w == 0 || h == 0 || w > MAX_PIXELS / h { return Vec.new() }
+    let b = std.bytes.Bytes.new()
+    for m in [0x89u64, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { b.push_byte(m.to_u8()) }
+    // IHDR: width, height, 8-bit truecolour, no compression surprises.
+    let ihdr = std.bytes.Bytes.new()
+    push_be(mut ihdr, w)
+    push_be(mut ihdr, h)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_chunk(mut b, "IHDR", ihdr.view_of())
+    // The scan lines, filtered, then compressed.
+    let raw = filter_rows(w, h, pixels)
+    let idat = std.bytes.Bytes.new()
+    zlib(mut idat, raw.view_of())
+    push_chunk(mut b, "IDAT", idat.view_of())
+    let none: Vec<u8> = Vec.new()
+    push_chunk(mut b, "IEND", none.view_of())
+    b.into_vec()
+}

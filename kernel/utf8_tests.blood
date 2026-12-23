@@ -1,0 +1,30 @@
+/// Tests for the UTF-8 surgery helpers: one to four byte letters, whole or
+/// nothing.
+namespace bloodos.utf8
+
+test "cut_last drops one whole letter at every width" {
+    assert cut_last("") == ""
+    assert cut_last("x") == ""
+    assert cut_last("xy") == "x"
+    assert cut_last("xä") == "x"
+    assert cut_last("äx") == "ä"
+    assert cut_last("a€") == "a"
+    assert cut_last("a€𝈀") == "a€"
+    assert cut_last("𝈀") == ""
+    // The whole thing, letter after letter.
+    let s = "a€𝈀x"
+    assert cut_last(cut_last(cut_last(s))) == "a"
+}
+
+test "cut_to ends on a character boundary" {
+    assert cut_to("", 5) == ""
+    assert cut_to("abc", 2) == "ab"
+    assert cut_to("abc", 9) == "abc"
+    assert cut_to("xä", 1) == "x"
+    assert cut_to("xä", 3) == "xä"
+    assert cut_to("a€𝈀", 2) == "a"
+    assert cut_to("a€𝈀", 4) == "a€"
+    assert cut_to("a€𝈀", 7) == "a€"
+    assert cut_to("a€𝈀", 8) == "a€𝈀"
+    assert cut_to("xä", 0) == ""
+}

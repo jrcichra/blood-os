@@ -1,0 +1,325 @@
+/// Pictures: a viewer for the folder's pictures. The picture is fitted to the
+/// window, + and - (and PageUp/PageDown) zoom, dragging moves it, Home fits
+/// it again, and Left and Right step through the folder. A picture is decoded
+/// by bloodos.image's pausable job a bite at a time, so even a large picture
+/// never freezes the desktop for longer than one bite; a broken file shows
+/// the reason instead. All state is pure: the desktop feeds it keys, drags
+/// and bites of budget, and draws it into the window's body.
+namespace bloodos.viewer
+
+/// True when `data` begins with a PNG signature or a JPEG marker, whatever
+/// the file is called.
+pub fn is_picture(data: [u8]) -> bool {
+    if data.len() >= 8 {
+        let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let ok = true
+        for i in 0..8 { if data[i] != sig[i] { ok = false } }
+        if ok { return true }
+    }
+    data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+}
+
+/// A viewer with nothing shown yet.
+pub struct Viewer {
+    dir: str = "/",
+    /// The folder's picture names, sorted as the folder lists them.
+    names: Vec<str> = [],
+    idx: u64 = 0,
+    /// A decode under way: a PNG job or a JPEG job, one of the two.
+    job_on: bool = false,
+    job: bloodos.image.Job = bloodos.image.job_empty(),
+    jjob_on: bool = false,
+    jjob: bloodos.jpeg.Job = bloodos.jpeg.job_empty(),
+    pic: bloodos.image.Image = bloodos.image.image_empty(),
+    /// The zoom as screen pixels per image pixel, a fraction z_num/z_den;
+    /// z_den == 0 means "fit the window".
+    z_num: i64 = 0,
+    z_den: i64 = 0,
+    off_x: i64 = 0,
+    off_y: i64 = 0,
+    msg: str = "",
+}
+
+/// A fresh viewer.
+pub fn Viewer.new() -> Viewer { Viewer {} }
+
+/// The name being shown, or "".
+pub fn name(v: Viewer) -> str {
+    if v.idx < v.names.len() { v.names[v.idx].clone() } else { "" }
+}
+
+/// The window title.
+pub fn title(v: Viewer) -> str {
+    let n = name(v)
+    if n.len() == 0 { "Pictures" } else { "Pictures: $n" }
+}
+
+/// True while a picture is on its way in.
+pub fn busy(v: Viewer) -> bool { v.job_on || v.jjob_on }
+
+/// The status line, if anything went wrong or there is nothing to show.
+pub fn msg(v: Viewer) -> str { v.msg.clone() }
+
+/// `dir` and `name` as one absolute path.
+priv fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// The file's bytes as the file system holds them.
+priv fn read_bytes(fs: bloodos.fs.Fs, path: str) -> Vec<u8> {
+    try { bloodos.fsbin.decode(fs.read(path)?) } catch { _ => Vec.new() }
+}
+
+/// The file's first bytes, for the magic check when listing a folder: the
+/// magic lives in the first eight bytes, so a folder of whole pictures costs
+/// no folder of whole reads.
+priv fn head_bytes(fs: bloodos.fs.Fs, path: str) -> Vec<u8> {
+    try { bloodos.fsbin.decode(fs.head(path, 16)?) } catch { _ => Vec.new() }
+}
+
+/// Lists `dir`, keeps the pictures in it, and shows `name` when it is one of
+/// them (the first picture otherwise).
+pub fn load(mut v: Viewer, fs: bloodos.fs.Fs, dir: str, name: str) {
+    v.dir = dir.clone()
+    let names: Vec<str> = Vec.new()
+    let entries: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
+    for e in entries {
+        if !e.dir {
+            let d = head_bytes(fs, join(dir, e.name.clone()))
+            if is_picture(d.view_of()) { names.push(e.name.clone()) }
+        }
+    }
+    v.names = names
+    v.idx = 0
+    for i in 0..v.names.len() {
+        if v.names[i] == name { v.idx = i }
+    }
+    show(mut v, fs)
+}
+
+/// Shows the picture at the cursor: starts the decode job for a PNG or a
+/// JPEG, and explains anything else.
+priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
+    v.job_on = false
+    v.job = bloodos.image.job_empty()
+    v.jjob_on = false
+    v.jjob = bloodos.jpeg.job_empty()
+    v.pic = bloodos.image.image_empty()
+    v.z_num = 0
+    v.z_den = 0
+    v.off_x = 0
+    v.off_y = 0
+    v.msg = ""
+    if v.names.len() == 0 {
+        v.msg = "no pictures in ${v.dir}"
+        return
+    }
+    let path = join(v.dir, name(v))
+    let data = read_bytes(fs, path)
+    if data.len() == 0 {
+        v.msg = "cannot read $path"
+        return
+    }
+    if !is_picture(data.view_of()) {
+        v.msg = "$path is not a picture"
+        return
+    }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        // JPEG: the decode job, a bite at a time like the PNG one.
+        match bloodos.jpeg.job_begin(data) {
+            .Ok(j) => { v.jjob = j; v.jjob_on = true }
+            .Err(e) => v.msg = "cannot show ${name(v)}: $e"
+        }
+    } else {
+        let j = bloodos.image.job_begin(data)
+        match j {
+            .Ok(job) => { v.job = job; v.job_on = true }
+            .Err(e) => v.msg = "cannot show ${name(v)}: $e"
+        }
+    }
+}
+
+/// One bite of the decode job, at most `budget` bytes of work. True when the
+/// screen must change.
+pub fn step(mut v: Viewer, budget: u64) -> bool {
+    let changed = false
+    if v.job_on {
+        match bloodos.image.job_step(mut v.job, budget) {
+            .Ok(true) => {
+                let im = bloodos.image.job_image(move v.job)
+                v.job = bloodos.image.job_empty()
+                v.pic = im
+                v.job_on = false
+                changed = true
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                v.job = bloodos.image.job_empty()
+                v.job_on = false
+                v.msg = "cannot show ${name(v)}: $e"
+                changed = true
+            }
+        }
+    }
+    if v.jjob_on {
+        match bloodos.jpeg.job_step(mut v.jjob, budget) {
+            .Ok(true) => {
+                let im = bloodos.jpeg.job_image(move v.jjob)
+                v.jjob = bloodos.jpeg.job_empty()
+                v.pic = im
+                v.jjob_on = false
+                changed = true
+            }
+            .Ok(false) => {}
+            .Err(e) => {
+                v.jjob = bloodos.jpeg.job_empty()
+                v.jjob_on = false
+                v.msg = "cannot show ${name(v)}: $e"
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// One key. `r` is the window's body, needed to zoom away from the fit. True
+/// when the screen must change.
+pub fn key(mut v: Viewer, k: bloodos.keyboard.Key, fs: bloodos.fs.Fs, r: bloodos.gfx.Rect) -> bool {
+    match k {
+        .Left => {
+            if v.idx > 0 { v.idx -= 1; show(mut v, fs); true } else { false }
+        }
+        .Right => {
+            if v.idx + 1 < v.names.len() { v.idx += 1; show(mut v, fs); true } else { false }
+        }
+        .Char('+') | .Char('=') | .PageUp => { zoom_by(mut v, r, 5, 4); true }
+        .Char('-') | .PageDown => { zoom_by(mut v, r, 4, 5); true }
+        .Home => {
+            if v.z_den != 0 || v.off_x != 0 || v.off_y != 0 {
+                v.z_num = 0
+                v.z_den = 0
+                v.off_x = 0
+                v.off_y = 0
+                true
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+/// Multiplies the zoom by num/den, starting from the fit when zoomed out.
+priv fn zoom_by(mut v: Viewer, r: bloodos.gfx.Rect, num: i64, den: i64) {
+    if v.z_den == 0 {
+        // From the fit: the fit's own scale, as a fraction.
+        let (iw, ih) = size(v)
+        if iw == 0 || ih == 0 || r.w <= 0 || r.h <= 0 { return }
+        let (zn, zd) = if ih.to_i64() * r.w <= iw.to_i64() * r.h {
+            (r.w, iw.to_i64())
+        } else {
+            (r.h, ih.to_i64())
+        }
+        v.z_num = zn
+        v.z_den = zd
+    }
+    v.z_num = v.z_num * num
+    v.z_den = v.z_den * den
+    // Keep the scale inside 1/256 .. 256 so no product below can grow.
+    if v.z_num > v.z_den * 256 { v.z_num = v.z_den * 256 }
+    if v.z_num * 256 < v.z_den { v.z_num = 1; v.z_den = 256 }
+    if v.z_num < 1 { v.z_num = 1 }
+}
+
+/// The picture's size, 0 when nothing is shown.
+priv fn size(v: Viewer) -> (u64, u64) { (v.pic.width, v.pic.height) }
+
+/// Moves the picture by the drag delta, in screen pixels.
+pub fn drag(mut v: Viewer, dx: i64, dy: i64) -> bool {
+    if v.pic.width == 0 { return false }
+    let nx = v.off_x + dx
+    let ny = v.off_y + dy
+    // The picture may be dragged mostly off the window, never wholly lost.
+    let lim: i64 = 1000000
+    v.off_x = if nx > lim { lim } else if nx < -lim { -lim } else { nx }
+    v.off_y = if ny > lim { lim } else if ny < -lim { -lim } else { ny }
+    true
+}
+
+/// The destination size of the picture inside `r`, and where its top-left
+/// corner lands.
+priv fn placed(v: Viewer, r: bloodos.gfx.Rect) -> (i64, i64, i64, i64) {
+    let (iw, ih) = size(v)
+    if iw == 0 || ih == 0 || r.w <= 0 || r.h <= 0 { return (0, 0, 0, 0) }
+    let (dw, dh) = if v.z_den == 0 {
+        // Width-limited when the window is wider than the picture's shape.
+        if ih.to_i64() * r.w <= iw.to_i64() * r.h {
+            (r.w, (ih.to_i64() * r.w) / iw.to_i64())
+        } else {
+            ((iw.to_i64() * r.h) / ih.to_i64(), r.h)
+        }
+    } else {
+        let dw = (iw.to_i64() * v.z_num) / v.z_den
+        let dh = (ih.to_i64() * v.z_num) / v.z_den
+        (if dw < 1 { 1 } else if dw > 100000000 { 100000000 } else { dw },
+         if dh < 1 { 1 } else if dh > 100000000 { 100000000 } else { dh })
+    }
+    let x0 = r.x + (r.w - dw) / 2 + v.off_x
+    let y0 = r.y + (r.h - dh) / 2 + v.off_y
+    (dw, dh, x0, y0)
+}
+
+/// The picture into the canvas, clipped to `r`: only the part of the window
+/// the picture covers is sampled, so a huge zoom costs no more than the
+/// window. A pixel with transparency is blended over the dark window colour.
+pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, r: bloodos.gfx.Rect, v: Viewer) {
+    let (iw, ih) = size(v)
+    if iw == 0 || ih == 0 {
+        if v.msg.len() > 0 {
+            let m = bloodos.type.fit(tf, v.msg, 15, r.w - 16)
+            let _ = bloodos.type.draw(mut c, mut tf, r.x + 8, r.y + r.h / 2, m, 15, 0x97909Fu32, r)
+        }
+        return
+    }
+    let (dw, dh, x0, y0) = placed(v, r)
+    if dw <= 0 || dh <= 0 { return }
+    // The part of the window the picture covers, and the canvas clip on top
+    // of it: a huge window costs no more than the canvas.
+    let vx0 = if x0 > r.x { x0 } else { r.x }
+    let vx1 = if x0 + dw < r.x + r.w { x0 + dw } else { r.x + r.w }
+    let vy0 = if y0 > r.y { y0 } else { r.y }
+    let vy1 = if y0 + dh < r.y + r.h { y0 + dh } else { r.y + r.h }
+    let vx0 = if vx0 > c.clip.x { vx0 } else { c.clip.x }
+    let vx1 = if vx1 < c.clip.x + c.clip.w { vx1 } else { c.clip.x + c.clip.w }
+    let vy0 = if vy0 > c.clip.y { vy0 } else { c.clip.y }
+    let vy1 = if vy1 < c.clip.y + c.clip.h { vy1 } else { c.clip.y + c.clip.h }
+    let iwi = iw.to_i64()
+    let ihh = ih.to_i64()
+    for dy in vy0..vy1 {
+        let sy = ((dy - y0) * ihh) / dh
+        if sy < 0 || sy >= ihh { continue }
+        for dx in vx0..vx1 {
+            let sx = ((dx - x0) * iwi) / dw
+            if sx < 0 || sx >= iwi { continue }
+            let p = v.pic.pixels[((sy * iwi + sx)).to_u64()]
+            let a = ((p >> 24) & 0xFF).to_i64()
+            if a >= 255 {
+                c.pixel(dx, dy, p)
+            } else {
+                // Blend over the desktop's window colour.
+                let bg = 0x211B26u32
+                let nr = mix(((p >> 16) & 0xFF).to_i64(), ((bg >> 16) & 0xFF).to_i64(), a)
+                let ng = mix(((p >> 8) & 0xFF).to_i64(), ((bg >> 8) & 0xFF).to_i64(), a)
+                let nb = mix((p & 0xFF).to_i64(), (bg & 0xFF).to_i64(), a)
+                c.pixel(dx, dy, ((nr << 16) | (ng << 8) | nb).to_u32())
+            }
+        }
+    }
+    if v.msg.len() > 0 {
+        let m = bloodos.type.fit(tf, v.msg, 15, r.w - 16)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + 8, r.y + r.h - 22, m, 15, 0x97909Fu32, r)
+    }
+}
+
+/// Linear mix of two channels at alpha 0..255.
+priv fn mix(s: i64, d: i64, a: i64) -> i64 {
+    (s * a + d * (255 - a) + 127) / 255
+}

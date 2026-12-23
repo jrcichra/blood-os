@@ -614,38 +614,56 @@ priv fn p_ac_refine(
 
 /// Dequantises and transforms every block of a picture whose coefficients have
 /// all been decoded.
-priv fn transform_all(mut comps: Vec<Comp>, qt: [u64]) {
+/// One bite of the inverse transform: whole blocks from the cursor on, at
+/// most `budget` bytes of coefficients between pauses. Returns the cursor and
+/// whether the last block of the last component is done.
+priv fn transform_step(mut comps: Vec<Comp>, qt: [u64], ci: u64, brow: u64, bcol: u64, budget: u64) -> (u64, u64, u64, bool) {
     let c: Vec<i64> = Vec.new()
     for _ in 0..64 { c.push(0) }
     let t: Vec<i64> = Vec.new()
     for _ in 0..64 { t.push(0) }
     let out: Vec<i64> = Vec.new()
     for _ in 0..64 { out.push(0) }
-    for ci in 0..comps.len() {
+    let lim = if budget < 256 { 1 } else { budget / 256 }
+    let used: u64 = 0
+    let ci = ci
+    let brow = brow
+    let bcol = bcol
+    let done = false
+    while !done && used < lim {
+        if ci >= comps.len() { break }
         let bc = comps[ci].bcols
         let qbase = comps[ci].tq * 64
         let quant = qt[qbase..qbase + 64]
         let brows = comps[ci].brows
-        for brow in 0..brows {
-            for bcol in 0..bc {
-                let base = (brow * bc + bcol) * 64
-                // The table is in zigzag order, so the k-th transmitted
-                // coefficient, which sits at ZIGZAG[k], takes the k-th entry.
-                for k in 0..64 {
-                    let n = ZIGZAG[k]
-                    c[n] = comps[ci].coef[(base + n)].to_i64() * quant[k].to_i64()
-                }
-                idct8(c.view_of()[0..64], mut t, mut out)
-                let pw = bc * 8
-                for y in 0..8 {
-                    let row = (brow * 8 + y) * pw + bcol * 8
-                    for x in 0..8 {
-                        comps[ci].plane[row + x] = out[(y * 8 + x)].to_u8()
-                    }
-                }
+        if brow >= brows {
+            ci += 1
+            brow = 0
+            bcol = 0
+            continue
+        }
+        let base = (brow * bc + bcol) * 64
+        // The table is in zigzag order, so the k-th transmitted
+        // coefficient, which sits at ZIGZAG[k], takes the k-th entry.
+        for k in 0..64 {
+            let n = ZIGZAG[k]
+            c[n] = comps[ci].coef[(base + n)].to_i64() * quant[k].to_i64()
+        }
+        idct8(c.view_of()[0..64], mut t, mut out)
+        let pw = bc * 8
+        for y in 0..8 {
+            let row = (brow * 8 + y) * pw + bcol * 8
+            for x in 0..8 {
+                comps[ci].plane[row + x] = out[(y * 8 + x)].to_u8()
             }
         }
+        bcol += 1
+        if bcol >= bc {
+            bcol = 0
+            brow += 1
+        }
     }
+    (ci, brow, bcol, ci >= comps.len())
 }
 
 /// Decodes one block of a progressive scan into the component's coefficients.
@@ -716,23 +734,47 @@ priv fn seq_block(
     true
 }
 
-/// Decodes one progressive scan into the quantised coefficients. Ah zero marks
-/// the scan that establishes a component's coefficients; any larger Ah is a
-/// refinement of what is already there.
-priv fn decode_pscan(
-    data: [u8],
-    at: u64,
-    mut comps: Vec<Comp>,
-    scan_comps: [u64],
+/// The state one scan carries between bites: its bytes, restart positions and
+/// where the bit reader and the MCU walk have got to.
+priv struct Scan {
+    /// 0 sequential, 1 progressive.
+    kind: u64,
+    sb: Vec<u8>,
+    rst: Vec<u64>,
+    end: u64,
+    step: u64,
+    br: Br,
+    rst_i: u64,
+    total: u64,
+    mcus_x: u64,
+    mcus_y: u64,
+    single: bool,
+    g0: u64,
+    g1: u64,
+    scan_comps: Vec<u64>,
     ri: u64,
     ss: u64,
     se: u64,
     ah: u64,
     al: u64,
-    tabs: [Huff],
+    done: bool,
+}
+
+/// The scan that starts at `at` in `data`, its grid and its bit reader ready.
+priv fn scan_init(
+    data: [u8],
+    at: u64,
+    mut comps: Vec<Comp>,
+    move scan_comps: Vec<u64>,
+    ri: u64,
+    kind: u64,
+    ss: u64,
+    se: u64,
+    ah: u64,
+    al: u64,
     width: u64,
     height: u64,
-) -> u64 {
+) -> Scan {
     let (sb, rst, end) = scan_bytes(data, at)
     let max_h: u64 = 1
     let max_v: u64 = 1
@@ -754,56 +796,135 @@ priv fn decode_pscan(
     }
     let total = if single { g.0 * g.1 } else { mcus_x * mcus_y }
     // A scan starts with a clean slate: no pending run, no DC carried over.
-    for ci in 0..comps.len() { comps[ci].pred = 0; comps[ci].eob = 0 }
-    let br = br_new()
-    let rst_i: u64 = 0
-    let step: u64 = 0
-    while step < total {
-        if ri > 0 && step > 0 && (step % ri) == 0 {
-            br.acc = 0
-            br.nbits = 0
-            br.dead = false
-            if rst_i >= rst.len() { break }
-            let pos = rst[rst_i]
-            rst_i += 1
-            if pos > sb.len() { break }
-            br.at = pos
-            for ci in 0..comps.len() { comps[ci].pred = 0; comps[ci].eob = 0 }
+    for ci in 0..comps.len() {
+        comps[ci].pred = 0
+        if kind == 1 { comps[ci].eob = 0 }
+    }
+    Scan {
+        kind: kind,
+        sb: sb,
+        rst: rst,
+        end: end,
+        step: 0,
+        br: br_new(),
+        rst_i: 0,
+        total: total,
+        mcus_x: mcus_x,
+        mcus_y: mcus_y,
+        single: single,
+        g0: g.0,
+        g1: g.1,
+        scan_comps: scan_comps,
+        ri: ri,
+        ss: ss,
+        se: se,
+        ah: ah,
+        al: al,
+        done: false,
+    }
+}
+
+/// One bite of a scan: whole MCUs or blocks from where it stopped, at most
+/// `budget` bytes of stream between pauses. True when the scan is as far as
+/// it will go.
+priv fn scan_step(mut sc: Scan, mut comps: Vec<Comp>, tabs: [Huff], qt: [u64], budget: u64) -> bool {
+    let lim = if budget < 64 { 1 } else { budget / 64 }
+    let steps: u64 = 0
+    // The scratch one sequential block needs, shared by the blocks of a bite.
+    let t: Vec<i64> = Vec.new()
+    for _ in 0..64 { t.push(0) }
+    let out: Vec<i64> = Vec.new()
+    for _ in 0..64 { out.push(0) }
+    let scratch: Vec<i64> = Vec.new()
+    for _ in 0..64 { scratch.push(0) }
+    while !sc.done && sc.step < sc.total && steps < lim {
+        if sc.ri > 0 && sc.step > 0 && (sc.step % sc.ri) == 0 {
+            sc.br.acc = 0
+            sc.br.nbits = 0
+            sc.br.dead = false
+            if sc.rst_i >= sc.rst.len() { sc.done = true; break }
+            let pos = sc.rst[sc.rst_i]
+            sc.rst_i += 1
+            if pos > sc.sb.len() { sc.done = true; break }
+            sc.br.at = pos
+            for ci in 0..comps.len() {
+                comps[ci].pred = 0
+                if sc.kind == 1 { comps[ci].eob = 0 }
+            }
         }
         let ok = true
-        if single {
-            let ci = scan_comps[0]
-            let dch = tabs[comps[ci].td]
-            let ach = tabs[4 + comps[ci].ta]
-            ok = p_block(mut br, sb.view_of(), mut comps, ci, dch, ach,
-                step % g.0, step / g.0, ss, se, ah, al)
-        } else {
-            let mx = step % mcus_x
-            let my = step / mcus_x
-            let sci: u64 = 0
-            while sci < scan_comps.len() && ok {
-                let ci = scan_comps[sci]
-                let h = comps[ci].h
-                let v = comps[ci].v
+        if sc.single {
+            let ci = sc.scan_comps[0]
+            if sc.kind == 0 {
+                let qbase = comps[ci].tq * 64
+                ok = seq_block(
+                    mut sc.br, sc.sb.view_of(), mut comps, ci, tabs[comps[ci].td],
+                    tabs[4 + comps[ci].ta], qt[qbase..qbase + 64],
+                    sc.step % sc.g0, sc.step / sc.g0, mut t, mut out, mut scratch,
+                )
+            } else {
                 let dch = tabs[comps[ci].td]
                 let ach = tabs[4 + comps[ci].ta]
+                ok = p_block(mut sc.br, sc.sb.view_of(), mut comps, ci, dch, ach,
+                    sc.step % sc.g0, sc.step / sc.g0, sc.ss, sc.se, sc.ah, sc.al)
+            }
+        } else if sc.kind == 0 {
+            let mx = sc.step % sc.mcus_x
+            let my = sc.step / sc.mcus_x
+            let ok2 = ok
+            let sci: u64 = 0
+            while sci < sc.scan_comps.len() && ok2 {
+                let ci = sc.scan_comps[sci]
+                let h = comps[ci].h
+                let v = comps[ci].v
+                let qbase = comps[ci].tq * 64
                 let by: u64 = 0
-                while by < v && ok {
+                while by < v && ok2 {
                     let bx: u64 = 0
-                    while bx < h && ok {
-                        ok = p_block(mut br, sb.view_of(), mut comps, ci, dch, ach,
-                            mx * h + bx, my * v + by, ss, se, ah, al)
+                    while bx < h && ok2 {
+                        ok2 = seq_block(
+                            mut sc.br, sc.sb.view_of(), mut comps, ci, tabs[comps[ci].td],
+                            tabs[4 + comps[ci].ta], qt[qbase..qbase + 64],
+                            mx * h + bx, my * v + by, mut t, mut out, mut scratch,
+                        )
                         bx += 1
                     }
                     by += 1
                 }
                 sci += 1
             }
+            ok = ok2
+        } else {
+            let mx = sc.step % sc.mcus_x
+            let my = sc.step / sc.mcus_x
+            let ok2 = ok
+            let sci: u64 = 0
+            while sci < sc.scan_comps.len() && ok2 {
+                let ci = sc.scan_comps[sci]
+                let h = comps[ci].h
+                let v = comps[ci].v
+                let dch = tabs[comps[ci].td]
+                let ach = tabs[4 + comps[ci].ta]
+                let by: u64 = 0
+                while by < v && ok2 {
+                    let bx: u64 = 0
+                    while bx < h && ok2 {
+                        ok2 = p_block(mut sc.br, sc.sb.view_of(), mut comps, ci, dch, ach,
+                            mx * h + bx, my * v + by, sc.ss, sc.se, sc.ah, sc.al)
+                        bx += 1
+                    }
+                    by += 1
+                }
+                sci += 1
+            }
+            ok = ok2
         }
-        if !ok { break }
-        step += 1
+        if !ok { sc.done = true; break }
+        sc.step += 1
+        steps += 1
     }
-    end
+    if sc.step >= sc.total { sc.done = true }
+    sc.done
 }
 
 /// The blocks one component covers: ceil(ceil(width * h / max_h) / 8) columns
@@ -850,100 +971,6 @@ priv fn setup_grids(mut comps: Vec<Comp>, width: u64, height: u64, progressive: 
     }
 }
 
-/// Decodes one sequential scan straight into the sample grids: a sequential
-/// picture has nothing to refine, so each block is transformed as it arrives.
-priv fn decode_scan(
-    data: [u8],
-    at: u64,
-    mut comps: Vec<Comp>,
-    scan_comps: [u64],
-    ri: u64,
-    qt: [u64],
-    tabs: [Huff],
-    width: u64,
-    height: u64,
-) -> u64 {
-    let (sb, rst, end) = scan_bytes(data, at)
-    let max_h: u64 = 1
-    let max_v: u64 = 1
-    for ci in 0..comps.len() {
-        if comps[ci].h > max_h { max_h = comps[ci].h }
-        if comps[ci].v > max_v { max_v = comps[ci].v }
-    }
-    let mcus_x = (width + max_h * 8 - 1) / (max_h * 8)
-    let mcus_y = (height + max_v * 8 - 1) / (max_v * 8)
-    // One component in the scan means no interleaving: the component's own grid
-    // is walked row by row and the restart interval counts single blocks.
-    let single = scan_comps.len() == 1
-    let g = if single {
-        let ci = scan_comps[0]
-        grid_dims(comps[ci].h, comps[ci].v, width, height, max_h, max_v)
-    } else {
-        (1u64, 1u64)
-    }
-    let total = if single { g.0 * g.1 } else { mcus_x * mcus_y }
-    for ci in 0..comps.len() { comps[ci].pred = 0 }
-    let br = br_new()
-    let rst_i: u64 = 0
-    let step: u64 = 0
-    let t: Vec<i64> = Vec.new()
-    for _ in 0..64 { t.push(0) }
-    let out: Vec<i64> = Vec.new()
-    for _ in 0..64 { out.push(0) }
-    let scratch: Vec<i64> = Vec.new()
-    for _ in 0..64 { scratch.push(0) }
-    while step < total {
-        if ri > 0 && step > 0 && (step % ri) == 0 {
-            br.acc = 0
-            br.nbits = 0
-            br.dead = false
-            if rst_i >= rst.len() { break }
-            let pos = rst[rst_i]
-            rst_i += 1
-            if pos > sb.len() { break }
-            br.at = pos
-            for ci in 0..comps.len() { comps[ci].pred = 0 }
-        }
-        let ok = true
-        if single {
-            let ci = scan_comps[0]
-            let qbase = comps[ci].tq * 64
-            ok = seq_block(
-                mut br, sb.view_of(), mut comps, ci, tabs[comps[ci].td],
-                tabs[4 + comps[ci].ta], qt[qbase..qbase + 64],
-                step % g.0, step / g.0, mut t, mut out, mut scratch,
-            )
-        } else {
-            let mx = step % mcus_x
-            let my = step / mcus_x
-            let sci: u64 = 0
-            while sci < scan_comps.len() && ok {
-                let ci = scan_comps[sci]
-                let h = comps[ci].h
-                let v = comps[ci].v
-                let qbase = comps[ci].tq * 64
-                let by: u64 = 0
-                while by < v && ok {
-                    let bx: u64 = 0
-                    while bx < h && ok {
-                        ok = seq_block(
-                            mut br, sb.view_of(), mut comps, ci, tabs[comps[ci].td],
-                            tabs[4 + comps[ci].ta], qt[qbase..qbase + 64],
-                            mx * h + bx, my * v + by, mut t, mut out, mut scratch,
-                        )
-                        bx += 1
-                    }
-                    by += 1
-                }
-                sci += 1
-            }
-        }
-        if !ok { break }
-        step += 1
-    }
-    end
-}
-
 /// YCbCr to RGB, with the constants scaled by 4096.
 priv fn ycc_to_rgb(y: i64, cb: i64, cr: i64) -> (i64, i64, i64) {
     let cb1 = cb - 128
@@ -956,13 +983,10 @@ priv fn ycc_to_rgb(y: i64, cb: i64, cr: i64) -> (i64, i64, i64) {
      if b < 0 { 0 } else if b > 255 { 255 } else { b })
 }
 
-/// Turns the sample grids into pixels. Every pixel starts out grey, so a
-/// picture cut off in the middle shows what was decoded and grey where nothing
-/// reached.
-priv fn make_pixels(comps: [Comp], width: u64, height: u64, adobe: i64) -> Vec<u32> {
-    let n = width * height
-    let px: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0..n { px.push(GREY) }
+/// One bite of the last phase: whole rows of pixels from where it stopped,
+/// appended to `px`, at most `budget` bytes between pauses. Returns the first
+/// row not done yet and whether the picture is finished.
+priv fn pixels_step(comps: [Comp], width: u64, height: u64, adobe: i64, mut px: Vec<u32>, prow: u64, budget: u64) -> (u64, bool) {
     let max_h: u64 = 1
     let max_v: u64 = 1
     for ci in 0..comps.len() {
@@ -970,7 +994,11 @@ priv fn make_pixels(comps: [Comp], width: u64, height: u64, adobe: i64) -> Vec<u
         if comps[ci].v > max_v { max_v = comps[ci].v }
     }
     let nc = comps.len()
-    for y in 0..height {
+    let per_row = if width == 0 { 1 } else { width * 4 }
+    let lim = if budget < per_row { 1 } else { budget / per_row }
+    let rows: u64 = 0
+    let prow = prow
+    while prow < height && rows < lim {
         for x in 0..width {
             // One sample per component: the nearest one, which for a factor of
             // one is the pixel itself.
@@ -980,7 +1008,7 @@ priv fn make_pixels(comps: [Comp], width: u64, height: u64, adobe: i64) -> Vec<u
             let s3: i64 = 0
             for ci in 0..nc {
                 let sx = x * comps[ci].h / max_h
-                let sy = y * comps[ci].v / max_v
+                let sy = prow * comps[ci].v / max_v
                 let pw = comps[ci].bcols * 8
                 let at = sy * pw + sx
                 let v = if at < comps[ci].plane.len() { comps[ci].plane[at].to_i64() } else { 0 }
@@ -993,75 +1021,231 @@ priv fn make_pixels(comps: [Comp], width: u64, height: u64, adobe: i64) -> Vec<u
                 (s0, s1, s2)
             } else {
                 ycc_to_rgb(s0, s1, s2)
-            };
-            px[(y * width + x)] = (0xFF000000 | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)).to_u32()
+            }
+            let p = (0xFF000000u64 | ((r & 255).to_u64() << 16) | ((g & 255).to_u64() << 8) | (b & 255).to_u64())
+            px.push(p.to_u32())
         }
+        prow += 1
+        rows += 1
     }
-    px
+    (prow, prow >= height)
 }
 
-/// Decodes a JPEG picture. Baseline, extended sequential and progressive
-/// Huffman scans, one to four components, sampling factors up to four, restart
-/// intervals and several table segments are all accepted; arithmetic coding,
-/// 12 bit and lossless pictures are refused with what is wrong.
-pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
+/// Everything a JPEG decode carries between bites of work: the marker walk,
+/// the scans, the transform and the pixels.
+priv struct JSt {
+    at: u64,
+    width: u64,
+    height: u64,
+    progressive: bool,
+    adobe: i64,
+    ri: u64,
+    nscans: u64,
+    comps: Vec<Comp>,
+    qt: Vec<u64>,
+    tabs: Vec<Huff>,
+    eoi: bool,
+    /// The scan under way, and where its phase left off.
+    scan: Scan,
+    phase: u64,
+    tci: u64,
+    tbrow: u64,
+    tbcol: u64,
+    prow: u64,
+    px: Vec<u32>,
+}
+
+/// A scan that has not started: a placeholder for the field.
+priv fn scan_none() -> Scan {
+    Scan {
+        kind: 0,
+        sb: Vec.new(),
+        rst: Vec.new(),
+        end: 0,
+        step: 0,
+        br: br_new(),
+        rst_i: 0,
+        total: 0,
+        mcus_x: 1,
+        mcus_y: 1,
+        single: false,
+        g0: 1,
+        g1: 1,
+        scan_comps: Vec.new(),
+        ri: 0,
+        ss: 0,
+        se: 0,
+        ah: 0,
+        al: 0,
+        done: true,
+    }
+}
+
+/// A JPEG decode that can be paused between bites of work, the way the PNG
+/// job can: `job_begin` checks the signature, `job_step` does at most
+/// `budget` bytes of work per call -- marker segments, MCU or block runs of
+/// one scan, transform blocks, pixel rows -- and says when the picture is
+/// complete; `job_image` hands it over. The desktop drives one a step at a
+/// time, so a large picture never freezes the machine for longer than one
+/// step.
+pub struct Job {
+    data: Vec<u8>,
+    st: JSt,
+}
+
+/// A job over `png`-sized bytes; the signature is checked here.
+pub fn job_begin(move data: Vec<u8>) -> Result<Job, str> {
     if data.len() < 4 { return .Err("too short for a JPEG") }
     if data[0] != 0xFF || data[1] != 0xD8 { return .Err("bad JPEG signature") }
-    let at: u64 = 2
-    let width: u64 = 0
-    let height: u64 = 0
-    let progressive = false
-    let adobe: i64 = -1
-    let ri: u64 = 0
-    let nscans: u64 = 0
-    let comps: Vec<Comp> = Vec.new()
     let qt: Vec<u64> = Vec.new()
     for _ in 0..256 { qt.push(16) }
     let tabs: Vec<Huff> = Vec.new()
     for _ in 0..8 { tabs.push(empty_huff()) }
+    .Ok(Job {
+        data: data,
+        st: JSt {
+            at: 2,
+            width: 0,
+            height: 0,
+            progressive: false,
+            adobe: -1,
+            ri: 0,
+            nscans: 0,
+            comps: Vec.new(),
+            qt: qt,
+            tabs: tabs,
+            eoi: false,
+            scan: scan_none(),
+            phase: 0,
+            tci: 0,
+            tbrow: 0,
+            tbcol: 0,
+            prow: 0,
+            px: Vec.new(),
+        },
+    })
+}
+
+/// An empty job that is already finished, for a field default.
+pub fn job_empty() -> Job {
+    Job { data: Vec.new(), st: st_empty() }
+}
+
+/// The state of a job that has nothing to do.
+priv fn st_empty() -> JSt {
+    JSt {
+        at: 0,
+        width: 0,
+        height: 0,
+        progressive: false,
+        adobe: -1,
+        ri: 0,
+        nscans: 0,
+        comps: Vec.new(),
+        qt: Vec.new(),
+        tabs: Vec.new(),
+        eoi: true,
+        scan: scan_none(),
+        phase: 4,
+        tci: 0,
+        tbrow: 0,
+        tbcol: 0,
+        prow: 0,
+        px: Vec.new(),
+    }
+}
+
+/// One bite of work, at most `budget` bytes of it. True when the picture is
+/// complete; the errors are the ones `decode` reports.
+pub fn job_step(mut j: Job, budget: u64) -> Result<bool, str> {
+    if j.st.phase == 4 { return .Ok(true) }
+    if j.st.phase == 0 {
+        seg_step(mut j, budget)?
+    } else if j.st.phase == 1 {
+        let tabs = j.st.tabs.view_of()
+        let qt = j.st.qt.view_of()
+        let done = scan_step(mut j.st.scan, mut j.st.comps, tabs, qt, budget)
+        if done {
+            j.st.at = j.st.scan.end
+            if j.st.at >= j.data.len() { j.st.eoi = true }
+            j.st.phase = if j.st.eoi { if j.st.progressive { 2 } else { 3 } } else { 0 }
+        }
+    } else if j.st.phase == 2 {
+        let (ci, brow, bcol, done) = transform_step(mut j.st.comps, j.st.qt.view_of(), j.st.tci, j.st.tbrow, j.st.tbcol, budget)
+        j.st.tci = ci
+        j.st.tbrow = brow
+        j.st.tbcol = bcol
+        if done { j.st.phase = 3 }
+    } else {
+        let (prow, done) = pixels_step(j.st.comps.view_of(), j.st.width, j.st.height, j.st.adobe, mut j.st.px, j.st.prow, budget)
+        j.st.prow = prow
+        if done { j.st.phase = 4 }
+    }
+    .Ok(j.st.phase == 4)
+}
+
+/// The picture a finished job decoded; an empty one when it has not got there.
+pub fn job_image(move j: Job) -> bloodos.image.Image {
+    if j.st.phase < 4 { return bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() } }
+    bloodos.image.Image { width: j.st.width, height: j.st.height, pixels: j.st.px }
+}
+
+/// One bite of the marker walk: whole segments from where it stopped, until a
+/// scan starts, the picture ends, or `budget` bytes are spent.
+priv fn seg_step(mut j: Job, budget: u64) -> Result<(), str> {
+    let lim = if budget < 16 { 1 } else { budget / 16 }
+    let segs: u64 = 0
     let done = false
-    while !done {
+    while !j.st.eoi && !done && segs < lim {
+        let data = j.data.view_of()
+        // Data that ends after a scan is a cut-off picture; data that ends
+        // before one never reached the marker that would say so.
+        if j.st.at >= data.len() {
+            if j.st.nscans > 0 { j.st.eoi = true; break }
+            return .Err("truncated marker")
+        }
         // ---- find the next marker, skipping any run of fill bytes
-        while at + 1 < data.len() && data[at] == 0xFF && data[at + 1] == 0xFF { at += 1 }
-        if at + 2 > data.len() { return .Err("truncated marker") }
-        if data[at] != 0xFF { return .Err("lost byte sync") }
-        let m = data[at + 1]
-        at += 2
+        while j.st.at + 1 < data.len() && data[j.st.at] == 0xFF && data[(j.st.at + 1)] == 0xFF { j.st.at += 1 }
+        if j.st.at + 2 > data.len() { return .Err("truncated marker") }
+        if data[j.st.at] != 0xFF { return .Err("lost byte sync") }
+        let m = data[(j.st.at + 1)]
+        j.st.at += 2
+        segs += 1
         if m == 0xD8 { continue }
-        if m == 0xD9 { done = true; continue }
+        if m == 0xD9 { j.st.eoi = true; continue }
         if m >= 0xD0 && m <= 0xD7 { continue }
         if m == 0x01 { continue }
-        if at + 2 > data.len() { return .Err("truncated segment length") }
-        let len = (data[at].to_u64() << 8) | data[at + 1].to_u64()
+        if j.st.at + 2 > data.len() { return .Err("truncated segment length") }
+        let len = (data[j.st.at].to_u64() << 8) | data[(j.st.at + 1)].to_u64()
         if len < 2 { return .Err("bad segment length") }
-        let pay = at + 2
-        let payend = at + len
+        let pay = j.st.at + 2
+        let payend = j.st.at + len
         if payend > data.len() { return .Err("truncated segment") }
         if m == 0xC0 || m == 0xC1 || m == 0xC2 {
             // ---- a frame header: baseline, extended sequential, progressive
             if payend - pay < 6 { return .Err("truncated frame header") }
             if data[pay] != 8 { return .Err("only 8 bit precision is supported") }
-            height = (data[pay + 1].to_u64() << 8) | data[pay + 2].to_u64()
-            width = (data[pay + 3].to_u64() << 8) | data[pay + 4].to_u64()
-            let nc = data[pay + 5].to_u64()
-            if width == 0 || height == 0 { return .Err("image dimensions must be positive") }
+            j.st.height = (data[(pay + 1)].to_u64() << 8) | data[(pay + 2)].to_u64()
+            j.st.width = (data[(pay + 3)].to_u64() << 8) | data[(pay + 4)].to_u64()
+            let nc = data[(pay + 5)].to_u64()
+            if j.st.width == 0 || j.st.height == 0 { return .Err("image dimensions must be positive") }
             if nc < 1 || nc > 4 { return .Err("bad component count") }
             if nc == 4 { return .Err("four component pictures are not supported") }
             if pay + 6 + nc * 3 > payend { return .Err("truncated component list") }
-            if width > MAX_PIXELS / height || width * height > MAX_PIXELS {
+            if j.st.width > MAX_PIXELS / j.st.height || j.st.width * j.st.height > MAX_PIXELS {
                 return .Err("image has more than 4 million pixels")
             }
-            progressive = m == 0xC2
-            comps.clear()
+            j.st.progressive = m == 0xC2
+            let comps: Vec<Comp> = Vec.new()
             for i in 0..nc {
-                let hv = data[pay + 7 + i * 3]
+                let hv = data[(pay + 7 + i * 3)]
                 let h = (hv >> 4).to_u64()
                 let v = (hv & 15).to_u64()
                 if h < 1 || h > 4 || v < 1 || v > 4 { return .Err("bad sampling factor") }
-                let tq = (data[pay + 8 + i * 3]).to_u64()
+                let tq = (data[(pay + 8 + i * 3)]).to_u64()
                 if tq > 3 { return .Err("bad quantisation table id") }
                 comps.push(Comp {
-                    id: data[pay + 6 + i * 3].to_u64(),
+                    id: data[(pay + 6 + i * 3)].to_u64(),
                     h,
                     v,
                     tq,
@@ -1075,7 +1259,8 @@ pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
                     brows: 0,
                 })
             }
-            at = payend
+            j.st.comps = comps
+            j.st.at = payend
         } else if m == 0xC3 || (m >= 0xC5 && m <= 0xC7) || m == 0xC9 || m == 0xCA {
             return .Err(if m == 0xC3 {
                 "lossless JPEG is not supported"
@@ -1085,72 +1270,78 @@ pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
                 "this JPEG process is not supported"
             })
         } else if m == 0xC4 {
-            parse_dht(data, pay, payend, mut tabs)?
-            at = payend
+            parse_dht(data, pay, payend, mut j.st.tabs)?
+            j.st.at = payend
         } else if m == 0xDB {
-            parse_dqt(data, pay, payend, mut qt)?
-            at = payend
+            parse_dqt(data, pay, payend, mut j.st.qt)?
+            j.st.at = payend
         } else if m == 0xDD {
             if payend - pay < 2 { return .Err("truncated restart interval") }
-            ri = (data[pay].to_u64() << 8) | data[pay + 1].to_u64()
-            at = payend
+            j.st.ri = (data[pay].to_u64() << 8) | data[(pay + 1)].to_u64()
+            j.st.at = payend
         } else if m == 0xEE {
             // ---- Adobe APP14: its transform byte says what the components are
-            if payend - pay >= 12 && data[pay] == 0x41 && data[pay + 1] == 0x64 && data[pay + 2] == 0x6F
-                && data[pay + 3] == 0x62 && data[pay + 4] == 0x65 {
-                adobe = data[pay + 11].to_i64()
+            if payend - pay >= 12 && data[pay] == 0x41 && data[(pay + 1)] == 0x64 && data[(pay + 2)] == 0x6F
+                && data[(pay + 3)] == 0x62 && data[(pay + 4)] == 0x65 {
+                j.st.adobe = data[(pay + 11)].to_i64()
             }
-            at = payend
+            j.st.at = payend
         } else if m == 0xDA {
             // ---- start of scan
-            nscans += 1
-            if nscans > MAX_SCANS { return .Err("more than 200 scans") }
+            j.st.nscans += 1
+            if j.st.nscans > MAX_SCANS { return .Err("more than 200 scans") }
             if payend - pay < 2 { return .Err("truncated scan header") }
             let ns = data[pay].to_u64()
             if ns < 1 || ns > 4 || pay + 4 + ns * 2 > payend { return .Err("bad scan component count") }
             let scan_comps: Vec<u64> = Vec.new()
             for i in 0..ns {
-                let cs = data[pay + 1 + i * 2]
-                let td = (data[pay + 2 + i * 2] >> 4).to_u64()
-                let ta = (data[pay + 2 + i * 2] & 15).to_u64()
+                let cs = data[(pay + 1 + i * 2)]
+                let td = (data[(pay + 2 + i * 2)] >> 4).to_u64()
+                let ta = (data[(pay + 2 + i * 2)] & 15).to_u64()
                 let found = -1i64
-                for ci in 0..comps.len() { if comps[ci].id == cs { found = ci.to_i64() } }
+                for ci in 0..j.st.comps.len() { if j.st.comps[ci].id == cs { found = ci.to_i64() } }
                 if found < 0 { return .Err("the scan names a component the frame does not have") }
                 if td > 3 || ta > 3 { return .Err("bad Huffman table id in the scan") }
-                comps[found.to_u64()].td = td
-                comps[found.to_u64()].ta = ta
+                j.st.comps[found.to_u64()].td = td
+                j.st.comps[found.to_u64()].ta = ta
                 scan_comps.push(found.to_u64())
             }
-            let ss = data[pay + 1 + ns * 2].to_u64()
-            let se = data[pay + 2 + ns * 2].to_u64()
-            let ah = (data[pay + 3 + ns * 2] >> 4).to_u64()
-            let al = (data[pay + 3 + ns * 2] & 15).to_u64()
-            if progressive {
+            let ss = data[(pay + 1 + ns * 2)].to_u64()
+            let se = data[(pay + 2 + ns * 2)].to_u64()
+            let ah = (data[(pay + 3 + ns * 2)] >> 4).to_u64()
+            let al = (data[(pay + 3 + ns * 2)] & 15).to_u64()
+            if j.st.progressive {
                 if ss > 63 || se > 63 || se < ss { return .Err("bad spectral selection") }
                 if ss == 0 && se != 0 { return .Err("bad spectral selection") }
                 if al > 13 { return .Err("bad point transform") }
             }
-            setup_grids(mut comps, width, height, progressive)
-            at = if progressive {
-                decode_pscan(
-                    data, payend, mut comps, scan_comps.view_of(), ri, ss, se, ah, al,
-                    tabs.view_of(), width, height,
-                )
-            } else {
-                decode_scan(
-                    data, payend, mut comps, scan_comps.view_of(), ri,
-                    qt.view_of(), tabs.view_of(), width, height,
-                )
-            }
-            // A scan that ran to the end of the file was cut off in the middle
-            // of the picture: what was decoded stands and the rest is grey.
-            if at >= data.len() { done = true }
+            setup_grids(mut j.st.comps, j.st.width, j.st.height, j.st.progressive)
+            j.st.scan = scan_init(
+                data, payend, mut j.st.comps, move scan_comps, j.st.ri,
+                if j.st.progressive { 1 } else { 0 }, ss, se, ah, al, j.st.width, j.st.height,
+            )
+            j.st.phase = 1
+            done = true
         } else {
-            at = payend
+            j.st.at = payend
         }
     }
-    if comps.len() == 0 { return .Err("missing a frame header") }
-    if progressive { transform_all(mut comps, qt.view_of()) }
-    let pixels = make_pixels(comps.view_of(), width, height, adobe)
-    .Ok(bloodos.image.Image { width, height, pixels })
+    if j.st.eoi && j.st.phase == 0 {
+        j.st.phase = if j.st.progressive { 2 } else { 3 }
+    }
+    .Ok(())
+}
+
+/// Decodes a JPEG picture. Baseline, extended sequential and progressive
+/// Huffman scans, one to four components, sampling factors up to four, restart
+/// intervals and several table segments are all accepted; arithmetic coding,
+/// 12 bit and lossless pictures are refused with what is wrong. This is the
+/// job pipeline run to the end in one call.
+pub fn decode(data: [u8]) -> Result<bloodos.image.Image, str> {
+    let v: Vec<u8> = Vec.new()
+    for b in data { v.push(b) }
+    let j = job_begin(v)?
+    let done = false
+    while !done { done = job_step(mut j, 1 << 40)? }
+    .Ok(job_image(move j))
 }

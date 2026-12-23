@@ -9,7 +9,12 @@ pub struct Entry { name: str, dir: bool, size: u64 }
 /// One node: a directory or a file with its text. The path is the key.
 struct Node { path: str, dir: bool = false, text: str = "" }
 
-pub struct Fs { nodes: Vec<Node> }
+pub struct Fs { nodes: Vec<Node>, test_fail_after: u64 }
+
+/// For tests only: makes the `n`-th write from now on fail with TooBig, the
+/// way a full disk would, so a copy that stops half way can be checked for
+/// what it leaves behind.
+pub fn Fs.fail_writes_after(mut f: Fs, n: u64) { f.test_fail_after = n }
 
 /// The largest file `write` accepts, in bytes: 1 MiB. A tree of eight of them is
 /// what a big slot holds, so this and `bloodos.store.BIG_SLOT_SECTORS` move
@@ -20,7 +25,7 @@ const MAX_FILE: u64 = 1048576
 pub fn Fs.new() -> Fs {
     let nodes: Vec<Node> = Vec.new()
     nodes.push(Node { path: "/", dir: true })
-    Fs { nodes: nodes }
+    Fs { nodes: nodes, test_fail_after: 0 }
 }
 
 /// The absolute normalized path `path` names, relative to `cwd`. "" means `cwd`, "." stays,
@@ -115,6 +120,11 @@ fn size_of(n: Node) -> u64 { if n.dir { 0 } else { n.text.len() } }
 /// Creates the file at `path` with `text`, replacing any file already there. The parent
 /// directory must exist. Fails TooBig above MAX_FILE bytes.
 pub fn Fs.write(mut f: Fs, path: str, text: str) fails { FsError } {
+    // The test seam above: a full disk shows up here as a refused write.
+    if f.test_fail_after > 0 {
+        f.test_fail_after -= 1
+        if f.test_fail_after == 0 { fail .TooBig }
+    }
     check_name(path)?
     if text.len() > MAX_FILE { fail .TooBig }
     if index_of(f, path) is .Some(i) {
@@ -126,6 +136,18 @@ pub fn Fs.write(mut f: Fs, path: str, text: str) fails { FsError } {
     let pi = find_or_fail(f, parent)?
     if !f.nodes[pi].dir { fail .NotDir }
     f.nodes.push(Node { path: path.clone(), text: text.clone() })
+}
+
+/// The first bytes of the file at `path`, at most `limit` of them, ending on a
+/// character boundary: enough for magic bytes and control characters without
+/// reading a whole picture or program.
+pub fn Fs.head(f: Fs, path: str, limit: u64) -> str fails { FsError } {
+    check_name(path)?
+    let i = find_or_fail(f, path)?
+    if f.nodes[i].dir { fail .IsDir }
+    let s = f.nodes[i].text
+    if s.len() <= limit { return s.clone() }
+    s[0..s.floor_char_boundary(limit)].clone()
 }
 
 /// The text of the file at `path`.

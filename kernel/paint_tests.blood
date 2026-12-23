@@ -1,0 +1,290 @@
+/// Tests for Paint: pure state, no hardware. The canvas is small enough to
+/// check pixel by pixel, and the fuzz rounds drive every tool, button and
+/// key through thousands of random presses without a trap.
+namespace bloodos.paint
+
+fn wb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 660, h: 520 } }
+
+fn tiny() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 240, h: 140 } }
+
+fn huge() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: -90000, y: -90000, w: 100000, h: 100000 } }
+
+/// The canvas rectangle of a body, as the drawing and the clicks agree on it.
+fn cv(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let x = if b.w >= CW.to_i64() + 8 { b.x + (b.w - CW.to_i64()) / 2 } else { b.x + 4 }
+    bloodos.gfx.Rect { x: x, y: b.y + 86, w: CW.to_i64(), h: CH.to_i64() }
+}
+
+fn white(p: Paint) -> u64 {
+    let n = 0
+    for x in p.px { if x == 0xFFFFFFFF { n += 1 } }
+    n
+}
+
+test "a new paint is a white canvas" {
+    let p = Paint.new()
+    assert p.px.len() == CW * CH
+    assert white(p) == CW * CH
+    assert title(p) == "Paint"
+    assert !take_saved(mut p)
+}
+
+test "a brush stroke paints, undo brings it back, redo puts it back" {
+    let p = Paint.new()
+    let b = wb()
+    // Black is the first palette colour; press on the canvas and drag.
+    assert click(mut p, b, cv(b).x + 10, cv(b).y + 10)
+    assert p.drawing
+    assert move_to(mut p, b, cv(b).x + 40, cv(b).y + 10)
+    assert up(mut p)
+    assert !p.drawing
+    assert white(p) < CW * CH
+    let painted = white(p)
+    // Undo: the Undo button is the first of the two history buttons.
+    let un = hist_rect(b, 0)
+    assert !click(mut p, b, un.x + 4, un.y + 4)
+    assert white(p) == CW * CH
+    // Redo.
+    let re = hist_rect(b, 1)
+    assert !click(mut p, b, re.x + 4, re.y + 4)
+    assert white(p) == painted
+}
+
+test "the eraser paints white again" {
+    let p = Paint.new()
+    let b = wb()
+    assert click(mut p, b, cv(b).x + 5, cv(b).y + 5)
+    assert up(mut p)
+    assert white(p) < CW * CH
+    // The eraser is the sixth tool.
+    assert !click(mut p, b, tool_rect(b, 5).x + 4, tool_rect(b, 5).y + 4)
+    assert p.tool == 5
+    assert click(mut p, b, cv(b).x + 5, cv(b).y + 5)
+    assert up(mut p)
+    assert white(p) == CW * CH
+}
+
+test "line, rectangle and ellipse commit on release" {
+    let p = Paint.new()
+    let b = wb()
+    // A line from (10, 10) to (60, 40).
+    assert !click(mut p, b, tool_rect(b, 1).x + 4, tool_rect(b, 1).y + 4)
+    assert click(mut p, b, cv(b).x + 10, cv(b).y + 10)
+    assert p.shape
+    assert move_to(mut p, b, cv(b).x + 60, cv(b).y + 40)
+    assert up(mut p)
+    assert p.px[(10 * CW + 10)] == 0x000000
+    assert p.px[(40 * CW + 60)] == 0x000000
+    // A rectangle: its corners are painted, its middle is not.
+    assert !click(mut p, b, tool_rect(b, 2).x + 4, tool_rect(b, 2).y + 4)
+    assert click(mut p, b, cv(b).x + 100, cv(b).y + 60)
+    assert move_to(mut p, b, cv(b).x + 140, cv(b).y + 90)
+    assert up(mut p)
+    assert p.px[(60 * CW + 100)] == 0x000000
+    assert p.px[(90 * CW + 140)] == 0x000000
+    assert p.px[(75 * CW + 120)] == 0xFFFFFFFF
+    // An ellipse: the bounding box's middle columns cross it twice.
+    assert !click(mut p, b, tool_rect(b, 3).x + 4, tool_rect(b, 3).y + 4)
+    assert click(mut p, b, cv(b).x + 200, cv(b).y + 60)
+    assert move_to(mut p, b, cv(b).x + 260, cv(b).y + 100)
+    assert up(mut p)
+    let on: u64 = 0
+    for y in 60u64..=100 { for x in 200u64..=260 { if p.px[(y * CW + x)] == 0x000000 { on += 1 } } }
+    assert on >= 20
+}
+
+test "fill floods a region without recursion" {
+    let p = Paint.new()
+    let b = wb()
+    assert !click(mut p, b, tool_rect(b, 4).x + 4, tool_rect(b, 4).y + 4)
+    assert p.tool == 4
+    // The whole white canvas is one region: one click fills it all.
+    assert click(mut p, b, cv(b).x + 3, cv(b).y + 3)
+    assert !p.drawing
+    assert white(p) == 0
+    assert p.px[(CH * CW - 1)] == 0x000000
+}
+
+test "the colour palette and the brush sizes take" {
+    let p = Paint.new()
+    let b = wb()
+    assert !click(mut p, b, swatch_rect(b, 2).x + 2, swatch_rect(b, 2).y + 2)
+    assert p.color == PAL[2]
+    assert !click(mut p, b, size_rect(b, 3).x + 2, size_rect(b, 3).y + 2)
+    assert p.size_i == 3
+    assert click(mut p, b, cv(b).x + 10, cv(b).y + 10)
+    assert up(mut p)
+    // The biggest brush paints an 8 by 8 block.
+    assert p.px[(10 * CW + 10)] == PAL[2]
+    assert p.px[(13 * CW + 13)] == PAL[2]
+    assert p.px[(14 * CW + 14)] == 0xFFFFFFFF
+}
+
+test "undo keeps at most the memory limit" {
+    let p = Paint.new()
+    let b = wb()
+    for i in 0..20u64 {
+        assert click(mut p, b, cv(b).x + 10 + i.to_i64(), cv(b).y + 10)
+        assert up(mut p)
+    }
+    assert p.undo.len() <= MAX_UNDO
+}
+
+test "save writes a PNG the file system holds and the decoders read" {
+    let p = Paint.new()
+    let f = bloodos.fs.Fs.new()
+    let b = wb()
+    assert !click(mut p, b, tool_rect(b, 1).x + 4, tool_rect(b, 1).y + 4)
+    assert click(mut p, b, cv(b).x + 10, cv(b).y + 10)
+    assert move_to(mut p, b, cv(b).x + 30, cv(b).y + 30)
+    assert up(mut p)
+    // Save under a name: the Save button, the name, Enter.
+    assert !click(mut p, b, file_rect(b, 2).x + 4, file_rect(b, 2).y + 4)
+    assert p.pending == 2
+    for c in "art".chars() { assert key(mut p, bloodos.keyboard.Key.Char(c.to_u8()), mut f) }
+    assert key(mut p, bloodos.keyboard.Key.Enter, mut f)
+    assert p.msg.starts_with("saved")
+    assert take_saved(mut p)
+    // The file is a PNG of the canvas, byte for byte in its colours.
+    let got: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/art.png")?) } catch { e => .Err(e) }
+    assert got.is_ok()
+    let data = bloodos.fsbin.decode(got.unwrap_or(""))
+    match bloodos.image.decode(data.view_of()) {
+        .Ok(im) => {
+            assert im.width == CW && im.height == CH
+            assert im.pixels[(10 * CW + 10)] == 0xFF000000
+            assert im.pixels[(0)] == 0xFFFFFFFF
+        }
+        .Err(e) => { assert false }
+    }
+}
+
+test "open loads a picture into the canvas" {
+    let f = bloodos.fs.Fs.new()
+    try {
+        f.mkdir("/demo")?
+        let px: Vec<u32> = Vec.new()
+        for _ in 0..48u64 { px.push(0xFF208030u32) }
+        f.write("/demo/square.png", bloodos.fsbin.encode(bloodos.png_out.encode(8, 6, px.view_of()).view_of()))?
+    } catch { _ => assert false }
+    let p = Paint.new()
+    let b = wb()
+    assert !click(mut p, b, file_rect(b, 1).x + 4, file_rect(b, 1).y + 4)
+    assert p.pending == 1
+    for c in "square.png".chars() { assert key(mut p, bloodos.keyboard.Key.Char(c.to_u8()), mut f) }
+    assert key(mut p, bloodos.keyboard.Key.Enter, mut f)
+    assert p.msg.starts_with("opened")
+    // The 8x6 picture is fitted to the canvas, height-limited: the middle
+    // pixel is the picture's green.
+    assert p.px[((CH / 2) * CW + CW / 2)] == 0xFF208030
+    // Undo brings the white canvas back.
+    let un = hist_rect(b, 0)
+    assert !click(mut p, b, un.x + 4, un.y + 4)
+    assert white(p) == CW * CH
+}
+
+test "a name that is not there says so" {
+    let p = Paint.new()
+    let f = bloodos.fs.Fs.new()
+    let b = wb()
+    assert !click(mut p, b, file_rect(b, 1).x + 4, file_rect(b, 1).y + 4)
+    for c in "nowhere".chars() { assert key(mut p, bloodos.keyboard.Key.Char(c.to_u8()), mut f) }
+    assert key(mut p, bloodos.keyboard.Key.Enter, mut f)
+    assert p.msg.starts_with("cannot open")
+    // Escape gives a half-typed name up.
+    assert !click(mut p, b, file_rect(b, 2).x + 4, file_rect(b, 2).y + 4)
+    assert key(mut p, bloodos.keyboard.Key.Char('x'), mut f)
+    assert key(mut p, bloodos.keyboard.Key.Escape, mut f)
+    assert p.pending == 0 && p.input == ""
+}
+
+test "fuzz: random clicks, drags and keys for thousands of rounds" {
+    let f = bloodos.fs.Fs.new()
+    try { f.write("/note.txt", "hello")? } catch { _ => assert false }
+    let p = Paint.new()
+    let r = seed(987654321)
+    let rounds: u64 = 0
+    let held = false
+    while rounds < 4000 {
+        rounds += 1
+        let b = pick_rect(mut r)
+        let pick = rnd(mut r) % 12
+        if pick == 0 {
+            // A press: on the canvas it starts a stroke or a fill.
+            held = click(mut p, b, (rnd(mut r) % 2000).to_i64() - 1000, (rnd(mut r) % 2000).to_i64() - 1000)
+        } else if pick <= 4 && held {
+            // The drag moves the stroke.
+            move_to(mut p, b, (rnd(mut r) % 2000).to_i64() - 1000, (rnd(mut r) % 2000).to_i64() - 1000)
+        } else if pick == 5 {
+            held = false
+            up(mut p)
+        } else if pick <= 8 {
+            key(mut p, rnd_key(mut r), mut f)
+        } else {
+            // A click somewhere, toolbar included.
+            held = false
+            up(mut p)
+            click(mut p, b, (rnd(mut r) % 2000).to_i64() - 1000, (rnd(mut r) % 2000).to_i64() - 1000)
+        }
+        // The canvas never loses its shape.
+        assert p.px.len() == CW * CH
+        assert p.undo.len() <= MAX_UNDO && p.redo.len() <= MAX_UNDO
+    }
+}
+
+// ---- fuzz helpers ----------------------------------------------------------
+
+priv fn seed(s: u64) -> u64 { s | 1 }
+
+priv fn rnd(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}
+
+priv fn rnd_key(mut r: u64) -> bloodos.keyboard.Key {
+    let v = rnd(mut r) % 12
+    if v < 7 { bloodos.keyboard.Key.Char((32 + rnd(mut r) % 95).to_u8()) }
+    else if v == 7 { bloodos.keyboard.Key.Enter }
+    else if v == 8 { bloodos.keyboard.Key.Backspace }
+    else if v == 9 { bloodos.keyboard.Key.Escape }
+    else if v == 10 { bloodos.keyboard.Key.Up }
+    else { bloodos.keyboard.Key.Down }
+}
+
+priv fn pick_rect(mut r: u64) -> bloodos.gfx.Rect {
+    let v = rnd(mut r) % 4
+    if v == 0 { tiny() }
+    else if v == 1 { huge() }
+    else if v == 2 { bloodos.gfx.Rect { x: (rnd(mut r) % 2000).to_i64() - 1000, y: (rnd(mut r) % 2000).to_i64() - 1000, w: (rnd(mut r) % 400).to_i64(), h: (rnd(mut r) % 400).to_i64() } }
+    else { wb() }
+}
+test "backspace drops a whole wide letter, not half of it" {
+    let f = bloodos.fs.Fs.new()
+    let p = Paint.new()
+    p.pending = 1
+    p.input = "xä"
+    assert key(mut p, bloodos.keyboard.Key.Backspace, mut f)
+    assert p.input == "x"
+    p.input = "a€𝈀"
+    assert key(mut p, bloodos.keyboard.Key.Backspace, mut f)
+    assert p.input == "a€"
+}
+
+test "a nearly blank drawing saves small" {
+    let f = bloodos.fs.Fs.new()
+    let p = Paint.new()
+    let b = wb()
+    // One dot of black on the white canvas: still nearly blank.
+    assert click(mut p, b, cv(b).x + 5, cv(b).y + 5)
+    assert up(mut p)
+    assert !click(mut p, b, file_rect(b, 2).x + 4, file_rect(b, 2).y + 4)
+    for c in "blank".chars() { assert key(mut p, bloodos.keyboard.Key.Char(c.to_u8()), mut f) }
+    assert key(mut p, bloodos.keyboard.Key.Enter, mut f)
+    assert p.msg.starts_with("saved")
+    let got: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/blank.png")?) } catch { e => .Err(e) }
+    assert got.is_ok()
+    // The stored text, not the picture: under 10 KiB for a blank canvas.
+    assert got.unwrap_or("").len() < 10240
+}

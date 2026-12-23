@@ -1,0 +1,617 @@
+/// Paint: a small drawing program. The canvas is a fixed w*h grid of pixels;
+/// the tools are brush, line, rectangle, ellipse, fill (a scanline flood,
+/// never recursion) and eraser, with brush sizes, a colour palette, undo and
+/// redo behind a memory limit, and new, open and save. A picture is saved as
+/// PNG through bloodos.png_out and carried through the file system as
+/// bloodos.fsbin does with any bytes. All state is pure; the desktop feeds it
+/// keys, clicks and drags and draws it into the window's body.
+namespace bloodos.paint
+
+/// The canvas size, in pixels.
+pub const CW: u64 = 512
+pub const CH: u64 = 320
+
+/// How many whole-canvas snapshots undo and redo keep between them: four
+/// snapshots of the canvas is about 2.5 MiB, the memory limit.
+const MAX_UNDO: u64 = 4
+
+/// The brush sizes, in pixels per side.
+const SIZES: [u64; 4] = [1, 2, 4, 8]
+
+/// The palette: sixteen colours, black and white first.
+const PAL: [u32; 16] = [
+    0x000000, 0xFFFFFF, 0xC02030, 0x208030, 0x2050C0, 0xE0C020, 0x20A0A0, 0xA040C0,
+    0xE07020, 0x704020, 0xE0A0C0, 0x808080, 0x404040, 0xC0C0C0, 0x6090E0, 0x90C060,
+]
+
+/// The tools, in toolbar order.
+const TOOLS: [str; 6] = ["Brush", "Line", "Rect", "Oval", "Fill", "Erase"]
+
+/// The toolbar geometry inside a window body: three rows of controls above
+/// the canvas, and the status line below it.
+const ROW1_H: i64 = 26
+const ROW2_H: i64 = 26
+const ROW3_H: i64 = 26
+const STATUS_H: i64 = 20
+
+/// A canvas of white pixels.
+pub struct Paint {
+    px: Vec<u32>,
+    /// The canvas as the stroke under way started, for shape previews.
+    base: Vec<u32>,
+    undo: Vec<Vec<u32>> = [],
+    redo: Vec<Vec<u32>> = [],
+    tool: u64 = 0,
+    size_i: u64 = 0,
+    color: u32 = 0x000000,
+    pal: u64 = 0,
+    /// A stroke under way: `shape` strokes (line, rect, oval) preview over
+    /// `base`; brush and eraser strokes paint as they go.
+    drawing: bool = false,
+    shape: bool = false,
+    sx: u64 = 0,
+    sy: u64 = 0,
+    cx: u64 = 0,
+    cy: u64 = 0,
+    lx: u64 = 0,
+    ly: u64 = 0,
+    /// A name is being typed for Open (1) or Save (2).
+    pending: u64 = 0,
+    input: str = "",
+    msg: str = "",
+    /// Set when a save reached the file system; the desktop consumes it to
+    /// mark the tree changed.
+    saved: bool = false,
+}
+
+/// A fresh paint: a white canvas, nothing under way.
+pub fn Paint.new() -> Paint {
+    let px: Vec<u32> = Vec.with_capacity(CW * CH)
+    for _ in 0..(CW * CH) { px.push(0xFFFFFFFF) }
+    let base: Vec<u32> = Vec.with_capacity(CW * CH)
+    for _ in 0..(CW * CH) { base.push(0xFFFFFFFF) }
+    Paint { px: px, base: base }
+}
+
+/// The window title.
+pub fn title(_p: Paint) -> str { "Paint" }
+
+/// True when a save succeeded and the tree should be marked changed.
+pub fn take_saved(mut p: Paint) -> bool {
+    let s = p.saved
+    p.saved = false
+    s
+}
+
+/// The body of a Paint window: where the canvas and the controls live.
+pub fn body(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
+}
+
+/// The canvas rectangle inside a body: centred when it fits, flush left when
+/// the window is narrower.
+priv fn canvas_at(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let x = if b.w >= CW.to_i64() + 8 { b.x + (b.w - CW.to_i64()) / 2 } else { b.x + 4 }
+    let y = b.y + ROW1_H + ROW2_H + ROW3_H + 8
+    bloodos.gfx.Rect { x: x, y: y, w: CW.to_i64(), h: CH.to_i64() }
+}
+
+/// The canvas pixel under a screen point, or none when the press was outside
+/// the canvas.
+priv fn pixel_at(b: bloodos.gfx.Rect, x: i64, y: i64) -> Option<(u64, u64)> {
+    let cv = canvas_at(b)
+    if x < cv.x || y < cv.y { return .None }
+    let dx = x - cv.x
+    let dy = y - cv.y
+    if dx >= cv.w || dy >= cv.h { return .None }
+    .Some((dx.to_u64(), dy.to_u64()))
+}
+
+// ---- toolbar geometry -----------------------------------------------------
+
+/// Tool button `i` of six.
+pub fn tool_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let w: i64 = 74
+    let gap: i64 = 4
+    bloodos.gfx.Rect { x: b.x + 6 + i.to_i64() * (w + gap), y: b.y + 4, w: w, h: ROW1_H - 6 }
+}
+
+/// Size button `i` of four.
+priv fn size_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 6 + i * 32, y: b.y + ROW1_H + 4, w: 28, h: ROW2_H - 6 }
+}
+
+/// Palette swatch `i` of sixteen.
+priv fn swatch_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 140 + i * 18, y: b.y + ROW1_H + 4, w: 16, h: ROW2_H - 6 }
+}
+
+/// The Undo or Redo button (0 or 1).
+priv fn hist_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 434 + i * 56, y: b.y + ROW1_H + 4, w: 52, h: ROW2_H - 6 }
+}
+
+/// The New, Open or Save button (0, 1 or 2).
+priv fn file_rect(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 6 + i * 60, y: b.y + ROW1_H + ROW2_H + 4, w: 56, h: ROW3_H - 6 }
+}
+
+/// The name input shown while a file name is being typed.
+priv fn input_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 196, y: b.y + ROW1_H + ROW2_H + 4, w: b.w - 204, h: ROW3_H - 6 }
+}
+
+// ---- keys and clicks -------------------------------------------------------
+
+/// One key. While a file name is being typed the keys edit it; Enter opens or
+/// saves, Escape gives up. True when the screen must change.
+pub fn key(mut p: Paint, k: bloodos.keyboard.Key, mut fs: bloodos.fs.Fs) -> bool {
+    if p.pending != 0 {
+        match k {
+            .Char(c) => {
+                if p.input.len() < 60 { p.input = "${p.input}${one(c)}" }
+                true
+            }
+            .Backspace => {
+                p.input = bloodos.utf8.cut_last(p.input)
+                true
+            }
+            .Enter => {
+                let what = p.pending
+                let name = p.input.trim().clone()
+                p.pending = 0
+                p.input = ""
+                if name.len() == 0 {
+                    p.msg = "nothing typed"
+                } else if what == 1 { open_named(mut p, fs, name) } else { save_named(mut p, mut fs, name) }
+                true
+            }
+            .Escape => { p.pending = 0; p.input = ""; true }
+            _ => false
+        }
+    } else { false }
+}
+
+/// One ASCII character as text.
+priv fn one(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c)
+    b.to_str() ?? ""
+}
+
+/// A press inside the body. True when it landed on the canvas, so the
+/// desktop starts following the pointer as a drag.
+pub fn click(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
+    // The toolbar first.
+    for i in 0..6u64 {
+        if tool_rect(b, i).contains(x, y) {
+            p.tool = i
+            p.msg = ""
+            return false
+        }
+    }
+    for i in 0..4i64 {
+        if size_rect(b, i).contains(x, y) {
+            p.size_i = i.to_u64()
+            return false
+        }
+    }
+    for i in 0..16i64 {
+        if swatch_rect(b, i).contains(x, y) {
+            p.pal = i.to_u64()
+            p.color = PAL[i.to_u64()]
+            return false
+        }
+    }
+    if hist_rect(b, 0).contains(x, y) { undo_once(mut p); return false }
+    if hist_rect(b, 1).contains(x, y) { redo_once(mut p); return false }
+    if file_rect(b, 0).contains(x, y) {
+        // New: a stroke of its own, so undo brings the picture back.
+        push_undo(mut p)
+        clear_canvas(mut p)
+        p.redo.clear()
+        p.msg = "new canvas"
+        return false
+    }
+    if file_rect(b, 1).contains(x, y) {
+        p.pending = 1
+        p.input = ""
+        p.msg = "open: type a name, Enter"
+        return false
+    }
+    if file_rect(b, 2).contains(x, y) {
+        p.pending = 2
+        p.input = ""
+        p.msg = "save: type a name, Enter"
+        return false
+    }
+    if p.pending != 0 && input_rect(b).contains(x, y) { return false }
+    // The canvas.
+    match pixel_at(b, x, y) {
+        .Some((cx, cy)) => { stroke_at(mut p, cx, cy); true }
+        .None => false
+    }
+}
+
+/// The pointer moved while a stroke is under way.
+pub fn move_to(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
+    if !p.drawing { return false }
+    match pixel_at(b, x, y) {
+        .Some((cx, cy)) => {
+            p.cx = cx
+            p.cy = cy
+            if !p.shape { paint_path(mut p, p.lx, p.ly, cx, cy) }
+            true
+        }
+        // Outside the canvas the stroke waits for the pointer to come back.
+        .None => true
+    }
+}
+
+/// The pointer came up: a shape stroke is committed to the canvas.
+pub fn up(mut p: Paint) -> bool {
+    if !p.drawing { return false }
+    if p.shape {
+        let live = shape_pixels(p)
+        p.px = live
+    }
+    p.drawing = false
+    p.shape = false
+    true
+}
+
+// ---- strokes ---------------------------------------------------------------
+
+/// Starts a stroke at a canvas pixel.
+priv fn stroke_at(mut p: Paint, cx: u64, cy: u64) {
+    push_undo(mut p)
+    p.redo.clear()
+    p.drawing = true
+    p.sx = cx
+    p.sy = cy
+    p.cx = cx
+    p.cy = cy
+    p.lx = cx
+    p.ly = cy
+    p.shape = p.tool == 1 || p.tool == 2 || p.tool == 3
+    if p.shape {
+        p.base = p.px.clone()
+    } else if p.tool == 4 {
+        fill_at(mut p, cx, cy)
+        p.drawing = false
+    } else {
+        // Brush or eraser: a dot at once.
+        let col = if p.tool == 5 { 0xFFFFFFFF } else { p.color }
+        paint_dot(mut p, cx, cy, col)
+    }
+}
+
+/// The brush size of the stroke under way.
+priv fn brush(p: Paint) -> u64 { SIZES[if p.size_i > 3 { 3 } else { p.size_i }] }
+
+/// Paints the colour at one canvas pixel.
+priv fn put(mut p: Paint, x: u64, y: u64, col: u32) {
+    if x < CW && y < CH { p.px[(y * CW + x)] = col }
+}
+
+/// A square dot of the current brush size, centred on the pixel.
+priv fn paint_dot(mut p: Paint, cx: u64, cy: u64, col: u32) {
+    let s = brush(p)
+    let half = s / 2
+    for dy in 0..s {
+        for dx in 0..s {
+            let x = cx + dx - half
+            let y = cy + dy - half
+            put(mut p, x, y, col)
+        }
+    }
+}
+
+/// Paints the colour along the segment from (x0, y0) to (x1, y1), one brush
+/// dot per step.
+priv fn paint_path(mut p: Paint, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let col = if p.tool == 5 { 0xFFFFFFFF } else { p.color }
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let steps = if dx > dy { dx } else { dy }
+    if steps == 0 {
+        paint_dot(mut p, x1, y1, col)
+        p.lx = x1
+        p.ly = y1
+        return
+    }
+    let sx = if x1 >= x0 { 1i64 } else { -1i64 }
+    let sy = if y1 >= y0 { 1i64 } else { -1i64 }
+    for i in 0..=steps {
+        let x = (x0.to_i64() + sx * ((dx * i + steps / 2) / steps).to_i64()).to_u64()
+        let y = (y0.to_i64() + sy * ((dy * i + steps / 2) / steps).to_i64()).to_u64()
+        paint_dot(mut p, x, y, col)
+    }
+    p.lx = x1
+    p.ly = y1
+}
+
+/// The pixels a shape stroke under way covers, over the canvas as it started:
+/// a line, a rectangle outline or an ellipse outline.
+priv fn shape_pixels(p: Paint) -> Vec<u32> {
+    let out = p.base.clone()
+    let col = p.color
+    let x0 = if p.sx <= p.cx { p.sx } else { p.cx }
+    let x1 = if p.sx <= p.cx { p.cx } else { p.sx }
+    let y0 = if p.sy <= p.cy { p.sy } else { p.cy }
+    let y1 = if p.sy <= p.cy { p.cy } else { p.sy }
+    if p.tool == 1 {
+        // Line: one thin pixel along the segment.
+        let dx = if p.cx >= p.sx { p.cx - p.sx } else { p.sx - p.cx }
+        let dy = if p.cy >= p.sy { p.cy - p.sy } else { p.sy - p.cy }
+        let steps = if dx > dy { dx } else { dy }
+        if steps == 0 {
+            put_on(mut out, p.sx, p.sy, col)
+        } else {
+            let sx = if p.cx >= p.sx { 1i64 } else { -1i64 }
+            let sy = if p.cy >= p.sy { 1i64 } else { -1i64 }
+            for i in 0..=steps {
+                let x = (p.sx.to_i64() + sx * ((dx * i + steps / 2) / steps).to_i64()).to_u64()
+                let y = (p.sy.to_i64() + sy * ((dy * i + steps / 2) / steps).to_i64()).to_u64()
+                put_on(mut out, x, y, col)
+            }
+        }
+        return out
+    } else if p.tool == 2 {
+        // Rectangle outline.
+        for x in x0..=x1 { put_on(mut out, x, y0, col); put_on(mut out, x, y1, col) }
+        for y in y0..=y1 { put_on(mut out, x0, y, col); put_on(mut out, x1, y, col) }
+    } else {
+        // Ellipse outline, sampled across the bounding box.
+        if x0 == x1 && y0 == y1 {
+            put_on(mut out, x0, y0, col)
+        } else if x0 == x1 || y0 == y1 {
+            for x in x0..=x1 { put_on(mut out, x, y0, col); put_on(mut out, x, y1, col) }
+            for y in y0..=y1 { put_on(mut out, x0, y, col); put_on(mut out, x1, y, col) }
+        } else {
+            let u_span = x1 - x0
+            let v_span = y1 - y0
+            // The doubled centre: 2*cx is x0 + x1, and likewise for y.
+            let cx2 = (x0 + x1).to_i64()
+            let cy2 = (y0 + y1).to_i64()
+            let vv = (v_span * v_span).to_i64()
+            for x in x0..=x1 {
+                let u = (2 * x.to_i64() - cx2).abs()
+                let under = (u_span * u_span).to_i64() * vv - u * u * vv
+                if under < 0 { continue }
+                let t = (isqrt(under.to_u64()) / u_span).to_i64()
+                let yt = if t >= cy2 { 0 } else { ((cy2 - t) / 2).to_u64() }
+                let yb = ((cy2 + t) / 2).to_u64()
+                put_on(mut out, x, yt, col)
+                put_on(mut out, x, yb, col)
+            }
+        }
+    }
+    out
+}
+
+/// Paints a colour at one pixel of a standalone buffer.
+priv fn put_on(mut buf: Vec<u32>, x: u64, y: u64, col: u32) {
+    if x < CW && y < CH { buf[(y * CW + x)] = col }
+}
+
+/// Integer square root by Newton iteration; n must be non-negative.
+priv fn isqrt(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let y = n
+    let ny = (y + n / y) / 2
+    while ny < y {
+        y = ny
+        ny = (y + n / y) / 2
+    }
+    y
+}
+
+/// Fills the region of one colour around (x, y) with the current colour: a
+/// scanline flood with an explicit stack, never recursion.
+priv fn fill_at(mut p: Paint, x: u64, y: u64) {
+    if x >= CW || y >= CH { return }
+    let target = p.px[(y * CW + x)]
+    let col = p.color
+    if target == col { return }
+    let stack: Vec<(u64, u64)> = Vec.new()
+    stack.push((x, y))
+    while stack.len() > 0 {
+        let (sx, sy) = stack.pop() ?? (0, 0)
+        let x0 = sx
+        while x0 > 0 && p.px[(sy * CW + x0 - 1)] == target { x0 -= 1 }
+        let up_open = false
+        let down_open = false
+        let xi = x0
+        while xi < CW && p.px[(sy * CW + xi)] == target {
+            p.px[(sy * CW + xi)] = col
+            if sy > 0 && p.px[((sy - 1) * CW + xi)] == target && !up_open {
+                stack.push((xi, sy - 1))
+                up_open = true
+            }
+            if sy + 1 < CH && p.px[((sy + 1) * CW + xi)] == target && !down_open {
+                stack.push((xi, sy + 1))
+                down_open = true
+            }
+            xi += 1
+        }
+    }
+}
+
+// ---- undo and redo ----------------------------------------------------------
+
+/// The canvas as it is, as the newest undo entry; the oldest is dropped when
+/// the limit is reached.
+priv fn push_undo(mut p: Paint) {
+    p.undo.push(p.px.clone())
+    if p.undo.len() > MAX_UNDO { p.undo = p.undo.slice(1, p.undo.len()) }
+}
+
+/// One undo step: the canvas goes back, and forward again is possible.
+priv fn undo_once(mut p: Paint) {
+    if p.undo.len() == 0 { return }
+    let now = p.px.clone()
+    p.redo.push(now)
+    if p.redo.len() > MAX_UNDO { p.redo = p.redo.slice(1, p.redo.len()) }
+    let empty: Vec<u32> = Vec.new()
+    let last = p.undo.pop() ?? empty
+    if last.len() == CW * CH { p.px = last }
+}
+
+/// One redo step.
+priv fn redo_once(mut p: Paint) {
+    if p.redo.len() == 0 { return }
+    let now = p.px.clone()
+    p.undo.push(now)
+    if p.undo.len() > MAX_UNDO { p.undo = p.undo.slice(1, p.undo.len()) }
+    let empty: Vec<u32> = Vec.new()
+    let last = p.redo.pop() ?? empty
+    if last.len() == CW * CH { p.px = last }
+}
+
+/// The canvas white again.
+priv fn clear_canvas(mut p: Paint) {
+    for i in 0..p.px.len() { p.px[i] = 0xFFFFFFFF }
+}
+
+// ---- files ------------------------------------------------------------------
+
+/// The path a typed name names: absolute as typed, else under /demo first
+/// and then under the root.
+priv fn resolve_name(name: str, fs: bloodos.fs.Fs) -> str {
+    if name.starts_with("/") { return name.clone() }
+    // The demo folder first when the name is there, file or directory.
+    let in_demo = "/demo/${name}"
+    let r: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(in_demo)?) } catch { e => .Err(e) }
+    if r.is_ok() || fs.is_dir(in_demo) { return in_demo }
+    "/${name}"
+}
+
+/// Opens a picture into the canvas: PNG and JPEG both, fitted to the canvas
+/// and centred, the rest of the canvas white.
+priv fn open_named(mut p: Paint, fs: bloodos.fs.Fs, name: str) {
+    let path = resolve_name(name, fs)
+    let read: Result<str, str> = try { .Ok(fs.read(path)?) } catch { e => .Err(bloodos.shell.explain(e)) }
+    let text = match read { .Ok(t) => t, .Err(e) => { p.msg = "cannot open: $e"; return } }
+    let data = bloodos.fsbin.decode(text)
+    let img = match bloodos.image.decode_any(data.view_of()) {
+        .Ok(im) => im
+        .Err(e) => { p.msg = "cannot open $path: $e"; return }
+    }
+    push_undo(mut p)
+    p.redo.clear()
+    clear_canvas(mut p)
+    // Fit the picture to the canvas, keeping its shape, and sample it there.
+    let iw = img.width
+    let ih = img.height
+    if iw == 0 || ih == 0 { p.msg = "opened $path: empty"; return }
+    let (dw, dh) = if iw * CH <= ih * CW {
+        ((iw * CH) / ih, CH)
+    } else {
+        (CW, (ih * CW) / iw)
+    }
+    let ox = (CW - dw) / 2
+    let oy = (CH - dh) / 2
+    for y in 0..dh {
+        let sy = (y * ih) / dh
+        for x in 0..dw {
+            let sx = (x * iw) / dw
+            let col = img.pixels[(sy * iw + sx)]
+            // The picture's alpha over white.
+            let a = ((col >> 24) & 0xFF).to_u64()
+            let r = (((col >> 16) & 0xFF).to_u64() * a + 255 * (255 - a)) / 255
+            let g = (((col >> 8) & 0xFF).to_u64() * a + 255 * (255 - a)) / 255
+            let b = ((col & 0xFF).to_u64() * a + 255 * (255 - a)) / 255
+            put_on(mut p.px, ox + x, oy + y, ((r << 16) | (g << 8) | b | 0xFF000000).to_u32())
+        }
+    }
+    p.msg = "opened $path"
+}
+
+/// Saves the canvas as a PNG under the typed name.
+priv fn save_named(mut p: Paint, mut fs: bloodos.fs.Fs, name: str) {
+    let base = if !name.contains(".") { "$name.png" } else { name.clone() }
+    let path = resolve_name(base, fs)
+    let png = bloodos.png_out.encode(CW, CH, p.px.view_of())
+    let text = bloodos.fsbin.encode(png.view_of())
+    let wr: Result<(), bloodos.fs.FsError> = try { fs.write(path, text)?; .Ok(()) } catch { e => .Err(e) }
+    match wr {
+        .Ok(()) => { p.msg = "saved $path"; p.saved = true }
+        .Err(e) => p.msg = "save failed: ${bloodos.shell.explain(e)}"
+    }
+}
+
+// ---- drawing ----------------------------------------------------------------
+
+/// The whole window body: toolbar, canvas and status line.
+pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, p: Paint) {
+    // Row one: the tools.
+    for i in 0..6u64 {
+        let r = tool_rect(b, i)
+        c.round(r, 4, if p.tool == i { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = bloodos.type.fit(tf, TOOLS[i], 13, r.w - 8)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(r.y, r.h, 13), lab, 13, 0xDCD6E2u32, b)
+    }
+    // Row two: sizes, palette, undo and redo.
+    for i in 0..4i64 {
+        let r = size_rect(b, i)
+        c.round(r, 3, if p.size_i == i.to_u64() { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = num(SIZES[i.to_u64()])
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(r.y, r.h, 13), lab, 13, 0xDCD6E2u32, b)
+    }
+    for i in 0..16i64 {
+        let r = swatch_rect(b, i)
+        c.round(r, 2, PAL[i.to_u64()])
+        if p.pal == i.to_u64() { c.frame(r, 0xF2EEF6u32) }
+    }
+    let un = hist_rect(b, 0)
+    c.round(un, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, un.x + 10, ui_base(un.y, un.h, 13), "Undo", 13, if p.undo.len() == 0 { 0x666070u32 } else { 0xDCD6E2u32 }, b)
+    let re = hist_rect(b, 1)
+    c.round(re, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, re.x + 10, ui_base(re.y, re.h, 13), "Redo", 13, if p.redo.len() == 0 { 0x666070u32 } else { 0xDCD6E2u32 }, b)
+    // Row three: the file buttons and the name input.
+    let names: [str; 3] = ["New", "Open", "Save"]
+    for i in 0..3i64 {
+        let r = file_rect(b, i)
+        let on = (i == 1 && p.pending == 1) || (i == 2 && p.pending == 2)
+        c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, names[i.to_u64()], 13).to_i64()) / 2, ui_base(r.y, r.h, 13), names[i.to_u64()], 13, 0xDCD6E2u32, b)
+    }
+    if p.pending != 0 {
+        let ir = input_rect(b)
+        c.round(ir, 3, 0x1A141Du32)
+        c.frame(ir, 0x8C2334u32)
+        let shown = if p.input.len() == 0 { "name..." } else { p.input.clone() }
+        let _ = bloodos.type.draw(mut c, mut tf, ir.x + 6, ui_base(ir.y, ir.h, 13), shown, 13, if p.input.len() == 0 { 0x666070u32 } else { 0xDCD6E2u32 }, b)
+    }
+    // The canvas: the stroke under way previews over the base.
+    let cv = canvas_at(b)
+    let live = if p.drawing && p.shape { shape_pixels(p) } else { p.px.clone() }
+    c.fill(cv, 0x18131Au32)
+    for y in 0..CH {
+        let yy = cv.y + y.to_i64()
+        if yy < b.y || yy >= b.y + b.h { continue }
+        for x in 0..CW {
+            let xx = cv.x + x.to_i64()
+            if xx < b.x || xx >= b.x + b.w { continue }
+            c.pixel(xx, yy, live[(y * CW + x)])
+        }
+    }
+    c.frame(cv, 0x4D4256u32)
+    // The status line.
+    if p.msg.len() > 0 {
+        let m = bloodos.type.fit(tf, p.msg, 13, b.w - 16)
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, b.y + b.h - 6, m, 13, 0x97909Fu32, b)
+    }
+}
+
+/// A number as text.
+priv fn num(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n)
+    b.to_str() ?? ""
+}
+
+/// The baseline that centres text of height `h` pixels at `y`.
+priv fn ui_base(y: i64, h: i64, size: u64) -> i64 { y + (h - size.to_i64()) / 2 + size.to_i64() - 3 }

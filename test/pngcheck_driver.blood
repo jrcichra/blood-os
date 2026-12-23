@@ -1,0 +1,57 @@
+// The driver half of the png_out check, appended to kernel/png_out.blood and
+// run with `blood run`: it encodes random and structured pictures of many
+// sizes into build/pngcheck as .png plus the raw .rgb they must decode to.
+// test/pngcheck.sh compares them with ImageMagick.
+namespace bloodos.pngcheck
+
+fn main() needs { std.sys.Fs } {
+    let dir = "build/pngcheck"
+    // (width, height) pairs: tiny, one-pixel wide and tall, prime-ish, square
+    // and wide. The encoder must not care about any of them.
+    let ws: Vec<u64> = Vec.new()
+    let hs: Vec<u64> = Vec.new()
+    for wh in [(1u64, 1u64), (2, 3), (3, 1), (1, 7), (17, 5), (64, 64), (100, 1), (1, 100), (333, 77), (256, 256), (512, 384), (31, 257), (129, 129), (640, 48), (48, 640), (1024, 64)] {
+        ws.push(wh.0)
+        hs.push(wh.1)
+    }
+    let i: u64 = 0
+    while i < ws.len() {
+        let w = ws[i]
+        let h = hs[i]
+        let n = w * h
+        // Two pictures per size: random pixels, and a structured pattern that
+        // changes in every row and column.
+        for kind in 0..2u64 {
+            let px: Vec<u32> = Vec.with_capacity(n)
+            let rnd = 0x9E3779B97F4A7C15u64 ^ (i * 2 + kind)
+            if rnd == 0 { rnd = 1 }
+            for k in 0..n {
+                let c: u32 = if kind == 0 {
+                    // xorshift64, every pixel fresh.
+                    rnd = rnd ^ (rnd << 13)
+                    rnd = rnd ^ (rnd >> 7)
+                    rnd = rnd ^ (rnd << 17)
+                    (rnd & 0xFFFFFF).to_u32()
+                } else {
+                    let x = k % w
+                    let y = k / w
+                    (((x * 7 + y * 13) & 0xFF) << 16 | ((x * 3 + y * 5) & 0xFF) << 8 | ((x * x + y * y) & 0xFF)).to_u32()
+                }
+                px.push(c)
+            }
+            let png = bloodos.png_out.encode(w, h, px.view_of())
+            let name = "${dir}/img-${i}-${kind}.png"
+            try { std.sys.Fs.write(name, png)? } catch { _ => {} }
+            // The raw bytes the picture must decode to.
+            let rgb = std.bytes.Bytes.new()
+            for k in 0..n {
+                let p = px[k]
+                rgb.push_byte(((p >> 16) & 0xFF).to_u8())
+                rgb.push_byte(((p >> 8) & 0xFF).to_u8())
+                rgb.push_byte((p & 0xFF).to_u8())
+            }
+            try { std.sys.Fs.write("${dir}/img-${i}-${kind}.rgb", rgb.into_vec())? } catch { _ => {} }
+        }
+        i += 1
+    }
+}

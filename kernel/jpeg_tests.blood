@@ -719,3 +719,42 @@ test "progri" {
     }
 }
 
+
+test "the pausable job matches decode, one byte of budget at a time" {
+    for (src, w, h) in victims() {
+        let d = hx(src)
+        let want = decode(d.view_of())
+        let v: Vec<u8> = Vec.new()
+        for b in d.view_of() { v.push(b) }
+        match job_begin(v) {
+            .Ok(j0) => {
+                let j = j0
+                let ok = true
+                let done = false
+                while !done && ok {
+                    match job_step(mut j, 1) { .Ok(dn) => done = dn, .Err(_) => ok = false }
+                }
+                match want {
+                    .Ok(im) => {
+                        assert ok
+                        let got = job_image(move j)
+                        assert got.width == im.width && got.height == im.height
+                        assert got.pixels.len() == im.pixels.len()
+                        let s1: u64 = 7
+                        let s2: u64 = 7
+                        for i in 0..im.pixels.len() {
+                            s1 = (s1 * 31 + im.pixels[i].to_u64()) % 1000000007
+                            s2 = (s2 * 31 + got.pixels[i].to_u64()) % 1000000007
+                        }
+                        assert s1 == s2
+                    }
+                    .Err(_) => {
+                        // The job must refuse the same picture, the same way.
+                        assert !ok
+                    }
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}

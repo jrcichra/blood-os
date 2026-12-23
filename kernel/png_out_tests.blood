@@ -1,0 +1,68 @@
+/// Tests for the PNG encoder: the deflate stream must inflate back to the
+/// filtered scan lines, with the kernel's own inflate, and a blank canvas
+/// must come out small.
+namespace bloodos.png_out
+
+/// The data as a zlib stream around the fixed deflate, for inflating.
+priv fn roundtrip(data: [u8]) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x78)
+    b.push_byte(0x01)
+    let fx = deflate_fixed(data)
+    for x in fx.view_of() { b.push_byte(x) }
+    let a = adler(data)
+    b.push_byte(((a >> 24) & 0xFF).to_u8())
+    b.push_byte(((a >> 16) & 0xFF).to_u8())
+    b.push_byte(((a >> 8) & 0xFF).to_u8())
+    b.push_byte((a & 0xFF).to_u8())
+    match bloodos.image.inflate(b.view_of(), data.len() + 16) {
+        .Ok(out) => out.len() == data.len() && same(out.view_of(), data),
+        .Err(_) => false
+    }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+test "the fixed deflate inflates back to its input" {
+    // Blank: runs of one value.
+    let blank: Vec<u8> = Vec.new()
+    for _ in 0..5000u64 { blank.push(255) }
+    assert roundtrip(blank.view_of())
+    // Zeros: runs of another value.
+    let zeros: Vec<u8> = Vec.new()
+    for _ in 0..5000u64 { zeros.push(0) }
+    assert roundtrip(zeros.view_of())
+    // A structured pattern: matches and literals together.
+    let pat: Vec<u8> = Vec.new()
+    for i in 0..2000u64 {
+        let x = i % 40
+        let y = i / 40
+        pat.push(((x * 7 + y * 13) & 0xFF).to_u8())
+    }
+    assert roundtrip(pat.view_of())
+    // Random bytes: incompressible, every symbol a literal.
+    let r: u64 = 12345
+    let rnd: Vec<u8> = Vec.new()
+    let s = r
+    for _ in 0..3000u64 {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        rnd.push((s & 0xFF).to_u8())
+    }
+    assert roundtrip(rnd.view_of())
+    // The filtered blank canvas of a Paint save: small and round.
+    let px: Vec<u32> = Vec.with_capacity(163840)
+    for _ in 0..163840u64 { px.push(0xFFFFFFFFu32) }
+    px[(5 * 512 + 5)] = 0x000000
+    let raw = filter_rows(512, 320, px.view_of())
+    assert roundtrip(raw.view_of())
+    let fx = deflate_fixed(raw.view_of())
+    // Under 10 KiB of picture, stored or not: the whole PNG stays small.
+    let png = encode(512, 320, px.view_of())
+    assert png.len() < 10240
+}

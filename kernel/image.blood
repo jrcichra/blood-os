@@ -189,88 +189,153 @@ priv fn fixed_distance_lengths() -> Vec<u64> {
     v
 }
 
+/// Resumable inflate state: the bit reader, the output so far, the cap, whether
+/// the final block has been read, and the code lengths of the block being
+/// decoded (the tables are cheap to rebuild, so a step that resumes mid-block
+/// rebuilds them from these).
+priv struct Infl {
+    br: Br,
+    out: Vec<u8>,
+    limit: u64,
+    done: bool,
+    /// The block under way: false between blocks.
+    in_block: bool,
+    /// Whether the block under way is the final one.
+    last: bool,
+    lit_lens: Vec<u64>,
+    lit_n: u64,
+    dist_lens: Vec<u64>,
+    dist_n: u64,
+}
+
+/// Fresh state over a stream starting at byte `at`, output capped at `limit`.
+priv fn infl_new(at: u64, limit: u64) -> Infl {
+    Infl {
+        br: Br { at: at, acc: 0, nbits: 0 },
+        out: Vec.new(),
+        limit: limit,
+        done: false,
+        in_block: false,
+        last: false,
+        lit_lens: Vec.new(),
+        lit_n: 0,
+        dist_lens: Vec.new(),
+        dist_n: 0,
+    }
+}
+
+/// Runs inflate until `budget` bytes of work (input read plus output written)
+/// are done or the stream ends, and returns the work done. Pausing between
+/// calls changes nothing about the result: the whole state lives in `s`.
+priv fn infl_step(mut s: Infl, data: [u8], budget: u64) -> Result<u64, str> {
+    let in0 = s.br.at
+    let out0 = s.out.len()
+    let b = if budget < 1 { 1 } else { budget }
+    let paused = false
+    while !s.done && !paused {
+        if !s.in_block {
+            // A new block: its header comes first.
+            if !br_more(mut s.br, data, 3) { return .Err("truncated deflate stream") }
+            let bfinal = br_take(mut s.br, 1)
+            let btype = br_take(mut s.br, 2)
+            s.last = bfinal == 1
+            if btype == 0 {
+                // Stored block: skip to a byte boundary, then LEN/NLEN and the bytes.
+                br_align(mut s.br)
+                if s.br.at + 4 > data.len() { return .Err("truncated stored block") }
+                let len = data[s.br.at].to_u64() | (data[(s.br.at + 1)].to_u64() << 8)
+                let nlen = data[(s.br.at + 2)].to_u64() | (data[(s.br.at + 3)].to_u64() << 8)
+                s.br.at += 4
+                if (len ^ nlen) != 0xFFFF { return .Err("stored block length mismatch") }
+                if s.br.at + len > data.len() { return .Err("truncated stored block") }
+                if s.out.len() + len > s.limit { return .Err("inflate output limit exceeded") }
+                for k in 0..len { s.out.push(data[(s.br.at + k)]) }
+                s.br.at += len
+                s.done = s.last
+                continue
+            }
+            if btype != 1 && btype != 2 { return .Err("reserved deflate block type") }
+            // Pick the two codes: the fixed pair, or the ones a header
+            // describes. The lengths are kept so a paused step can rebuild.
+            if btype == 1 {
+                s.lit_lens = fixed_literal_lengths()
+                s.lit_n = 288
+                s.dist_lens = fixed_distance_lengths()
+                s.dist_n = 32
+            } else {
+                let t = dynamic_tables(mut s.br, data)?
+                s.lit_lens = t.0
+                s.lit_n = t.1
+                s.dist_lens = t.2
+                s.dist_n = t.3
+                // A header that describes codes that cannot be built is
+                // refused here, once; a resumed step rebuilds the same ones.
+                if build_huff(s.lit_lens.view_of(), s.lit_n, false).is_none() { return .Err("bad literal code") }
+                if build_huff(s.dist_lens.view_of(), s.dist_n, true).is_none() { return .Err("bad distance code") }
+            }
+            s.in_block = true
+        }
+        let lit = build_huff(s.lit_lens.view_of(), s.lit_n, false).unwrap_or(empty())
+        let dist = build_huff(s.dist_lens.view_of(), s.dist_n, true).unwrap_or(empty())
+        // Decode symbols until the end-of-block code, pausing when the
+        // step's share of the work is done. A pause keeps the block under
+        // way; the next step rebuilds the codes and carries on.
+        loop {
+            if (s.br.at - in0) + (s.out.len() - out0) >= b {
+                paused = true
+                break
+            }
+            let sym = huff_sym(mut s.br, data, lit)
+            if sym.is_none() { return .Err("truncated deflate stream") }
+            let sy = sym.unwrap_or(0)
+            if sy < 256 {
+                if s.out.len() >= s.limit { return .Err("inflate output limit exceeded") }
+                s.out.push(sy.to_u8())
+            } else if sy == 256 {
+                s.in_block = false
+                s.done = s.last
+                break
+            } else if sy <= 285 {
+                let li = sy - 257
+                if li >= 29 { return .Err("bad length code") }
+                let le = LEN_EXTRA[li]
+                if !br_more(mut s.br, data, le) { return .Err("truncated deflate stream") }
+                let length = LEN_BASE[li] + br_take(mut s.br, le)
+                let dsym = huff_sym(mut s.br, data, dist)
+                if dsym.is_none() { return .Err("truncated deflate stream") }
+                let d = dsym.unwrap_or(0)
+                if d >= 30 { return .Err("invalid distance code") }
+                let de = DIST_EXTRA[d]
+                if !br_more(mut s.br, data, de) { return .Err("truncated deflate stream") }
+                let distance = DIST_BASE[d] + br_take(mut s.br, de)
+                // A distance past the start of the window is refused.
+                if distance > s.out.len() { return .Err("distance past start of window") }
+                if s.out.len() + length > s.limit {
+                    return .Err("inflate output limit exceeded")
+                }
+                // Overlapping copies are byte for byte, as the RFC requires.
+                let start = s.out.len() - distance
+                for k in 0..length { s.out.push(s.out[(start + k)]) }
+            } else {
+                return .Err("invalid symbol")
+            }
+        }
+    }
+    .Ok((s.br.at - in0) + (s.out.len() - out0))
+}
+
 /// Inflates one raw deflate stream (RFC 1951) out of `data`, starting at byte
 /// `at`. Output never grows past `limit` bytes. Returns the decoded bytes and
 /// the byte index just past the final block.
 priv fn inflate_raw(data: [u8], at: u64, limit: u64) -> Result<(Vec<u8>, u64), str> {
-    let out: Vec<u8> = Vec.new()
-    let br = Br { at, acc: 0, nbits: 0 }
-    let done = false
-    while !done {
-        if !br_more(mut br, data, 3) { return .Err("truncated deflate stream") }
-        let bfinal = br_take(mut br, 1)
-        let btype = br_take(mut br, 2)
-        if btype == 0 {
-            // Stored block: skip to a byte boundary, then LEN/NLEN and the bytes.
-            br_align(mut br)
-            if br.at + 4 > data.len() { return .Err("truncated stored block") }
-            let len = data[br.at].to_u64() | (data[br.at + 1].to_u64() << 8)
-            let nlen = data[br.at + 2].to_u64() | (data[br.at + 3].to_u64() << 8)
-            br.at += 4
-            if (len ^ nlen) != 0xFFFF { return .Err("stored block length mismatch") }
-            if br.at + len > data.len() { return .Err("truncated stored block") }
-            if out.len() + len > limit { return .Err("inflate output limit exceeded") }
-            for k in 0..len { out.push(data[(br.at + k)]) }
-            br.at += len
-        } else if btype == 1 || btype == 2 {
-            // Pick the two codes: the fixed pair, or the ones a header describes.
-            let pair = if btype == 1 {
-                let lf = fixed_literal_lengths()
-                let df = fixed_distance_lengths()
-                (
-                    build_huff(lf, lf.len(), false).unwrap_or(empty()),
-                    build_huff(df, 32, false).unwrap_or(empty()),
-                )
-            } else {
-                dynamic_tables(mut br, data)?
-            }
-            let lit = pair.0
-            let dist = pair.1
-            // Decode symbols until the end-of-block code.
-            loop {
-                let sym = huff_sym(mut br, data, lit)
-                if sym.is_none() { return .Err("truncated deflate stream") }
-                let s = sym.unwrap_or(0)
-                if s < 256 {
-                    if out.len() >= limit { return .Err("inflate output limit exceeded") }
-                    out.push(s.to_u8())
-                } else if s == 256 {
-                    break
-                } else if s <= 285 {
-                    let li = s - 257
-                    if li >= 29 { return .Err("bad length code") }
-                    let le = LEN_EXTRA[li]
-                    if !br_more(mut br, data, le) { return .Err("truncated deflate stream") }
-                    let length = LEN_BASE[li] + br_take(mut br, le)
-                    let dsym = huff_sym(mut br, data, dist)
-                    if dsym.is_none() { return .Err("truncated deflate stream") }
-                    let d = dsym.unwrap_or(0)
-                    if d >= 30 { return .Err("invalid distance code") }
-                    let de = DIST_EXTRA[d]
-                    if !br_more(mut br, data, de) { return .Err("truncated deflate stream") }
-                    let distance = DIST_BASE[d] + br_take(mut br, de)
-                    // A distance past the start of the window is refused.
-                    if distance > out.len() { return .Err("distance past start of window") }
-                    if out.len() + length > limit {
-                        return .Err("inflate output limit exceeded")
-                    }
-                    // Overlapping copies are byte for byte, as the RFC requires.
-                    let start = out.len() - distance
-                    for k in 0..length { out.push(out[(start + k)]) }
-                } else {
-                    return .Err("invalid symbol")
-                }
-            }
-        } else {
-            return .Err("reserved deflate block type")
-        }
-        done = bfinal == 1
+    let s = infl_new(at, limit)
+    while !s.done {
+        let _ = infl_step(mut s, data, 1 << 40)?
     }
     // The stream ends at a byte boundary. The reader may have pulled whole
     // bytes past it into the accumulator, so subtract the unconsumed bytes.
-    let end = br.at - (br.nbits / 8)
-    br_align(mut br)
-    .Ok((out, end))
+    let end = s.br.at - (s.br.nbits / 8)
+    .Ok((s.out, end))
 }
 
 /// A table that never decodes anything, used as a fallback when a fixed code
@@ -282,8 +347,9 @@ priv fn empty() -> Huff {
     Huff { max_bits: 1, mask: 1, tab }
 }
 
-/// Reads a dynamic block header and builds its two codes, or says what is wrong.
-priv fn dynamic_tables(mut br: Br, data: [u8]) -> Result<(Huff, Huff), str> {
+/// Reads a dynamic block header and returns the two codes' lengths and symbol
+/// counts, or says what is wrong.
+priv fn dynamic_tables(mut br: Br, data: [u8]) -> Result<(Vec<u64>, u64, Vec<u64>, u64), str> {
     if !br_more(mut br, data, 14) { return .Err("truncated dynamic header") }
     let hlit = br_take(mut br, 5) + 257
     let hdist = br_take(mut br, 5) + 1
@@ -329,13 +395,10 @@ priv fn dynamic_tables(mut br: Br, data: [u8]) -> Result<(Huff, Huff), str> {
     }
     let lit_ns = hlit
     let dist_ns = hdist
-    let lit_b = build_huff(lengths.view_of()[0..lit_ns], lit_ns, false)
-    if lit_b.is_none() { return .Err("bad literal code") }
+    let lit_lens = lengths.slice(0, lit_ns)
     let dvec: Vec<u64> = Vec.new()
     for k in 0..dist_ns { dvec.push(lengths[(lit_ns + k)]) }
-    let dist_b = build_huff(dvec, dist_ns, true)
-    if dist_b.is_none() { return .Err("bad distance code") }
-    .Ok((lit_b.unwrap_or(empty()), dist_b.unwrap_or(empty())))
+    .Ok((lit_lens, lit_ns, dvec, dist_ns))
 }
 
 /// Adler-32 of `data`, as RFC 1950 defines it.
@@ -741,147 +804,456 @@ priv fn Dec.run_pass(mut d: Dec, p: u64) -> Result<(), str> {
 /// Decodes a PNG image. Every chunk CRC is checked, the colour type, bit depth,
 /// compression, filter and interlace methods are validated, PLTE and tRNS are
 /// applied, and more than 4 million pixels is refused before anything is
-/// allocated. The error says what was wrong.
+/// allocated. The error says what was wrong. This is the job pipeline run to
+/// the end in one call; `job_begin`, `job_step` and `job_image` do the same
+/// work a bite at a time.
 pub fn decode(png: [u8]) -> Result<Image, str> {
-    if png.len() < 8 { return .Err("too short for a PNG signature") }
-    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-    for i in 0..8 { if png[i] != sig[i] { return .Err("bad PNG signature") } }
-    let at: u64 = 8
-    let width: u64 = 0
-    let height: u64 = 0
-    let depth: u64 = 0
-    let color_type: u64 = 0
-    let interlace: u64 = 0
-    let have_ihdr = false
-    let plte: Vec<u8> = Vec.new()
-    let have_plte = false
-    // tRNS: palette alphas, or one gray value or RGB triple.
-    let trns_palette: Vec<u8> = Vec.new()
-    let trns_gray: i64 = -1
-    let trns_rgb: [i64; 3] = [-1, -1, -1]
-    let idat = std.bytes.Bytes.new()
-    let have_idat = false
+    let v: Vec<u8> = Vec.new()
+    for b in png { v.push(b) }
+    let j = job_begin(v)?
     let done = false
-    while !done {
-        if at + 8 > png.len() { return .Err("truncated chunk header") }
-        let len = be32(png, at)
-        if len < 0 { return .Err("chunk length out of range") }
-        let lenu = len.to_u64()
-        if lenu > png.len() - at - 8 { return .Err("chunk longer than the file") }
-        let ctype = chunk_type(png, at + 4)
-        let data_at = at + 8
-        let crc_at = data_at + lenu
-        if crc_at + 4 > png.len() { return .Err("truncated chunk") }
-        // The CRC covers the type and the data.
-        let crcbuf = std.bytes.Bytes.new()
-        for k in 0..4 { crcbuf.push_byte(png[(at + 4 + k)]) }
-        for k in 0..lenu { crcbuf.push_byte(png[(data_at + k)]) }
-        let want_crc = be32(png, crc_at)
-        if crc32(crcbuf.view_of()) != want_crc.to_u64() {
-            return .Err("bad CRC in chunk ${ctype}")
-        }
-        at = crc_at + 4
-        if ctype == "IHDR" {
-            if have_ihdr { return .Err("more than one IHDR") }
-            if lenu != 13 { return .Err("IHDR must be 13 bytes") }
-            let w = be32(png, data_at)
-            let h = be32(png, data_at + 4)
-            if w <= 0 || h <= 0 { return .Err("image dimensions must be positive") }
-            width = w.to_u64()
-            height = h.to_u64()
-            depth = png[data_at + 8].to_u64()
-            color_type = png[data_at + 9].to_u64()
-            if png[data_at + 10] != 0 { return .Err("unknown compression method") }
-            if png[data_at + 11] != 0 { return .Err("unknown filter method") }
-            interlace = png[data_at + 12].to_u64()
-            if interlace > 1 { return .Err("unknown interlace method") }
-            if color_type == 1 || color_type == 5 || color_type > 6 {
-                return .Err("unknown color type")
-            }
-            if !depth_ok(color_type, depth) { return .Err("bad bit depth for the color type") }
-            // Refuse more than 4 million pixels before allocating anything.
-            if width > MAX_PIXELS / height || width * height > MAX_PIXELS {
-                return .Err("image has more than 4 million pixels")
-            }
-            have_ihdr = true
-        } else if ctype == "PLTE" {
-            if !have_ihdr { return .Err("PLTE before IHDR") }
-            if have_idat { return .Err("PLTE after IDAT") }
-            if lenu == 0 || lenu % 3 != 0 || lenu > 768 { return .Err("bad PLTE size") }
-            plte.clear()
-            for k in 0..lenu { plte.push(png[(data_at + k)]) }
-            have_plte = true
-        } else if ctype == "tRNS" {
-            if !have_ihdr { return .Err("tRNS before IHDR") }
-            if have_idat { return .Err("tRNS after IDAT") }
-            if color_type == 3 {
-                if !have_plte { return .Err("tRNS before PLTE") }
-                if lenu > 256 { return .Err("tRNS palette too long") }
-                trns_palette.clear()
-                for k in 0..lenu { trns_palette.push(png[(data_at + k)]) }
-            } else if color_type == 0 {
-                if lenu != 2 { return .Err("tRNS for gray must be 2 bytes") }
-                trns_gray = (png[data_at].to_i64() << 8) | png[data_at + 1].to_i64()
-            } else if color_type == 2 {
-                if lenu != 6 { return .Err("tRNS for RGB must be 6 bytes") }
-                trns_rgb = [
-                    (png[data_at].to_i64() << 8) | png[data_at + 1].to_i64(),
-                    (png[data_at + 2].to_i64() << 8) | png[data_at + 3].to_i64(),
-                    (png[data_at + 4].to_i64() << 8) | png[data_at + 5].to_i64(),
-                ]
-            } else {
-                return .Err("tRNS not allowed for this color type")
-            }
-        } else if ctype == "IDAT" {
-            if !have_ihdr { return .Err("IDAT before IHDR") }
-            if lenu == 0 { return .Err("empty IDAT") }
-            for k in 0..lenu { idat.push_byte(png[(data_at + k)]) }
-            have_idat = true
-        } else if ctype == "IEND" {
-            done = true
-        } else {
-            // Any other chunk is ancillary and ignored; its CRC was checked.
-        }
-    }
-    if !have_ihdr { return .Err("missing IHDR") }
-    if !have_idat { return .Err("missing IDAT") }
-    if color_type == 3 && !have_plte { return .Err("missing PLTE for indexed image") }
-    let channels = channels_of(color_type)
-    let bits_per_pixel = png_bpp(color_type, depth)
-    let raw_size = if interlace == 0 {
-        plain_raw_size(width, height, bits_per_pixel)
-    } else {
-        adam7_raw_size(width, height, bits_per_pixel)
-    }
-    let raw = inflate(idat.view_of(), raw_size)?
-    if raw.len() != raw_size {
-        return .Err("inflated size does not match the image")
-    }
-    // Allocate the pixel buffer only now, after every size check has passed.
-    let d = Dec {
-        width,
-        height,
-        depth,
-        color_type,
-        interlace,
-        plte,
-        trns_palette,
-        trns_gray,
-        trns_rgb,
-        raw,
+    while !done { done = job_step(mut j, 1 << 40)? }
+    .Ok(job_image(move j))
+}
+
+// ---------------------------------------------------------------- the pausable decoder
+
+/// A PNG decode that can be paused between bites of work: `job_begin` checks
+/// the signature, `job_step` does at most `budget` bytes of work per call --
+/// chunk walking and CRCs, then inflate, then scan lines -- and says when the
+/// image is complete, and `job_image` hands over the picture. The desktop
+/// drives one a step at a time, so a large picture never freezes the machine
+/// for longer than one step.
+pub struct Job {
+    data: Vec<u8>,
+    at: u64,
+    have_ihdr: bool,
+    width: u64,
+    height: u64,
+    depth: u64,
+    color_type: u64,
+    interlace: u64,
+    plte: Vec<u8>,
+    have_plte: bool,
+    trns_palette: Vec<u8>,
+    trns_gray: i64,
+    trns_rgb: [i64; 3],
+    idat: Vec<u8>,
+    have_idat: bool,
+    chunks_done: bool,
+    /// CRC state over the current chunk's type and data.
+    crc: u64,
+    crc_at: u64,
+    crc_end: u64,
+    crc_want: u64,
+    crc_active: bool,
+    /// IDAT payload left to copy, at its absolute position in `data`.
+    idat_left: u64,
+    idat_src: u64,
+    /// The inflate state, live while `infl_on`.
+    infl_on: bool,
+    infl: Infl,
+    raw_size: u64,
+    /// The Adler-32 state over the inflated bytes seen so far.
+    adler_a: u64,
+    adler_b: u64,
+    adler_fed: u64,
+    /// The scan-line decoder, live while `dec_on`, and where it has got to.
+    dec_on: bool,
+    dec: Dec,
+    pass: u64,
+    row: u64,
+    finished: bool,
+}
+
+/// An empty decoder, for the field a job starts with.
+priv fn dec_empty() -> Dec {
+    Dec {
+        width: 0,
+        height: 0,
+        depth: 0,
+        color_type: 0,
+        interlace: 0,
+        plte: Vec.new(),
+        trns_palette: Vec.new(),
+        trns_gray: -1,
+        trns_rgb: [-1, -1, -1],
+        raw: Vec.new(),
         src: 0,
         prev: Vec.new(),
         cur: Vec.new(),
         data: Vec.new(),
-        pixels: Vec.with_capacity(width * height),
+        pixels: Vec.new(),
     }
-    for _ in 0..(width * height) { d.pixels.push(0) }
-    if interlace == 0 {
-        d.run_pass(0)?
+}
+
+/// Feeds `crc` with data[from..to], carrying the zlib CRC-32 state between
+/// slices; the table is cheap, so it is built per call.
+priv fn crc_feed(crc: u64, data: [u8], from: u64, to: u64) -> u64 {
+    let tab: Vec<u64> = Vec.new()
+    for n in 0..256 {
+        let c = n
+        for _ in 0..8 {
+            if c & 1 == 1 { c = (c >> 1) ^ 0xEDB88320 } else { c = c >> 1 }
+        }
+        tab.push(c)
+    }
+    let out = crc
+    for i in from..to { out = tab[((out ^ data[i].to_u64()) & 0xFF)] ^ (out >> 8) }
+    out
+}
+
+/// Feeds data[from..to] into an Adler-32 state (a, b), as RFC 1950 defines it.
+priv fn adler_feed(a: u64, b: u64, data: [u8], from: u64, to: u64) -> (u64, u64) {
+    let ia = a
+    let ib = b
+    for i in from..to {
+        ia = (ia + data[i].to_u64()) % 65521
+        ib = (ib + ia) % 65521
+    }
+    (ia, ib)
+}
+
+/// A job over `png`, signature checked; every later step reads from `png`.
+pub fn job_begin(move png: Vec<u8>) -> Result<Job, str> {
+    if png.len() < 8 { return .Err("too short for a PNG signature") }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8 { if png[i] != sig[i] { return .Err("bad PNG signature") } }
+    .Ok(Job {
+        data: png,
+        at: 8,
+        have_ihdr: false,
+        width: 0,
+        height: 0,
+        depth: 0,
+        color_type: 0,
+        interlace: 0,
+        plte: Vec.new(),
+        have_plte: false,
+        trns_palette: Vec.new(),
+        trns_gray: -1,
+        trns_rgb: [-1, -1, -1],
+        idat: Vec.new(),
+        have_idat: false,
+        chunks_done: false,
+        crc: 0,
+        crc_at: 0,
+        crc_end: 0,
+        crc_want: 0,
+        crc_active: false,
+        idat_left: 0,
+        idat_src: 0,
+        infl_on: false,
+        infl: infl_new(0, 0),
+        raw_size: 0,
+        adler_a: 1,
+        adler_b: 0,
+        adler_fed: 0,
+        dec_on: false,
+        dec: dec_empty(),
+        pass: 0,
+        row: 0,
+        finished: false,
+    })
+}
+
+/// One bite of work, at most `budget` bytes of it. True when the image is
+/// complete; the errors are the ones `decode` reports.
+pub fn job_step(mut j: Job, budget: u64) -> Result<bool, str> {
+    if j.finished { return .Ok(true) }
+    if !j.chunks_done || j.idat_left > 0 {
+        job_walk(mut j, budget)?
+    } else if j.infl_on {
+        job_inflate(mut j, budget)?
+    } else if j.dec_on {
+        job_rows(mut j, budget)?
+    }
+    .Ok(j.finished)
+}
+
+/// The picture a finished job decoded; an empty one when it has not got there.
+pub fn job_image(move j: Job) -> Image {
+    if !j.dec_on { return Image { width: 0, height: 0, pixels: Vec.new() } }
+    Image { width: j.dec.width, height: j.dec.height, pixels: j.dec.pixels }
+}
+
+/// Decodes PNG or JPEG by magic bytes: the two picture formats the desktop
+/// offers. Anything else is refused with the decoder's own reason.
+pub fn decode_any(data: [u8]) -> Result<Image, str> {
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return bloodos.jpeg.decode(data)
+    }
+    decode(data)
+}
+
+/// An empty job that can never step, for a field default: its data is too
+/// short for a signature, so any step refuses.
+pub fn job_empty() -> Job {
+    Job {
+        data: Vec.new(),
+        at: 8,
+        have_ihdr: false,
+        width: 0,
+        height: 0,
+        depth: 0,
+        color_type: 0,
+        interlace: 0,
+        plte: Vec.new(),
+        have_plte: false,
+        trns_palette: Vec.new(),
+        trns_gray: -1,
+        trns_rgb: [-1, -1, -1],
+        idat: Vec.new(),
+        have_idat: false,
+        chunks_done: false,
+        crc: 0,
+        crc_at: 0,
+        crc_end: 0,
+        crc_want: 0,
+        crc_active: false,
+        idat_left: 0,
+        idat_src: 0,
+        infl_on: false,
+        infl: infl_new(0, 0),
+        raw_size: 0,
+        adler_a: 1,
+        adler_b: 0,
+        adler_fed: 0,
+        dec_on: false,
+        dec: dec_empty(),
+        pass: 0,
+        row: 0,
+        finished: false,
+    }
+}
+
+/// An empty picture, for a field default.
+pub fn image_empty() -> Image {
+    Image { width: 0, height: 0, pixels: Vec.new() }
+}
+
+/// Walks the chunks, checking each CRC and collecting the IDAT payload, until
+/// the budget of bytes handled is spent or IEND is reached.
+priv fn job_walk(mut j: Job, budget: u64) -> Result<(), str> {
+    let b = if budget < 1 { 1 } else { budget }
+    let used: u64 = 0
+    while !(j.chunks_done && j.idat_left == 0) && used < b {
+        let data = j.data.view_of()
+        if !j.crc_active && !j.chunks_done {
+            if j.at + 8 > data.len() { return .Err("truncated chunk header") }
+            let len = be32(data, j.at)
+            if len < 0 { return .Err("chunk length out of range") }
+            let lenu = len.to_u64()
+            if lenu > data.len() - j.at - 8 { return .Err("chunk longer than the file") }
+            let crc_at = j.at + 8 + lenu
+            if crc_at + 4 > data.len() { return .Err("truncated chunk") }
+            let ctype = chunk_type(data, j.at + 4)
+            if ctype == "IDAT" {
+                if !j.have_ihdr { return .Err("IDAT before IHDR") }
+                if lenu == 0 { return .Err("empty IDAT") }
+                j.have_idat = true
+                j.idat_src = j.at + 8
+                j.idat_left = lenu
+            }
+            j.crc = 0xFFFFFFFF
+            j.crc_at = j.at + 4
+            j.crc_end = crc_at
+            j.crc_want = be32(data, crc_at).to_u64()
+            j.crc_active = true
+        }
+        // Feed the CRC over the type and the data, a slice at a time.
+        while j.crc_active && j.crc_at < j.crc_end && used < b {
+            let stop = if j.crc_at + 16384 < j.crc_end { j.crc_at + 16384 } else { j.crc_end }
+            j.crc = crc_feed(j.crc, data, j.crc_at, stop)
+            used += stop - j.crc_at
+            j.crc_at = stop
+        }
+        if j.crc_active && j.crc_at >= j.crc_end {
+            if (j.crc ^ 0xFFFFFFFF) != j.crc_want {
+                return .Err("bad CRC in chunk ${chunk_type(data, j.at + 4)}")
+            }
+            job_chunk(mut j)?
+            j.crc_active = false
+            j.at = j.crc_end + 4
+        }
+        // Copy the IDAT payload, a slice at a time.
+        while j.idat_left > 0 && used < b {
+            let n = if j.idat_left < 16384 { j.idat_left } else { 16384 }
+            for k in 0..n { j.idat.push(j.data[(j.idat_src + k)]) }
+            j.idat_src += n
+            j.idat_left -= n
+            used += n
+        }
+    }
+    if j.chunks_done && j.idat_left == 0 { job_seal(mut j)? }
+    .Ok(())
+}
+
+/// Handles one chunk whose CRC has passed: IHDR, PLTE, tRNS, IDAT (its payload
+/// the walk copies) or IEND.
+priv fn job_chunk(mut j: Job) -> Result<(), str> {
+    let data = j.data.view_of()
+    let len = be32(data, j.at)
+    let lenu = len.to_u64()
+    let data_at = j.at + 8
+    let ctype = chunk_type(data, j.at + 4)
+    if ctype == "IHDR" {
+        if j.have_ihdr { return .Err("more than one IHDR") }
+        if lenu != 13 { return .Err("IHDR must be 13 bytes") }
+        let w = be32(data, data_at)
+        let h = be32(data, data_at + 4)
+        if w <= 0 || h <= 0 { return .Err("image dimensions must be positive") }
+        j.width = w.to_u64()
+        j.height = h.to_u64()
+        j.depth = data[(data_at + 8)].to_u64()
+        j.color_type = data[(data_at + 9)].to_u64()
+        if data[(data_at + 10)] != 0 { return .Err("unknown compression method") }
+        if data[(data_at + 11)] != 0 { return .Err("unknown filter method") }
+        j.interlace = data[(data_at + 12)].to_u64()
+        if j.interlace > 1 { return .Err("unknown interlace method") }
+        if j.color_type == 1 || j.color_type == 5 || j.color_type > 6 { return .Err("unknown color type") }
+        if !depth_ok(j.color_type, j.depth) { return .Err("bad bit depth for the color type") }
+        // Refuse more than 4 million pixels before allocating anything.
+        if j.width > MAX_PIXELS / j.height || j.width * j.height > MAX_PIXELS {
+            return .Err("image has more than 4 million pixels")
+        }
+        j.have_ihdr = true
+    } else if ctype == "PLTE" {
+        if !j.have_ihdr { return .Err("PLTE before IHDR") }
+        if j.have_idat { return .Err("PLTE after IDAT") }
+        if lenu == 0 || lenu % 3 != 0 || lenu > 768 { return .Err("bad PLTE size") }
+        j.plte.clear()
+        for k in 0..lenu { j.plte.push(data[(data_at + k)]) }
+        j.have_plte = true
+    } else if ctype == "tRNS" {
+        if !j.have_ihdr { return .Err("tRNS before IHDR") }
+        if j.have_idat { return .Err("tRNS after IDAT") }
+        if j.color_type == 3 {
+            if !j.have_plte { return .Err("tRNS before PLTE") }
+            if lenu > 256 { return .Err("tRNS palette too long") }
+            j.trns_palette.clear()
+            for k in 0..lenu { j.trns_palette.push(data[(data_at + k)]) }
+        } else if j.color_type == 0 {
+            if lenu != 2 { return .Err("tRNS for gray must be 2 bytes") }
+            j.trns_gray = (data[data_at].to_i64() << 8) | data[(data_at + 1)].to_i64()
+        } else if j.color_type == 2 {
+            if lenu != 6 { return .Err("tRNS for RGB must be 6 bytes") }
+            j.trns_rgb = [
+                (data[data_at].to_i64() << 8) | data[(data_at + 1)].to_i64(),
+                (data[(data_at + 2)].to_i64() << 8) | data[(data_at + 3)].to_i64(),
+                (data[(data_at + 4)].to_i64() << 8) | data[(data_at + 5)].to_i64(),
+            ]
+        } else {
+            return .Err("tRNS not allowed for this color type")
+        }
+    } else if ctype == "IEND" {
+        j.chunks_done = true
     } else {
-        for p in 0..7 { d.run_pass(p)? }
+        // Any other chunk is ancillary and ignored; its CRC was checked.
     }
-    .Ok(Image { width: d.width, height: d.height, pixels: d.pixels })
+    .Ok(())
+}
+
+/// After the last chunk: the sizes add up, the zlib wrapper is checked and the
+/// inflate state starts.
+priv fn job_seal(mut j: Job) -> Result<(), str> {
+    if !j.have_ihdr { return .Err("missing IHDR") }
+    if !j.have_idat { return .Err("missing IDAT") }
+    if j.color_type == 3 && !j.have_plte { return .Err("missing PLTE for indexed image") }
+    let bits = png_bpp(j.color_type, j.depth)
+    j.raw_size = if j.interlace == 0 {
+        plain_raw_size(j.width, j.height, bits)
+    } else {
+        adam7_raw_size(j.width, j.height, bits)
+    }
+    let idat = j.idat.view_of()
+    if idat.len() < 6 { return .Err("zlib stream too short") }
+    let cmf = idat[0]
+    let flg = idat[1]
+    if (cmf & 0x0F) != 8 { return .Err("zlib: not a deflate stream") }
+    if (cmf >> 4) > 7 { return .Err("zlib: window size too large") }
+    if (cmf.to_u64() * 256 + flg.to_u64()) % 31 != 0 { return .Err("zlib: bad header check") }
+    if (flg & 0x20) != 0 { return .Err("zlib: preset dictionary not supported") }
+    j.infl = infl_new(2, j.raw_size)
+    j.infl_on = true
+    .Ok(())
+}
+
+/// One bite of inflate; the Adler-32 runs over the output as it arrives, and
+/// the scan-line decoder starts once the stream is whole.
+priv fn job_inflate(mut j: Job, budget: u64) -> Result<(), str> {
+    let idat = j.idat.view_of()
+    let _ = infl_step(mut j.infl, idat, budget)?
+    let out = j.infl.out.view_of()
+    let feed = adler_feed(j.adler_a, j.adler_b, out, j.adler_fed, out.len())
+    j.adler_a = feed.0
+    j.adler_b = feed.1
+    j.adler_fed = out.len()
+    if j.infl.done {
+        let end = j.infl.br.at - (j.infl.br.nbits / 8)
+        if end + 4 > j.idat.len() { return .Err("zlib: truncated checksum") }
+        let want = (idat[end].to_u64() << 24) | (idat[(end + 1)].to_u64() << 16)
+            | (idat[(end + 2)].to_u64() << 8) | idat[(end + 3)].to_u64()
+        if ((j.adler_b << 16) | j.adler_a) != want { return .Err("zlib: adler-32 mismatch") }
+        if out.len() != j.raw_size { return .Err("inflated size does not match the image") }
+        let d = Dec {
+            width: j.width,
+            height: j.height,
+            depth: j.depth,
+            color_type: j.color_type,
+            interlace: j.interlace,
+            plte: j.plte.clone(),
+            trns_palette: j.trns_palette.clone(),
+            trns_gray: j.trns_gray,
+            trns_rgb: j.trns_rgb,
+            raw: j.infl.out,
+            src: 0,
+            prev: Vec.new(),
+            cur: Vec.new(),
+            data: Vec.new(),
+            pixels: Vec.with_capacity(j.width * j.height),
+        }
+        for _ in 0..(j.width * j.height) { d.pixels.push(0) }
+        j.dec = d
+        j.dec_on = true
+        j.infl_on = false
+        j.infl = infl_new(0, 0)
+        j.pass = 0
+        j.row = 0
+    }
+    .Ok(())
+}
+
+/// One bite of scan lines: whole rows of the current interlace pass, at most
+/// `budget` bytes of raw input between pauses.
+priv fn job_rows(mut j: Job, budget: u64) -> Result<(), str> {
+    let b = if budget < 1 { 1 } else { budget }
+    let used: u64 = 0
+    let npasses = if j.interlace == 0 { 1 } else { 7 }
+    while j.pass < npasses && used < b {
+        let (pw, ph) = j.dec.pass_dims(j.pass)
+        if pw == 0 || ph == 0 {
+            j.pass += 1
+            j.row = 0
+            continue
+        }
+        let bits = png_bpp(j.color_type, j.depth)
+        let rb = row_bytes(pw, bits)
+        if j.row == 0 {
+            // A pass starts with a zero previous line, as run_pass does.
+            j.dec.prev.clear()
+            for _ in 0..rb { j.dec.prev.push(0) }
+        }
+        j.dec.run_row(j.pass, j.row)?
+        j.row += 1
+        used += 1 + rb
+        if j.row >= ph {
+            j.pass += 1
+            j.row = 0
+        }
+    }
+    if j.pass >= npasses { j.finished = true }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------- scaling

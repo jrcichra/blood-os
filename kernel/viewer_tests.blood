@@ -1,0 +1,258 @@
+/// Tests for the Pictures viewer: pure state, no hardware. The pictures are
+/// made with the kernel's own PNG encoder, so the decoders see real files.
+namespace bloodos.viewer
+
+/// A little gradient picture as PNG bytes.
+fn png_of(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            px.push((((x * 255 / if w > 1 { w - 1 } else { 1 }) << 16) | ((y * 255 / if h > 1 { h - 1 } else { 1 }) << 8) | 0x40).to_u32())
+        }
+    }
+    bloodos.png_out.encode(w, h, px.view_of())
+}
+
+/// A file system with two pictures, a text file and a broken picture.
+fn fs_pics() -> bloodos.fs.Fs {
+    let f = bloodos.fs.Fs.new()
+    try {
+        f.mkdir("/demo")?
+        f.write("/demo/one.png", bloodos.fsbin.encode(png_of(8, 6).view_of()))?
+        f.write("/demo/two.png", bloodos.fsbin.encode(png_of(3, 3).view_of()))?
+        f.write("/demo/notes.txt", "text, not a picture")?
+        // PNG magic and then junk: listed, but it cannot decode.
+        let bad: Vec<u8> = Vec.new()
+        for b in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x77] { bad.push(b) }
+        f.write("/demo/broken.png", bloodos.fsbin.encode(bad.view_of()))?
+    } catch { _ => assert false }
+    f
+}
+
+fn body() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 400, h: 300 } }
+
+fn tiny() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 3, h: 2 } }
+
+fn huge() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: -50000, y: -50000, w: 100000, h: 100000 } }
+
+test "is_picture judges by the bytes, not the name" {
+    let p = png_of(2, 2)
+    assert is_picture(p.view_of())
+    let j: Vec<u8> = Vec.new()
+    for b in [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00] { j.push(b) }
+    assert is_picture(j.view_of())
+    let t: Vec<u8> = Vec.new()
+    for c in "not a picture".chars() { t.push(c.to_u8()) }
+    assert !is_picture(t.view_of())
+    assert !is_picture(Vec.new<u8>().view_of())
+    assert !is_picture([0x89u8, 0x50])
+}
+
+test "load lists the folder's pictures and shows the named one" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "two.png")
+    assert v.names.len() == 3
+    assert name(v) == "two.png"
+    assert title(v) == "Pictures: two.png"
+    // The decode job runs and finishes a bite at a time.
+    let changed = false
+    let steps: u64 = 0
+    while busy(v) && steps < 1000 {
+        if step(mut v, 1) { changed = true }
+        steps += 1
+    }
+    assert !busy(v)
+    assert v.pic.width == 3 && v.pic.height == 3
+    assert changed
+    assert msg(v) == ""
+}
+
+test "Left and Right step through the folder" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "one.png")
+    assert name(v) == "one.png"
+    assert key(mut v, bloodos.keyboard.Key.Right, f, body())
+    assert name(v) == "two.png"
+    assert key(mut v, bloodos.keyboard.Key.Left, f, body())
+    assert name(v) == "one.png"
+    // One more Left reaches the first picture, and then nothing moves.
+    assert key(mut v, bloodos.keyboard.Key.Left, f, body())
+    assert name(v) == "broken.png"
+    assert !key(mut v, bloodos.keyboard.Key.Left, f, body())
+    // Two Rights reach the last picture, decoded.
+    assert key(mut v, bloodos.keyboard.Key.Right, f, body())
+    assert key(mut v, bloodos.keyboard.Key.Right, f, body())
+    assert name(v) == "two.png"
+    let rounds: u64 = 0
+    while busy(v) && rounds < 1000 { step(mut v, 1 << 20); rounds += 1 }
+    assert v.pic.width == 3
+}
+
+test "a broken picture shows the reason" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "broken.png")
+    assert busy(v)
+    let rounds: u64 = 0
+    while busy(v) && rounds < 100 {
+        step(mut v, 1 << 12)
+        rounds += 1
+    }
+    assert !busy(v)
+    assert msg(v).starts_with("cannot show")
+}
+
+test "an empty folder says so" {
+    let f = bloodos.fs.Fs.new()
+    let v = Viewer.new()
+    load(mut v, f, "/", "nothing.png")
+    assert msg(v).starts_with("no pictures")
+    assert name(v) == ""
+    assert title(v) == "Pictures"
+}
+
+test "zoom, drag and Home never trap, however the numbers go" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "one.png")
+    let rounds: u64 = 0
+    while busy(v) && rounds < 1000 { step(mut v, 1 << 20); rounds += 1 }
+    assert v.pic.width == 8
+    let c = bloodos.gfx.Canvas.new(400, 300)
+    for _ in 0..200 {
+        // Zoom in and out, past every end of the scale.
+        key(mut v, bloodos.keyboard.Key.Char('+'), f, body())
+        key(mut v, bloodos.keyboard.Key.Char('-'), f, body())
+        key(mut v, bloodos.keyboard.Key.PageUp, f, body())
+        key(mut v, bloodos.keyboard.Key.PageDown, f, body())
+        // Drag it anywhere, deltas included.
+        drag(mut v, 1000000, -1000000)
+        drag(mut v, -1000000, 1000000)
+        drag(mut v, std.i64.MIN, std.i64.MAX)
+        // And draw it at every kind of window size.
+        draw(mut c, mut f2(), body(), v)
+        draw(mut c, mut f2(), tiny(), v)
+        draw(mut c, mut f2(), huge(), v)
+        key(mut v, bloodos.keyboard.Key.Home, f, body())
+    }
+    assert v.z_num == 0 && v.z_den == 0
+}
+
+test "the picture is drawn, clipped to the window" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "one.png")
+    let rounds: u64 = 0
+    while busy(v) && rounds < 1000 { step(mut v, 1 << 20); rounds += 1 }
+    assert v.pic.width == 8
+    let c = bloodos.gfx.Canvas.new(400, 300)
+    draw(mut c, mut f2(), body(), v)
+    // The 8x6 picture fits the 400x300 window width-limited: the middle
+    // pixel is picture, not background.
+    let mid = c.get(200, 150)
+    assert mid != 0
+    // A window taller than the picture's shape leaves bands empty.
+    let c2 = bloodos.gfx.Canvas.new(400, 300)
+    draw(mut c2, mut f2(), bloodos.gfx.Rect { x: 0, y: 0, w: 400, h: 60 }, v)
+    assert c2.get(200, 10) != 0
+    assert c2.get(10, 10) == 0
+}
+
+/// A face for the drawing tests: the bundled family needs hardware, so the
+/// tests draw with an empty face, which draws nothing but must not trap.
+priv fn f2() -> bloodos.type.Face { bloodos.type.Face {} }
+
+test "fuzz: random keys, drags and bites for thousands of rounds" {
+    let f = fs_pics()
+    let c = bloodos.gfx.Canvas.new(500, 400)
+    let v = Viewer.new()
+    let r = seed(12345)
+    let rounds: u64 = 0
+    while rounds < 4000 {
+        rounds += 1
+        let pick = rnd(mut r) % 10
+        if pick == 0 {
+            // Load a random picture of the folder, or none.
+            let n = if rnd(mut r) % 2 == 0 { "one.png" } else { "zzz.png" }
+            load(mut v, f, "/demo", n)
+        } else if pick <= 4 {
+            key(mut v, rnd_key(mut r), f, pick_rect(mut r))
+        } else if pick <= 7 {
+            drag(mut v, (rnd(mut r) % 2000001).to_i64() - 1000000, (rnd(mut r) % 2000001).to_i64() - 1000000)
+        } else {
+            step(mut v, 1 + rnd(mut r) % 300000)
+            draw(mut c, mut f2(), pick_rect(mut r), v)
+        }
+    }
+    // Whatever happened, the viewer is still consistent.
+    assert v.idx < v.names.len() || v.names.len() == 0
+}
+
+// ---- fuzz helpers ----------------------------------------------------------
+
+priv fn seed(s: u64) -> u64 { s | 1 }
+
+priv fn rnd(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}
+
+priv fn rnd_key(mut r: u64) -> bloodos.keyboard.Key {
+    let v = rnd(mut r) % 14
+    if v < 8 { bloodos.keyboard.Key.Char((32 + rnd(mut r) % 95).to_u8()) }
+    else if v == 8 { bloodos.keyboard.Key.Enter }
+    else if v == 9 { bloodos.keyboard.Key.Backspace }
+    else if v == 10 { bloodos.keyboard.Key.Escape }
+    else if v == 11 { bloodos.keyboard.Key.Up }
+    else if v == 12 { bloodos.keyboard.Key.Down }
+    else { bloodos.keyboard.Key.Left }
+}
+
+priv fn pick_rect(mut r: u64) -> bloodos.gfx.Rect {
+    let v = rnd(mut r) % 4
+    if v == 0 { tiny() }
+    else if v == 1 { huge() }
+    else if v == 2 { bloodos.gfx.Rect { x: (rnd(mut r) % 2000).to_i64() - 1000, y: (rnd(mut r) % 2000).to_i64() - 1000, w: (rnd(mut r) % 300).to_i64(), h: (rnd(mut r) % 300).to_i64() } }
+    else { body() }
+}
+/// A small 16x16 JPEG, made elsewhere, as bytes.
+priv fn jpeg_bytes() -> Vec<u8> {
+    let o: Vec<u8> = Vec.new()
+    for i in 0..HEXJ.len() / 2 {
+        let a = nib(HEXJ.byte(i * 2))
+        let b = nib(HEXJ.byte(i * 2 + 1))
+        o.push((a * 16 + b).to_u8())
+    }
+    o
+}
+
+/// One hex digit as its number.
+priv fn nib(c: u8) -> u64 {
+    if c >= 'a' { (c - 'a' + 10).to_u64() } else { (c - '0').to_u64() }
+}
+
+const HEXJ: str = "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc00011080010001003011100021101031101ffc400160001010100000000000000000000000000000708ffc4001810000203000000000000000000000000000015015262ffc400160101010100000000000000000000000000000804ffc400161100030000000000000000000000000000001662ffda000c03010002110311003f00cb0f62c664b92f86ea0f62c12e437513c7ba2f34b922c6ea0f7412e43751ffd9"
+
+test "a JPEG is decoded in bites, not in one call" {
+    let f = bloodos.fs.Fs.new()
+    try {
+        f.mkdir("/demo")?
+        f.write("/demo/pic.jpg", bloodos.fsbin.encode(jpeg_bytes().view_of()))?
+    } catch { _ => assert false }
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "pic.jpg")
+    // The decode is on its way in, a bite at a time.
+    assert busy(v)
+    let rounds: u64 = 0
+    while busy(v) && rounds < 20000 {
+        step(mut v, 64)
+        rounds += 1
+    }
+    assert !busy(v)
+    assert msg(v) == ""
+    assert v.pic.width == 16 && v.pic.height == 16
+}
