@@ -1,5 +1,7 @@
 # BloodOS
 
+[![ci](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+
 A small operating system that boots in QEMU, written in [Blood](https://github.com/anomalyco/blood).
 There is no Linux underneath: it drives the screen, keyboard, serial port, timer and clock itself.
 
@@ -37,7 +39,7 @@ system that is Blood all the way up, with its own programs rather than Linux one
 ## Boot it
 
 `make iso` builds `build/bloodos.iso` and `make usb` builds `build/bloodos-usb.img`, both started by our own BIOS boot loader
-(no GRUB, no UEFI). They are tested in QEMU, with KVM and without, and **not on real hardware**: this is an experiment, so try it
+(no GRUB, no UEFI). Every CI run keeps both as a download (`bloodos-images`). They are tested in QEMU, with KVM and without, and **not on real hardware**: this is an experiment, so try it
 in a virtual machine first. BloodOS saves files only to a disk of its own or to one that is entirely empty; a disk with
 anything else on it is left alone.
 

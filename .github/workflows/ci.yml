@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.19
+  BLOOD_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  BLOOD_CPU: generic
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang binutils make qemu-system-x86 xorriso imagemagick openssl gnutls-bin python3
+          # ImageMagick 6 calls it convert; the tests say magick.
+          command -v magick || sudo ln -s "$(command -v convert)" /usr/local/bin/magick
+          curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -n 1)" >> "$GITHUB_PATH"
+
+      # The tests skip or fall back when something is missing; here that is a failure.
+      # KVM matters: it enforces limits of a real processor that emulation ignores.
+      - name: Everything is there
+        run: |
+          sudo chmod 666 /dev/kvm
+          for t in blood clang ld objcopy qemu-system-x86_64 xorriso magick openssl gnutls-serv python3; do command -v "$t"; done
+          blood --version
+
+      - name: Build
+        id: build
+        run: make && make iso usb
+
+      - name: Unit tests
+        run: blood test
+
+      - name: Shell, crash, network and quick boots
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: for s in session crash net quick; do sh test/boot.sh $s || exit 1; done
+
+      - name: Boot the CD and USB images
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: sh test/bootiso.sh
+
+      - name: Files on disk
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: sh test/persist.sh
+
+      - name: Pictures and style sheets
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: sh test/pngcheck.sh && sh test/getnet.sh && sh test/sheet.sh
+
+      - name: Kept connections, TLS 1.2 and hostile servers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: sh test/keepalive.sh && sh test/tls12_e2e.sh && sh test/evil.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodos-images
+          path: |
+            build/bloodos.iso
+            build/bloodos-usb.img
+          if-no-files-found: error
+
+      - name: Keep the logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs
+          path: |
+            build/**/*.log
+            build/**/*.txt
+            build/shots/*.png
+          if-no-files-found: ignore
