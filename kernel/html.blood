@@ -452,7 +452,31 @@ priv fn decode_run(html: [u8], start: u64, end: u64, cs: u64) -> str {
             i += used
         }
     }
-    b.to_str() ?? ""
+    // A run of three or more characters the font lacks is one "?", not a field
+    // of question marks.
+    let txt = b.to_str() ?? ""
+    let tn = txt.len()
+    let out = std.bytes.Bytes.new()
+    let run: u64 = 0
+    let j: u64 = 0
+    while j < tn {
+        if txt.byte(j) == '?' {
+            run += 1
+            j += 1
+            continue
+        }
+        push_qrun(mut out, run)
+        run = 0
+        out.push_byte(txt.byte(j))
+        j += 1
+    }
+    push_qrun(mut out, run)
+    out.to_str() ?? ""
+}
+
+/// Writes a run of `n` question marks: three or more collapse to one.
+priv fn push_qrun(mut out: std.bytes.Bytes, n: u64) {
+    if n >= 3 { out.push_str("?") } else { for _ in 0..n { out.push_byte('?') } }
 }
 
 // ---------------------------------------------------------------- parser state
@@ -570,6 +594,8 @@ priv struct St {
     drop_first: bool,
     // The picture sizes the window loaded.
     sizes: Vec<(str, u64, u64)>,
+    // The ids of the check boxes the page uses to open a menu.
+    menu_boxes: Vec<str>,
     // Buffered tables, innermost last; empty outside any table.
     tbls: Vec<TBuf>,
     // Compact-li state: an <li> in nav/header/footer holding one short link
@@ -876,9 +902,8 @@ priv fn flush_text(mut s: St, text: str) {
             first_word = false
         }
     }
-    // Text of two runs that meet without white space between them still gets a
-    // space: "Hacker News" next to "new" must not run together.
-    s.pending_space = text.len() > 0
+    // Inside running text only the white space of the source counts.
+    s.pending_space = is_ws(text.byte(n - 1))
 }
 
 /// Lays out one `pre` segment: white space kept, no wrapping; the pen moves
@@ -998,6 +1023,18 @@ priv fn cell_start(mut s: St, span: u64) {
     s.tbls[ti].row.push(TCell { span: sp, lines: Vec.new() })
 }
 
+/// True when the cell being filled already holds text.
+priv fn cell_has_content(s: St) -> bool {
+    if s.tbls.len() == 0 { return false }
+    let ti = s.tbls.len() - 1
+    if s.tbls[ti].row.len() == 0 { return false }
+    let ri = s.tbls[ti].row.len() - 1
+    for line in s.tbls[ti].row[ri].lines {
+        for seg in line.segs { if seg.text.len() > 0 { return true } }
+    }
+    false
+}
+
 /// Appends decoded text to the cell being filled: the last cell of the current
 /// row. Text outside a cell is dropped, as markup between rows is.
 priv fn cell_append(mut s: St, text: str) {
@@ -1044,8 +1081,7 @@ priv fn line_toks(line: CellLine) -> Vec<Tok> {
                 first = false
             }
         }
-        // Runs of one cell keep their separation: no two segs run together.
-        pending = seg.text.len() > 0
+        pending = is_ws(seg.text.byte(n - 1))
     }
     toks
 }
@@ -1437,6 +1473,8 @@ priv struct Attrs {
     class: str,
     width: u64,
     height: u64,
+    for_attr: str,
+    has_popup: bool,
 }
 
 /// True when a `style` value hides the element with `display:none`.
@@ -1741,6 +1779,8 @@ priv fn parse_attr(html: [u8], from: u64, end: u64, mut a: Attrs, cs: u64) -> u6
     if aname == "class" && a.class.len() == 0 { a.class = value.clone() }
     if aname == "width" { a.width = attr_num(value, 0, MAX_DIM) }
     if aname == "height" { a.height = attr_num(value, 0, MAX_DIM) }
+    if aname == "for" && a.for_attr.len() == 0 { a.for_attr = value.clone() }
+    if aname == "aria-haspopup" { a.has_popup = true }
     if aname == "type" {
         // Lowercased, for comparing with "hidden" and friends.
         let nb = std.bytes.Bytes.new()
@@ -1832,7 +1872,7 @@ priv fn close_element(mut s: St, name: str) {
 priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str) -> u64 {
     let i = from
     // Attributes.
-    let a = Attrs { href: "", has_href: false, src: "", has_src: false, alt: "", has_alt: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0 }
+    let a = Attrs { href: "", has_href: false, src: "", has_src: false, alt: "", has_alt: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false }
     while i < end {
         // Skip white space and '/'.
         while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
@@ -1849,12 +1889,14 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
         if a.id.len() > 0 { s.anchors.push((a.id.clone(), s.y)) }
         else if a.name.len() > 0 { s.anchors.push((a.name.clone(), s.y)) }
     }
-    // A "skip to content" link, the first one in the page, is dropped.
+    // A "skip to content" link, the first one in the page, is dropped; so is a
+    // label whose only field is a check box the page uses to open a menu.
     let drop = false
     if name == "a" && !s.saw_anchor {
         s.saw_anchor = true
         if s.drop_first && a.href.starts_with("#") { drop = true }
     }
+    if name == "label" && a.for_attr.len() > 0 && s.menu_boxes.contains(a.for_attr.clone()) { drop = true }
     // Void elements never open.
     if is_void_name(name) {
         if !hidden {
@@ -1925,13 +1967,27 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
                     flush_run(mut s, nb.to_str() ?? "")
                 }
             } else if name == "input" {
-                // A field is a box of underscores, as wide as its size attribute.
-                let w = if a.size > 0 { a.size } else { 6 }
-                let nb = std.bytes.Bytes.new()
-                nb.push_str("[")
-                for _ in 0..w { nb.push_byte('_') }
-                nb.push_str("]")
-                flush_run(mut s, nb.to_str() ?? "")
+                // Check boxes and radios are not text fields: a menu toggle
+                // shows nothing, the others a bracket or a paren.
+                if a.type_name == "hidden" {
+                    // nothing at all
+                } else if a.type_name == "checkbox" {
+                    if a.has_popup || a.class.contains("dropdown") || a.class.contains("menu") {
+                        if a.id.len() > 0 { s.menu_boxes.push(a.id.clone()) }
+                    } else {
+                        flush_run(mut s, "[ ]")
+                    }
+                } else if a.type_name == "radio" {
+                    flush_run(mut s, "( )")
+                } else {
+                    // A field is a box of underscores, as wide as its size.
+                    let w = if a.size > 0 { a.size } else { 6 }
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str("[")
+                    for _ in 0..w { nb.push_byte('_') }
+                    nb.push_str("]")
+                    flush_run(mut s, nb.to_str() ?? "")
+                }
             }
         }
         return i
@@ -2028,6 +2084,8 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
             if bn == "nav" || bn == "header" || bn == "footer" { li_nav = true; break }
         }
     }
+    // Two blocks sharing a line inside a cell keep a space between them.
+    if block && !li_nav && cell_has_content(s) { cell_append(mut s, " ") }
     if block && !inline_cell && !li_nav { open_block(mut s, top, bottom, indent_delta) }
     // A table at most MAX_TABLE_DEPTH levels deep buffers its rows.
     let pushed_tbl = name == "table" && s.tbls.len() < MAX_TABLE_DEPTH
@@ -2230,6 +2288,7 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         anchors: Vec.new(),
         saw_anchor: false,
         drop_first,
+        menu_boxes: Vec.new(),
         sizes: {
             let v: Vec<(str, u64, u64)> = Vec.new()
             for sz in sizes { v.push((sz.0.clone(), sz.1, sz.2)) }
@@ -2297,6 +2356,149 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         anchors: s.anchors,
         height: s.y,
     }
+}
+
+/// True when `name` is a menu context: nav, header, footer or menu.
+priv fn is_menu_ctx(name: str) -> bool {
+    name == "nav" || name == "header" || name == "footer" || name == "menu"
+}
+
+/// True when the list html[a..b) has more than 30 items and each item holds
+/// only one link: a navigation menu, not page content.
+priv fn menu_list_qualifies(html: [u8], a: u64, b: u64) -> bool {
+    let lis: u64 = 0
+    let i = a
+    while i < b {
+        if html[i] == '<' && i + 1 < b && html[i + 1] != '/' && tag_name_is(html, i + 1, b, "li") {
+            lis += 1
+        }
+        i += 1
+    }
+    if lis <= 30 { return false }
+    // Every item holds exactly one link and no other text.
+    let j = a
+    while j < b {
+        if html[j] == '<' && j + 1 < b && html[j + 1] != '/' && tag_name_is(html, j + 1, b, "li") {
+            let gt = skip_to_gt(html, j, b)
+            // The item ends at its </li>, at the next item, or at the list end.
+            let depth: u64 = 0
+            let k = gt
+            let stop = b
+            while k + 1 < b {
+                if html[k] == '<' {
+                    if html[k + 1] == '/' && tag_name_is(html, k + 2, b, "li") {
+                        if depth == 0 { stop = skip_to_gt(html, k, b); break }
+                        depth -= 1
+                        k = skip_to_gt(html, k, b)
+                        continue
+                    }
+                    if html[k + 1] != '/' && tag_name_is(html, k + 1, b, "li") { depth += 1 }
+                    if tag_name_is(html, k + 1, b, "ul") || tag_name_is(html, k + 1, b, "ol") {
+                        if depth == 0 { stop = k; break }
+                    }
+                }
+                k += 1
+            }
+            // One link, and no white space alone: only the link's text.
+            let links: u64 = 0
+            let text: u64 = 0
+            let in_a = false
+            let q = gt
+            while q < stop {
+                if html[q] == '<' {
+                    if q + 1 < stop && html[q + 1] != '/' && tag_name_is(html, q + 1, stop, "a") { links += 1; in_a = true }
+                    if q + 1 < stop && html[q + 1] == '/' && tag_name_is(html, q + 2, stop, "a") { in_a = false }
+                    q = skip_to_gt(html, q, stop)
+                    continue
+                }
+                if !in_a && !is_ws(html[q]) && html[q] != '>' { text += 1 }
+                q += 1
+            }
+            if links != 1 || text > 0 { return false }
+            j = stop
+            continue
+        }
+        j += 1
+    }
+    true
+}
+
+/// The ranges of the page's menu lists, sorted and outermost only: a <ul> or
+/// <ol> inside nav, header, footer or menu with more than 30 items that each
+/// hold only one link.
+priv fn menu_ranges(html: [u8], end: u64) -> Vec<(u64, u64)> {
+    let n = if end < html.len() { end } else { html.len() }
+    let found: Vec<(u64, u64)> = Vec.new()
+    // (name, start, inside a menu context)
+    let stack: Vec<(str, u64, bool)> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        if html[i] != '<' { i += 1; continue }
+        if i + 4 <= n && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+            let j = i + 4
+            while j + 3 <= n && !(html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>') { j += 1 }
+            i = if j + 3 <= n { j + 3 } else { n }
+            continue
+        }
+        if i + 1 >= n { break }
+        if html[i + 1] == '/' {
+            let j = i + 2
+            let start = j
+            while j < n {
+                let c = html[j]
+                if is_ws(c) || c == '>' || c == '/' { break }
+                j += 1
+            }
+            let name = lower_slice(html, start, j)
+            let popped: i64 = -1
+            for k in 0..stack.len() {
+                let idx = stack.len() - 1 - k
+                if stack[idx].0 == name { popped = idx.to_i64(); break }
+            }
+            if popped >= 0 {
+                let entry = stack[popped.to_u64()]
+                let (nm, st, ctx) = (entry.0.clone(), entry.1, entry.2)
+                stack.truncate(popped.to_u64())
+                if (nm == "ul" || nm == "ol") && ctx {
+                    let stop = skip_to_gt(html, j, n)
+                    if menu_list_qualifies(html, st, stop) {
+                        // Outermost only: drop ranges inside this one.
+                        let kept: Vec<(u64, u64)> = Vec.new()
+                        for r in found {
+                            if r.0 < st || r.1 > stop { kept.push(r) }
+                        }
+                        found.clear()
+                        for r in kept { found.push(r) }
+                        found.push((st, stop))
+                    }
+                }
+            }
+            i = skip_to_gt(html, j, n)
+            continue
+        }
+        // An open tag.
+        let j = i + 1
+        let start = j
+        while j < n {
+            let c = html[j]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            j += 1
+        }
+        let name = lower_slice(html, start, j)
+        if is_void_name(name) || name == "br" || name == "hr" || name == "img" || name == "input" || name == "meta" || name == "link" {
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        if name == "script" || name == "style" {
+            i = skip_to_gt(html, i, n)
+            continue
+        }
+        let ctx = false
+        for e in stack { if is_menu_ctx(e.0) { ctx = true } }
+        stack.push((name, i, ctx))
+        i = skip_to_gt(html, i, n)
+    }
+    found
 }
 
 /// True when `loaded`, the src the window loaded a picture under, names the
@@ -2475,11 +2677,28 @@ pub fn render_with(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>) -> Page 
         // The pass that holds the page's first anchor drops a skip link.
         let fa = find_tag_start(html, 0, end, "a")
         let in_main = fa >= ra && fa < rb
-        let p1 = render_pass(html[ra.to_u64()..rb.to_u64()], w, sizes, in_main, css.clone())
-        let jb = std.bytes.Bytes.new()
-        jb.push_bytes(html[0..ra.to_u64()])
-        jb.push_bytes(html[rb.to_u64()..end])
-        let p2 = render_pass(jb.view_of(), w, sizes, !in_main, css)
+        // Menu lists inside the main content belong to the Menus part at the
+        // end, not to the page itself.
+        let menus = menu_ranges(html, end)
+        let ra64 = ra.to_u64()
+        let rb64 = rb.to_u64()
+        let p1b = std.bytes.Bytes.new()
+        let cur = ra64
+        for r in menus {
+            if r.0 >= ra64 && r.1 <= rb64 {
+                p1b.push_bytes(html[cur..r.0])
+                cur = r.1
+            }
+        }
+        p1b.push_bytes(html[cur..rb64])
+        let p2b = std.bytes.Bytes.new()
+        p2b.push_bytes(html[0..ra64])
+        p2b.push_bytes(html[rb64..end])
+        for r in menus {
+            if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(html[r.0..r.1]) }
+        }
+        let p1 = render_pass(p1b.view_of(), w, sizes, in_main, css.clone())
+        let p2 = render_pass(p2b.view_of(), w, sizes, !in_main, css)
         return combine(p1, p2, w)
     }
     render_pass(html[0..end], w, sizes, true, css)

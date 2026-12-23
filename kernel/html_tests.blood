@@ -42,20 +42,32 @@ test "white space collapses and trims at block edges" {
     assert p.height == 0
 }
 
-test "runs that meet without white space still get a space" {
-    // "Hacker News" next to "new" in the source: a space keeps them apart.
-    let p = render(b("<p>a<b>c</b> d</p>"), 160)
+test "inside running text only the source white space counts" {
+    // a<b>b</b>c runs together, as the source says.
+    let p = render(b("<p>a<b>b</b>c</p>"), 160)
     assert p.items.len() == 3
     assert p.items[0].text == "a"
-    assert p.items[0].x == 0
-    assert p.items[1].text == "c"
-    assert p.items[1].x == 16 // the forced space between the runs
-    assert p.items[2].text == "d"
-    assert p.items[2].x == 32 // " d" had a leading space
-    // With a trailing space in the first run, the same gap, not a double one.
-    let p = render(b("<p>a <b>c</b></p>"), 160)
-    assert p.items.len() == 2
-    assert p.items[1].x == 16
+    assert p.items[1].text == "b"
+    assert p.items[1].x == 8
+    assert p.items[2].text == "c"
+    assert p.items[2].x == 16
+    // <a>x</a>, <a>y</a>. keeps the source comma and space, and nothing else.
+    let p2 = render(b("<p><a href=\"u\">x</a>, <a href=\"v\">y</a>.</p>"), 160)
+    assert p2.items.len() == 4
+    assert p2.items[0].text == "x"
+    assert p2.items[1].text == ","
+    assert p2.items[1].x == 8
+    assert p2.items[2].text == "y"
+    assert p2.items[2].x == 24 // the source space after the comma
+    assert p2.items[3].text == "."
+    assert p2.items[3].x == 32
+    // A cell whose content is a bracketed link keeps the brackets tight.
+    let p3 = render(b("<table><tr><td>(<a href=\"u\">x</a>)<td>long enough cell text<td></table>"), 160)
+    assert p3.items[0].text == "("
+    assert p3.items[1].text == "x"
+    assert p3.items[1].x == 8
+    assert p3.items[2].text == ")"
+    assert p3.items[2].x == 16
 }
 
 test "words wrap at the line width" {
@@ -412,7 +424,8 @@ test "non-ASCII UTF-8 maps to ASCII stand-ins" {
     html.push_str("<p>x</p>")
     let p = render(html.view_of(), 160)
     assert p.items[0].text == "caf?"
-    // Stray continuation bytes and never-valid bytes are "?", resyncing after one byte.
+    // Stray continuation bytes and never-valid bytes are "?", resyncing after
+    // one byte; a run of three collapses to one.
     let html = std.bytes.Bytes.new()
     html.push_byte(0x80)
     html.push_byte(0xFF)
@@ -420,15 +433,15 @@ test "non-ASCII UTF-8 maps to ASCII stand-ins" {
     html.push_byte(0x41) // lead byte followed by ASCII: invalid, resync
     let p = render(html.view_of(), 160)
     assert p.items.len() == 1
-    assert p.items[0].text == "???A"
-    // Surrogates are invalid; resyncing keeps one "?" per byte.
+    assert p.items[0].text == "?A"
+    // Surrogates are invalid; three of them collapse to one "?".
     let html = std.bytes.Bytes.new()
     html.push_byte(0xED)
     html.push_byte(0xA0)
     html.push_byte(0x80)
     let p = render(html.view_of(), 160)
     assert p.items.len() == 1
-    assert p.items[0].text == "???"
+    assert p.items[0].text == "?"
 }
 
 test "unclosed and stray end tags are tolerated" {
@@ -1117,4 +1130,61 @@ test "a wrapped link keeps its underline on every row" {
     for it in p.items { if it.text == "" { markers += 1 } }
     assert markers >= 1
     assert markers < p.items.len()
+}
+
+test "a long menu list joins the Menus part" {
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("<nav><ul>")
+    for i in 0..35u64 {
+        b2.push_str("<li><a href=\"/p\">Item ")
+        b2.push_u64(i)
+        b2.push_str("</a></li>")
+    }
+    b2.push_str("</ul></nav><main><p>body text</p></main>")
+    let p = render(b2.view_of(), 700)
+    // The body is first; the menu list ends up after the Menus line.
+    assert p.items[0].text == "body"
+    let menus_y: i64 = -1
+    for it in p.items { if it.text == "Menus" { menus_y = it.y } }
+    assert menus_y >= 0
+    let after: u64 = 0
+    for it in p.items { if it.y > menus_y && it.text == "Item 0" { after = 1 } }
+    assert after == 1
+    // A short list stays where it is.
+    let p2 = render(b("<nav><ul><li><a href=\"/p\">One</a></li></ul></nav><main><p>body</p></main>"), 160)
+    assert p2.items[0].text == "body"
+}
+
+test "check boxes, radios and menu labels" {
+    let p = render(b("<p><input type=checkbox> <input type=radio> <input type=hidden> <input type=text></p>"), 160)
+    // "[ ]", "( )", nothing, and the field.
+    assert p.items.len() == 5
+    assert p.items[0].text == "["
+    assert p.items[1].text == "]"
+    assert p.items[2].text == "("
+    assert p.items[3].text == ")"
+    assert p.items[4].text == "[______]"
+    // A label whose only field is a check box the page uses to open a menu
+    // goes with it.
+    let p2 = render(b("<input type=checkbox id=c aria-haspopup=\"true\"><label for=\"c\">211 languages</label><p>x</p>"), 160)
+    assert p2.items.len() == 1
+    assert p2.items[0].text == "x"
+    // An ordinary check box keeps its label.
+    let p3 = render(b("<input type=checkbox id=d><label for=\"d\">Tick</label>"), 160)
+    assert p3.items.len() == 3
+    assert p3.items[2].text == "Tick"
+}
+
+test "a run of missing glyphs is one question mark" {
+    // Four Arabic letters the font lacks: one "?", not four.
+    let html = std.bytes.Bytes.new()
+    for _ in 0..4u64 { html.push_bytes([0xD8, 0xA7]) }
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "?"
+    // Two of them stay two.
+    let html2 = std.bytes.Bytes.new()
+    for _ in 0..2u64 { html2.push_bytes([0xD8, 0xA7]) }
+    let p2 = render(html2.view_of(), 160)
+    assert p2.items[0].text == "??"
 }
