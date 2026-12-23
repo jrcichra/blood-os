@@ -1138,13 +1138,10 @@ priv fn Online.pics_dead_retry(mut o: Online, reason: str) -> () needs { bloodos
     if o.pics.raw.len() == 0 && o.pics.next_ans == 0 && o.pics.restarts < 1 && o.pics.todo.len() + o.pics.inflight.len() > 0 {
         o.pics.restarts = o.pics.restarts + 1
         o.pics.no_pipeline = true
-        let i = o.pics.next_ans
-        let m = o.pics.inflight.len()
-        while i < m {
-            let u: str = o.pics.inflight[i].clone()
-            o.pics.todo.push(u)
-        }
-        o.pics.inflight = Vec.new()
+        // Nothing was answered: all of them again, in their order.
+        let again = std.mem.replace<Vec<str>>(mut o.pics.inflight, Vec.new())
+        for u in o.pics.todo { again.push(u.clone()) }
+        o.pics.todo = again
         o.pics.next_ans = 0
         let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
         wipe(move old)
@@ -1267,6 +1264,29 @@ priv fn Online.pics_secure(mut o: Online, now: u64) -> () needs { bloodos.hw.Hw,
     }
 }
 
+/// Opens the sealed bytes of the batch's connection onto `plain`. Answers why
+/// the session broke, "" when it did not; one that ended is dropped.
+priv fn Online.pics_unseal(mut o: Online, bytes: [u8], mut plain: std.bytes.Bytes) -> str needs { bloodos.hw.Hw, std.Unsafe } {
+    let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+    match held {
+        .Some(c) => {
+            let c2 = sealed_plain_into(sealed_feed(c, bytes), mut plain)
+            let wire = std.bytes.Bytes.new()
+            let c3 = sealed_wire_into(c2, mut wire)
+            if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+            match sealed_state(c3) {
+                .Failed { reason } => { let why = reason.clone(); sealed_kill(c3); return why }
+                .Closed => { sealed_kill(c3); return "" }
+                _ => {},
+            }
+            let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, Option.Some(c3))
+            wipe(move put)
+            ""
+        }
+        .None => "",
+    }
+}
+
 /// One turn of the batch on the wire: the GETs that fit go out, the bytes that
 /// came in are fed to the parser of the response being read, and every answer
 /// that is whole is delivered in order.
@@ -1297,8 +1317,15 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         }
         o.pics.inflight.push(url)
     }
-    let data = o.net.recv(o.pics.id)
+    let got = o.net.recv(o.pics.id)
     let dead = o.net.state(o.pics.id) is .PeerClosed | .Closed | .Failed
+    let data = std.bytes.Bytes.new()
+    if !o.pics.https { data.push_bytes(got.view_of()) } else {
+        let why = o.pics_unseal(got.view_of(), mut data)
+        if why.len() > 0 { o.pics_fail(why); return }
+        // A session that has ended brings nothing more.
+        if o.pics.session is .None { dead = true }
+    }
     if data.len() > 0 {
         o.pics.raw.push_bytes(data.view_of())
         o.pics.deadline = o.now_ms() + GET_TIMEOUT

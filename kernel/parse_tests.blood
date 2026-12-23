@@ -1,0 +1,224 @@
+namespace bloodos.parse
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// One node of the shape the reference cases are written in: an element with
+/// its name, attributes and children, or a run of text.
+priv enum CN {
+    El(str, Vec<CA>, Vec<CN>),
+    Tx(str),
+}
+
+priv struct CA { name: str, value: str }
+
+/// Reads the reference cases through std.sys.Fs.
+priv fn read_cases(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    if data.len() == 0 { return .None }
+    .Some(data)
+}
+
+/// Builds the CN shape from one reference tree: ["tag", {attrs}, child, ...].
+priv fn from_json(c: std.json.Cursor) -> Option<CN> fails { std.json.Bad } {
+    let k = c.kind()?
+    if k is .Str { return .Some(.Tx(c.as_str()?)) }
+    if !(k is .Array) { return .None }
+    let name = c.index(0)?.as_str()?
+    let attrs_c = c.index(1)?
+    let attrs: Vec<CA> = Vec.new()
+    // the raw text of the attribute object, so each value can be read with a
+    // fresh cursor: next_field moves the cursor past the field it returns
+    let raw = attrs_c.raw()?
+    let keys: Vec<str> = Vec.new()
+    let f = attrs_c.next_field()?
+    while f is .Some(field) {
+        let key = field.key_str()?
+        keys.push(key)
+        f = attrs_c.next_field()?
+    }
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki].clone()
+        let vc = std.json.Cursor.new(raw)
+        let val = vc.field(key)?.as_str()?
+        attrs.push(CA { name: key, value: val })
+        ki += 1
+    }
+    let kids: Vec<CN> = Vec.new()
+    let i: u64 = 2
+    loop {
+        let child = try { c.index(i)? } catch { _ => break }
+        match from_json(child)? { .Some(v) => kids.push(v), .None => break }
+        i += 1
+    }
+    .Some(.El(name, attrs, kids))
+}
+
+/// Builds the CN shape from the flat dom at node `n`; comments are not compared
+/// because the flat tree keeps none.
+priv fn from_dom(doc: bloodos.dom.Doc, n: u64) -> CN {
+    let attrs: Vec<CA> = Vec.new()
+    let at = doc.attrs_of(n)
+    for a in at { attrs.push(CA { name: a.0.clone(), value: a.1.clone() }) }
+    let kids: Vec<CN> = Vec.new()
+    let ch = doc.children_of(n)
+    for k in ch {
+        if doc.is_element(k) { kids.push(from_dom(doc, k)) }
+        else if doc.is_text(k) { kids.push(.Tx(doc.own_text(k))) }
+    }
+    .El(doc.tag_of(n), attrs, kids)
+}
+
+/// True when two CN shapes are equal: the same name, the same attributes in
+/// the same order, and the same children.
+priv fn same(a: CN, b: CN) -> bool {
+    if a is .El(n1, at1, k1) {
+        if b is .El(n2, at2, k2) {
+            if n1 != n2 { return false }
+            if at1.len() != at2.len() { return false }
+            let i: u64 = 0
+            while i < at1.len() {
+                if at1[i].name != at2[i].name { return false }
+                if at1[i].value != at2[i].value { return false }
+                i += 1
+            }
+            if k1.len() != k2.len() { return false }
+            let j: u64 = 0
+            while j < k1.len() { if !same(k1[j], k2[j]) { return false }; j += 1 }
+            return true
+        }
+        return false
+    }
+    if a is .Tx(t1) {
+        if b is .Tx(t2) { return t1 == t2 }
+        return false
+    }
+    false
+}
+
+/// The html element of a parsed document: the first html in the flat tree.
+priv fn html_of(doc: bloodos.dom.Doc) -> u64 {
+    let hs = doc.find_tags("html")
+    if hs.len() > 0 { hs[0] } else { 0 }
+}
+
+/// A tree in one line, for the report of a case that differs.
+priv fn line_of(doc: bloodos.dom.Doc, n: u64, mut out: std.bytes.Bytes) {
+    if doc.is_text(n) { out.push_str("'"); out.push_str(doc.own_text(n)); out.push_str("'"); return }
+    out.push_str(doc.tag_of(n))
+    out.push_str("(")
+    for k in doc.children_of(n) { line_of(doc, k, mut out); out.push_str(" ") }
+    out.push_str(")")
+}
+
+test "every reference case builds the tree Chromium builds" {
+    provide { std.sys.Host } {
+        let data = match read_cases("test/parse-ref/cases.json") { .Some(d) => d, .None => return }
+        let c = std.json.Cursor.new(data.view_of())
+        let i: u64 = 0
+        let checked: u64 = 0
+        let failed: str = ""
+        let report = std.bytes.Bytes.new()
+        loop {
+            let case_c = try { c.index(i)? } catch { _ => break }
+            let name = try { case_c.field("name")?.as_str()? } catch { _ => break }
+            let html = try { case_c.field("html")?.as_str()? } catch { _ => break }
+            let tree_c = try { case_c.field("tree")? } catch { _ => break }
+            let expected: Option<CN> = try { from_json(tree_c)? } catch { _ => .None }
+            let doc = bloodos.parse.parse_html(b(html).view_of())
+            let got = from_dom(doc, html_of(doc))
+            match expected {
+                .Some(exp) => {
+                    if !same(got, exp) {
+                        report.push_str("${name}\t"); line_of(doc, html_of(doc), mut report); report.push_str("\n")
+                        if failed.len() == 0 { failed = name.clone() }
+                        else { failed = "${failed},${name}" }
+                    }
+                },
+                .None => { if failed.len() == 0 { failed = name.clone() } else { failed = "${failed},${name}" } },
+            }
+            checked += 1
+            i += 1
+        }
+        let _ = try { std.sys.Fs.write("build/parse-fails.txt", std.bytes.Bytes.into_vec(report))? } catch { _ => () }
+        assert checked >= 240
+        assert failed == "" // the names are in build/parse-fails.txt
+    }
+}
+
+test "the quirks flag follows the doctype" {
+    let d = bloodos.parse.parse_html(b("Hello <b>world</b>"))
+    assert d.quirks // no doctype at all
+    let d = bloodos.parse.parse_html(b("<!DOCTYPE html><p>x"))
+    assert !d.quirks // the html doctype
+    let d = bloodos.parse.parse_html(b("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>x"))
+    assert d.quirks // an old one by the standard's list
+    let d = bloodos.parse.parse_html(b("<!DOCTYPE html PUBLIC \"+foo\"><p>x"))
+    assert d.quirks // a public identifier starting with +
+    let d = bloodos.parse.parse_html(b("<!DOCTYPE foo><p>x"))
+    assert d.quirks // a name that is not html
+    let d = bloodos.parse.parse_html(b("<!DOCTYPE html><body>x"))
+    assert !d.quirks
+}
+
+test "text is kept whole up to 1 MiB and cut on a character boundary" {
+    // A run past the cap is cut at MAX_TEXT, on a character boundary.
+    let big = std.bytes.Bytes.new()
+    big.push_str("<p>")
+    for _ in 0..600000u64 { big.push_str("é") } // two bytes a character
+    big.push_str("</p>")
+    let doc = bloodos.parse.parse_html(big.view_of())
+    let ps = doc.find_tags("p")
+    assert ps.len() >= 1
+    let pch = doc.children_of(ps[0])
+    let text = if pch.len() > 0 && doc.is_text(pch[0]) { doc.own_text(pch[0]) } else { "" }
+    assert text.len() <= bloodos.dom.MAX_TEXT
+    assert text.is_char_boundary(text.len())
+}
+
+test "the visible tree is reachable: root then html then head and body" {
+    let doc = bloodos.parse.parse_html(b("<p>hi"))
+    assert doc.count() >= 1
+    // node 0 is the root; the html element hangs from it
+    let root_kids = doc.children_of(0)
+    assert root_kids.len() >= 1
+    assert doc.tag_of(root_kids[0]) == "html"
+    let html = root_kids[0]
+    let tags = doc.children_of(html)
+    let has_head = false
+    let has_body = false
+    for t in tags {
+        let tag = doc.tag_of(t)
+        if tag == "head" { has_head = true }
+        if tag == "body" { has_body = true }
+    }
+    assert has_head && has_body
+}
+
+test "a 1 MiB page parses in under 200 ms" {
+    let html = std.bytes.Bytes.new()
+    html.push_str("<html><head><title>Big</title></head><body>")
+    for i in 0..4000u64 {
+        html.push_str("<p>Paragraph ")
+        html.push_u64(i)
+        html.push_str(" with <a href=\"/x\">a link</a>, <b>bold</b> and some longer text that wraps.</p>")
+        if i % 40 == 0 { html.push_str("<table><tr><td>cell<td>another cell</table>") }
+        if i % 97 == 0 { html.push_str("<b>mis<nested>i</b>") }
+    }
+    for _ in 0..15000u64 { html.push_str("<ul><li>list item with a few words</li></ul>") }
+    html.push_str("</body></html>")
+    let v = html.view_of()
+    let size = v.len()
+    provide { std.sys.Clock.Live } {
+        assert size > 900000 && size < 1300000
+        // The fastest of five: a busy computer slows some, a slow parser all.
+        let best = 1000000000000
+        for _ in 0..5u64 {
+            let t0 = std.sys.Clock.now()
+            let doc = bloodos.parse.parse_html(v)
+            best = std.num.min(best, std.sys.Clock.now() - t0)
+            assert html_of(doc) > 0 && doc.tag_of(html_of(doc)) == "html"
+        }
+        assert best < 200000000
+    }
+}

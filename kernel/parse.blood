@@ -1,0 +1,2111 @@
+/// The HTML parser: the tokenizer and the tree construction of the HTML
+/// standard, so a damaged page builds the tree a browser builds. Input is any
+/// bytes from the web: hostile, truncated, misnested, full of NULs and bad
+/// UTF-8. Nothing here traps: every index, slice and count is guarded, the
+/// formatting list and the adoption loops are capped, and text is capped at
+/// bloodos.dom.MAX_TEXT (1 MiB) and cut on a character boundary, never inside
+/// a character.
+namespace bloodos.parse
+
+
+/// One attribute of a tag: a name and the value it was given.
+priv struct Attr {
+    name: str,
+    value: str,
+}
+
+/// `s` cut at bloodos.dom.MAX_TEXT on a character boundary, never inside one.
+priv fn cut(s: str) -> str {
+    if s.len() <= bloodos.dom.MAX_TEXT { return s.clone() }
+    s[0..s.floor_char_boundary(bloodos.dom.MAX_TEXT)].clone()
+}
+
+// ---------------------------------------------------------------- tokens
+
+priv const T_TEXT: u64 = 0
+priv const T_START: u64 = 1
+priv const T_END: u64 = 2
+priv const T_COMMENT: u64 = 3
+priv const T_DOCTYPE: u64 = 4
+priv const T_EOF: u64 = 5
+
+/// One token: a tag (start or end) with its name and attributes, a run of
+/// text, a comment, a doctype, or the end of the input.
+priv struct Tok {
+    kind: u64,
+    name: str,
+    text: str,
+    attrs: Vec<Attr>,
+    self_closing: bool,
+    quirks: bool,
+}
+
+// ---------------------------------------------------------------- modes
+
+priv const M_INITIAL: u64 = 0
+priv const M_BEFORE_HEAD: u64 = 2
+priv const M_IN_HEAD: u64 = 3
+priv const M_AFTER_HEAD: u64 = 4
+priv const M_IN_BODY: u64 = 5
+priv const M_TEXT: u64 = 6
+priv const M_IN_TABLE: u64 = 7
+priv const M_IN_TABLE_BODY: u64 = 8
+priv const M_IN_ROW: u64 = 9
+priv const M_IN_CELL: u64 = 10
+priv const M_IN_CAPTION: u64 = 11
+priv const M_IN_COLUMN_GROUP: u64 = 12
+priv const M_AFTER_BODY: u64 = 15
+priv const M_AFTER_AFTER_BODY: u64 = 16
+
+// ---------------------------------------------------------------- arena
+
+/// One node of the tree being built. The parser keeps the tree in a flat
+/// array and turns it into a bloodos.dom.Doc at the end, so tree surgery
+/// (the adoption agency, foster parenting) is index juggling.
+priv struct NodeRec {
+    kind: u64,            // 0 element, 1 text, 2 comment, 3 document
+    name: str,
+    text: str,
+    attrs: Vec<Attr>,
+    kids: Vec<u64>,
+    parent: u64,
+}
+
+priv const K_EL: u64 = 0
+priv const K_TEXT: u64 = 1
+priv const K_CMT: u64 = 2
+priv const K_DOC: u64 = 3
+
+/// The parser state: the input, the tokenizer cursor, the tree, the stack of
+/// open elements, the list of active formatting elements and the insertion
+/// mode. `run` accumulates a run of text characters; `flush` turns it into a
+/// text token. `raw_kind` says the tokenizer is inside raw text: 1 raw text,
+/// 2 escapable raw text, 3 plaintext.
+priv struct P {
+    html: [u8],
+    n: u64,
+    i: u64,
+    nodes: Vec<NodeRec>,
+    stack: Vec<u64>,
+    fmt: Vec<u64>,
+    /// The cell each of them was opened in, NONE outside of all.
+    fcell: Vec<u64>,
+    /// True while what stands right in a table goes in front of it.
+    foster: bool,
+    /// The form that is open, NONE when none is.
+    form: u64,
+    mode: u64,
+    quirks: bool,
+    run: std.bytes.Bytes,
+    run_live: bool,
+    raw_kind: u64,
+    raw_name: str,
+    // raw text state for the script escape states
+    esc: u64,
+    saved_mode: u64,
+    done: bool,
+}
+
+// limits that keep hostile input linear and bounded
+priv const MAX_NODES: u64 = 131000          // a list of 131072 would double again
+priv const FLAT_DEPTH: u64 = 200           // deeper elements become neighbours
+priv const MAX_DEPTH: u64 = 512            // open elements, as in Chromium
+priv const MAX_FMT: u64 = 768             // list of active formatting elements
+priv const MAX_ATTRS: u64 = 100000        // attributes on one tag
+priv const MAX_ADOPT: u64 = 10000         // adoption agency inner loop steps
+
+// ---------------------------------------------------------------- tables
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// True for one of the four white space characters the standard lists.
+priv fn is_ws(c: u8) -> bool { c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20 }
+
+priv fn lower_b(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// True when `name` is a void element: it is inserted but never left open.
+priv fn is_void(name: str) -> bool {
+    name == "area" || name == "base" || name == "basefont" || name == "bgsound"
+        || name == "br" || name == "col" || name == "embed" || name == "frame"
+        || name == "hr" || name == "img" || name == "input" || name == "keygen"
+        || name == "link" || name == "meta" || name == "param" || name == "source"
+        || name == "track" || name == "wbr"
+}
+
+/// True when `name` is in the special category: the elements the adoption
+/// agency and the scope rules treat as blocks.
+priv fn is_special(name: str) -> bool {
+    if is_void(name) { return false }
+    name == "address" || name == "applet" || name == "article" || name == "aside"
+        || name == "base" || name == "basefont" || name == "bgsound"
+        || name == "blockquote" || name == "body" || name == "button"
+        || name == "caption" || name == "center" || name == "col" || name == "colgroup"
+        || name == "dd" || name == "details" || name == "dir" || name == "div"
+        || name == "dl" || name == "dt" || name == "embed" || name == "fieldset"
+        || name == "figcaption" || name == "figure" || name == "footer" || name == "form"
+        || name == "frame" || name == "frameset" || name == "h1" || name == "h2"
+        || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "head"
+        || name == "header" || name == "hgroup" || name == "hr" || name == "html"
+        || name == "iframe" || name == "input" || name == "keygen" || name == "li"
+        || name == "link" || name == "listing" || name == "main" || name == "marquee"
+        || name == "menu" || name == "meta" || name == "nav" || name == "noembed"
+        || name == "noframes" || name == "noscript" || name == "object" || name == "ol"
+        || name == "p" || name == "plaintext" || name == "pre" || name == "script"
+        || name == "section" || name == "select" || name == "source" || name == "style"
+        || name == "summary" || name == "table" || name == "tbody" || name == "td"
+        || name == "template" || name == "textarea" || name == "tfoot" || name == "th"
+        || name == "thead" || name == "title" || name == "tr" || name == "track"
+        || name == "ul" || name == "xmp"
+}
+
+/// True when `name` is one of the formatting elements the adoption agency
+/// reconstructs.
+priv fn is_formatting(name: str) -> bool {
+    name == "a" || name == "b" || name == "big" || name == "code" || name == "em"
+        || name == "font" || name == "i" || name == "nobr" || name == "s" || name == "small"
+        || name == "strike" || name == "strong" || name == "tt" || name == "u"
+}
+
+/// True when `name` is a block element that closes an open paragraph.
+priv fn is_block_name(name: str) -> bool {
+    name == "address" || name == "article" || name == "aside" || name == "blockquote"
+        || name == "center" || name == "details" || name == "dialog" || name == "dir"
+        || name == "div" || name == "dl" || name == "fieldset" || name == "figcaption"
+        || name == "figure" || name == "footer" || name == "header" || name == "hgroup"
+        || name == "main" || name == "menu" || name == "nav" || name == "ol"
+        || name == "section" || name == "summary" || name == "ul"
+}
+
+/// True when `name` is a heading element.
+priv fn is_heading(name: str) -> bool {
+    name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+/// True when `name` is one of the elements whose content is raw text: no
+/// markup, just characters.
+priv fn is_raw_name(name: str) -> bool {
+    name == "script" || name == "style" || name == "xmp" || name == "iframe"
+        || name == "noembed" || name == "noframes"
+}
+
+/// True when `name` is one of the elements whose content is escapable raw
+/// text: raw text, but character references are decoded.
+priv fn is_rcdata_name(name: str) -> bool { name == "textarea" || name == "title" }
+
+/// True while inside svg or math: foreign content keeps its own rules, so
+/// title and style in there are ordinary elements rather than raw text.
+priv fn in_foreign(p: P) -> bool {
+    let i: u64 = 0
+    while i < p.stack.len() {
+        let nm = node_name(p, p.stack[i])
+        if nm == "svg" || nm == "math" { return true }
+        i += 1
+    }
+    false
+}
+
+/// True when `name` is a scope boundary. `list` adds the list-item
+/// boundaries, `button` the button ones.
+priv fn is_boundary(name: str, list: bool, button: bool) -> bool {
+    if name == "applet" || name == "caption" || name == "html" || name == "table"
+        || name == "td" || name == "th" || name == "marquee" || name == "object" || name == "select"
+        || name == "template" { return true }
+    if list && (name == "ol" || name == "ul" || name == "menu") { return true }
+    if button && name == "button" { return true }
+    false
+}
+
+// ---------------------------------------------------------------- UTF-8
+
+/// Decodes one UTF-8 sequence at `b[i]`, returning the code point and the
+/// number of bytes it takes, or (0, 1) when the sequence is not valid.
+priv fn utf8_at(b: [u8], i: u64) -> (u64, u64) {
+    let n = b.len()
+    if i >= n { return (0, 1) }
+    let b0 = b[i]
+    if b0 < 0x80 { return (b0.to_u64(), 1) }
+    if b0 < 0xC0 { return (0, 1) }
+    if b0 < 0xE0 {
+        if i + 1 >= n { return (0, 1) }
+        let b1 = b[i + 1]
+        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F)
+        if cp < 0x80 { return (0, 1) }
+        return (cp, 2)
+    }
+    if b0 < 0xF0 {
+        if i + 2 >= n { return (0, 1) }
+        let b1 = b[i + 1]
+        let b2 = b[i + 2]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x0F) << 12) | ((b1.to_u64() & 0x3F) << 6) | (b2.to_u64() & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
+        return (cp, 3)
+    }
+    if b0 < 0xF8 {
+        if i + 3 >= n { return (0, 1) }
+        let b1 = b[i + 1]
+        let b2 = b[i + 2]
+        let b3 = b[i + 3]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x07) << 18) | ((b1.to_u64() & 0x3F) << 12)
+            | ((b2.to_u64() & 0x3F) << 6) | (b3.to_u64() & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
+        return (cp, 4)
+    }
+    (0, 1)
+}
+
+/// Appends the code point `cp` as UTF-8 to `out`.
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Turns the raw bytes `b` into a str: valid UTF-8 is kept, every invalid byte
+/// becomes U+FFFD. Never fails, never cuts inside a character.
+priv fn lossy(b: std.bytes.Bytes) -> str {
+    let v = b.view_of()
+    let out = std.bytes.Bytes.new()
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        let (cp, w) = utf8_at(v, i)
+        if w == 1 && cp == 0 {
+            push_cp(mut out, 0xFFFD)
+            i += 1
+            continue
+        }
+        for k in i..(i + w) { out.push_byte(v[k]) }
+        i += w
+    }
+    out.to_str() ?? ""
+}
+
+/// The code point a Windows-1252 byte 0x80..0x9F stands for, or 0 when the
+/// byte is undefined there.
+priv fn cp1252_of(b: u64) -> u64 {
+    match b {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E,
+        0x85 => 0x2026, 0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6,
+        0x89 => 0x2030, 0x8A => 0x0160, 0x8B => 0x2039, 0x8C => 0x0152,
+        0x8E => 0x017D, 0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C,
+        0x94 => 0x201D, 0x95 => 0x2022, 0x96 => 0x2013, 0x97 => 0x2014,
+        0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161, 0x9B => 0x203A,
+        0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        _ => 0,
+    }
+}
+// ---------------------------------------------------------------- entities
+
+/// One named character reference: the name as written and the code point it
+/// stands for.
+priv struct Ent { pub name: str, pub cp: u64 }
+
+/// The named character references that expand without a semicolon: the
+/// standard's list.
+priv const NO_SEMI: [Ent; 89] = [
+    Ent { name: "AElig", cp: 0xC6 }, Ent { name: "AMP", cp: 0x26 },
+    Ent { name: "Acirc", cp: 0xC2 }, Ent { name: "Aacute", cp: 0xC1 },
+    Ent { name: "Agrave", cp: 0xC0 }, Ent { name: "Aring", cp: 0xC5 },
+    Ent { name: "Atilde", cp: 0xC3 }, Ent { name: "Ccedil", cp: 0xC7 },
+    Ent { name: "ETH", cp: 0xD0 }, Ent { name: "Eacute", cp: 0xC9 },
+    Ent { name: "Ecirc", cp: 0xCA }, Ent { name: "Egrave", cp: 0xC8 },
+    Ent { name: "Iacute", cp: 0xCD }, Ent { name: "Icirc", cp: 0xCE },
+    Ent { name: "Igrave", cp: 0xCB }, Ent { name: "THORN", cp: 0xDE },
+    Ent { name: "Uacute", cp: 0xDA }, Ent { name: "Ucirc", cp: 0xDB },
+    Ent { name: "Ugrave", cp: 0xD9 }, Ent { name: "Yacute", cp: 0xDD },
+    Ent { name: "aacute", cp: 0xE1 }, Ent { name: "acirc", cp: 0xE2 },
+    Ent { name: "acute", cp: 0xB4 }, Ent { name: "aelig", cp: 0xE6 },
+    Ent { name: "agrave", cp: 0xE0 }, Ent { name: "amp", cp: 0x26 },
+    Ent { name: "aring", cp: 0xE5 }, Ent { name: "atilde", cp: 0xE3 },
+    Ent { name: "auml", cp: 0xE4 }, Ent { name: "brvbar", cp: 0xA6 },
+    Ent { name: "ccedil", cp: 0xE7 }, Ent { name: "cedil", cp: 0xB8 },
+    Ent { name: "cent", cp: 0xA2 }, Ent { name: "copy", cp: 0xA9 },
+    Ent { name: "curren", cp: 0xA4 }, Ent { name: "deg", cp: 0xB0 },
+    Ent { name: "divide", cp: 0xF7 }, Ent { name: "eacute", cp: 0xE9 },
+    Ent { name: "ecirc", cp: 0xEA }, Ent { name: "egrave", cp: 0xE8 },
+    Ent { name: "eth", cp: 0xF0 }, Ent { name: "euml", cp: 0xEB },
+    Ent { name: "frac12", cp: 0xBD }, Ent { name: "frac14", cp: 0xBC },
+    Ent { name: "frac34", cp: 0xBE }, Ent { name: "gt", cp: 0x3E },
+    Ent { name: "iacute", cp: 0xED }, Ent { name: "icirc", cp: 0xEE },
+    Ent { name: "iexcl", cp: 0xA1 }, Ent { name: "igrave", cp: 0xEC },
+    Ent { name: "iquest", cp: 0xBF }, Ent { name: "iuml", cp: 0xEF },
+    Ent { name: "laquo", cp: 0xAB }, Ent { name: "lt", cp: 0x3C },
+    Ent { name: "macr", cp: 0xAF }, Ent { name: "micro", cp: 0xB5 },
+    Ent { name: "middot", cp: 0xB7 }, Ent { name: "nbsp", cp: 0xA0 },
+    Ent { name: "not", cp: 0xAC }, Ent { name: "nshy", cp: 0xAD },
+    Ent { name: "oacute", cp: 0xF3 }, Ent { name: "ocirc", cp: 0xF4 },
+    Ent { name: "ograve", cp: 0xF2 }, Ent { name: "ordf", cp: 0xAA },
+    Ent { name: "ordm", cp: 0xBA }, Ent { name: "oslash", cp: 0xF8 },
+    Ent { name: "otilde", cp: 0xF5 }, Ent { name: "ouml", cp: 0xF6 },
+    Ent { name: "para", cp: 0xB6 }, Ent { name: "plusmn", cp: 0xB1 },
+    Ent { name: "pound", cp: 0xA3 }, Ent { name: "raquo", cp: 0xBB },
+    Ent { name: "reg", cp: 0xAE }, Ent { name: "sect", cp: 0xA7 },
+    Ent { name: "shy", cp: 0xAD }, Ent { name: "sup1", cp: 0xB9 },
+    Ent { name: "sup2", cp: 0xB2 }, Ent { name: "sup3", cp: 0xB3 },
+    Ent { name: "szlig", cp: 0xDF }, Ent { name: "thorn", cp: 0xFE },
+    Ent { name: "times", cp: 0xD7 }, Ent { name: "uacute", cp: 0xFA },
+    Ent { name: "ucirc", cp: 0xFB }, Ent { name: "ugrave", cp: 0xF9 },
+    Ent { name: "uml", cp: 0xA8 }, Ent { name: "uuml", cp: 0xFC },
+    Ent { name: "yacute", cp: 0xFD }, Ent { name: "yen", cp: 0xA5 },
+    Ent { name: "yuml", cp: 0xFF },
+]
+
+/// The named character references that expand only with a semicolon: the
+/// common ones beyond the list above.
+priv const EXTRA_SEMI: [Ent; 48] = [
+    Ent { name: "quot", cp: 0x22 }, Ent { name: "apos", cp: 0x27 },
+    Ent { name: "trade", cp: 0x2122 }, Ent { name: "hellip", cp: 0x2026 },
+    Ent { name: "mdash", cp: 0x2014 }, Ent { name: "ndash", cp: 0x2013 },
+    Ent { name: "bull", cp: 0x2022 }, Ent { name: "dagger", cp: 0x2020 },
+    Ent { name: "Dagger", cp: 0x2021 }, Ent { name: "permil", cp: 0x2030 },
+    Ent { name: "lsaquo", cp: 0x2039 }, Ent { name: "rsaquo", cp: 0x203A },
+    Ent { name: "lsquo", cp: 0x2018 }, Ent { name: "rsquo", cp: 0x2019 },
+    Ent { name: "ldquo", cp: 0x201C }, Ent { name: "rdquo", cp: 0x201D },
+    Ent { name: "oline", cp: 0x203E }, Ent { name: "frasl", cp: 0x2044 },
+    Ent { name: "euro", cp: 0x20AC }, Ent { name: "image", cp: 0x2111 },
+    Ent { name: "weierp", cp: 0x2118 }, Ent { name: "real", cp: 0x211C },
+    Ent { name: "alpha", cp: 0x3B1 }, Ent { name: "beta", cp: 0x3B2 },
+    Ent { name: "gamma", cp: 0x3B3 }, Ent { name: "delta", cp: 0x3B4 },
+    Ent { name: "epsilon", cp: 0x3B5 }, Ent { name: "zeta", cp: 0x3B6 },
+    Ent { name: "eta", cp: 0x3B7 }, Ent { name: "theta", cp: 0x3B8 },
+    Ent { name: "iota", cp: 0x3B9 }, Ent { name: "kappa", cp: 0x3BA },
+    Ent { name: "lambda", cp: 0x3BB }, Ent { name: "mu", cp: 0x3BC },
+    Ent { name: "nu", cp: 0x3BD }, Ent { name: "xi", cp: 0x3BE },
+    Ent { name: "pi", cp: 0x3C0 }, Ent { name: "rho", cp: 0x3C1 },
+    Ent { name: "sigma", cp: 0x3C3 }, Ent { name: "tau", cp: 0x3C4 },
+    Ent { name: "upsilon", cp: 0x3C5 }, Ent { name: "phi", cp: 0x3C6 },
+    Ent { name: "chi", cp: 0x3C7 }, Ent { name: "psi", cp: 0x3C8 },
+    Ent { name: "omega", cp: 0x3C9 }, Ent { name: "minus", cp: 0x2212 },
+    Ent { name: "lowast", cp: 0x2217 }, Ent { name: "plus", cp: 0x2B },
+]
+
+/// Looks `name` up in the tables that expand with a semicolon. Returns the
+/// code point, or 0xFFFFFFFFFFFFFFFF when there is no match.
+priv fn ent_semi(name: str) -> u64 {
+    for e in EXTRA_SEMI { if e.name == name { return e.cp } }
+    for e in NO_SEMI { if e.name == name { return e.cp } }
+    0xFFFFFFFFFFFFFFFF
+}
+
+/// Looks `name` up in the list that expands without a semicolon. Returns the
+/// code point, or 0xFFFFFFFFFFFFFFFF when there is no match.
+priv fn ent_nosemi(name: str) -> u64 {
+    for e in NO_SEMI { if e.name == name { return e.cp } }
+    0xFFFFFFFFFFFFFFFF
+}
+
+/// The code point a numeric reference stands for, applying the standard's
+/// replacements: 0, a surrogate or a number past 0x10FFFF gives U+FFFD, and
+/// 0x80..0x9F gives the Windows-1252 code point (the byte itself when
+/// undefined there).
+priv fn numeric_cp(num: u64) -> u64 {
+    if num == 0 { return 0xFFFD }
+    if num >= 0xD800 && num <= 0xDFFF { return 0xFFFD }
+    if num > 0x10FFFF { return 0xFFFD }
+    if num >= 0x80 && num <= 0x9F {
+        let m = cp1252_of(num)
+        if m == 0 { return num }
+        return m
+    }
+    num
+}
+
+/// Decodes the character reference at `p.html[p.at]` (which is '&'). Returns
+/// the position after the reference and the code point, or 0xFFFFFFFFFFFFFFFF for a
+/// literal ampersand (the caller then keeps the '&' and moves on one byte).
+/// `in_attr` adds the ambiguous-ampersand rule: in an attribute value, a
+/// reference without a semicolon does not expand when the next character is
+/// '=' or an alphanumeric.
+priv fn entity_at(html: [u8], n: u64, at: u64, in_attr: bool) -> (u64, u64) {
+    if at + 1 >= n { return (at + 1, 0xFFFFFFFFFFFFFFFF) }
+    let c1 = html[at + 1]
+    if c1 == '#' {
+        let j = at + 2
+        let hex = false
+        if j < n && (html[j] == 'x' || html[j] == 'X') { hex = true; j += 1 }
+        let dstart = j
+        let acc: u64 = 0
+        let count: u64 = 0
+        while j < n {
+            let c = html[j]
+            let d = if hex {
+                if c >= '0' && c <= '9' { c.to_u64() - 0x30 }
+                else if c >= 'a' && c <= 'f' { c.to_u64() - 0x61 + 10 }
+                else if c >= 'A' && c <= 'F' { c.to_u64() - 0x41 + 10 }
+                else { 999 }
+            } else if is_digit(c) { c.to_u64() - 0x30 } else { 999 }
+            if d == 999 { break }
+            if count < 7 { acc = acc * (if hex { 16 } else { 10 }) + d }
+            count += 1
+            j += 1
+        }
+        if count == 0 { return (at + 1, 0xFFFFFFFFFFFFFFFF) }
+        let semi = j < n && html[j] == ';'
+        if semi { j += 1 }
+        return (j, numeric_cp(acc))
+    }
+    if !is_alpha(c1) { return (at + 1, 0xFFFFFFFFFFFFFFFF) }
+    // read the alphanumeric run, up to 32 bytes
+    let j = at + 1
+    while j < n && j < at + 33 {
+        let c = html[j]
+        if is_alpha(c) || is_digit(c) { j += 1 } else { break }
+    }
+    let rb = std.bytes.Bytes.new()
+    for k in (at + 1)..j { rb.push_byte(html[k]) }
+    let run = rb.to_str() ?? ""
+    // with a semicolon: the whole run must be a known name
+    if j < n && html[j] == ';' {
+        let cp = ent_semi(run)
+        if cp != 0xFFFFFFFFFFFFFFFF { return (j + 1, cp) }
+    }
+    // without: the longest prefix in the no-semicolon list
+    let best: u64 = 0xFFFFFFFFFFFFFFFF
+    let blen: u64 = 0
+    for l in 1..=(j - (at + 1)) {
+        let nb = std.bytes.Bytes.new()
+        for k in (at + 1)..(at + 1 + l) { nb.push_byte(html[k]) }
+        let cand = nb.to_str() ?? ""
+        let cp = ent_nosemi(cand)
+        if cp != 0xFFFFFFFFFFFFFFFF { best = cp; blen = l }
+    }
+    if blen == 0 { return (at + 1, 0xFFFFFFFFFFFFFFFF) }
+    let after = at + 1 + blen
+    if in_attr && after < n {
+        let nc = html[after]
+        if nc == '=' || is_alpha(nc) || is_digit(nc) { return (at + 1, 0xFFFFFFFFFFFFFFFF) }
+    }
+    return (after, best)
+}
+
+// ---------------------------------------------------------------- tokenizer
+
+/// True when the bytes at `html[from..]` are `name`, compared without case.
+priv fn ci_at(html: [u8], n: u64, from: u64, name: str) -> bool {
+    let nl = name.len()
+    if from + nl > n { return false }
+    let i: u64 = 0
+    while i < nl {
+        if lower_b(html[from + i]) != lower_b(name.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The token for the end of the input.
+priv fn tok_eof() -> Tok {
+    Tok { kind: T_EOF, name: "", text: "", attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// Flushes the accumulated run as one text token. The caller has moved `p.i`
+/// to where the run stopped.
+priv fn flush_run(mut p: P) -> Tok {
+    p.run_live = false
+    let t = lossy(p.run)
+    p.run.clear()
+    Tok { kind: T_TEXT, name: "", text: t, attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// Reads a quoted string (a doctype identifier) up to the matching quote.
+priv fn quoted_string(mut p: P) -> str {
+    while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+    if p.i >= p.n { return "" }
+    let q = p.html[p.i]
+    if q != '"' && q != '\'' { return "" }
+    p.i += 1
+    let vb = std.bytes.Bytes.new()
+    while p.i < p.n {
+        let c = p.html[p.i]
+        p.i += 1
+        if c == q { break }
+        vb.push_byte(c)
+    }
+    lossy(vb)
+}
+
+/// True when the doctype `name` with public identifier `pub` puts the document
+/// in quirks mode: a name that is not html, a public identifier that starts
+/// with "+" or that the standard lists as old.
+priv fn doctype_quirks(name: str, pubid: str) -> bool {
+    if name != "html" { return true }
+    if pubid.starts_with("+") { return true }
+    pubid == "-//W3C//DTD HTML 3.2 Final//EN" || pubid == "-//W3C//DTD HTML 3.2//EN"
+        || pubid == "-//W3C//DTD HTML 4.01 Frameset//EN"
+        || pubid == "-//W3C//DTD HTML 4.01 Transitional//EN"
+        || pubid == "-//W3C//DTD XHTML 1.0 Frameset//EN"
+        || pubid == "-//W3C//DTD XHTML 1.0 Transitional//EN"
+        || pubid == "-//W3C//DTD HTML 4.01 Frameset//EN "
+        || pubid == "-//IETF//DTD HTML 3.2//EN"
+        || pubid == "-//IETF//DTD HTML 2.00//EN"
+}
+
+/// The doctype token at `p.html[p.i..]`, which starts after `<!DOCTYPE`.
+priv fn parse_doctype(mut p: P) -> Tok {
+    while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+    let nb = std.bytes.Bytes.new()
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if is_ws(c) || c == '>' { break }
+        nb.push_byte(lower_b(c))
+        p.i += 1
+    }
+    let name = lossy(nb)
+    let pubid = ""
+    let sysid = ""
+    loop {
+        while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+        if ci_at(p.html, p.n, p.i, "PUBLIC") {
+            p.i += 6
+            pubid = quoted_string(mut p)
+            continue
+        }
+        if ci_at(p.html, p.n, p.i, "SYSTEM") {
+            p.i += 6
+            sysid = quoted_string(mut p)
+            continue
+        }
+        break
+    }
+    while p.i < p.n && p.html[p.i] != '>' { p.i += 1 }
+    if p.i < p.n { p.i += 1 }
+    let quirks = doctype_quirks(name, pubid)
+    Tok { kind: T_DOCTYPE, name, text: "${pubid} ${sysid}", attrs: Vec.new(), self_closing: false, quirks }
+}
+
+/// The comment token at `p.html[p.i..]`, which starts after `<!--`.
+priv fn parse_comment(mut p: P) -> Tok {
+    let cb = std.bytes.Bytes.new()
+    // `<!-->` is an empty comment
+    if p.i < p.n && p.html[p.i] == '>' { p.i += 1; return Tok { kind: T_COMMENT, name: "", text: "", attrs: Vec.new(), self_closing: false, quirks: false } }
+    // st: 0 content, 1 saw one dash, 2 saw two dashes
+    let st: u64 = 0
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if st == 0 {
+            if c == '-' { st = 1; p.i += 1; continue }
+            if c == 0 { push_cp(mut cb, 0xFFFD); p.i += 1; continue }
+            cb.push_byte(c)
+            p.i += 1
+        } else if st == 1 {
+            if c == '-' { st = 2; p.i += 1; continue }
+            if c == '>' { p.i += 1; break }
+            cb.push_byte('-')
+            st = 0
+        } else {
+            if c == '>' { p.i += 1; break }
+            if c == '-' { cb.push_byte('-'); p.i += 1; continue }
+            cb.push_byte('-')
+            cb.push_byte('-')
+            st = 0
+        }
+    }
+    Tok { kind: T_COMMENT, name: "", text: lossy(cb), attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// The bogus comment token to the next `>`, starting at `p.html[p.i..]`.
+priv fn parse_bogus(mut p: P) -> Tok {
+    let cb = std.bytes.Bytes.new()
+    while p.i < p.n {
+        let c = p.html[p.i]
+        p.i += 1
+        if c == '>' { break }
+        if c == 0 { push_cp(mut cb, 0xFFFD); continue }
+        cb.push_byte(c)
+    }
+    Tok { kind: T_COMMENT, name: "", text: lossy(cb), attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// One attribute value, at `p.html[p.i..]`: quoted or unquoted, with character
+/// references decoded.
+priv fn parse_attr_value(mut p: P) -> str {
+    if p.i >= p.n { return "" }
+    let q = p.html[p.i]
+    let quoted = q == '"' || q == '\''
+    if quoted { p.i += 1 }
+    let vb = std.bytes.Bytes.new()
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if quoted {
+            if c == q { p.i += 1; break }
+        } else {
+            if is_ws(c) || c == '>' { break }
+        }
+        if c == '&' {
+            let (after, cp) = entity_at(p.html, p.n, p.i, true)
+            if cp == 0xFFFFFFFFFFFFFFFF { vb.push_byte('&'); p.i += 1 } else { push_cp(mut vb, cp); p.i = after }
+            continue
+        }
+        if c == 0 { push_cp(mut vb, 0xFFFD); p.i += 1; continue }
+        vb.push_byte(c)
+        p.i += 1
+    }
+    lossy(vb)
+}
+
+/// True when `attrs` already holds `name`: the first of two equal names wins.
+priv fn has_attr(attrs: [Attr], name: str) -> bool {
+    for a in attrs { if a.name == name { return true } }
+    false
+}
+
+/// The start tag token at `p.html[p.i] == '<'`. A tag left open at the end of
+/// the input is emitted with the name and attributes read so far, as the page
+/// has always shown it.
+priv fn parse_start_tag(mut p: P) -> Tok {
+    p.i += 1
+    let nb = std.bytes.Bytes.new()
+    let ended = false
+    let closed = false
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if is_ws(c) { p.i += 1; ended = true; break }
+        if c == '>' { p.i += 1; ended = true; closed = true; break }
+        if c == '/' { p.i += 1; ended = true; break }
+        if c == 0 { push_cp(mut nb, 0xFFFD); p.i += 1; continue }
+        nb.push_byte(lower_b(c))
+        p.i += 1
+    }
+    let name = lossy(nb)
+    let attrs: Vec<Attr> = Vec.new()
+    let self_closing = false
+    let saw_gt = closed
+    while !closed && p.i < p.n {
+        while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+        if p.i >= p.n { break }
+        let c = p.html[p.i]
+        if c == '>' { p.i += 1; saw_gt = true; break }
+        if c == '/' {
+            p.i += 1
+            if p.i < p.n && p.html[p.i] == '>' { self_closing = true; p.i += 1; saw_gt = true; break }
+            continue
+        }
+        if attrs.len() >= MAX_ATTRS {
+            // drop the rest of the tag but still close it
+            while p.i < p.n && p.html[p.i] != '>' { p.i += 1 }
+            if p.i < p.n { p.i += 1; saw_gt = true }
+            break
+        }
+        let ab = std.bytes.Bytes.new()
+        while p.i < p.n {
+            let c2 = p.html[p.i]
+            if is_ws(c2) || c2 == '=' || c2 == '>' || c2 == '/' { break }
+            if c2 == 0 { push_cp(mut ab, 0xFFFD); p.i += 1; continue }
+            ab.push_byte(lower_b(c2))
+            p.i += 1
+        }
+        let aname = lossy(ab)
+        while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+        if p.i < p.n && p.html[p.i] == '=' {
+            p.i += 1
+            while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+            let v = parse_attr_value(mut p)
+            if aname.len() > 0 && !has_attr(attrs.view_of(), aname) {
+                attrs.push(Attr { name: aname, value: v })
+            }
+        } else if aname.len() > 0 && !has_attr(attrs.view_of(), aname) {
+            attrs.push(Attr { name: aname, value: "" })
+        }
+    }
+    // An unterminated tag at end of input (no '>' before EOF) is dropped, as
+    // the standard's eof-in-tag rule does; everything up to EOF was consumed.
+    if !saw_gt { return tok_eof() }
+    if !in_foreign(p) {
+        if is_raw_name(name) { p.raw_kind = 1; p.raw_name = name.clone(); p.esc = 0 }
+        else if is_rcdata_name(name) { p.raw_kind = 2; p.raw_name = name.clone(); p.esc = 0 }
+        else if name == "plaintext" { p.raw_kind = 3; p.raw_name = name.clone(); p.esc = 0 }
+    }
+    Tok { kind: T_START, name, text: "", attrs, self_closing, quirks: false }
+}
+
+/// The end tag token at `p.html[p.i..] == '</'`. An unterminated tag at the
+/// end of the input is dropped.
+priv fn parse_end_tag(mut p: P) -> Tok {
+    p.i += 2
+    let nb = std.bytes.Bytes.new()
+    let ended = false
+    let closed = false
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if is_ws(c) { p.i += 1; ended = true; break }
+        if c == '>' { p.i += 1; ended = true; closed = true; break }
+        if c == '/' { p.i += 1; ended = true; break }
+        if c == 0 { push_cp(mut nb, 0xFFFD); p.i += 1; continue }
+        nb.push_byte(lower_b(c))
+        p.i += 1
+    }
+    if !ended { return tok_eof() }
+    let name = lossy(nb)
+    // an end tag may carry junk up to the '>', but only when it did not close
+    if !closed {
+        let saw_gt = false
+        while p.i < p.n {
+            while p.i < p.n && is_ws(p.html[p.i]) { p.i += 1 }
+            if p.i >= p.n { return tok_eof() }
+            if p.html[p.i] == '>' { p.i += 1; break }
+            p.i += 1
+        }
+    }
+    Tok { kind: T_END, name, text: "", attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// Scans raw text (script, style, xmp, iframe, noembed, noframes), escapable
+/// raw text (textarea, title) or plaintext, and returns its text. The script
+/// escape states keep `<!--<script></script>-->` inside the script, as the
+/// standard says.
+priv fn scan_raw(mut p: P) -> Tok {
+    let kind = p.raw_kind
+    let name = p.raw_name
+    let name_len = name.len()
+    let start = p.i
+    let out = std.bytes.Bytes.new()
+    if kind == 3 {
+        p.i = p.n
+        let t = lossy_of_range(p.html, start, p.n)
+        p.raw_kind = 0
+        p.raw_name = ""
+        return Tok { kind: T_TEXT, name: "", text: t, attrs: Vec.new(), self_closing: false, quirks: false }
+    }
+    let esc = p.esc
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if c == '<' && p.i + 1 < p.n && p.html[p.i + 1] == '/' {
+            if ci_at(p.html, p.n, p.i + 2, name) {
+                let after = p.i + 2 + name_len
+                let b = if after >= p.n { true }
+                    else { is_ws(p.html[after]) || p.html[after] == '>' || p.html[after] == '/' }
+                if b {
+                    if kind == 1 && esc == 2 {
+                        // double-escaped: the end tag drops back to escaped
+                        esc = 1
+                        for k in p.i..after { out.push_byte(p.html[k]) }
+                        p.i = after
+                        continue
+                    }
+                    p.raw_kind = 0
+                    p.raw_name = ""
+                    p.esc = 0
+                    let t = lossy(out)
+                    return Tok { kind: T_TEXT, name: "", text: t, attrs: Vec.new(), self_closing: false, quirks: false }
+                }
+            }
+            out.push_byte('<')
+            p.i += 1
+            continue
+        }
+        if c == '<' && kind == 1 {
+            if esc == 0 && p.i + 3 < p.n && p.html[p.i + 1] == '!'
+                && p.html[p.i + 2] == '-' && p.html[p.i + 3] == '-' {
+                for k in p.i..(p.i + 4) { out.push_byte(p.html[k]) }
+                esc = 1
+                p.i += 4
+                continue
+            }
+            out.push_byte('<')
+            p.i += 1
+            if esc == 1 && p.i < p.n && is_alpha(p.html[p.i]) {
+                // only a `<script` tag enters the double-escaped state
+                let j: u64 = p.i
+                while j < p.n && (is_alpha(p.html[j]) || is_digit(p.html[j])) { j += 1 }
+                if j - p.i == 6 && ci_at(p.html, p.n, p.i, "script") { esc = 2 }
+            }
+            continue
+        }
+        if c == '&' && kind == 2 {
+            let (after, cp) = entity_at(p.html, p.n, p.i, false)
+            if cp == 0xFFFFFFFFFFFFFFFF { out.push_byte('&'); p.i += 1 } else { push_cp(mut out, cp); p.i = after }
+            continue
+        }
+        if c == '-' && kind == 1 && esc == 1 {
+            // '-->' leaves the escaped state
+            if p.i + 2 < p.n && p.html[p.i + 1] == '-' && p.html[p.i + 2] == '>' {
+                for k in p.i..(p.i + 3) { out.push_byte(p.html[k]) }
+                esc = 0
+                p.i += 3
+                continue
+            }
+        }
+        if c == 0 { push_cp(mut out, 0xFFFD); p.i += 1; continue }
+        out.push_byte(c)
+        p.i += 1
+    }
+    p.raw_kind = 0
+    p.raw_name = ""
+    p.esc = 0
+    let t = lossy(out)
+    Tok { kind: T_TEXT, name: "", text: t, attrs: Vec.new(), self_closing: false, quirks: false }
+}
+
+/// The bytes `html[a..b]` as a str, invalid bytes replaced with U+FFFD.
+priv fn lossy_of_range(html: [u8], a: u64, b: u64) -> str {
+    let vb = std.bytes.Bytes.new()
+    let i = a
+    while i < b {
+        let (cp, w) = utf8_at(html, i)
+        if w == 1 && cp == 0 {
+            push_cp(mut vb, 0xFFFD)
+            i += 1
+            continue
+        }
+        for k in i..(i + w) { if k < b { vb.push_byte(html[k]) } }
+        i += w
+    }
+    vb.to_str() ?? ""
+}
+
+/// The next token of the input. A run of plain characters is one text token;
+/// a run stops at '<', '&' and NUL, and character references are decoded into
+/// the run, so adjacent text merges as the tree construction says.
+priv fn next_tok(mut p: P) -> Tok {
+    if p.raw_kind != 0 { return scan_raw(mut p) }
+    while p.i < p.n {
+        let c = p.html[p.i]
+        if c == '<' {
+            if p.i + 1 >= p.n {
+                p.run.push_byte('<')
+                p.run_live = true
+                p.i += 1
+                continue
+            }
+            let c1 = p.html[p.i + 1]
+            if is_alpha(c1) {
+                if p.run_live { return flush_run(mut p) }
+                return parse_start_tag(mut p)
+            }
+            if c1 == '/' {
+                if p.i + 2 < p.n && is_alpha(p.html[p.i + 2]) {
+                    if p.run_live { return flush_run(mut p) }
+                    return parse_end_tag(mut p)
+                }
+                if p.i + 2 < p.n && p.html[p.i + 2] == '>' {
+                    p.i += 3
+                    continue
+                }
+                if p.run_live { return flush_run(mut p) }
+                p.i += 2
+                return parse_bogus(mut p)
+            }
+            if c1 == '!' {
+                if p.i + 2 < p.n && p.html[p.i + 2] == '-' && p.html[p.i + 3] == '-' {
+                    if p.run_live { return flush_run(mut p) }
+                    p.i += 4
+                    return parse_comment(mut p)
+                }
+                if ci_at(p.html, p.n, p.i + 2, "doctype") {
+                    if p.run_live { return flush_run(mut p) }
+                    p.i += 9
+                    return parse_doctype(mut p)
+                }
+                if p.run_live { return flush_run(mut p) }
+                p.i += 2
+                return parse_bogus(mut p)
+            }
+            if c1 == '?' {
+                if p.run_live { return flush_run(mut p) }
+                p.i += 2
+                return parse_bogus(mut p)
+            }
+            p.run.push_byte('<')
+            p.run_live = true
+            p.i += 1
+            continue
+        }
+        if c == '&' {
+            let (after, cp) = entity_at(p.html, p.n, p.i, false)
+            if cp == 0xFFFFFFFFFFFFFFFF { p.run.push_byte('&'); p.i += 1 } else { push_cp(mut p.run, cp); p.i = after }
+            p.run_live = true
+            continue
+        }
+        if c == 0 {
+            push_cp(mut p.run, 0xFFFD)
+            p.run_live = true
+            p.i += 1
+            continue
+        }
+        p.run.push_byte(c)
+        p.run_live = true
+        p.i += 1
+    }
+    if p.run_live { return flush_run(mut p) }
+    tok_eof()
+}
+
+// ---------------------------------------------------------------- tree builder
+
+/// The sentinel for "no node".
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The current node: the top of the stack, or the document.
+priv fn cur(p: P) -> u64 {
+    if p.stack.len() == 0 { 0 } else { p.stack[p.stack.len() - 1] }
+}
+
+/// The tag name of node `i`.
+priv fn node_name(p: P, i: u64) -> view str from { p } { p.nodes[i].name }
+
+/// True when node `idx` is on the stack of open elements.
+priv fn elem_in_stack(p: P, idx: u64) -> bool {
+    let i: u64 = 0
+    while i < p.stack.len() { if p.stack[i] == idx { return true }; i += 1 }
+    false
+}
+
+/// True when an element with tag name `name` is in scope: walking the stack
+/// from the top, `name` is met before a boundary.
+priv fn has_in_scope(p: P, name: str, list: bool, button: bool) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let nm = node_name(p, p.stack[i])
+        if nm == name { return true }
+        if is_boundary(nm, list, button) { return false }
+    }
+    false
+}
+
+/// The mode the open elements call for, after a table was closed.
+priv fn mode_from_stack(p: P) -> u64 {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let nm = node_name(p, p.stack[i])
+        if nm == "td" || nm == "th" { return M_IN_CELL }
+        if nm == "tr" { return M_IN_ROW }
+        if nm == "tbody" || nm == "thead" || nm == "tfoot" { return M_IN_TABLE_BODY }
+        if nm == "table" { return M_IN_TABLE }
+        if nm == "caption" { return M_IN_CAPTION }
+        if nm == "colgroup" { return M_IN_COLUMN_GROUP }
+    }
+    M_IN_BODY
+}
+
+/// Pops the top of the stack.
+priv fn pop_top(mut p: P) {
+    if p.stack.len() == 0 { return }
+    p.stack.truncate(p.stack.len() - 1)
+}
+
+/// Pops elements until an element with tag name `name` has been popped. When
+/// there is none, nothing is popped.
+priv fn pop_to(mut p: P, name: str) {
+    let i = p.stack.len()
+    let found: i64 = -1
+    while i > 0 {
+        i -= 1
+        if node_name(p, p.stack[i]) == name { found = i.to_i64(); break }
+    }
+    if found < 0 { return }
+    p.stack.truncate(found.to_u64())
+}
+
+/// Adds a node as the last child of `parent` and returns its index.
+priv fn add_node(mut p: P, parent: u64, kind: u64, move name: str, move text: str, move attrs: Vec<Attr>) -> u64 {
+    if p.nodes.len() >= MAX_NODES { p.done = true; return NONE }
+    let idx = p.nodes.len()
+    p.nodes.push(NodeRec { kind, name, text, attrs, kids: Vec.new(), parent })
+    p.nodes[parent].kids.push(idx)
+    idx
+}
+
+/// The foster parenting position for the current stack: the parent to insert
+/// into and the index to insert at, so the node lands before the nearest open
+/// table. Without an open table it is the current node, appended.
+priv fn foster_pos(p: P) -> (u64, u64) {
+    let t: u64 = NONE
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        if node_name(p, p.stack[i]) == "table" { t = p.stack[i]; break }
+    }
+    if t == NONE { return (cur(p), p.nodes[cur(p)].kids.len()) }
+    let par = p.nodes[t].parent
+    let kids = p.nodes[par].kids.view_of()
+    let at: u64 = 0
+    let j: u64 = 0
+    while j < kids.len() { if kids[j] == t { at = j; break }; j += 1 }
+    (par, at)
+}
+
+/// Inserts text into node `target`, merging it into the previous text child.
+/// The run is cut at MAX_TEXT on a character boundary, never inside one.
+priv fn insert_text(mut p: P, target: u64, move text: str) {
+    let kids = p.nodes[target].kids.view_of()
+    let n = kids.len()
+    if n > 0 {
+        let last = kids[n - 1]
+        if p.nodes[last].kind == K_TEXT {
+            let prev = p.nodes[last].text
+            let joined = std.bytes.Bytes.new()
+            joined.push_str(prev)
+            joined.push_str(text)
+            let s = joined.to_str() ?? ""
+            p.nodes[last].text = cut(s)
+            return
+        }
+    }
+    let t = cut(text)
+    let _ = add_node(mut p, target, K_TEXT, "", t, Vec.new())
+}
+
+/// Inserts an element for the token, foster parenting when `foster` is set,
+/// and returns its index. The element is not pushed on the stack here.
+priv fn insert_el(mut p: P, move name: str, move attrs: Vec<Attr>, foster: bool) -> u64 {
+    if p.nodes.len() >= MAX_NODES { p.done = true; return NONE }
+    // Nested too deeply: it becomes the neighbour of the innermost one.
+    if p.stack.len() >= MAX_DEPTH { pop_top(mut p) }
+    let (par, at) = if (foster || p.foster) && is_table_ctx(node_name(p, cur(p))) { foster_pos(p) } else { (cur(p), p.nodes[cur(p)].kids.len()) }
+    let idx = p.nodes.len()
+    p.nodes.push(NodeRec { kind: K_EL, name, text: "", attrs, kids: Vec.new(), parent: par })
+    if at >= p.nodes[par].kids.len() { p.nodes[par].kids.push(idx) }
+    else {
+        let ok = try { p.nodes[par].kids.insert(at, idx)?; true } catch { _ => false }
+        if !ok { p.nodes[par].kids.push(idx) }
+    }
+    idx
+}
+
+/// The attributes of node `i`, cloned.
+priv fn node_attrs(p: P, i: u64) -> Vec<Attr> {
+    let out: Vec<Attr> = Vec.new()
+    for a in p.nodes[i].attrs.view_of() { out.push(Attr { name: a.name.clone(), value: a.value.clone() }) }
+    out
+}
+
+/// A clone of node `i`: the same name and attributes, no children.
+priv fn clone_el(mut p: P, i: u64) -> u64 {
+    insert_el(mut p, node_name(p, i).to_owned(), node_attrs(p, i), false)
+}
+
+/// The table cell, caption or object everything now stands in: formatting
+/// opened outside it is not reopened inside, and none leaves it.
+priv fn cell_of(p: P) -> u64 {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let n = node_name(p, p.stack[i])
+        if n == "td" || n == "th" || n == "caption" || n == "object" || n == "marquee" || n == "applet" || n == "template" { return p.stack[i] }
+    }
+    NONE
+}
+
+/// Forgets the formatting of cells that are closed.
+priv fn purge_fmt(mut p: P) {
+    while p.fmt.len() > 0 {
+        let c = p.fcell[p.fmt.len() - 1]
+        if c == NONE || elem_in_stack(p, c) { return }
+        p.fmt.truncate(p.fmt.len() - 1)
+        p.fcell.truncate(p.fmt.len())
+    }
+}
+
+/// Reconstructs the active formatting elements: those at the end of the list
+/// that are not open any more are opened again, oldest first, so text after a
+/// misnested close keeps its look.
+priv fn reconstruct(mut p: P) {
+    purge_fmt(mut p)
+    let n = p.fmt.len()
+    if n == 0 { return }
+    let cell = cell_of(p)
+    let i = n
+    while i > 0 && p.fcell[i - 1] == cell && !elem_in_stack(p, p.fmt[i - 1]) { i -= 1 }
+    while i < n {
+        let c = clone_el(mut p, p.fmt[i])
+        if c == NONE { return }
+        push_el(mut p, c)
+        p.fmt[i] = c
+        i += 1
+    }
+}
+
+/// Pushes node `idx` on the stack of open elements.
+priv fn push_el(mut p: P, idx: u64) { p.stack.push(idx) }
+
+/// Removes the element at index `at` of `v`.
+priv fn remove_at(mut v: Vec<u64>, at: u64) {
+    if at >= v.len() { return }
+    let n = v.len()
+    let i = at
+    while i + 1 < n { v[i] = v[i + 1]; i += 1 }
+    v.truncate(n - 1)
+}
+
+// ---------------------------------------------------------------- adoption agency
+
+/// True when two elements have the same attributes.
+priv fn attrs_same(p: P, a: u64, b: u64) -> bool {
+    let n = p.nodes[a].attrs.len()
+    if n != p.nodes[b].attrs.len() { return false }
+    for i in 0..n {
+        let hit = false
+        for j in 0..n { if p.nodes[a].attrs[i].name == p.nodes[b].attrs[j].name && p.nodes[a].attrs[i].value == p.nodes[b].attrs[j].value { hit = true; break } }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Puts `x` at index `at` of `v`.
+priv fn insert_u64(mut v: Vec<u64>, at: u64, x: u64) {
+    v.push(x)
+    let i = v.len() - 1
+    while i > at { v[i] = v[i - 1]; i -= 1 }
+    if at < v.len() { v[at] = x }
+}
+
+/// Where `x` stands in `v`, or NONE.
+priv fn index_of(v: Vec<u64>, x: u64) -> u64 {
+    let i = v.len()
+    while i > 0 { i -= 1; if v[i] == x { return i } }
+    NONE
+}
+
+priv fn drop_fmt(mut p: P, at: u64) {
+    remove_at(mut p.fmt, at)
+    remove_at(mut p.fcell, at)
+}
+
+/// Takes node `n` from its parent and gives it to `par`, before its child
+/// number `at` when it has that many.
+priv fn move_node(mut p: P, n: u64, par: u64, want: u64) {
+    let at = want
+    let old = p.nodes[n].parent
+    if old != NONE {
+        let k = index_of(p.nodes[old].kids, n)
+        if k != NONE { remove_at(mut p.nodes[old].kids, k); if old == par && k < at { at -= 1 } }
+    }
+    p.nodes[n].parent = par
+    insert_u64(mut p.nodes[par].kids, std.num.min(at, p.nodes[par].kids.len()), n)
+}
+
+/// A copy of element `n` that hangs nowhere yet.
+priv fn loose_copy(mut p: P, n: u64) -> u64 {
+    let name = node_name(p, n).to_owned()
+    let attrs = node_attrs(p, n)
+    p.nodes.push(NodeRec { kind: K_EL, name, text: "", attrs, kids: Vec.new(), parent: NONE })
+    p.nodes.len() - 1
+}
+
+/// The adoption agency algorithm of the standard, for the end tag of a
+/// formatting element. Returns false when there was no such element (the
+/// caller then falls back to the generic end tag rule).
+priv fn adoption_agency(mut p: P, name: str) -> bool {
+    purge_fmt(mut p)
+    let cell = cell_of(p)
+    for round in 0..8u64 {
+        // The last formatting element of that name in this cell.
+        let at = p.fmt.len()
+        let found = false
+        while at > 0 && p.fcell[at - 1] == cell {
+            at -= 1
+            if node_name(p, p.fmt[at]) == name { found = true; break }
+        }
+        if !found { return round > 0 }
+        let fe = p.fmt[at]
+        let si = index_of(p.stack, fe)
+        if si == NONE || si == 0 { drop_fmt(mut p, at); return true }
+        let k = p.stack.len() - 1
+        while k > si {
+            if is_boundary(node_name(p, p.stack[k]), false, false) { return true }
+            k -= 1
+        }
+        // The furthest block: the first special element opened inside it.
+        let bi = si + 1
+        while bi < p.stack.len() && !is_special(node_name(p, p.stack[bi])) { bi += 1 }
+        if bi >= p.stack.len() {
+            p.stack.truncate(si)
+            drop_fmt(mut p, at)
+            return true
+        }
+        if p.nodes.len() + p.fmt.len() + 1 >= MAX_NODES { p.done = true; return true }
+        let fb = p.stack[bi]
+        let ca = p.stack[si - 1]
+        let mark = at
+        // Every formatting element in between is copied around the block.
+        let last = fb
+        let ni = bi
+        let inner = 0u64
+        while ni > si + 1 {
+            ni -= 1
+            inner += 1
+            let node = p.stack[ni]
+            let fi = index_of(p.fmt, node)
+            if inner > 3 && fi != NONE {
+                drop_fmt(mut p, fi)
+                if fi < mark { mark -= 1 }
+                fi = NONE
+            }
+            if fi == NONE { remove_at(mut p.stack, ni); continue }
+            let c = loose_copy(mut p, node)
+            p.fmt[fi] = c
+            p.stack[ni] = c
+            if last == fb { mark = fi + 1 }
+            move_node(mut p, last, c, p.nodes[c].kids.len())
+            last = c
+        }
+        let cn = node_name(p, ca).to_owned()
+        if cn == "table" || cn == "tbody" || cn == "tfoot" || cn == "thead" || cn == "tr" {
+            let (par, pos) = foster_pos(p)
+            move_node(mut p, last, par, pos)
+        } else {
+            move_node(mut p, last, ca, p.nodes[ca].kids.len())
+        }
+        // A copy of the element itself takes over what the block holds.
+        let c = loose_copy(mut p, fe)
+        let kids = p.nodes[fb].kids.clone()
+        for x in kids { p.nodes[x].parent = c }
+        p.nodes[c].kids = kids
+        p.nodes[c].parent = fb
+        p.nodes[fb].kids = [c]
+        let old = index_of(p.fmt, fe)
+        if old != NONE { drop_fmt(mut p, old); if old < mark { mark -= 1 } }
+        insert_u64(mut p.fmt, std.num.min(mark, p.fmt.len()), c)
+        insert_u64(mut p.fcell, std.num.min(mark, p.fcell.len()), cell)
+        let so = index_of(p.stack, fe)
+        if so != NONE { remove_at(mut p.stack, so) }
+        let sb = index_of(p.stack, fb)
+        if sb != NONE { insert_u64(mut p.stack, sb + 1, c) }
+    }
+    true
+}
+// ---------------------------------------------------------------- mode handlers
+
+/// Merges the token's attributes onto element `e`: the first of two equal
+/// names wins, so an attribute that is already there is kept.
+priv fn merge_attrs(mut p: P, e: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        let present = false
+        let existing = p.nodes[e].attrs.view_of()
+        let j: u64 = 0
+        while j < existing.len() { if existing[j].name == a.name { present = true; break }; j += 1 }
+        if !present { p.nodes[e].attrs.push(Attr { name: a.name.clone(), value: a.value.clone() }) }
+    }
+}
+
+/// True when the element at node `i` is one of the head elements.
+priv fn is_head_el(name: str) -> bool {
+    name == "base" || name == "basefont" || name == "bgsound" || name == "link"
+        || name == "meta" || name == "noframes" || name == "noscript" || name == "script"
+        || name == "style" || name == "title"
+}
+
+/// Inserts the html element and pushes it.
+priv fn insert_html_el(mut p: P) {
+    let h = insert_el(mut p, "html", Vec.new(), false)
+    if h != NONE { push_el(mut p, h) }
+}
+
+/// Inserts the head element and pushes it.
+priv fn insert_head_el(mut p: P) {
+    let h = insert_el(mut p, "head", Vec.new(), false)
+    if h != NONE { push_el(mut p, h) }
+}
+
+/// Inserts the body element and pushes it.
+priv fn insert_body_el(mut p: P) {
+    let b = insert_el(mut p, "body", Vec.new(), false)
+    if b != NONE { push_el(mut p, b) }
+}
+
+/// The html element, or the document when there is none.
+priv fn html_el(p: P) -> u64 {
+    if p.stack.len() > 0 { p.stack[0] } else { 0 }
+}
+
+/// True when the text token is one white space character.
+priv fn ws_text(text: str) -> bool {
+    text.len() == 1 && is_ws(text.byte(0))
+}
+
+/// Inserts text into `parent` at index `at`, merging it into the text node
+/// before it when there is one. Used for foster parented text.
+priv fn insert_text_at(mut p: P, parent: u64, at: u64, move text: str) {
+    if at > 0 {
+        let prev = p.nodes[parent].kids[at - 1]
+        if p.nodes[prev].kind == K_TEXT {
+            let joined = std.bytes.Bytes.new()
+            joined.push_str(p.nodes[prev].text)
+            joined.push_str(text)
+            let s = joined.to_str() ?? ""
+            p.nodes[prev].text = cut(s)
+            return
+        }
+    }
+    if p.nodes.len() >= MAX_NODES { p.done = true; return }
+    let t = cut(text)
+    let idx = p.nodes.len()
+    p.nodes.push(NodeRec { kind: K_TEXT, name: "", text: t, attrs: Vec.new(), kids: Vec.new(), parent })
+    if at >= p.nodes[parent].kids.len() { p.nodes[parent].kids.push(idx) }
+    else {
+        let ok = try { p.nodes[parent].kids.insert(at, idx)?; true } catch { _ => false }
+        if !ok { p.nodes[parent].kids.push(idx) }
+    }
+}
+
+priv fn initial_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_DOCTYPE => { p.quirks = tok.quirks; true }
+        T_COMMENT => { let _ = add_node(mut p, 0, K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, 0, tok.text.clone()); true }
+            else { insert_html_el(mut p); p.mode = M_BEFORE_HEAD; false }
+        }
+        T_START => { insert_html_el(mut p); p.mode = M_BEFORE_HEAD; false }
+        _ => true,
+    }
+}
+
+priv fn before_head_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); true }
+            else { insert_head_el(mut p); p.mode = M_IN_HEAD; false }
+        }
+        T_COMMENT => { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_DOCTYPE => true,
+        T_START => {
+            if tok.name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); true }
+            else if tok.name == "head" { insert_head_el(mut p); p.mode = M_IN_HEAD; true }
+            else { insert_head_el(mut p); p.mode = M_IN_HEAD; false }
+        }
+        _ => true,
+    }
+}
+
+priv fn in_head_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); true }
+            else { pop_to(mut p, "head"); p.mode = M_AFTER_HEAD; false }
+        }
+        T_COMMENT => { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_DOCTYPE => true,
+        T_START => {
+            if tok.name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); true }
+            else if is_head_el(tok.name) {
+                let e = insert_el(mut p, tok.name.clone(), tok.attrs.clone(), false)
+                if e != NONE && !is_void(tok.name) { push_el(mut p, e) }
+                true
+            }
+            else if tok.name == "head" { true }
+            else { pop_to(mut p, "head"); p.mode = M_AFTER_HEAD; false }
+        }
+        T_END => {
+            if tok.name == "head" { pop_to(mut p, "head"); p.mode = M_AFTER_HEAD; true }
+            else if tok.name == "br" { pop_to(mut p, "head"); p.mode = M_AFTER_HEAD; false }
+            else { true }
+        }
+        _ => true,
+    }
+}
+
+priv fn after_head_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); true }
+            else { insert_body_el(mut p); p.mode = M_IN_BODY; false }
+        }
+        T_COMMENT => { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_DOCTYPE => true,
+        T_START => {
+            if tok.name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); true }
+            else if tok.name == "body" {
+                let b = insert_el(mut p, "body", tok.attrs.clone(), false)
+                if b != NONE { push_el(mut p, b) }
+                p.mode = M_IN_BODY
+                true
+            }
+            else { insert_body_el(mut p); p.mode = M_IN_BODY; false }
+        }
+        _ => true,
+    }
+}
+
+/// Closes the open paragraph when one is in button scope.
+priv fn close_p_if_open(mut p: P) {
+    if has_in_scope(p, "p", false, true) { pop_to(mut p, "p") }
+}
+
+/// True when a heading element is in scope; returns its tag name.
+priv fn heading_in_scope(p: P) -> str {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let nm = node_name(p, p.stack[i])
+        if is_heading(nm) { return nm.to_owned() }
+        if is_boundary(nm, false, false) { return "" }
+    }
+    ""
+}
+
+/// Inserts an element and opens it; a void one stays closed.
+priv fn open_el(mut p: P, name: str, move attrs: Vec<Attr>) -> u64 {
+    let e = insert_el(mut p, name.clone(), attrs, false)
+    if e != NONE && !is_void(name) { push_el(mut p, e) }
+    e
+}
+
+/// True while the current node is svg or math content, not HTML inside it.
+priv fn in_svg(p: P) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let n = node_name(p, p.stack[i])
+        if n == "svg" || n == "math" { return true }
+        if n == "foreignobject" || n == "foreignObject" || n == "desc" || n == "title" || n == "annotation-xml" || is_boundary(n, false, false) { return false }
+    }
+    false
+}
+
+/// Start tags that end svg or math content when they appear in it.
+priv fn breaks_out(n: str) -> bool {
+    is_heading(n) || n == "b" || n == "big" || n == "blockquote" || n == "body" || n == "br" || n == "center"
+        || n == "code" || n == "dd" || n == "div" || n == "dl" || n == "dt" || n == "em" || n == "embed" || n == "head"
+        || n == "hr" || n == "i" || n == "img" || n == "li" || n == "listing" || n == "menu" || n == "meta" || n == "nobr"
+        || n == "ol" || n == "p" || n == "pre" || n == "ruby" || n == "s" || n == "small" || n == "span" || n == "strong"
+        || n == "strike" || n == "sub" || n == "sup" || n == "table" || n == "tt" || n == "u" || n == "ul" || n == "var"
+}
+
+/// Closes the implied end tags, but not an element called `keep`.
+priv fn implied_but(mut p: P, keep: str) {
+    while p.stack.len() > 1 {
+        let n = node_name(p, cur(p))
+        if n == keep { return }
+        if !(n == "dd" || n == "dt" || n == "li" || n == "optgroup" || n == "option" || n == "p" || n == "rb" || n == "rp" || n == "rt" || n == "rtc") { return }
+        pop_top(mut p)
+    }
+}
+
+/// Closes the open `a` or `b` an item of a list starts after.
+priv fn close_item(mut p: P, a: str, b: str) {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let n = node_name(p, p.stack[i]).to_owned()
+        if n == a || n == b { p.stack.truncate(i); return }
+        if is_special(n) && n != "address" && n != "div" && n != "p" { return }
+    }
+}
+
+/// Any other end tag: closes the nearest element of that name, unless a
+/// special element stands in between.
+priv fn end_other(mut p: P, name: str) {
+    let i = p.stack.len()
+    while i > 1 {
+        i -= 1
+        let n = node_name(p, p.stack[i])
+        if n == name { p.stack.truncate(i); return }
+        if is_special(n) { return }
+    }
+}
+
+/// Text in body content; in a table it goes in front of the table.
+priv fn body_text(mut p: P, text: str) {
+    reconstruct(mut p)
+    if p.foster && is_table_ctx(node_name(p, cur(p))) {
+        let (par, at) = foster_pos(p)
+        insert_text_at(mut p, par, at, text.clone())
+    } else { insert_text(mut p, cur(p), text.clone()) }
+}
+
+priv fn skip_newline(mut p: P) { if p.i < p.n && p.html[p.i] == 0x0A { p.i += 1 } }
+
+priv fn in_body_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => { body_text(mut p, tok.text); true }
+        T_COMMENT => { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_START => { body_start(mut p, tok); true }
+        T_END => body_end(mut p, tok),
+        _ => true,
+    }
+}
+
+priv fn body_start(mut p: P, tok: Tok) {
+    let name = tok.name
+    if in_svg(p) {
+        if !breaks_out(name) {
+            let e = insert_el(mut p, name.clone(), tok.attrs.clone(), false)
+            if e != NONE && !tok.self_closing { push_el(mut p, e) }
+            return
+        }
+        while p.stack.len() > 1 && in_svg(p) { pop_top(mut p) }
+    }
+    if name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); return }
+    if name == "body" {
+        if p.stack.len() > 1 && node_name(p, p.stack[1]) == "body" { merge_attrs(mut p, p.stack[1], tok.attrs.clone()) }
+        return
+    }
+    if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "td" || name == "tfoot"
+        || name == "th" || name == "thead" || name == "tr" || name == "head" || name == "frame" || name == "frameset" { return }
+    // What belongs to the head, and what stands without reopening formatting.
+    if (is_head_el(name) && name != "noscript") || name == "param" || name == "source" || name == "track" {
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "textarea" { let _ = open_el(mut p, name, tok.attrs.clone()); skip_newline(mut p); return }
+    if name == "p" || is_block_name(name) || name == "search" || name == "plaintext" {
+        close_p_if_open(mut p)
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if is_heading(name) {
+        close_p_if_open(mut p)
+        if is_heading(node_name(p, cur(p))) { pop_top(mut p) }
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "pre" || name == "listing" {
+        close_p_if_open(mut p)
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        skip_newline(mut p)
+        return
+    }
+    if name == "form" {
+        if p.form != NONE { return }
+        close_p_if_open(mut p)
+        p.form = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "li" || name == "dd" || name == "dt" {
+        if name == "li" { close_item(mut p, "li", "li") } else { close_item(mut p, "dd", "dt") }
+        close_p_if_open(mut p)
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "table" {
+        // Old pages without a doctype may have a table in a paragraph.
+        if !p.quirks { close_p_if_open(mut p) }
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        p.mode = M_IN_TABLE
+        return
+    }
+    if name == "hr" {
+        close_p_if_open(mut p)
+        if has_in_scope(p, "select", false, false) { implied_but(mut p, "") }
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "rb" || name == "rtc" || name == "rp" || name == "rt" {
+        if has_in_scope(p, "ruby", false, false) { implied_but(mut p, if name == "rp" || name == "rt" { "rtc" } else { "" }) }
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        return
+    }
+    if name == "button" && has_in_scope(p, "button", false, false) { pop_to(mut p, "button") }
+    if (name == "select" || name == "input") && has_in_scope(p, "select", false, false) {
+        pop_to(mut p, "select")
+        if name == "select" { return }
+    }
+    if name == "option" || name == "optgroup" {
+        if has_in_scope(p, "select", false, false) { implied_but(mut p, if name == "option" { "optgroup" } else { "" }) }
+        else if node_name(p, cur(p)) == "option" { pop_top(mut p) }
+    }
+    if name == "a" {
+        purge_fmt(mut p)
+        let cell = cell_of(p)
+        let i = p.fmt.len()
+        let old = NONE
+        while i > 0 && p.fcell[i - 1] == cell { i -= 1; if node_name(p, p.fmt[i]) == "a" { old = p.fmt[i]; break } }
+        if old != NONE {
+            let _ = adoption_agency(mut p, "a")
+            let f = index_of(p.fmt, old)
+            if f != NONE { drop_fmt(mut p, f) }
+            let k = index_of(p.stack, old)
+            if k != NONE { remove_at(mut p.stack, k) }
+        }
+    }
+    if name == "xmp" { close_p_if_open(mut p) }
+    reconstruct(mut p)
+    if name == "nobr" && has_in_scope(p, "nobr", false, false) { let _ = adoption_agency(mut p, "nobr"); reconstruct(mut p) }
+    let e = open_el(mut p, if name == "image" { "img" } else { name }, tok.attrs.clone())
+    if e == NONE { return }
+    if (name == "svg" || name == "math") && tok.self_closing { pop_top(mut p) }
+    if is_formatting(name) { push_fmt(mut p, e) }
+}
+
+priv fn body_end(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    if name == "body" || name == "html" {
+        if !has_in_scope(p, "body", false, false) { return true }
+        p.mode = M_AFTER_BODY
+        return name == "body"
+    }
+    if name == "p" {
+        if !has_in_scope(p, "p", false, true) { let _ = open_el(mut p, "p", Vec.new()) }
+        pop_to(mut p, "p")
+        return true
+    }
+    if name == "br" {
+        reconstruct(mut p)
+        let _ = open_el(mut p, "br", Vec.new())
+        return true
+    }
+    if name == "form" {
+        let f = p.form
+        p.form = NONE
+        if f == NONE || !has_in_scope(p, "form", false, false) { return true }
+        implied_but(mut p, "")
+        let k = index_of(p.stack, f)
+        if k != NONE { remove_at(mut p.stack, k) }
+        return true
+    }
+    if name == "li" { if has_in_scope(p, "li", true, false) { pop_to(mut p, "li") }; return true }
+    if is_heading(name) {
+        let h = heading_in_scope(p)
+        if h.len() > 0 { pop_to(mut p, h) }
+        return true
+    }
+    if is_block_name(name) || name == "search" || name == "button" || name == "listing" || name == "pre" || name == "select"
+        || name == "dd" || name == "dt" || name == "applet" || name == "marquee" || name == "object" {
+        if has_in_scope(p, name, false, false) { pop_to(mut p, name) }
+        return true
+    }
+    if is_formatting(name) && adoption_agency(mut p, name) { return true }
+    end_other(mut p, name)
+    true
+}
+
+/// True when the node is a table-context element: the elements whose
+/// character tokens a table foster parents or keeps.
+priv fn is_table_ctx(name: str) -> bool {
+    name == "table" || name == "tbody" || name == "thead" || name == "tfoot" || name == "tr"
+}
+
+/// Pops until the current node is a table (`to` 0), a section of it (1) or a
+/// row (2).
+priv fn clear_to(mut p: P, to: u64) {
+    while p.stack.len() > 1 {
+        let n = node_name(p, cur(p))
+        if n == "template" { return }
+        if to == 0 && n == "table" { return }
+        if to == 1 && (n == "tbody" || n == "thead" || n == "tfoot") { return }
+        if to == 2 && n == "tr" { return }
+        pop_top(mut p)
+    }
+}
+
+/// True when `name` is open in the innermost table.
+priv fn in_table_scope(p: P, name: str) -> bool {
+    let i = p.stack.len()
+    while i > 0 {
+        i -= 1
+        let n = node_name(p, p.stack[i])
+        if n == name { return true }
+        if n == "html" || n == "table" || n == "template" { return false }
+    }
+    false
+}
+
+priv fn section_in_scope(p: P) -> bool {
+    in_table_scope(p, "tbody") || in_table_scope(p, "thead") || in_table_scope(p, "tfoot")
+}
+
+/// What a table has no place for: handled as body content, but what would
+/// stand right in the table goes in front of it.
+priv fn in_front(mut p: P, tok: Tok) -> bool {
+    p.foster = true
+    let r = in_body_mode(mut p, tok)
+    p.foster = false
+    r
+}
+
+priv fn in_table_mode(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    match tok.kind {
+        T_TEXT => {
+            if is_table_ctx(node_name(p, cur(p))) && ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); return true }
+            in_front(mut p, tok)
+        }
+        T_COMMENT => { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_START => {
+            if name == "caption" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" {
+                clear_to(mut p, 0)
+                let _ = open_el(mut p, name, tok.attrs.clone())
+                p.mode = if name == "caption" { M_IN_CAPTION } else if name == "colgroup" { M_IN_COLUMN_GROUP } else { M_IN_TABLE_BODY }
+                return true
+            }
+            if name == "col" {
+                clear_to(mut p, 0)
+                let _ = open_el(mut p, "colgroup", Vec.new())
+                p.mode = M_IN_COLUMN_GROUP
+                return false
+            }
+            if name == "td" || name == "th" || name == "tr" {
+                clear_to(mut p, 0)
+                let _ = open_el(mut p, "tbody", Vec.new())
+                p.mode = M_IN_TABLE_BODY
+                return false
+            }
+            if name == "table" {
+                if !in_table_scope(p, "table") { return true }
+                pop_to(mut p, "table")
+                p.mode = mode_from_stack(p)
+                return false
+            }
+            if name == "style" || name == "script" || name == "template" { let _ = open_el(mut p, name, tok.attrs.clone()); return true }
+            if name == "input" {
+                for a in tok.attrs {
+                    if a.name == "type" && bloodos.css.lower(a.value) == "hidden" { let _ = open_el(mut p, name, tok.attrs.clone()); return true }
+                }
+            }
+            if name == "form" {
+                if p.form == NONE {
+                    p.form = open_el(mut p, name, tok.attrs.clone())
+                    if p.form != NONE { pop_top(mut p) }
+                }
+                return true
+            }
+            in_front(mut p, tok)
+        }
+        T_END => {
+            if name == "table" {
+                if in_table_scope(p, "table") { pop_to(mut p, "table"); p.mode = mode_from_stack(p) }
+                return true
+            }
+            if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" || name == "tbody"
+                || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr" { return true }
+            in_front(mut p, tok)
+        }
+        _ => true,
+    }
+}
+
+priv fn in_table_body_mode(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    if tok.kind == T_START {
+        if name == "tr" {
+            clear_to(mut p, 1)
+            let _ = open_el(mut p, "tr", tok.attrs.clone())
+            p.mode = M_IN_ROW
+            return true
+        }
+        if name == "td" || name == "th" {
+            clear_to(mut p, 1)
+            let _ = open_el(mut p, "tr", Vec.new())
+            p.mode = M_IN_ROW
+            return false
+        }
+        if name == "caption" || name == "col" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" {
+            if !section_in_scope(p) { return true }
+            clear_to(mut p, 1)
+            pop_top(mut p)
+            p.mode = M_IN_TABLE
+            return false
+        }
+    }
+    if tok.kind == T_END {
+        if name == "tbody" || name == "tfoot" || name == "thead" {
+            if !in_table_scope(p, name) { return true }
+            clear_to(mut p, 1)
+            pop_top(mut p)
+            p.mode = M_IN_TABLE
+            return true
+        }
+        if name == "table" {
+            if !section_in_scope(p) { return true }
+            clear_to(mut p, 1)
+            pop_top(mut p)
+            p.mode = M_IN_TABLE
+            return false
+        }
+    }
+    in_table_mode(mut p, tok)
+}
+
+priv fn in_row_mode(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    let section = name == "tbody" || name == "tfoot" || name == "thead"
+    if tok.kind == T_START && (name == "td" || name == "th") {
+        clear_to(mut p, 2)
+        let _ = open_el(mut p, name, tok.attrs.clone())
+        p.mode = M_IN_CELL
+        return true
+    }
+    let ends = if tok.kind == T_START { section || name == "caption" || name == "col" || name == "colgroup" || name == "tr" }
+        else { tok.kind == T_END && (name == "tr" || name == "table" || section) }
+    if ends {
+        if tok.kind == T_END && section && !in_table_scope(p, name) { return true }
+        if !in_table_scope(p, "tr") { return true }
+        clear_to(mut p, 2)
+        pop_top(mut p)
+        p.mode = M_IN_TABLE_BODY
+        return tok.kind == T_END && name == "tr"
+    }
+    in_table_mode(mut p, tok)
+}
+
+priv fn in_cell_mode(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    let part = name == "tbody" || name == "tfoot" || name == "thead" || name == "tr"
+    if tok.kind == T_START && (part || name == "caption" || name == "col" || name == "colgroup" || name == "td" || name == "th") {
+        close_cell(mut p)
+        return p.mode != M_IN_ROW
+    }
+    if tok.kind == T_END {
+        if name == "td" || name == "th" {
+            if in_table_scope(p, name) { pop_to(mut p, name); p.mode = M_IN_ROW }
+            return true
+        }
+        if name == "body" || name == "caption" || name == "col" || name == "colgroup" || name == "html" { return true }
+        if part || name == "table" {
+            if !in_table_scope(p, name) { return true }
+            close_cell(mut p)
+            return p.mode != M_IN_ROW
+        }
+    }
+    in_body_mode(mut p, tok)
+}
+
+priv fn close_cell(mut p: P) {
+    if in_table_scope(p, "td") { pop_to(mut p, "td") } else if in_table_scope(p, "th") { pop_to(mut p, "th") } else { return }
+    p.mode = M_IN_ROW
+}
+
+priv fn in_caption_mode(mut p: P, tok: Tok) -> bool {
+    let name = tok.name
+    let part = name == "col" || name == "colgroup" || name == "tbody" || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr"
+    if (tok.kind == T_START && (part || name == "caption")) || (tok.kind == T_END && (name == "caption" || name == "table")) {
+        if !in_table_scope(p, "caption") { return true }
+        pop_to(mut p, "caption")
+        p.mode = M_IN_TABLE
+        return tok.kind == T_END && name == "caption"
+    }
+    if tok.kind == T_END && (part || name == "body" || name == "html") { return true }
+    in_body_mode(mut p, tok)
+}
+
+priv fn in_column_group_mode(mut p: P, tok: Tok) -> bool {
+    if tok.kind == T_TEXT && ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); return true }
+    if tok.kind == T_COMMENT { let _ = add_node(mut p, cur(p), K_CMT, "", tok.text.clone(), Vec.new()); return true }
+    if tok.kind == T_START && tok.name == "col" { let _ = open_el(mut p, "col", tok.attrs.clone()); return true }
+    if tok.kind == T_END && tok.name == "col" { return true }
+    if node_name(p, cur(p)) != "colgroup" { p.mode = M_IN_TABLE; return false }
+    pop_top(mut p)
+    p.mode = M_IN_TABLE
+    tok.kind == T_END && tok.name == "colgroup"
+}
+
+priv fn after_body_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, cur(p), tok.text.clone()); true }
+            else { p.mode = M_IN_BODY; false }
+        }
+        T_COMMENT => { let _ = add_node(mut p, 0, K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_START => {
+            if tok.name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); true }
+            else { p.mode = M_IN_BODY; false }
+        }
+        T_END => {
+            if tok.name == "html" { p.mode = M_AFTER_AFTER_BODY; true }
+            else { true }
+        }
+        _ => true,
+    }
+}
+
+priv fn after_after_body_mode(mut p: P, tok: Tok) -> bool {
+    match tok.kind {
+        T_TEXT => {
+            if ws_text(tok.text) { insert_text(mut p, 0, tok.text.clone()); true }
+            else { p.mode = M_IN_BODY; false }
+        }
+        T_COMMENT => { let _ = add_node(mut p, 0, K_CMT, "", tok.text.clone(), Vec.new()); true }
+        T_DOCTYPE => true,
+        T_START => {
+            if tok.name == "html" { merge_attrs(mut p, html_el(p), tok.attrs.clone()); true }
+            else { p.mode = M_IN_BODY; false }
+        }
+        _ => true,
+    }
+}
+
+/// The text insertion mode: inside a raw text element, character tokens go
+/// into the element, and its end tag pops it and restores the mode.
+priv fn text_mode(mut p: P, tok: Tok) -> bool {
+    if tok.kind == T_TEXT { insert_text(mut p, cur(p), tok.text.clone()); return true }
+    if tok.kind == T_EOF { return true }
+    if tok.kind == T_END {
+        let cn = node_name(p, cur(p)).to_owned()
+        let matches = tok.name == cn
+        if matches { pop_top(mut p) }
+        p.mode = p.saved_mode
+        return matches
+    }
+    p.mode = p.saved_mode
+    false
+}
+
+/// Dispatches one token to the mode's rules. Returns false when the mode
+/// changed and the token must be reconsumed there.
+priv fn build(mut p: P, tok: Tok) -> bool {
+    let done = match p.mode {
+        M_INITIAL => initial_mode(mut p, tok),
+        M_TEXT => text_mode(mut p, tok),
+        M_BEFORE_HEAD => before_head_mode(mut p, tok),
+        M_IN_HEAD => in_head_mode(mut p, tok),
+        M_AFTER_HEAD => after_head_mode(mut p, tok),
+        M_IN_BODY => in_body_mode(mut p, tok),
+        M_IN_TABLE => in_table_mode(mut p, tok),
+        M_IN_TABLE_BODY => in_table_body_mode(mut p, tok),
+        M_IN_ROW => in_row_mode(mut p, tok),
+        M_IN_CELL => in_cell_mode(mut p, tok),
+        M_IN_CAPTION => in_caption_mode(mut p, tok),
+        M_IN_COLUMN_GROUP => in_column_group_mode(mut p, tok),
+        M_AFTER_BODY => after_body_mode(mut p, tok),
+        M_AFTER_AFTER_BODY => after_after_body_mode(mut p, tok),
+        _ => true,
+    }
+    // a raw text element just opened: its content is text, not markup
+    if done && tok.kind == T_START && p.raw_kind != 0 && p.mode != M_TEXT {
+        p.saved_mode = p.mode
+        p.mode = M_TEXT
+    }
+    done
+}
+
+/// Adds an element to the list of active formatting elements, capped.
+priv fn push_fmt(mut p: P, idx: u64) {
+    purge_fmt(mut p)
+    if p.fmt.len() >= MAX_FMT { return }
+    // At most three alike: the oldest goes.
+    let cell = cell_of(p)
+    let same: Vec<u64> = Vec.new()
+    let i = p.fmt.len()
+    while i > 0 && p.fcell[i - 1] == cell {
+        i -= 1
+        if node_name(p, p.fmt[i]) == node_name(p, idx) && attrs_same(p, p.fmt[i], idx) { same.push(i) }
+    }
+    if same.len() >= 3 { drop_fmt(mut p, same[same.len() - 1]) }
+    p.fmt.push(idx)
+    p.fcell.push(cell)
+}
+
+// ---------------------------------------------------------------- the document
+
+/// Turns the arena into the flat Doc the layout reads: node 0 is the root, the
+/// html element hangs from it, and head and body hang from html. Comments stay
+/// out (the flat tree has no comment node) and anything before the html element
+/// is dropped. The dom caps are respected -- past MAX_NODES or MAX_DEPTH the
+/// rest of the page is left out, past MAX_ATTRS the extra attributes are
+/// dropped, and text is cut at MAX_TEXT on a character boundary -- so nothing
+/// traps and everything visible stays reachable.
+priv fn finish(p: P) -> bloodos.dom.Doc {
+    let doc = bloodos.dom.Doc.new()
+    doc.quirks = p.quirks
+    // the html element: the first element child of the document node
+    let html_idx: u64 = NONE
+    let rk = p.nodes[0].kids.view_of()
+    let i: u64 = 0
+    while i < rk.len() {
+        if p.nodes[rk[i]].kind == K_EL { html_idx = rk[i]; break }
+        i += 1
+    }
+    if html_idx == NONE {
+        let h = doc.create_element("html")
+        if h > 0 { doc.append(0, h) }
+        return doc
+    }
+    // copy the html subtree with an explicit stack -- no recursion, so a deep
+    // tree cannot overflow the call stack -- children pushed back to front so
+    // they are created and appended in document order
+    let work: Vec<(u64, u64, u64)> = Vec.new()
+    work.push((html_idx, 0u64, 1u64))
+    while work.len() > 0 {
+        if doc.count() >= bloodos.dom.MAX_NODES { break }
+        let last = work.len() - 1
+        let entry = work[last]
+        work.truncate(last)
+        let a = entry.0
+        let fp = entry.1
+        let depth = entry.2
+        if depth > bloodos.dom.MAX_DEPTH { continue }
+        let kind = p.nodes[a].kind
+        if kind == K_CMT { continue }
+        if kind == K_EL {
+            let tag = node_name(p, a).to_owned()
+            let idx = doc.create_element(tag)
+            if idx == 0 { break }
+            doc.append(fp, idx)
+            let attrs = p.nodes[a].attrs.view_of()
+            let na = if attrs.len() < bloodos.dom.MAX_ATTRS { attrs.len() } else { bloodos.dom.MAX_ATTRS }
+            let k: u64 = 0
+            while k < na {
+                doc.set_attribute(idx, attrs[k].name.clone(), attrs[k].value.clone())
+                k += 1
+            }
+            let kids = p.nodes[a].kids.view_of()
+            let j = kids.len()
+            while j > 0 {
+                j -= 1
+                // Nested deeper than the layout follows: side by side then.
+                work.push((kids[j], if depth > FLAT_DEPTH { fp } else { idx }, if depth > FLAT_DEPTH { depth } else { depth + 1 }))
+            }
+        } else if kind == K_TEXT {
+            let idx = doc.create_text(p.nodes[a].text.clone())
+            if idx == 0 { break }
+            doc.append(fp, idx)
+        }
+    }
+    doc
+}
+
+// ---------------------------------------------------------------- entry point
+
+/// Parses `html` the way a browser does: the tokenizer and the tree
+/// construction of the HTML standard, building a bloodos.dom.Doc. Hostile
+/// input never traps: every index, slice and count is guarded, the formatting
+/// list and the adoption loops are capped, and text is cut at MAX_TEXT on a
+/// character boundary.
+pub fn parse_html(html: [u8]) -> bloodos.dom.Doc {
+    let p = P {
+        html,
+        n: html.len(),
+        i: 0,
+        nodes: Vec.new(),
+        stack: Vec.new(),
+        fmt: Vec.new(),
+        fcell: Vec.new(),
+        foster: false,
+        form: NONE,
+        mode: M_INITIAL,
+        quirks: true,
+        run: std.bytes.Bytes.new(),
+        run_live: false,
+        raw_kind: 0,
+        raw_name: "",
+        esc: 0,
+        saved_mode: M_IN_BODY,
+        done: false,
+    }
+    // the document node: its children are the html element, and any white
+    // space or comment that came before it
+    p.nodes.push(NodeRec { kind: K_DOC, name: "", text: "", attrs: Vec.new(), kids: Vec.new(), parent: 0 })
+    let guard: u64 = 0
+    let tok = next_tok(mut p)
+    while tok.kind != T_EOF && !p.done && guard < 20000000 {
+        guard += 1
+        let reconsume: u64 = 0
+        loop {
+            reconsume += 1
+            if reconsume > 64 { break }
+            if build(mut p, tok) { break }
+        }
+        if p.done { break }
+        tok = next_tok(mut p)
+    }
+    finish(p)
+}

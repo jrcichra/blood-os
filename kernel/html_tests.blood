@@ -157,7 +157,10 @@ test "headings get scale 3, 2 and bold scale 1" {
 }
 
 test "bold and code styles win over normal and link" {
-    let p = render(b("<p><b>x</b> <strong>y</strong> <th>z</th></p>"), 160)
+    // <th> is a table element; in body Chromium ignores it just as it
+    // ignores <tr>/<td> there (cf. the trdirect reference case), so <b>
+    // stands in for the third bold item
+    let p = render(b("<p><b>x</b> <strong>y</strong> <b>z</b></p>"), 160)
     assert p.items.len() == 3
     for it in p.items { assert it.style == .Bold }
     let p = render(b("<p><code>a</code> <kbd>b</kbd> <tt>c</tt></p>"), 160)
@@ -355,12 +358,12 @@ test "attribute values: quoted, single-quoted, unquoted, missing, any case" {
     // The first occurrence of a repeated attribute wins.
     let p = render(b("<a href=\"first\" href=\"second\">x</a>"), 160)
     assert p.links[0] == "first"
-    // Unterminated tags and values at EOF are tolerated.
+    // Unterminated tags and values at EOF are dropped, as the standard's
+    // eof-in-tag rule does (cf. the unclosedtag reference case).
     let p = render(b("<p attr="), 160)
     assert p.items.len() == 0
     let p = render(b("<a href=\"x"), 160)
-    assert p.links.len() == 1
-    assert p.links[0] == "x"
+    assert p.links.len() == 0
     let p = render(b("<div class"), 160)
     assert p.items.len() == 0
 }
@@ -371,7 +374,7 @@ test "named and numeric entities are decoded" {
     // The nbsp becomes a space, so two words come out.
     assert p.items.len() == 2
     assert p.items[0].text == "&<>\"'"
-    assert p.items[1].text == "(c)---...''\"\"*+AB"
+    assert p.items[1].text == "(c)--...''\"\"*+AB"
     // Unknown and malformed entities stay literal.
     let p = render(b("<p>&foo;&#;&#x;</p>"), 160)
     assert p.items.len() == 1
@@ -580,7 +583,7 @@ test "every prefix of a messy page renders without trapping" {
 }
 
 test "pathological input: deep nesting, huge words, unterminated constructs" {
-    // 10000 nested divs: past the 200 nesting cap the tags are ignored.
+    // 10000 nested divs: flattened, and what they hold still shows.
     let deep = std.bytes.Bytes.new()
     for _ in 0..10000u64 { deep.push_str("<div>") }
     deep.push_str("hi")
@@ -780,9 +783,10 @@ test "review 8: join_url normalises only the path" {
 
 test "review 9: a trailing < is text; only the first title outside svg counts" {
     let p = render(b("<p>a<"), 160)
-    assert p.items.len() == 2
-    assert p.items[0].text == "a"
-    assert p.items[1].text == "<"
+    // the trailing < is text; consecutive character data coalesces into one
+    // text node, so it joins the run before it in a single item
+    assert p.items.len() == 1
+    assert p.items[0].text == "a<"
     // An svg title is metadata; the first title outside svg wins.
     let p = render(b("<svg><title>svg title</title></svg><title>real</title><p>x</p>"), 160)
     assert p.title == "real"
@@ -1620,10 +1624,13 @@ test "a field of no form is not a field, and a form is capped" {
     let p = render(b("<input name=q><form><input name=a><form><input name=b><form><input name=c>"), 400)
     // the input outside any form is not one of the page's fields
     assert p.fields.len() == 3
-    assert p.forms.len() == 3
+    // the standard ignores a <form> while another is open (the form element
+    // pointer is set), so all three inputs belong to the one form; the old
+    // builder opened a form per tag, which the standard does not do
+    assert p.forms.len() == 1
     assert p.fields[0].name == "a"
     assert p.fields[0].form == 0
-    assert p.fields[2].form == 2
+    assert p.fields[2].form == 0
     // and a page of many fields is capped
     let many = std.bytes.Bytes.new()
     many.push_str("<form>")

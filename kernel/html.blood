@@ -195,92 +195,8 @@ priv fn is_ws(c: u8) -> bool {
     c == 32 || (c >= 9 && c <= 13)
 }
 
-/// Value of one hex digit, or -1 when `c` is not a hex digit.
-priv fn hex_val(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
-    if c >= 'a' && c <= 'f' { return c.to_i64() - 87 }
-    if c >= 'A' && c <= 'F' { return c.to_i64() - 55 }
-    -1
-}
 
-/// Value of one decimal digit, or -1 when `c` is not a digit.
-priv fn dec_val(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
-    -1
-}
 
-/// The ASCII stand-in for a named character entity, or "" when the name is unknown.
-priv fn named_entity(name: str) -> str {
-    match name {
-        "amp" => "&"
-        "lt" => "<"
-        "gt" => ">"
-        "quot" => "\""
-        "apos" => "'"
-        "nbsp" => " "
-        "shy" => "-"
-        "copy" => "(c)"
-        "reg" => "(r)"
-        "trade" => "(TM)"
-        "mdash" => "--"
-        "ndash" => "-"
-        "hellip" => "..."
-        "lsquo" => "'"
-        "rsquo" => "'"
-        "ldquo" => "\""
-        "rdquo" => "\""
-        "laquo" => "<<"
-        "raquo" => ">>"
-        "bull" => "*"
-        "plus" => "+"
-        "euro" => "EUR"
-        "times" => "x"
-        "divide" => "/"
-        "minus" => "-"
-        "larr" => "<-"
-        "uarr" => "^"
-        "rarr" => "->"
-        "darr" => "v"
-        "harr" => "<->"
-        "dagger" => "*"
-        "permil" => "%"
-        // The marks the code page 437 font has glyph for glyph: a dot, the
-        // degrees, the fractions, the currency, the punctuation of the 0xB0
-        // line, and the spaces the sheet names.
-        "middot" => "\u{00B7}"
-        "deg" => "\u{00B0}"
-        "sup1" => "\u{00B9}"
-        "sup2" => "\u{00B2}"
-        "sup3" => "\u{00B3}"
-        "frac12" => "\u{00BD}"
-        "frac14" => "\u{00BC}"
-        "frac34" => "\u{00BE}"
-        "micro" => "\u{00B5}"
-        "para" => "\u{00B6}"
-        "sect" => "\u{00A7}"
-        "cent" => "\u{00A2}"
-        "pound" => "\u{00A3}"
-        "yen" => "\u{00A5}"
-        "currency" => "\u{00A4}"
-        "iexcl" => "\u{00A1}"
-        "iquest" => "\u{00BF}"
-        "not" => "\u{00AC}"
-        "macr" => "\u{00AF}"
-        "acute" => "\u{00B4}"
-        "cedil" => "\u{00B8}"
-        "ordf" => "\u{00AA}"
-        "ordm" => "\u{00BA}"
-        "frasl" => "/"
-        "prime" => "'"
-        "ne" => "!="
-        "le" => "<="
-        "ge" => ">="
-        "ensp" => " "
-        "emsp" => " "
-        "thinsp" => " "
-        _ => ""
-    }
-}
 
 /// The code page 437 glyph of a Latin-1 code point, or -1 when the VGA text
 /// font has no such letter. The kernel font is code page 437.
@@ -318,8 +234,172 @@ pub fn char_count(s: str) -> u64 {
     count
 }
 
-/// Writes the ASCII stand-in for one Unicode code point: punctuation where one
-/// exists, the plain letter for common accented Latin, "?" for everything else.
+/// Decodes one UTF-8 sequence at `html[i]`. Returns the code point and the number
+/// of bytes consumed; invalid or overlong sequences give 0 and consume one byte.
+priv fn utf8_at(html: [u8], i: u64) -> (u64, u64) {
+    let n = html.len()
+    if i >= n { return (0, 1) }
+    let b0 = html[i]
+    if b0 < 0x80 { return (b0.to_u64(), 1) }
+    if b0 < 0xC0 { return (0, 1) }
+    if b0 < 0xE0 {
+        if i + 1 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F)
+        if cp < 0x80 { return (0, 1) }
+        return (cp, 2)
+    }
+    if b0 < 0xF0 {
+        if i + 2 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        let b2 = html[i + 2]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x0F) << 12) | ((b1.to_u64() & 0x3F) << 6) | (b2.to_u64() & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
+        return (cp, 3)
+    }
+    if b0 < 0xF8 {
+        if i + 3 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        let b2 = html[i + 2]
+        let b3 = html[i + 3]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x07) << 18) | ((b1.to_u64() & 0x3F) << 12)
+            | ((b2.to_u64() & 0x3F) << 6) | (b3.to_u64() & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
+        return (cp, 4)
+    }
+    (0, 1)
+}
+
+/// The Windows-1252 letter a single byte stands for; bytes the table lacks are
+/// themselves (so iso-8859-1 passes through).
+priv fn cp1252_of(b: u8) -> u64 {
+    match b {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E, 0x85 => 0x2026,
+        0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6, 0x89 => 0x2030, 0x8A => 0x0160,
+        0x8B => 0x2039, 0x8C => 0x0152, 0x8E => 0x017D,
+        0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C, 0x94 => 0x201D, 0x95 => 0x2022,
+        0x96 => 0x2013, 0x97 => 0x2014, 0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161,
+        0x9B => 0x203A, 0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        _ => b.to_u64()
+    }
+}
+
+/// A byte that can be part of a charset name.
+priv fn cs_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+/// The charset a page asks for, from its first `<meta charset=...>`: 0 for UTF-8
+/// (or nothing declared), 1 for a single-byte western page.
+pub fn charset_scan(html: [u8], end: u64) -> u64 {
+    let n = if end < html.len() { end } else { html.len() }
+    let i: u64 = 0
+    while i + 5 <= n {
+        if html[i] == '<' && tag_name_is(html, i + 1, n, "meta") {
+            let stop = skip_to_gt(html, i + 1, n)
+            let k = i + 6
+            while k + 7 < stop {
+                let ok = true
+                for m in 0..7u64 {
+                    let c = html[k + m]
+                    let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                    if lc != "charset".byte(m) { ok = false; break }
+                }
+                if ok {
+                    let e = k + 7
+                    if e >= stop || !is_ws(html[e]) && html[e] != '=' { k += 1; continue }
+                    let j = e
+                    while j < stop && is_ws(html[j]) { j += 1 }
+                    if j < stop && html[j] == '=' {
+                        j += 1
+                        while j < stop && is_ws(html[j]) { j += 1 }
+                        let quoted = j < stop && (html[j] == 34 || html[j] == 39)
+                        if quoted { j += 1 }
+                        let vstart = j
+                        while j < stop && html[j] != '>' {
+                            if quoted {
+                                if html[j] == 34 || html[j] == 39 { break }
+                            } else if !cs_char(html[j]) { break }
+                            j += 1
+                        }
+                        let nb = std.bytes.Bytes.new()
+                        for m in vstart..std.num.min(j, vstart + 24) {
+                            let c = html[m]
+                            nb.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+                        }
+                        let name = nb.to_str() ?? ""
+                        if name.starts_with("utf-8") || name.starts_with("utf8") { return 0 }
+                        if name.starts_with("iso-8859") || name.starts_with("latin") || name == "windows-1252" || name == "cp1252" {
+                            return 1
+                        }
+                        return 0
+                    }
+                }
+                k += 1
+            }
+            i = stop
+            continue
+        }
+        i += 1
+    }
+    0
+}
+
+/// Appends the UTF-8 of one code point to `out`.
+priv fn push_cp(mut out: Vec<u8>, cp: u64) {
+    if cp < 0x80 { out.push(cp.to_u8()) }
+    else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Turns a whole page into UTF-8 once, before it is parsed. A single-byte page
+/// (iso-8859-1 / windows-1252) maps every byte through cp1252; a UTF-8 page
+/// keeps its bytes and a damaged sequence becomes U+FFFD. The parser then only
+/// ever sees valid UTF-8, and every offset the page code keeps is an offset into
+/// these same bytes.
+priv fn decode_to_utf8(html: [u8], end: u64, cs: u64) -> Vec<u8> {
+    let n = if end < html.len() { end } else { html.len() }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        let c = html[i]
+        if cs == 1 {
+            push_cp(mut out, cp1252_of(c))
+            i += 1
+        } else if c < 0x80 {
+            out.push(c)
+            i += 1
+        } else {
+            let (cp, w) = utf8_at(html[0..n], i)
+            if cp == 0 || w == 0 || i + w > n {
+                push_cp(mut out, 0xFFFD)
+                i += 1
+            } else {
+                let k: u64 = 0
+                while k < w { out.push(html[i + k]); k += 1 }
+                i += w
+            }
+        }
+    }
+    out
+}
+
+/// Writes the shown form of one code point to `out`: the ASCII a code page 437
+/// font has, a sensible stand-in for the letters it lacks, and "?" for the rest.
 priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
     if cp < 128 {
         if cp >= 32 && cp != 127 { out.push_byte(cp.to_u8()) } else { out.push_str("?") }
@@ -415,212 +495,38 @@ priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
     out.push_str("?")
 }
 
-/// Decodes one UTF-8 sequence at `html[i]`. Returns the code point and the number
-/// of bytes consumed; invalid or overlong sequences give 0 and consume one byte.
-priv fn utf8_at(html: [u8], i: u64) -> (u64, u64) {
-    let n = html.len()
-    if i >= n { return (0, 1) }
-    let b0 = html[i]
-    if b0 < 0x80 { return (b0.to_u64(), 1) }
-    if b0 < 0xC0 { return (0, 1) }
-    if b0 < 0xE0 {
-        if i + 1 >= n { return (0, 1) }
-        let b1 = html[i + 1]
-        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
-        let cp = ((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F)
-        if cp < 0x80 { return (0, 1) }
-        return (cp, 2)
-    }
-    if b0 < 0xF0 {
-        if i + 2 >= n { return (0, 1) }
-        let b1 = html[i + 1]
-        let b2 = html[i + 2]
-        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
-        let cp = ((b0.to_u64() & 0x0F) << 12) | ((b1.to_u64() & 0x3F) << 6) | (b2.to_u64() & 0x3F)
-        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
-        return (cp, 3)
-    }
-    if b0 < 0xF8 {
-        if i + 3 >= n { return (0, 1) }
-        let b1 = html[i + 1]
-        let b2 = html[i + 2]
-        let b3 = html[i + 3]
-        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 { return (0, 1) }
-        let cp = ((b0.to_u64() & 0x07) << 18) | ((b1.to_u64() & 0x3F) << 12)
-            | ((b2.to_u64() & 0x3F) << 6) | (b3.to_u64() & 0x3F)
-        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
-        return (cp, 4)
-    }
-    (0, 1)
+/// Writes a run of `n` question marks: three or more collapse to one.
+priv fn push_qrun(mut out: std.bytes.Bytes, n: u64) {
+    if n >= 3 { out.push_str("?") } else { for _ in 0..n { out.push_byte('?') } }
 }
 
-/// Decodes one `&...;` entity at `html[start]` (which is '&') into `out` and
-/// returns the position after it. A malformed entity is kept as literal text.
-priv fn decode_entity(html: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) -> u64 {
-    if start + 1 >= end {
-        out.push_byte('&')
-        return start + 1
-    }
-    if html[start + 1] == '#' {
-        let j = start + 2
-        let hex = false
-        if j < end && (html[j] == 'x' || html[j] == 'X') { hex = true; j += 1 }
-        let acc: u64 = 0
-        let count: u64 = 0
-        while j < end {
-            let d = if hex { hex_val(html[j]) } else { dec_val(html[j]) }
-            if d < 0 { break }
-            if count < 9 { acc = acc * (if hex { 16 } else { 10 }) + d.to_u64() }
-            count += 1
-            j += 1
-        }
-        if count == 0 || count > 9 || j >= end || html[j] != ';' {
-            out.push_byte('&')
-            return start + 1
-        }
-        map_codepoint(mut out, acc)
-        return j + 1
-    }
-    let name_start = start + 1
-    let j = name_start
-    while j < end {
-        let c = html[j]
-        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-        if !ok { break }
-        j += 1
-    }
-    if j == name_start || j >= end || html[j] != ';' {
-        out.push_byte('&')
-        return start + 1
-    }
-    let nb = std.bytes.Bytes.new()
-    for i in name_start..j { nb.push_byte(html[i]) }
-    let repl = named_entity(nb.to_str() ?? "")
-    if repl.len() == 0 {
-        out.push_byte('&')
-        return start + 1
-    }
-    out.push_str(repl)
-    j + 1
-}
-
-/// The code point a windows-1252 byte stands for. Bytes 0x80..0x9F are the
-/// printable cp1252 punctuation; 0x81, 0x8D, 0x8F, 0x90 and 0x9D are undefined
-/// and give 0, which maps to "?". 0xA0..0xFF are plain Latin-1.
-priv fn cp1252_of(b: u8) -> u64 {
-    match b {
-        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E, 0x85 => 0x2026,
-        0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6, 0x89 => 0x2030, 0x8A => 0x0160,
-        0x8B => 0x2039, 0x8C => 0x0152, 0x8E => 0x017D,
-        0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C, 0x94 => 0x201D, 0x95 => 0x2022,
-        0x96 => 0x2013, 0x97 => 0x2014, 0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161,
-        0x9B => 0x203A, 0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
-        _ => b.to_u64()
-    }
-}
-
-/// True when `c` can be part of a character set name.
-priv fn cs_char(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-}
-
-/// Scans `html[start..end]` for a `<meta ... charset=...>` and answers 1 when
-/// it names ISO-8859-1 or windows-1252 and 0 for UTF-8 or anything unknown.
-/// Only the first declaration counts; a page without one is UTF-8.
-pub fn charset_scan(html: [u8], end: u64) -> u64 {
-    let n = if end < html.len() { end } else { html.len() }
-    let i: u64 = 0
-    while i + 5 <= n {
-        if html[i] == '<' && tag_name_is(html, i + 1, n, "meta") {
-            let stop = skip_to_gt(html, i + 1, n)
-            let k = i + 6
-            while k + 7 < stop {
-                // A "charset" attribute name, ended by a boundary byte.
-                let ok = true
-                for m in 0..7u64 {
-                    let c = html[k + m]
-                    let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
-                    if lc != "charset".byte(m) { ok = false; break }
-                }
-                if ok {
-                    let e = k + 7
-                    if e >= stop || !is_ws(html[e]) && html[e] != '=' {
-                        k += 1
-                        continue
-                    }
-                    let j = e
-                    while j < stop && is_ws(html[j]) { j += 1 }
-                    if j < stop && html[j] == '=' {
-                        j += 1
-                        while j < stop && is_ws(html[j]) { j += 1 }
-                        let quoted = j < stop && (html[j] == 34 || html[j] == 39)
-                        if quoted { j += 1 }
-                        let vstart = j
-                        while j < stop && html[j] != '>' {
-                            if quoted {
-                                if html[j] == 34 || html[j] == 39 { break }
-                            } else if !cs_char(html[j]) { break }
-                            j += 1
-                        }
-                        // The name, lowercased and compared.
-                        let nb = std.bytes.Bytes.new()
-                        for m in vstart..std.num.min(j, vstart + 24) {
-                            let c = html[m]
-                            nb.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
-                        }
-                        let name = nb.to_str() ?? ""
-                        if name.starts_with("utf-8") || name.starts_with("utf8") { return 0 }
-                        if name.starts_with("iso-8859") || name.starts_with("latin") || name == "windows-1252" || name == "cp1252" {
-                            return 1
-                        }
-                        return 0
-                    }
-                }
-                k += 1
-            }
-            i = stop
-            continue
-        }
-        i += 1
-    }
-    0
-}
-
-/// Decodes raw HTML text bytes: character entities, UTF-8 sequences (or
-/// windows-1252 single bytes when `cs` is 1) and control characters. The result
-/// is text `map_codepoint` accepts, so every slice of it is boundary safe.
-priv fn decode_run(html: [u8], start: u64, end: u64, cs: u64) -> str {
+/// The text a page shows: every letter the fonts have no glyph for becomes its
+/// ASCII form, a run of them collapses to one "?", and control bytes go. It is
+/// applied where the layout takes a text node's text, never in the parser, which
+/// keeps the standard's code points.
+pub fn show_text(s: str) -> str {
+    let sv: Vec<u8> = std.bytes.of_str(s)
+    let svv: [u8] = sv.view_of()
     let b = std.bytes.Bytes.new()
-    let i = start
-    while i < end {
-        let c = html[i]
-        if c == '&' {
-            i = decode_entity(html, i, end, mut b)
-        } else if c < 0x80 {
-            if c >= 32 || c == 9 || c == 10 || c == 13 { b.push_byte(c) }
-            i += 1
-        } else if cs == 1 {
-            map_codepoint(mut b, cp1252_of(c))
+    let i: u64 = 0
+    while i < svv.len() {
+        let c = svv[i]
+        if c < 0x80 {
+            if c >= 32 || c == 9 || c == 10 || c == 13 { b.push_byte(c) } else { b.push_byte('?') }
             i += 1
         } else {
-            let (cp, used) = utf8_at(html, i)
+            let (cp, used) = utf8_at(svv, i)
             map_codepoint(mut b, cp)
             i += used
         }
     }
-    // A run of three or more characters the font lacks is one "?", not a field
-    // of question marks.
     let txt = b.to_str() ?? ""
     let tn = txt.len()
     let out = std.bytes.Bytes.new()
     let run: u64 = 0
     let j: u64 = 0
     while j < tn {
-        if txt.byte(j) == '?' {
-            run += 1
-            j += 1
-            continue
-        }
+        if txt.byte(j) == '?' { run += 1; j += 1; continue }
         push_qrun(mut out, run)
         run = 0
         out.push_byte(txt.byte(j))
@@ -630,317 +536,31 @@ priv fn decode_run(html: [u8], start: u64, end: u64, cs: u64) -> str {
     out.to_str() ?? ""
 }
 
-/// Writes a run of `n` question marks: three or more collapse to one.
-priv fn push_qrun(mut out: std.bytes.Bytes, n: u64) {
-    if n >= 3 { out.push_str("?") } else { for _ in 0..n { out.push_byte('?') } }
-}
+
+
+
+
+
+
+
 
 
 // ---------------------------------------------------------------- DOM parser
 
-/// Parser state: the document being built, the stack of open elements (the
-/// innermost last), and the character set the page declares.
-priv struct P {
-    doc: bloodos.dom.Doc,
-    stack: Vec<u64>,
-    /// 0 for UTF-8, 1 for ISO-8859-1 / windows-1252, from `<meta charset>`.
-    cs: u64,
-    /// True while a `<head>` stands open: a visible element ends it.
-    head_open: bool = false,
-}
-
-/// The node new content goes under: the innermost open element, or the root.
-priv fn p_cur(p: P) -> u64 {
-    if p.stack.len() > 0 { p.stack[p.stack.len() - 1] } else { 0 }
-}
-
-/// Files text under the node `at`, in chunks of at most one node's worth; a
-/// run longer than a node is cut at character boundaries.
-priv fn p_text_at(mut p: P, at: u64, text: str) {
-    if text.len() == 0 { return }
-    let k = 0u64
-    while k < text.len() {
-        let take = std.num.min(bloodos.dom.MAX_TEXT, text.len() - k)
-        let cut = text.floor_char_boundary(k + take)
-        if cut <= k { break }
-        let chunk = text[k..cut].clone()
-        let tn = bloodos.dom.Doc.create_text(mut p.doc, chunk)
-        if tn == 0 { break }
-        bloodos.dom.Doc.append(mut p.doc, at, tn)
-        k = cut
-    }
-}
-
-/// Files text under the node content goes under now.
-priv fn p_text(mut p: P, text: str) {
-    // The line end right after <pre> is not part of it.
-    if text.len() > 0 && text.byte(0) == 10 && p.stack.len() > 0 {
-        let at = p.stack[p.stack.len() - 1]
-        let tag = p.doc.tag_of(at)
-        if (tag == "pre" || tag == "textarea" || tag == "listing") && p.doc.child_count(at) == 0 {
-            if text.len() > 1 { p_text_in(mut p, text[1..text.len()].clone()) }
-            return
-        }
-    }
-    p_text_in(mut p, text)
-}
-
-priv fn p_text_in(mut p: P, text: str) {
-    let cur = p_cur(p)
-    p_text_at(mut p, cur, text)
-}
-
-/// Parses one attribute at `html[from]` and files its name and decoded value
-/// on `out`; returns the position after it.
-priv fn parse_attr2(html: [u8], from: u64, end: u64, mut out: Vec<(str, str)>, cs: u64) -> u64 {
-    let i = from
-    // Attribute name.
-    let start = i
-    while i < end {
-        let c = html[i]
-        if is_ws(c) || c == '=' || c == '>' || c == '/' { break }
-        i += 1
-    }
-    if i == start {
-        // Not a name (stray '=' or '/'): step over one byte so the loop moves.
-        return start + 1
-    }
-    let aname = lower_slice(html, start, i)
-    // Skip white space before '='.
-    let j = i
-    while j < end && is_ws(html[j]) { j += 1 }
-    let value: str = ""
-    if j < end && html[j] == '=' {
-        j += 1
-        while j < end && is_ws(html[j]) { j += 1 }
-        if j < end && (html[j] == 34 || html[j] == 39) {
-            let quote = html[j]
-            j += 1
-            let vstart = j
-            while j < end && html[j] != quote { j += 1 }
-            value = decode_run(html, vstart, j, cs)
-            if j < end { j += 1 }
-        } else {
-            let vstart = j
-            while j < end && !is_ws(html[j]) && html[j] != '>' { j += 1 }
-            value = decode_run(html, vstart, j, cs)
-        }
-    }
-    // A style attribute is cut to a sane length; every other value goes as is.
-    let v = if aname == "style" {
-        let cut = value.floor_char_boundary(std.num.min(value.len(), 1000))
-        value[0..cut].clone()
-    } else { value }
-    // The first occurrence of a repeated attribute wins; the rest are ignored.
-    let dup = false
-    for kv in out {
-        if kv.0 == aname { dup = true; break }
-    }
-    if !dup { out.push((aname, v)) }
-    j
-}
-
-/// True when the stack, scanned from the top, holds `want` before any
-/// boundary element.
-priv fn stack_has(p: P, want: str) -> bool {
-    let j = p.stack.len()
-    while j > 0 {
-        j -= 1
-        let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
-        if t == want { return true }
-        if is_boundary(t) { return false }
-    }
-    false
-}
-
-/// The sibling tag an implied close would shut for a new `name`: "p" for a
-/// block, the open sibling for li, dt/dd, tr and td/th; "" for none. Missing
-/// end tags are normal HTML, and the search never crosses a boundary.
-priv fn implied_of(p: P, name: str) -> str {
-    if is_block_name(name) && name != "td" && name != "th" && name != "li"
-        && name != "dt" && name != "dd" && name != "tr" {
-        if stack_has(p, "p") { return "p" }
-        return ""
-    }
-    if name == "li" && stack_has(p, "li") { return "li" }
-    if name == "dt" || name == "dd" {
-        let j = p.stack.len()
-        while j > 0 {
-            j -= 1
-            let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
-            if t == "dt" || t == "dd" { return t }
-            if is_boundary(t) { return "" }
-        }
-        return ""
-    }
-    if name == "tr" && stack_has(p, "tr") { return "tr" }
-    if name == "td" || name == "th" {
-        let j = p.stack.len()
-        while j > 0 {
-            j -= 1
-            let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
-            if t == "td" || t == "th" { return t }
-            if is_boundary(t) { return "" }
-        }
-        return ""
-    }
-    ""
-}
-
-/// Closes elements up to and including the innermost open one with this name;
-/// a stray end tag is ignored.
-priv fn p_close(mut p: P, name: str) {
-    let j = p.stack.len()
-    while j > 0 {
-        j -= 1
-        if bloodos.dom.Doc.tag_of(p.doc, p.stack[j]) == name {
-            p.stack.truncate(j)
-            return
-        }
-    }
-}
-
-/// Handles an open tag: the implied closes, the raw and void elements, and
-/// files the element on the document and the stack. Returns where parsing goes
-/// on: past the tag's `>`.
-priv fn p_open(mut p: P, html: [u8], from: u64, end: u64, name: str) -> u64 {
-    let i = from
-    // The attributes of the tag.
-    let attrs: Vec<(str, str)> = Vec.new()
-    while i < end {
-        while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
-        if i >= end || html[i] == '>' { i += 1; break }
-        let before = i
-        i = parse_attr2(html, i, end, mut attrs, p.cs)
-        if i == before { i = before + 1 }
-    }
-    // The implied closes first: an open sibling is shut before this one opens.
-    let shut = implied_of(p, name)
-    if shut.len() > 0 { p_close(mut p, shut) }
-    // A visible element ends an unclosed head: what follows it is the page.
-    // The head's own friends -- its metadata and its raw text -- do not.
-    if p.head_open && name != "head" && name != "meta" && name != "link"
-        && name != "base" && name != "title" && name != "style" && name != "script"
-        && name != "noscript" {
-        let j = p.stack.len()
-        while j > 0 {
-            j -= 1
-            if bloodos.dom.Doc.tag_of(p.doc, p.stack[j]) == "head" { p.stack.truncate(j); break }
-        }
-        p.head_open = false
-    }
-    // A row of a table without a section gets an implicit one, as browsers do.
-    if name == "tr" {
-        let cur = p_cur(p)
-        if cur > 0 && cur < p.doc.count() && bloodos.dom.Doc.tag_of(p.doc, cur) == "table" {
-            let tb = bloodos.dom.Doc.create_element(mut p.doc, "tbody")
-            if tb > 0 {
-                bloodos.dom.Doc.append(mut p.doc, cur, tb)
-                p.stack.push(tb)
-            }
-        }
-    }
-    // The nesting cap: tags past the limit are ignored, their content flows.
-    if p.stack.len() >= MAX_DEPTH { return i }
-    if p.doc.count() >= bloodos.dom.MAX_NODES { return i }
-    let node = bloodos.dom.Doc.create_element(mut p.doc, name)
-    if node == 0 { return i }
-    for kv in attrs {
-        bloodos.dom.Doc.set_attribute(mut p.doc, node, kv.0.clone(), kv.1.clone())
-    }
-    let cur = p_cur(p)
-    bloodos.dom.Doc.append(mut p.doc, cur, node)
-    // Void elements never open: the content that follows belongs to their
-    // parent, not to them.
-    if is_void_name(name) { return i }
-    // Raw text: script, style and textarea swallow everything up to their end
-    // tag; the style's text is what the sheet is built from. The element never
-    // opens: its content is one run of text and it closes right away.
-    if name == "script" || name == "style" || name == "textarea" {
-        let raw_end = find_raw_end(html, i, end, name)
-        let t = decode_run(html, i, raw_end, p.cs)
-        p_text_at(mut p, node, t)
-        return if raw_end < end { skip_to_gt(html, raw_end, end) } else { end }
-    }
-    // Everything else opens: content goes under it until it closes.
-    if name == "head" { p.head_open = true }
-    p.stack.push(node)
-    i
-}
-
-/// Parses one `<`-led construct at `html[i]` into the document and returns the
-/// position after it; a `<` with nothing after it is text and returns `i`.
-priv fn parse_tag(mut p: P, html: [u8], i: u64, end: u64) -> u64 {
-    if i + 1 >= end { return i }
-    let c1 = html[i + 1]
-    if c1 == '!' {
-        // Comment, doctype or bogus markup.
-        if i + 4 <= end && html[i + 2] == '-' && html[i + 3] == '-' {
-            // Comment: scan to "-->", tolerating a missing close.
-            let j = i + 4
-            while j + 3 <= end {
-                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { return j + 3 }
-                j += 1
-            }
-            return end
-        }
-        return skip_to_gt(html, i, end)
-    }
-    if c1 == '/' {
-        // End tag.
-        let j = i + 2
-        let start = j
-        while j < end {
-            let c = html[j]
-            if is_ws(c) || c == '>' || c == '/' { break }
-            j += 1
-        }
-        let name = lower_slice(html, start, j)
-        let next = skip_to_gt(html, j, end)
-        if name.len() > 0 { p_close(mut p, name) }
-        return next
-    }
-    if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') {
-        // Start tag.
-        let j = i + 1
-        let start = j
-        while j < end {
-            let c = html[j]
-            if is_ws(c) || c == '>' || c == '/' { break }
-            j += 1
-        }
-        let name = lower_slice(html, start, j)
-        return p_open(mut p, html, j, end, name)
-    }
-    if c1 == '?' {
-        // Processing instruction: skip to '>'.
-        return skip_to_gt(html, i, end)
-    }
-    // A lone '<' is text.
-    i
-}
-
-/// True when `name` is one of the block elements from the task list.
-priv fn is_block_name(name: str) -> bool {
-    match name {
-        "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
-        | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
-        | "pre" | "table" | "tr" | "td" | "th" | "hr" | "dl" | "dt" | "dd" | "form" => true
-        _ => false
-    }
-}
 
 
-/// True when `name` is an implied-closing boundary: a search for the element to
-/// close never crosses an enclosing ul, ol, table, div, tr or dl.
-priv fn is_boundary(name: str) -> bool {
-    match name { "ul" | "ol" | "table" | "div" | "tr" | "dl" => true, _ => false }
-}
 
-/// True when the element's content is raw text up to its end tag.
-priv fn is_raw_name(name: str) -> bool {
-    name == "script" || name == "style"
-}
+
+
+
+
+
+
+
+
+
+
+
 
 /// True when the element never has content or an end tag.
 priv fn is_void_name(name: str) -> bool {
@@ -981,26 +601,6 @@ priv fn lower_slice(html: [u8], start: u64, end: u64) -> str {
     b.to_str() ?? ""
 }
 
-/// Scans forward for `</name` (case insensitive) and returns the position of the
-/// '<', or `end` when there is none. Used for script and style raw text.
-priv fn find_raw_end(html: [u8], start: u64, end: u64, name: str) -> u64 {
-    let nl = name.len()
-    if start + nl + 2 > end { return end }
-    let i = start
-    while i + nl + 2 <= end {
-        if html[i] == '<' && html[i + 1] == '/' {
-            let ok = true
-            for k in 0..nl {
-                let c = html[i + 2 + k]
-                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
-                if lc != name.byte(k) { ok = false; break }
-            }
-            if ok { return i }
-        }
-        i += 1
-    }
-    end
-}
 
 /// Skips to just after the next '>', tolerating a missing one.
 priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
@@ -1015,30 +615,11 @@ priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
 
 // ---------------------------------------------------------------- render
 
-/// Parses and lays out `html` for a page `width` pixels wide: one pass over a
-/// piece of the document, with the picture sizes the window loaded and whether
-/// this pass holds the page's first anchor.
-/// True when the page begins with a doctype, white space and comments apart.
-priv fn has_doctype(html: [u8]) -> bool {
-    let want = "<!doctype"
-    let end = std.num.min(html.len(), 4000)
-    let i = 0u64
-    while i + want.len() <= end {
-        let k = 0u64
-        while k < want.len() && (html[i + k] | 32) == (want.byte(k) | 32) { k += 1 }
-        if k == want.len() { return true }
-        // Nothing but a comment may stand before it.
-        if html[i] == '<' && html[i + 1] != '!' && html[i + 1] != '?' { return false }
-        i += 1
-    }
-    false
-}
 
 priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)], drop_first: bool, move fonts: Fonts, sheets: Vec<str>) -> (Page, Vec<bloodos.layout.ERec>) {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
-    let cs = charset_scan(html, end)
-    let doc = parse_html(html, cs)
+    let doc = bloodos.parse.parse_html(html[0..end])
     let sz: Vec<(str, u64, u64)> = Vec.new()
     for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
     let o = bloodos.layout.Opts {
@@ -1048,42 +629,19 @@ priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)],
         sizes: sz,
         sheets: sheets.clone(),
         drop_first: drop_first,
-        quirks: !has_doctype(html),
+        quirks: doc.quirks,
     }
     bloodos.layout.render(doc, o)
 }
 
-/// Parses `html` into a document tree: the whole of the parsing half of the
-/// pipeline, for the window and for the tests.
+/// Parses `html` into a document tree with the standard tree-construction
+/// parser, for the window and for the tests.
 pub fn parse_html(html: [u8], cs: u64) -> bloodos.dom.Doc {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
-    let p = P { doc: bloodos.dom.Doc.new(), stack: Vec.new(), cs: cs }
-    let i: u64 = 0
-    let text_start: u64 = 0
-    let in_text = false
-    while i < end {
-        if html[i] == '<' {
-            if in_text {
-                p_text(mut p, decode_run(html, text_start, i, cs))
-                in_text = false
-            }
-            let next = parse_tag(mut p, html, i, end)
-            if next == i {
-                // A lone '<' is text; keep it in the run and move on.
-                in_text = true
-                text_start = i
-                i += 1
-            } else {
-                i = next
-                text_start = i
-            }
-        } else {
-            if !in_text { in_text = true; text_start = i }
-            i += 1
-        }
-    }
-    if in_text { p_text(mut p, decode_run(html, text_start, end, cs)) }
-    p.doc
+    let uv = decode_to_utf8(html, end, cs)
+    let uvv: [u8] = uv.view_of()
+    let uend: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
+    bloodos.parse.parse_html(uvv[0..uend])
 }
 
 /// True when `name` is a menu context: nav, header, footer or menu.
@@ -1660,43 +1218,47 @@ pub fn render_fonts(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fo
 /// As `render_fonts`, with the text of the external style sheets the window
 /// already loaded, in the order it fetched them.
 pub fn render_sheets(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>) -> Page {
-    let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let hlim: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let cs = charset_scan(html, hlim)
+    let uv = decode_to_utf8(html, hlim, cs)
+    let uvv: [u8] = uv.view_of()
+    let end: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
-    let (ra, rb) = main_range(html, end)
+    let (ra, rb) = main_range(uvv, end)
     // The main-text-first rearrangement is for pages that bring no sheet of
     // their own: with a sheet the page's own structure says what stands
     // where, and moving things about would only break it.
-    if ra >= 0 && rb > ra && !has_usable_sheet(html, end, sheets) {
+    if ra >= 0 && rb > ra && !has_usable_sheet(uvv, end, sheets) {
         // The pass that holds the page's first anchor drops a skip link.
-        let fa = find_tag_start(html, 0, end, "a")
+        let fa = find_tag_start(uvv, 0, end, "a")
         let in_main = fa >= ra && fa < rb
         // Menu lists inside the main content belong to the Menus part at the
         // end, not to the page itself.
-        let menus = all_menus(html, end)
+        let menus = all_menus(uvv, end)
         let ra64 = ra.to_u64()
         let rb64 = rb.to_u64()
         let p1b = std.bytes.Bytes.new()
         let cur = ra64
         for r in menus {
             if r.0 >= ra64 && r.1 <= rb64 {
-                p1b.push_bytes(html[cur..r.0])
+                p1b.push_bytes(uvv[cur..r.0])
                 cur = r.1
             }
         }
-        p1b.push_bytes(html[cur..rb64])
+        p1b.push_bytes(uvv[cur..rb64])
         let p2b = std.bytes.Bytes.new()
-        p2b.push_bytes(html[0..ra64])
+        p2b.push_bytes(uvv[0..ra64])
         // The menus go inside the body, before the closing tags: what stands
         // after </html> is not part of the page.
         for r in menus {
-            if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(html[r.0..r.1]) }
+            if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(uvv[r.0..r.1]) }
         }
-        p2b.push_bytes(html[rb64..end])
+        p2b.push_bytes(uvv[rb64..end])
         let p1 = render_pass(p1b.view_of(), w, vp_h, sizes, in_main, fonts.clone(), sheets.clone())
         let p2 = render_pass(p2b.view_of(), w, vp_h, sizes, !in_main, fonts, sheets)
         return combine(p1.0, p2.0, w)
     }
-    render_pass(html[0..end], w, vp_h, sizes, true, fonts, sheets).0
+    render_pass(uvv[0..end], w, vp_h, sizes, true, fonts, sheets).0
 }
 
 /// True when the page brings a style sheet of its own: an inline <style>, or
@@ -1717,9 +1279,13 @@ priv fn has_usable_sheet(html: [u8], end: u64, sheets: Vec<str>) -> bool {
 /// Parses and lays out `html`, giving the page and the rect of every element
 /// it placed: what the window's measurements and the review compare.
 pub fn render_rects(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64) -> (Page, Vec<bloodos.layout.ERec>) {
-    let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let hlim: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let cs = charset_scan(html, hlim)
+    let uv = decode_to_utf8(html, hlim, cs)
+    let uvv: [u8] = uv.view_of()
+    let end: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
-    render_pass(html[0..end], w, vp_h, sizes, true, fonts, Vec.new())
+    render_pass(uvv[0..end], w, vp_h, sizes, true, fonts, Vec.new())
 }
 
 /// Parses and lays out `html` for a page `width` pixels wide.

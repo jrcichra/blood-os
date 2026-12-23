@@ -959,6 +959,9 @@ pub fn same_picture(a: str, b: str) -> bool {
     if x == y { return true }
     if x.len() == 0 || y.len() == 0 || x.len() < y.len() { return false }
     let k = x.len() - y.len()
+    // k must land on a character boundary to slice x safely; when it does not,
+    // y is not a boundary-aligned suffix of x, so the pictures are not the same.
+    if !x.is_char_boundary(k) { return false }
     let tail = x[k..x.len()].clone() == y
     if !tail { return false }
     x.byte(k) == '/' || (k > 0 && x.byte(k - 1) == '/')
@@ -1103,12 +1106,10 @@ pub fn is_pic(b: Browser) -> bool { b.pic }
 /// either on its way in.
 pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 || b.stodo.len() > 0 }
 
-/// The next thing the window wants: the address of the picture it takes next,
-/// which starts that picture's load. A `data:` picture is decoded on the spot
-/// and the next one is taken; "" when the window wants no picture.
-pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
-    // The style sheets first: they say where everything stands. Their answers
-    // come back as sheet text, not pixels.
+/// The address of the next style sheet the page needs, "" when it has them
+/// all. They come before the pictures: they say where everything stands. Their
+/// answers come back as sheet text, not pixels.
+pub fn take_sheet(mut b: Browser) -> str {
     while b.stodo.len() > 0 {
         let src = b.stodo[0].clone()
         b.stodo = b.stodo.slice(1, b.stodo.len())
@@ -1126,6 +1127,15 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         b.status = "fetching a style sheet"
         return url
     }
+    ""
+}
+
+/// The next thing the window wants: the address of the picture it takes next,
+/// which starts that picture's load. A `data:` picture is decoded on the spot
+/// and the next one is taken; "" when the window wants no picture.
+pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
+    let sheet = take_sheet(mut b)
+    if sheet.len() > 0 { return sheet }
     while b.todo.len() > 0 {
         let src = b.todo[0].clone()
         b.todo = b.todo.slice(1, b.todo.len())

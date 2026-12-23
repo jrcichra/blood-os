@@ -52,7 +52,8 @@ const UA_SHEET: str = "body{margin:8px}h1{font-size:2em;font-weight:bold;margin:
 const MAX_ITEMS: u64 = 50000
 const MAX_RULES: u64 = 50000
 const MAX_LINKS: u64 = 50000
-const MAX_BOXES: u64 = 65536
+// A list of 65536 would double once more, and that is too much memory.
+const MAX_BOXES: u64 = 65000
 const MAX_DECOS: u64 = 50000
 const MAX_PICS: u64 = 200
 const MAX_ANCHORS: u64 = 5000
@@ -1175,7 +1176,7 @@ priv fn build(mut ctx: Ctx) {
     let body_node = find_tag_under(ctx, html_node, "body")
     let content = if body_node > 0 { body_node } else { html_node }
     let title_node = find_title(ctx)
-    if title_node > 0 { ctx.title = join_words(bloodos.dom.Doc.text_of(ctx.doc, title_node)) }
+    if title_node > 0 { ctx.title = join_words(bloodos.html.show_text(bloodos.dom.Doc.text_of(ctx.doc, title_node))) }
     let (h1, h2) = style_node(mut ctx, if html_node > 0 { html_node } else { NO_NODE }, "html")
     if h1.bg != bloodos.css.NO_COLOR { ctx.page_bg = h1.bg }
     // `rem` stands for the size the page gave its root.
@@ -1263,6 +1264,7 @@ priv fn home_of(mut ctx: Ctx, p0: u64, kind: u64, line_level: bool, floats: bool
 
 /// Files a run of text under the box `p`.
 priv fn add_text(mut ctx: Ctx, p: u64, move t: str) {
+    let t = bloodos.html.show_text(t)
     let pk = ctx.boxes[p].kind
     if is_blank(t) {
         // White space between blocks, and in tables, stands for nothing.
@@ -1486,7 +1488,7 @@ priv fn set_li(mut ctx: Ctx, b: u64, node: u64) {
 priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
     if tag == "img" {
         let src = attr(ctx, node, "src")
-        let label = attr(ctx, node, "alt")
+        let label = bloodos.html.show_text(attr(ctx, node, "alt"))
         let nw = 0u64
         let nh = 0u64
         if src.len() > 0 {
@@ -3888,7 +3890,7 @@ priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
     let n = ctx.boxes[b].node
     let src = attr(ctx, n, "src")
     if src.len() == 0 { return }
-    ctx.images.push(bloodos.html.Picture { src: src, alt: attr(ctx, n, "alt"), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
+    ctx.images.push(bloodos.html.Picture { src: src, alt: bloodos.html.show_text(attr(ctx, n, "alt")), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
 }
 
 /// Files the bullet or the number of a list item, in the room before it.

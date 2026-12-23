@@ -5,11 +5,12 @@
 cd "$(dirname "$0")/.." || exit 1
 stats=${TMPDIR:-/tmp}/bloodos-ka-stats.txt
 rm -f "$stats"
-python3 test/ka_server.py "$stats" 8971 >/dev/null 2>&1 &
+python3 test/ka_server.py "$stats" 18971 >/dev/null 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null' EXIT
 i=0
 until grep -q LISTEN "$stats" 2>/dev/null || [ $i -gt 50 ]; do sleep 0.1; i=$((i + 1)); done
+grep -q LISTEN "$stats" 2>/dev/null || { echo "keepalive: FAIL: the test server did not start (port 18971 taken?)"; exit 1; }
 sh test/boot.sh ka 60 > ${TMPDIR:-/tmp}/bloodos-ka-transcript.txt 2>&1
 rc=$?
 tail -3 ${TMPDIR:-/tmp}/bloodos-ka-transcript.txt
