@@ -1,0 +1,768 @@
+namespace bloodos.html
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "empty input gives an empty page, and small widths are clamped to 160" {
+    let p = render(b(""), 160)
+    assert p.title == ""
+    assert p.items.len() == 0
+    assert p.rules.len() == 0
+    assert p.links.len() == 0
+    assert p.height == 0
+    // A width below 160 behaves like 160: a 30 character word splits 19 + 11.
+    let word = std.bytes.Bytes.new()
+    for _ in 0..30u64 { word.push_byte('x') }
+    let html = std.bytes.Bytes.new()
+    html.push_str("<p>")
+    html.push_bytes(word.view_of())
+    html.push_str("</p>")
+    let p = render(html.view_of(), 10)
+    assert p.items.len() == 2
+    assert p.items[0].text.len() == 19
+    assert p.items[1].text.len() == 11
+}
+
+test "white space collapses and trims at block edges" {
+    let p = render(b("<p>  hello   world  </p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "hello"
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text == "world"
+    assert p.items[1].x == 48 // 5 chars + one space, 8px each
+    // Newlines, tabs and runs of spaces collapse to one space.
+    let p = render(b("<div>a\n\t  \r b</div>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "b"
+    assert p.items[1].x == 16
+    // An all-white-space run is dropped.
+    let p = render(b("<p>   </p>"), 160)
+    assert p.items.len() == 0
+    assert p.height == 0
+}
+
+test "white space at run edges carries across inline tags" {
+    // No white space in the source between "a" and the bold run: no space appears.
+    let p = render(b("<p>a<b>c</b> d</p>"), 160)
+    assert p.items.len() == 3
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "c"
+    assert p.items[1].x == 8 // directly after "a"
+    assert p.items[2].text == "d"
+    assert p.items[2].x == 24 // " d" had a leading space
+    // With a trailing space in the first run, the bold run is separated.
+    let p = render(b("<p>a <b>c</b></p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[1].x == 16
+}
+
+test "words wrap at the line width" {
+    // Width 160 keeps 8px right margin: 152px fit, so 19 8px chars per line.
+    let p = render(b("<p>0123456789 0123456789</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].x == 0
+    assert p.items[1].y == 20
+    // A word that fits after a space stays on the line.
+    let p = render(b("<p>aa bb</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].x == 0
+    assert p.items[1].x == 24
+    assert p.items[1].y == 0
+}
+
+test "words wider than the line are split" {
+    let word = std.bytes.Bytes.new()
+    for _ in 0..30u64 { word.push_byte('x') }
+    let html = std.bytes.Bytes.new()
+    html.push_str("<p>")
+    html.push_bytes(word.view_of())
+    html.push_str("</p>")
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text.len() == 19 // 152px / 8px
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text.len() == 11
+    assert p.items[1].x == 0
+    assert p.items[1].y == 20
+}
+
+test "block margins collapse between blocks" {
+    // Two paragraphs: the 16px margins collapse into one gap.
+    let p = render(b("<p>a</p><p>b</p>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 36 // 20px line + 16px collapsed margin
+    assert p.height == 56
+    // Divs have no margins: blocks sit directly on each other.
+    let p = render(b("<div>a</div><div>b</div>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 20
+    // A paragraph's bottom margin collapses through a wrapping div.
+    let p = render(b("<div><p>a</p></div><p>b</p>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 36
+    // A div after a paragraph keeps the paragraph's larger margin.
+    let p = render(b("<p>a</p><div>b</div>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 36
+    // The first block on the page has no top margin.
+    let p = render(b("<p>a</p>"), 160)
+    assert p.items[0].y == 0
+}
+
+test "headings get scale 3, 2 and bold scale 1" {
+    let p = render(b("<h1>a</h1>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].style == .H1
+    assert p.items[0].scale == 3
+    assert p.height == 52 // 16 * 3 + 4
+    let p = render(b("<h2>a</h2>"), 160)
+    assert p.items[0].style == .H2
+    assert p.items[0].scale == 2
+    assert p.height == 36 // 16 * 2 + 4
+    let p = render(b("<h3>a</h3>"), 160)
+    assert p.items[0].style == .H3
+    assert p.items[0].scale == 1
+    let p = render(b("<h4>a</h4><h5>a</h5><h6>a</h6>"), 160)
+    assert p.items.len() == 3
+    for it in p.items {
+        assert it.style == .Bold
+        assert it.scale == 1
+    }
+    // Line height is 16 * scale + 4: an h1 pushes the next line 52px down,
+    // then a collapsed 16px margin.
+    let p = render(b("<h1>a</h1><p>b</p>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 68 // 52 + max(16, 16)
+}
+
+test "bold and code styles win over normal and link" {
+    let p = render(b("<p><b>x</b> <strong>y</strong> <th>z</th></p>"), 160)
+    assert p.items.len() == 3
+    for it in p.items { assert it.style == .Bold }
+    let p = render(b("<p><code>a</code> <kbd>b</kbd> <tt>c</tt></p>"), 160)
+    assert p.items.len() == 3
+    for it in p.items { assert it.style == .Code }
+    // Code wins over a heading, bold wins over a link.
+    let p = render(b("<h1><code>x</code></h1>"), 160)
+    assert p.items[0].style == .Code
+    assert p.items[0].scale == 3
+    let p = render(b("<p><a href=\"u\"><b>x</b></a></p>"), 160)
+    assert p.items[0].style == .Bold
+    // Plain text is Normal.
+    let p = render(b("<p>x</p>"), 160)
+    assert p.items[0].style == .Normal
+}
+
+test "lists: bullets, numbers and 24px indents per level" {
+    let p = render(b("<ul><li>a</li><li>b</li></ul>"), 160)
+    assert p.items.len() == 4
+    assert p.items[0].text == "*"
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text == "a"
+    assert p.items[1].x == 24
+    assert p.items[2].text == "*"
+    assert p.items[2].y == 20
+    assert p.items[3].text == "b"
+    assert p.items[3].y == 20
+    let p = render(b("<ol><li>a</li><li>b</li><li>c</li></ol>"), 160)
+    assert p.items[0].text == "1."
+    assert p.items[2].text == "2."
+    assert p.items[4].text == "3."
+    assert p.items[4].y == 40
+    // A nested list indents another 24px per level.
+    let p = render(b("<ul><li>a<ul><li>b</li></ul></li></ul>"), 160)
+    assert p.items[0].text == "*"
+    assert p.items[0].x == 0
+    assert p.items[1].text == "a"
+    assert p.items[1].x == 24
+    assert p.items[2].text == "*"
+    assert p.items[2].x == 24
+    assert p.items[3].text == "b"
+    assert p.items[3].x == 48
+    // A stray li outside any list still gets a bullet.
+    let p = render(b("<li>x</li>"), 160)
+    assert p.items[0].text == "*"
+    assert p.items[0].x == 0
+    assert p.items[1].text == "x"
+    assert p.items[1].x == 24
+}
+
+test "pre keeps white space and does not wrap" {
+    let p = render(b("<pre>a  b\nc</pre>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a  b"
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text == "c"
+    assert p.items[1].y == 20
+    assert p.height == 40
+    // Blank lines inside pre still take up a line.
+    let p = render(b("<pre>a\n\nb</pre>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].y == 0
+    assert p.items[1].y == 40
+    // A long pre line is kept whole, even past the page width.
+    let p = render(b("<pre>0123456789012345678901234567890123456789</pre>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text.len() == 40
+}
+
+test "table cells share one line, separated by two spaces" {
+    let p = render(b("<table><tr><td>a</td><th>b</th><td>c</td></tr></table>"), 160)
+    assert p.items.len() == 5
+    assert p.items[0].text == "a"
+    assert p.items[0].x == 0
+    assert p.items[0].y == 0
+    assert p.items[1].text == "  "
+    assert p.items[1].x == 8
+    assert p.items[1].y == 0
+    assert p.items[2].text == "b"
+    assert p.items[2].x == 24
+    assert p.items[3].text == "  "
+    assert p.items[3].x == 32
+    assert p.items[4].text == "c"
+    assert p.items[4].x == 48
+    assert p.items[4].y == 0
+    // Rows start on a new line; th content is bold.
+    let p = render(b("<table><tr><th>H</th></tr><tr><td>v</td></tr></table>"), 160)
+    assert p.items[0].text == "H"
+    assert p.items[0].style == .Bold
+    assert p.items[1].text == "v"
+    assert p.items[1].y == 20
+}
+
+test "img shows its alt text" {
+    let p = render(b("<p>see <img alt=\"pic\"> here</p>"), 160)
+    // "[", "pic", "]" laid out as words: "see [pic] here".
+    assert p.items.len() == 5
+    assert p.items[0].text == "see"
+    assert p.items[1].text == "["
+    assert p.items[2].text == "pic"
+    assert p.items[3].text == "]"
+    assert p.items[4].text == "here"
+    // Missing or empty alt shows nothing.
+    let p = render(b("<p><img><img alt=\"\"></p>"), 160)
+    assert p.items.len() == 0
+    // Alt with spaces keeps them: the space becomes a gap between words.
+    let p = render(b("<img alt=\"a b\">"), 160)
+    assert p.items.len() == 4
+    assert p.items[0].text == "["
+    assert p.items[1].text == "a"
+    assert p.items[1].x == 8
+    assert p.items[2].text == "b"
+    assert p.items[2].x == 24 // gap for the collapsed space
+    assert p.items[3].text == "]"
+    assert p.items[3].x == 32
+}
+
+test "links collect hrefs and link_at finds the target under a point" {
+    let p = render(b("<p><a href=\"http://x/\">click</a> and <a href=\"/y\">next</a></p>"), 160)
+    assert p.links.len() == 2
+    assert p.links[0] == "http://x/"
+    assert p.links[1] == "/y"
+    assert p.items.len() == 3
+    assert p.items[0].text == "click"
+    assert p.items[0].style == .Link
+    assert p.items[0].link == 0
+    assert p.items[1].text == "and"
+    assert p.items[1].style == .Normal
+    assert p.items[1].link == -1
+    assert p.items[2].link == 1
+    // Hit and miss around the first link run.
+    assert Page.link_at(p, 0, 0) == .Some("http://x/")
+    assert Page.link_at(p, 39, 15) == .Some("http://x/")
+    assert Page.link_at(p, 40, 0) == .None
+    assert Page.link_at(p, 0, 16) == .None
+    assert Page.link_at(p, -1, 0) == .None
+    // Scaled link text is 8 * scale pixels wide per character.
+    let p = render(b("<h2><a href=\"u\">ab</a></h2>"), 160)
+    assert Page.link_at(p, 31, 15) == .Some("u")
+    assert Page.link_at(p, 32, 0) == .None
+    // An anchor without a usable href is not a link.
+    let p = render(b("<p><a href>x</a> <a>y</a></p>"), 160)
+    assert p.links.len() == 0
+    assert p.items[0].link == -1
+    assert Page.link_at(p, 0, 0) == .None
+}
+
+test "comments, doctype and skipped elements produce nothing, title is kept" {
+    let html = "<html><head><title>Hi   There</title><meta charset=\"utf-8\"><style>b { color: red }</style><script>var x = 1 < 2;</script></head><body><p>ok</p><!-- a comment --></body></html>"
+    let p = render(b(html), 160)
+    assert p.title == "Hi There"
+    assert p.items.len() == 1
+    assert p.items[0].text == "ok"
+    // Doctype, processing instructions and bogus markup are skipped.
+    let p = render(b("<!DOCTYPE html><?xml version=\"1.0\"?><!bogus><p>x</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "x"
+    // svg, noscript and template content is skipped; their end tags still match.
+    let p = render(b("<svg><circle/></svg><noscript>js?</noscript><template><p>tpl</p></template><p>z</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "z"
+    // An unterminated comment swallows the rest.
+    let p = render(b("<p>a</p><!-- never closed"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "a"
+}
+
+test "attribute values: quoted, single-quoted, unquoted, missing, any case" {
+    let html = "<A HREF=\"x\">1</A><a href='y'>2</a><a href=z>3</a><a href>4</a><a href = \"q\">5</a>"
+    let p = render(b(html), 160)
+    assert p.links.len() == 4
+    assert p.links[0] == "x"
+    assert p.links[1] == "y"
+    assert p.links[2] == "z"
+    assert p.links[3] == "q"
+    assert p.items.len() == 5
+    // "4" has a missing href: plain text, no link.
+    assert p.items[3].text == "4"
+    assert p.items[3].style == .Normal
+    assert p.items[3].link == -1
+    // Entities inside attribute values are decoded.
+    let p = render(b("<a href=\"?a=1&amp;b=2\">x</a>"), 160)
+    assert p.links[0] == "?a=1&b=2"
+    // The first occurrence of a repeated attribute wins.
+    let p = render(b("<a href=\"first\" href=\"second\">x</a>"), 160)
+    assert p.links[0] == "first"
+    // Unterminated tags and values at EOF are tolerated.
+    let p = render(b("<p attr="), 160)
+    assert p.items.len() == 0
+    let p = render(b("<a href=\"x"), 160)
+    assert p.links.len() == 1
+    assert p.links[0] == "x"
+    let p = render(b("<div class"), 160)
+    assert p.items.len() == 0
+}
+
+test "named and numeric entities are decoded" {
+    let html = "<p>&amp;&lt;&gt;&quot;&apos;&nbsp;&copy;&mdash;&ndash;&hellip;&lsquo;&rsquo;&ldquo;&rdquo;&bull;&plus;&#65;&#x42;</p>"
+    let p = render(b(html), 160)
+    // The nbsp becomes a space, so two words come out.
+    assert p.items.len() == 2
+    assert p.items[0].text == "&<>\"'"
+    assert p.items[1].text == "(c)---...''\"\"*+AB"
+    // Unknown and malformed entities stay literal.
+    let p = render(b("<p>&foo;&#;&#x;</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "&foo;&#;&#x;"
+    // Hex entities are case insensitive; control values become "?".
+    let p = render(b("<p>&#X41;&#12;</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "A?"
+    // Huge values become "?".
+    let p = render(b("<p>&#1114112;&#999999999;</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "??"
+}
+
+test "non-ASCII UTF-8 maps to ASCII stand-ins" {
+    // "caf" + U+00E9 (é) -> "cafe"
+    let html = std.bytes.Bytes.new()
+    html.push_str("caf")
+    html.push_byte(0xC3)
+    html.push_byte(0xA9)
+    html.push_str("<p>x</p>")
+    let p = render(html.view_of(), 160)
+    assert p.items[0].text == "cafe"
+    // Em dash becomes "-", punctuation becomes its ASCII form.
+    let html = std.bytes.Bytes.new()
+    html.push_str("x")
+    html.push_byte(0xE2)
+    html.push_byte(0x80)
+    html.push_byte(0x94)
+    html.push_str("y")
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "x-y"
+    // Nbsp becomes a space: a word boundary.
+    let html = std.bytes.Bytes.new()
+    html.push_str("a")
+    html.push_byte(0xC2)
+    html.push_byte(0xA0)
+    html.push_str("b")
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "b"
+    // Everything else becomes "?": emoji, truncated and stray bytes.
+    let html = std.bytes.Bytes.new()
+    html.push_byte(0xF0)
+    html.push_byte(0x9F)
+    html.push_byte(0x98)
+    html.push_byte(0x80) // U+1F600 grinning face
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "?"
+    // A truncated sequence (nothing after the lead byte) is one "?".
+    let html = std.bytes.Bytes.new()
+    html.push_str("caf")
+    html.push_byte(0xC3)
+    html.push_str("<p>x</p>")
+    let p = render(html.view_of(), 160)
+    assert p.items[0].text == "caf?"
+    // Stray continuation bytes and never-valid bytes are "?", resyncing after one byte.
+    let html = std.bytes.Bytes.new()
+    html.push_byte(0x80)
+    html.push_byte(0xFF)
+    html.push_byte(0xC3)
+    html.push_byte(0x41) // lead byte followed by ASCII: invalid, resync
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "???A"
+    // Surrogates are invalid; resyncing keeps one "?" per byte.
+    let html = std.bytes.Bytes.new()
+    html.push_byte(0xED)
+    html.push_byte(0xA0)
+    html.push_byte(0x80)
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "???"
+}
+
+test "unclosed and stray end tags are tolerated" {
+    // Unclosed elements simply end at EOF.
+    let p = render(b("<p>a<b>c"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "c"
+    // An end tag closes everything above it, including unclosed elements.
+    let p = render(b("<div><p>a</div>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "a"
+    assert p.height == 20
+    // Stray end tags are ignored.
+    let p = render(b("</p></div></span><p>x</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "x"
+    // A mismatched end tag closes the block and its parents.
+    let p = render(b("<div><span>a</div>b</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "b"
+    // Lone angle brackets are text; empty tags are ignored.
+    let p = render(b("a < b"), 160)
+    assert p.items.len() == 3
+    assert p.items[1].text == "<"
+    // A lone "<" at the end is text.
+    let p = render(b("<"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "<"
+    let p = render(b("</"), 160)
+    assert p.items.len() == 0
+}
+
+test "br breaks the line, hr draws a rule" {
+    let p = render(b("<p>a<br>b</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[0].y == 0
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 20
+    let p = render(b("<p>a</p><hr><p>b</p>"), 160)
+    assert p.rules.len() == 1
+    assert p.rules[0].x == 0
+    assert p.rules[0].y == 44 // 36px in + 8
+    assert p.rules[0].w == 152 // 160 - 8
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 72
+}
+
+test "section, article, header, footer, main, nav and form are blocks" {
+    // Each starts a new line with no margin, like a div.
+    let p = render(b("<section>a</section><article>b</article><header>c</header><footer>d</footer><main>e</main><nav>f</nav><form>g</form>"), 160)
+    assert p.items.len() == 7
+    for i in 0..7u64 {
+        assert p.items[i].x == 0
+        assert p.items[i].y == i.to_i64() * 20
+    }
+    // Nested blocks still collapse their margins into one gap.
+    let p = render(b("<main><section><p>a</p></section></main><p>b</p>"), 160)
+    assert p.items[0].y == 0
+    assert p.items[1].y == 36
+}
+
+test "blockquote and dd indent their content" {
+    let p = render(b("<blockquote>q</blockquote>"), 160)
+    assert p.items[0].x == 40
+    let p = render(b("<dl><dt>t</dt><dd>d</dd></dl>"), 160)
+    assert p.items[0].text == "t"
+    assert p.items[0].x == 0
+    assert p.items[1].text == "d"
+    assert p.items[1].x == 40
+}
+
+test "join_url resolves references against a base" {
+    // Absolute references pass through.
+    assert join_url("http://a.example/x/y", "http://b/z") == "http://b/z"
+    assert join_url("http://a.example/x/y", "mailto:m@x") == "mailto:m@x"
+    assert join_url("http://a.example/x/y", "ftp://f/x") == "ftp://f/x"
+    // Protocol-relative takes the base scheme.
+    assert join_url("http://a.example/x/y", "//cdn.example/p") == "http://cdn.example/p"
+    assert join_url("http://a.example/x/y", "//cdn.example/p/../q") == "http://cdn.example/q"
+    // Root-relative replaces the path.
+    assert join_url("http://a.example/x/y", "/abs") == "http://a.example/abs"
+    assert join_url("http://a.example/x/y", "/../r") == "http://a.example/r"
+    // Relative resolves against the base directory.
+    assert join_url("http://a.example/x/y", "rel") == "http://a.example/x/rel"
+    assert join_url("http://a.example/x/y", "./z") == "http://a.example/x/z"
+    assert join_url("http://a.example/x/y", "a/b/c") == "http://a.example/x/a/b/c"
+    assert join_url("http://a.example/x/y", "../up") == "http://a.example/up"
+    assert join_url("http://a.example/x/y", "../../up2") == "http://a.example/up2"
+    assert join_url("http://a.example/x/y/", "z") == "http://a.example/x/y/z"
+    assert join_url("http://a.example", "y") == "http://a.example/y"
+    assert join_url("http://a.example:8080/x", "y") == "http://a.example:8080/y"
+    // Query and fragment replace the old ones.
+    assert join_url("http://a.example/x/y?old=1", "?new=2") == "http://a.example/x/y?new=2"
+    assert join_url("http://a.example/x/y#old", "#top") == "http://a.example/x/y#top"
+    assert join_url("http://a.example/x/y#old", "?n") == "http://a.example/x/y?n"
+    // An empty href keeps the base; a base without a scheme leaves the href alone.
+    assert join_url("http://a.example/x", "") == "http://a.example/x"
+    assert join_url("foo/bar", "y") == "y"
+}
+
+test "every prefix of a messy page renders without trapping" {
+    let messy = "<!DOCTYPE html><html><head><title>T&amp;ti</title><style>a{}</style><script>if (1 < 2) { }</script></head><body><div class=\"c\"><p>one  two\nthree <a href=\"/x?a=1&amp;b=2\">link</a> <img alt=\"pic\"> <b>bold</b> <code>c</code><ul><li>a<ul><li>b</li></ul></li></ul><pre>keep   me\n\tx</pre><table><tr><td>1</td><th>2</th></tr></table><hr><blockquote>q&#252;ote</blockquote><h1>H</h1><h3>h3</h3>&copy;&mdash;&#x41;<p>unclosed"
+    let v = std.bytes.of_str(messy)
+    let vv = v.view_of()
+    for n in 0..vv.len() {
+        let p = render(vv[0..n], 160)
+        assert p.items.len() <= 50000
+        assert p.links.len() <= 50000
+        assert p.rules.len() <= 50000
+    }
+    // The full page keeps its pieces.
+    let p = render(vv, 160)
+    assert p.title == "T&ti"
+    assert p.links.len() == 1
+    assert p.links[0] == "/x?a=1&b=2"
+    assert p.rules.len() == 1
+    assert p.items.len() > 10
+}
+
+test "pathological input: deep nesting, huge words, unterminated constructs" {
+    // 10000 nested divs: past the 200 nesting cap the tags are ignored.
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..10000u64 { deep.push_str("<div>") }
+    deep.push_str("hi")
+    for _ in 0..10000u64 { deep.push_str("</div>") }
+    let p = render(deep.view_of(), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "hi"
+    // One 100000 character word: split into 19px chunks.
+    let huge = std.bytes.Bytes.new()
+    huge.push_str("<p>")
+    for _ in 0..100000u64 { huge.push_byte('x') }
+    huge.push_str("</p>")
+    let p = render(huge.view_of(), 160)
+    assert p.items.len() == 5264 // 100000 / 19 rounded up
+    for it in p.items { assert it.text.len() <= 19 }
+    // Unterminated comment, tag and attribute never hang or trap.
+    let comment = std.bytes.Bytes.new()
+    comment.push_str("<!-- ")
+    for _ in 0..10000u64 { comment.push_byte('x') }
+    let p = render(comment.view_of(), 160)
+    assert p.items.len() == 0
+    let p = render(b("<p attr=\"unterminated value with no close"), 160)
+    assert p.items.len() == 0
+    let p = render(b("<a href="), 160)
+    assert p.links.len() == 0
+    // Input beyond 1 MiB is truncated; output is capped at 50000 items.
+    let big = std.bytes.Bytes.new()
+    for _ in 0..160000u64 { big.push_str("<p>x</p>") } // 1.12 MB
+    let p = render(big.view_of(), 160)
+    assert p.items.len() == 50000
+    // Links are capped too.
+    let many = std.bytes.Bytes.new()
+    for _ in 0..65000u64 { many.push_str("<a href=u>x</a>") } // 975 KB
+    let p = render(many.view_of(), 160)
+    assert p.links.len() == 50000
+    assert p.items.len() == 50000
+}
+test "review 1: end tags close the innermost match" {
+    // <ul><li>a<ul><li>b</li></ul>c</ul>: "c" stays inside the outer li,
+    // so it indents 24px; an outermost-match close would put it at x=0.
+    let p = render(b("<ul><li>a<ul><li>b</li></ul>c</ul>"), 160)
+    assert p.items.len() == 5
+    assert p.items[4].text == "c"
+    assert p.items[4].x == 24
+    // A nested ol uses the inner list for its numbers, not the outer ul.
+    let p = render(b("<ul><li><ol><li>x</li></ol></li></ul>"), 160)
+    assert p.items.len() == 3
+    assert p.items[0].text == "*"
+    assert p.items[1].text == "1."
+    assert p.items[1].x == 24
+    assert p.items[2].text == "x"
+    assert p.items[2].x == 48
+}
+
+test "review 2: implied closing keeps the stack shallow" {
+    // 1000 unclosed paragraphs: each <p> closes the previous one.
+    let html = std.bytes.Bytes.new()
+    for _ in 0..1000u64 { html.push_str("<p>a") }
+    let p = render(html.view_of(), 160)
+    assert p.items.len() == 1000
+    assert p.items[0].y == 0
+    assert p.items[1].y == 36 // 20px line + 16px collapsed margin
+    assert p.items[999].y == 35964
+    // 1000 unclosed li in one ul: each closes the previous one in the same list.
+    let html2 = std.bytes.Bytes.new()
+    html2.push_str("<ul>")
+    for _ in 0..1000u64 { html2.push_str("<li>a") }
+    let p2 = render(html2.view_of(), 160)
+    assert p2.items.len() == 2000
+    for i in 0..1000u64 {
+        assert p2.items[2 * i].text == "*"
+        assert p2.items[2 * i + 1].text == "a"
+        assert p2.items[2 * i].y == i.to_i64() * 20
+    }
+    // A list boundary stops the search: a nested ul does not close the outer li.
+    let p3 = render(b("<ul><li>a<ul><li>b<li>c</ul></li></ul>"), 160)
+    // items: *a, *b, *c  (b and c are siblings in the inner list)
+    assert p3.items.len() == 6
+    assert p3.items[0].text == "*"
+    assert p3.items[1].text == "a"
+    assert p3.items[2].text == "*"
+    assert p3.items[3].text == "b"
+    assert p3.items[4].text == "*"
+    assert p3.items[5].text == "c"
+    // dt/dd and td/th close their siblings; tr closes the previous row.
+    let p4 = render(b("<dl><dt>a<dd>b<dt>c</dl>"), 160)
+    assert p4.items.len() == 3
+    assert p4.items[0].text == "a"
+    assert p4.items[1].text == "b"
+    assert p4.items[2].text == "c"
+    let p5 = render(b("<table><tr><td>a<td>b<tr><td>c</table>"), 160)
+    assert p5.items.len() == 4
+    assert p5.items[0].text == "a"
+    assert p5.items[1].text == "  "
+    assert p5.items[2].text == "b"
+    assert p5.items[3].text == "c"
+    assert p5.items[3].y == 20
+}
+
+test "review 3: body or a visible element ends an unclosed head" {
+    let p = render(b("<head><title>T</title><body><p>visible</p>"), 160)
+    assert p.title == "T"
+    assert p.items.len() == 1
+    assert p.items[0].text == "visible"
+    let p = render(b("<head><meta charset=\"utf-8\"><p>shown</p>"), 160)
+    assert p.items.len() == 1
+    assert p.items[0].text == "shown"
+    // Head metadata does not end the head.
+    let p = render(b("<head><title>T</title><meta charset=\"utf-8\"><body><p>x</p>"), 160)
+    assert p.title == "T"
+    assert p.items.len() == 1
+    assert p.items[0].text == "x"
+}
+
+test "review 4: pre breaks only at newlines and drops the first" {
+    // Inline markup inside pre keeps one line: "abc".
+    let p = render(b("<pre>a<b>b</b>c</pre>"), 160)
+    assert p.items.len() == 3
+    assert p.items[0].text == "a"
+    assert p.items[0].y == 0
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 0
+    assert p.items[1].x == 8
+    assert p.items[2].text == "c"
+    assert p.items[2].y == 0
+    assert p.items[2].x == 16
+    assert p.height == 20
+    // One newline directly after <pre> is dropped.
+    let p = render(b("<pre>\na\nb</pre>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[0].y == 0
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 20
+    // A newline not directly after <pre> is kept.
+    let p = render(b("<pre> a\nb</pre>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == " a"
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 20
+    // Blank lines inside pre still take up a line.
+    let p = render(b("<pre>a\n\nb</pre>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].y == 0
+    assert p.items[1].y == 40
+}
+
+test "review 5: two br leave a blank line" {
+    let p = render(b("<p>a<br><br>b</p>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[0].y == 0
+    assert p.items[1].text == "b"
+    assert p.items[1].y == 40 // the middle line is blank
+}
+
+test "review 6: each tr starts its cell count at zero" {
+    let p = render(b("<table><tr><td>a</tr><tr><td>b</td></tr></table>"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[0].x == 0
+    assert p.items[1].text == "b"
+    assert p.items[1].x == 0 // no leading separator in the second row
+    assert p.items[1].y == 20
+    // A nested table starts its own rows at zero: "b" is the first cell of its row.
+    let p = render(b("<table><tr><td>a<table><tr><td>b</td></tr></table><td>c</td></tr></table>"), 160)
+    assert p.items.len() == 4
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "b"
+    assert p.items[1].x == 0
+    assert p.items[1].y == 20
+    assert p.items[2].text == "  "
+    assert p.items[3].text == "c"
+}
+
+test "review 7: link_at uses the full scaled height" {
+    let p = render(b("<h1><a href=\"u\">x</a></h1>"), 160)
+    assert p.items[0].scale == 3
+    assert Page.link_at(p, 0, 20) == .Some("u") // inside 16 * 3 px
+    assert Page.link_at(p, 0, 47) == .Some("u")
+    assert Page.link_at(p, 0, 48) == .None
+}
+
+test "review 8: join_url normalises only the path" {
+    assert join_url("http://a.example/x", "/a?u=x/../y") == "http://a.example/a?u=x/../y"
+    assert join_url("http://a.example/x", "/a/../b?u=../c#f") == "http://a.example/b?u=../c#f"
+    assert join_url("http://a.example/x/y", "z?u=../w") == "http://a.example/x/z?u=../w"
+    assert join_url("http://a.example/x/y", "../z#../f") == "http://a.example/z#../f"
+}
+
+test "review 9: a trailing < is text; only the first title outside svg counts" {
+    let p = render(b("<p>a<"), 160)
+    assert p.items.len() == 2
+    assert p.items[0].text == "a"
+    assert p.items[1].text == "<"
+    // An svg title is metadata; the first title outside svg wins.
+    let p = render(b("<svg><title>svg title</title></svg><title>real</title><p>x</p>"), 160)
+    assert p.title == "real"
+    // A second title outside svg is ignored.
+    let p = render(b("<title>first</title><title>second</title><p>x</p>"), 160)
+    assert p.title == "first"
+}
+
+test "review: a realistic page keeps order and lines" {
+    let html = "<!DOCTYPE html>\n<html>\n<head>\n<title>My Page</title>\n<style>p{color:blue}</style>\n</head>\n<body>\n<div>\n<h1>Title</h1>\n<p>one<b>two</b>\n<p>three\n<div>\n<ul>\n<li>alpha\n<li>beta<ul><li>gamma</li></ul>\n</ul>\n</div>\n<table>\n<tr><th>Name</th><td>value</td></tr>\n<tr><td>x</td><td>y</td></tr>\n</table>\n<pre>code\n  ind</pre>\n<p>end <code>c</code>.\n</div>\n</body>\n</html>\n"
+    let p = render(b(html), 160)
+    assert p.title == "My Page"
+    assert p.items.len() == 21
+    // The text in order, with the line (y) each sits on.
+    let want_text = ["Title", "one", "two", "three", "*", "alpha", "*", "beta", "*", "gamma",
+        "Name", "  ", "value", "x", "  ", "y", "code", "  ind", "end", "c", "."]
+    let want_y = [0i64, 68, 68, 104, 140, 140, 160, 160, 180, 180,
+        200, 200, 200, 220, 220, 220, 240, 260, 296, 296, 296]
+    for i in 0..21u64 {
+        assert p.items[i].text == want_text[i]
+        assert p.items[i].y == want_y[i]
+    }
+    assert p.height == 316
+}

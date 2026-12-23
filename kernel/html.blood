@@ -1,0 +1,1132 @@
+/// An HTML parser and a simple page layout for a tiny web browser.
+/// Pure logic: no hardware, no services. Input is any bytes from the web and must
+/// never trap, hang or use unbounded memory, so the input is capped at 1 MiB,
+/// element nesting at 200, and output at 50000 items, rules and links each.
+namespace bloodos.html
+
+@derive(Copy, Eq, Show)
+pub enum Style { Normal, Bold, Code, Link, H1, H2, H3 }
+
+/// A run of text drawn with the fixed 8x16 pixel font at `scale` (1, 2 or 3).
+/// `link` is an index into `Page.links`, or -1 when the run is not a link.
+pub struct Item {
+    x: i64,
+    y: i64,
+    text: str,
+    style: Style,
+    scale: u64,
+    link: i64,
+}
+
+/// A horizontal line, as drawn by `hr`.
+pub struct Rule { x: i64, y: i64, w: i64 }
+
+/// A laid out page: title, text items, rules and link targets.
+pub struct Page {
+    title: str,
+    items: Vec<Item>,
+    rules: Vec<Rule>,
+    links: Vec<str>,
+    height: i64,
+}
+
+// Limits. Every loop and counter in this file stays under these, so nothing
+// runs away and every allocation is bounded by the input size.
+const MAX_INPUT: u64 = 1048576      // 1 MiB
+const MAX_DEPTH: u64 = 200          // element nesting
+const MAX_ITEMS: u64 = 50000        // output items
+const MAX_RULES: u64 = 50000        // output rules
+const MAX_LINKS: u64 = 50000        // output links
+const RIGHT_MARGIN: i64 = 8         // free space kept at the right edge
+const MIN_WIDTH: i64 = 160
+
+// ---------------------------------------------------------------- character data
+
+/// True for ASCII whitespace: space, tab, newline, vertical tab, form feed, CR.
+priv fn is_ws(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+/// Value of one hex digit, or -1 when `c` is not a hex digit.
+priv fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
+    if c >= 'a' && c <= 'f' { return c.to_i64() - 87 }
+    if c >= 'A' && c <= 'F' { return c.to_i64() - 55 }
+    -1
+}
+
+/// Value of one decimal digit, or -1 when `c` is not a digit.
+priv fn dec_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c.to_i64() - 48 }
+    -1
+}
+
+/// The ASCII stand-in for a named character entity, or "" when the name is unknown.
+priv fn named_entity(name: str) -> str {
+    match name {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        "nbsp" => " "
+        "copy" => "(c)"
+        "mdash" => "--"
+        "ndash" => "-"
+        "hellip" => "..."
+        "lsquo" => "'"
+        "rsquo" => "'"
+        "ldquo" => "\""
+        "rdquo" => "\""
+        "bull" => "*"
+        "plus" => "+"
+        _ => ""
+    }
+}
+
+/// Writes the ASCII stand-in for one Unicode code point: punctuation where one
+/// exists, the plain letter for common accented Latin, "?" for everything else.
+priv fn map_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        if cp >= 32 && cp != 127 { out.push_byte(cp.to_u8()) } else { out.push_str("?") }
+        return
+    }
+    if cp == 0xA0 { out.push_str(" "); return }
+    if cp == 0xA9 { out.push_str("(c)"); return }
+    if cp == 0x2013 || cp == 0x2014 { out.push_str("-"); return }
+    if cp == 0x2018 || cp == 0x2019 { out.push_str("'"); return }
+    if cp == 0x201C || cp == 0x201D { out.push_str("\""); return }
+    if cp == 0x2022 { out.push_str("*"); return }
+    if cp == 0x2026 { out.push_str("..."); return }
+    // Common Latin-1 accents become the plain letter.
+    let upper = if cp >= 0xC0 && cp <= 0xC5 { "A" }
+        else if cp == 0xC7 { "C" }
+        else if cp >= 0xC8 && cp <= 0xCB { "E" }
+        else if cp >= 0xCC && cp <= 0xCF { "I" }
+        else if cp == 0xD0 { "D" }
+        else if cp == 0xD1 { "N" }
+        else if cp >= 0xD2 && cp <= 0xD6 { "O" }
+        else if cp == 0xD8 { "O" }
+        else if cp >= 0xD9 && cp <= 0xDC { "U" }
+        else if cp == 0xDD { "Y" }
+        else if cp == 0xDE { "TH" }
+        else if cp >= 0xE0 && cp <= 0xE5 { "a" }
+        else if cp == 0xE7 { "c" }
+        else if cp >= 0xE8 && cp <= 0xEB { "e" }
+        else if cp >= 0xEC && cp <= 0xEF { "i" }
+        else if cp == 0xF0 { "d" }
+        else if cp == 0xF1 { "n" }
+        else if cp >= 0xF2 && cp <= 0xF6 { "o" }
+        else if cp == 0xF8 { "o" }
+        else if cp >= 0xF9 && cp <= 0xFC { "u" }
+        else if cp == 0xFD || cp == 0xFF { "y" }
+        else if cp == 0xFE { "th" }
+        else { "" }
+    if upper.len() > 0 { out.push_str(upper); return }
+    // A few common Latin Extended-A letters.
+    let ext = if cp == 0x100 || cp == 0x101 || cp == 0x104 || cp == 0x105 { "A" }
+        else if cp == 0x102 || cp == 0x103 { "A" }
+        else if cp == 0x118 || cp == 0x119 || cp == 0x11A || cp == 0x11B { "E" }
+        else if cp == 0x128 || cp == 0x129 || cp == 0x12A || cp == 0x12B { "I" }
+        else if cp == 0x150 || cp == 0x151 { "O" }
+        else if cp == 0x152 || cp == 0x153 { "OE" }
+        else if cp == 0x168 || cp == 0x169 || cp == 0x170 || cp == 0x171 { "U" }
+        else if cp == 0x178 { "Y" }
+        else if cp >= 0x179 && cp <= 0x17E { "Z" }
+        else { "" }
+    if ext.len() > 0 { out.push_str(ext); return }
+    out.push_str("?")
+}
+
+/// Decodes one UTF-8 sequence at `html[i]`. Returns the code point and the number
+/// of bytes consumed; invalid or overlong sequences give 0 and consume one byte.
+priv fn utf8_at(html: [u8], i: u64) -> (u64, u64) {
+    let n = html.len()
+    if i >= n { return (0, 1) }
+    let b0 = html[i]
+    if b0 < 0x80 { return (b0.to_u64(), 1) }
+    if b0 < 0xC0 { return (0, 1) }
+    if b0 < 0xE0 {
+        if i + 1 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        if b1 < 0x80 || b1 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x1F) << 6) | (b1.to_u64() & 0x3F)
+        if cp < 0x80 { return (0, 1) }
+        return (cp, 2)
+    }
+    if b0 < 0xF0 {
+        if i + 2 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        let b2 = html[i + 2]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x0F) << 12) | ((b1.to_u64() & 0x3F) << 6) | (b2.to_u64() & 0x3F)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return (0, 1) }
+        return (cp, 3)
+    }
+    if b0 < 0xF8 {
+        if i + 3 >= n { return (0, 1) }
+        let b1 = html[i + 1]
+        let b2 = html[i + 2]
+        let b3 = html[i + 3]
+        if b1 < 0x80 || b1 >= 0xC0 || b2 < 0x80 || b2 >= 0xC0 || b3 < 0x80 || b3 >= 0xC0 { return (0, 1) }
+        let cp = ((b0.to_u64() & 0x07) << 18) | ((b1.to_u64() & 0x3F) << 12)
+            | ((b2.to_u64() & 0x3F) << 6) | (b3.to_u64() & 0x3F)
+        if cp < 0x10000 || cp > 0x10FFFF { return (0, 1) }
+        return (cp, 4)
+    }
+    (0, 1)
+}
+
+/// Decodes one `&...;` entity at `html[start]` (which is '&') into `out` and
+/// returns the position after it. A malformed entity is kept as literal text.
+priv fn decode_entity(html: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) -> u64 {
+    if start + 1 >= end {
+        out.push_byte('&')
+        return start + 1
+    }
+    if html[start + 1] == '#' {
+        let j = start + 2
+        let hex = false
+        if j < end && (html[j] == 'x' || html[j] == 'X') { hex = true; j += 1 }
+        let acc: u64 = 0
+        let count: u64 = 0
+        while j < end {
+            let d = if hex { hex_val(html[j]) } else { dec_val(html[j]) }
+            if d < 0 { break }
+            if count < 9 { acc = acc * (if hex { 16 } else { 10 }) + d.to_u64() }
+            count += 1
+            j += 1
+        }
+        if count == 0 || count > 9 || j >= end || html[j] != ';' {
+            out.push_byte('&')
+            return start + 1
+        }
+        map_codepoint(mut out, acc)
+        return j + 1
+    }
+    let name_start = start + 1
+    let j = name_start
+    while j < end {
+        let c = html[j]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !ok { break }
+        j += 1
+    }
+    if j == name_start || j >= end || html[j] != ';' {
+        out.push_byte('&')
+        return start + 1
+    }
+    let nb = std.bytes.Bytes.new()
+    for i in name_start..j { nb.push_byte(html[i]) }
+    let repl = named_entity(nb.to_str() ?? "")
+    if repl.len() == 0 {
+        out.push_byte('&')
+        return start + 1
+    }
+    out.push_str(repl)
+    j + 1
+}
+
+/// Decodes raw HTML text bytes: character entities, UTF-8 sequences and control
+/// characters. The result is pure ASCII, so every slice of it is boundary safe.
+priv fn decode_run(html: [u8], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        let c = html[i]
+        if c == '&' {
+            i = decode_entity(html, i, end, mut b)
+        } else if c < 0x80 {
+            if c >= 32 || c == 9 || c == 10 || c == 13 { b.push_byte(c) }
+            i += 1
+        } else {
+            let (cp, used) = utf8_at(html, i)
+            map_codepoint(mut b, cp)
+            i += used
+        }
+    }
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- parser state
+
+/// One open element on the stack.
+priv struct Ctx {
+    name: str,
+    is_block: bool,
+    line_break: bool,
+    is_skip: bool,
+    is_pre: bool,
+    heading: u64,          // 0 = none, else 1..6
+    prev_heading: u64,
+    bold: bool,
+    code: bool,
+    link: i64,             // index into links, -1 when not a link
+    prev_link: i64,
+    indent: u64,           // indent in effect inside this element
+    bottom_margin: u64,
+    fresh: bool,           // no content emitted since this element opened
+    list_count: u64,       // ol item counter
+    prev_cells: u64,       // table row cell count before this element
+}
+
+/// Parser and layout state. One struct so the parse loop and the flow stay in step.
+priv struct St {
+    width: i64,
+    stack: Vec<Ctx>,
+    // layout
+    items: Vec<Item>,
+    rules: Vec<Rule>,
+    links: Vec<str>,
+    y: i64,
+    x: i64,
+    line_h: u64,
+    indent: u64,
+    heading: u64,
+    bold_depth: u64,
+    code_depth: u64,
+    link_idx: i64,
+    pre_depth: u64,
+    skip_depth: u64,
+    cells_in_row: u64,
+    ever_content: bool,
+    line_has_text: bool,
+    fresh: bool,
+    last_bottom: u64,
+    pending_space: bool,
+    // title capture
+    in_title: bool,
+    title_done: bool,
+    title_buf: str,
+    // head auto-close and pre line state
+    in_head: bool,
+    pre_fresh: bool,
+}
+
+/// The style a run gets from the current heading level.
+priv fn heading_style(level: u64) -> Style {
+    if level == 1 { return .H1 }
+    if level == 2 { return .H2 }
+    if level == 3 { return .H3 }
+    .Bold
+}
+
+/// The pixel scale a run gets from the current heading level.
+priv fn heading_scale(level: u64) -> u64 {
+    if level == 1 { return 3 }
+    if level == 2 { return 2 }
+    1
+}
+
+/// True when `name` is one of the block elements from the task list.
+priv fn is_block_name(name: str) -> bool {
+    match name {
+        "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
+        | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+        | "pre" | "table" | "tr" | "td" | "th" | "br" | "hr" | "dl" | "dt" | "dd" | "form" => true
+        _ => false
+    }
+}
+
+/// True when the element's content is skipped (head and friends).
+priv fn is_skip_name(name: str) -> bool {
+    match name { "script" | "style" | "svg" | "noscript" | "template" | "head" => true, _ => false }
+}
+
+/// True for elements that belong inside head and do not end it.
+priv fn is_head_element(name: str) -> bool {
+    match name { "title" | "meta" | "link" | "base" | "style" | "script" | "noscript" => true, _ => false }
+}
+
+/// True when `name` is an implied-closing boundary: a search for the element to
+/// close never crosses an enclosing ul, ol, table, div, tr or dl.
+priv fn is_boundary(name: str) -> bool {
+    match name { "ul" | "ol" | "table" | "div" | "tr" | "dl" => true, _ => false }
+}
+
+/// True when the element's content is raw text up to its end tag.
+priv fn is_raw_name(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+/// True when the element never has content or an end tag.
+priv fn is_void_name(name: str) -> bool {
+    match name {
+        "br" | "hr" | "img" | "meta" | "link" | "input" | "base" | "area" | "embed"
+        | "source" | "track" | "wbr" | "col" | "param" | "keygen" => true
+        _ => false
+    }
+}
+
+/// Top, bottom margin and left indent delta of a block element.
+priv fn block_metrics(name: str) -> (u64, u64, u64) {
+    if name == "p" || name == "blockquote" { return (16, 16, if name == "blockquote" { 40 } else { 0 }) }
+    if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" { return (16, 16, 0) }
+    if name == "hr" { return (8, 8, 0) }
+    if name == "ul" || name == "ol" { return (0, 0, 24) }
+    if name == "dd" { return (0, 0, 40) }
+    (0, 0, 0)
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Records that content was emitted: the page is no longer empty, the current
+/// line is taken, and the innermost block is no longer fresh.
+priv fn note_content(mut s: St, takes_line: bool) {
+    let was_fresh = s.fresh
+    s.ever_content = true
+    if takes_line { s.line_has_text = true }
+    s.fresh = false
+    if was_fresh {
+        // Content anywhere inside makes every open block non-fresh, so margins
+        // collapse through nested blocks correctly.
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            if s.stack[j].is_block { s.stack[j].fresh = false }
+        }
+    }
+}
+
+/// Pushes one item if under the cap, and updates the flow state.
+priv fn push_item(mut s: St, x: i64, y: i64, move text: str, style: Style, scale: u64, link: i64) {
+    if s.items.len() >= MAX_ITEMS { return }
+    s.items.push(Item { x, y, text, style, scale, link })
+    note_content(mut s, true)
+    s.line_h = 16 * scale + 4
+}
+
+/// The style of the run being laid out right now.
+priv fn current_style(s: St) -> Style {
+    if s.code_depth > 0 { return .Code }
+    if s.heading > 0 { return heading_style(s.heading) }
+    if s.bold_depth > 0 { return .Bold }
+    if s.link_idx >= 0 { return .Link }
+    .Normal
+}
+
+/// Lays out one word: adds the separating space when the source had one, wraps
+/// when the word does not fit, and splits words wider than the whole line.
+priv fn emit_word(mut s: St, word: str, space_before: bool) {
+    if word.len() == 0 { return }
+    let scale = heading_scale(s.heading)
+    let char_w: i64 = (8 * scale).to_i64()
+    let right: i64 = s.width - RIGHT_MARGIN
+    let wlen: i64 = word.len().to_i64()
+    // Separate from the previous word, wrapping first when even the space does not fit.
+    if s.line_has_text && space_before {
+        if s.x + char_w > right {
+            s.y += s.line_h.to_i64()
+            s.x = s.indent.to_i64()
+            s.line_has_text = false
+        } else {
+            s.x += char_w
+        }
+    }
+    // Wrap when the word does not fit in the rest of the line.
+    if s.line_has_text && s.x + wlen * char_w > right {
+        s.y += s.line_h.to_i64()
+        s.x = s.indent.to_i64()
+        s.line_has_text = false
+    }
+    // Place the word, splitting it when it is wider than the whole line.
+    let pos: u64 = 0
+    let wlen_u = word.len()
+    while pos < wlen_u {
+        let room = (right - s.x) / char_w
+        let remaining = (wlen_u - pos).to_i64()
+        let take: u64 = if room < 1 { wlen_u - pos } else if room >= remaining { wlen_u - pos } else { room.to_u64() }
+        let chunk = word[pos..pos + take].clone()
+        push_item(mut s, s.x, s.y, chunk, current_style(s), scale, s.link_idx)
+        s.x += take.to_i64() * char_w
+        pos += take
+        if pos < wlen_u && s.x + char_w > right {
+            s.y += s.line_h.to_i64()
+            s.x = s.indent.to_i64()
+        }
+    }
+}
+
+/// Tokenizes decoded text into words and lays them out with collapsing white space.
+priv fn flush_text(mut s: St, text: str) {
+    if text.len() == 0 { return }
+    let n = text.len()
+    let i: u64 = 0
+    let space_run = false
+    let first_word = true
+    while i < n {
+        if is_ws(text.byte(i)) {
+            space_run = true
+            i += 1
+        } else {
+            let start = i
+            while i < n && !is_ws(text.byte(i)) { i += 1 }
+            let word = text[start..i].clone()
+            let sb = if first_word { space_run || s.pending_space } else { true }
+            emit_word(mut s, word, sb)
+            first_word = false
+        }
+    }
+    s.pending_space = is_ws(text.byte(n - 1))
+}
+
+/// Lays out one `pre` segment: white space kept, no wrapping; the pen moves
+/// right only, so runs separated by inline markup stay on the same line.
+priv fn emit_pre_text(mut s: St, move text: str) {
+    if text.len() == 0 { return }
+    let w = text.len().to_i64() * (8 * heading_scale(s.heading)).to_i64()
+    push_item(mut s, s.x, s.y, text, current_style(s), heading_scale(s.heading), s.link_idx)
+    s.x += w
+}
+
+/// Lays out a decoded text run: title capture, skipped content, `pre` lines or wrapped words.
+priv fn flush_run(mut s: St, text: str) {
+    if text.len() == 0 { return }
+    if s.in_title {
+        let n = text.len()
+        let i: u64 = 0
+        while i < n {
+            if is_ws(text.byte(i)) {
+                i += 1
+            } else {
+                let start = i
+                while i < n && !is_ws(text.byte(i)) { i += 1 }
+                if s.title_buf.len() > 0 { s.title_buf.push(" ") }
+                s.title_buf.push(text[start..i].clone())
+            }
+        }
+        return
+    }
+    if s.skip_depth > 0 { return }
+    if s.pre_depth > 0 {
+        // Break lines only at newlines; the one directly after <pre> is dropped.
+        let n = text.len()
+        let start: u64 = 0
+        let i: u64 = 0
+        while i <= n {
+            if i == n || text.byte(i) == 10 {
+                let seg = text[start..i].clone()
+                emit_pre_text(mut s, seg)
+                if i < n {
+                    if !(s.pre_fresh && start == 0 && i == 0) {
+                        s.y += s.line_h.to_i64()
+                        s.x = s.indent.to_i64()
+                    }
+                    s.pre_fresh = false
+                    start = i + 1
+                } else {
+                    s.pre_fresh = false
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    flush_text(mut s, text)
+}
+
+/// Finishes the current line and applies the margins of a new block, collapsing
+/// them with the previous block's bottom margin.
+priv fn open_block(mut s: St, top: u64, bottom: u64, indent_delta: u64) {
+    if s.line_has_text {
+        s.y += s.line_h.to_i64()
+        s.line_has_text = false
+    }
+    if s.ever_content && !s.fresh {
+        let gap = std.num.max(s.last_bottom.to_i64(), top.to_i64())
+        s.y += gap
+    }
+    s.last_bottom = bottom
+    s.indent += indent_delta
+    s.x = s.indent.to_i64()
+    s.fresh = true
+    s.pending_space = false
+}
+
+/// Ends the current block: finishes its line and remembers its bottom margin.
+priv fn close_block(mut s: St) {
+    if s.line_has_text {
+        s.y += s.line_h.to_i64()
+        s.line_has_text = false
+    }
+}
+
+// ---------------------------------------------------------------- parser
+
+/// Lowercases `html[start..end]` into a new string.
+priv fn lower_slice(html: [u8], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in start..end {
+        let c = html[i]
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+/// Scans forward for `</name` (case insensitive) and returns the position of the
+/// '<', or `end` when there is none. Used for script and style raw text.
+priv fn find_raw_end(html: [u8], start: u64, end: u64, name: str) -> u64 {
+    let nl = name.len()
+    if start + nl + 2 > end { return end }
+    let i = start
+    while i + nl + 2 <= end {
+        if html[i] == '<' && html[i + 1] == '/' {
+            let ok = true
+            for k in 0..nl {
+                let c = html[i + 2 + k]
+                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if lc != name.byte(k) { ok = false; break }
+            }
+            if ok { return i }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Skips to just after the next '>', tolerating a missing one.
+priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end {
+        if html[i] == '>' { return i + 1 }
+        i += 1
+    }
+    end
+}
+
+/// Parses one attribute of an open tag and returns the position after it.
+/// Only `href` and `alt` are kept; the first occurrence of each wins.
+priv fn parse_attr(html: [u8], from: u64, end: u64, mut href: Option<str>, mut alt: Option<str>) -> u64 {
+    let i = from
+    // Attribute name.
+    let start = i
+    while i < end {
+        let c = html[i]
+        if is_ws(c) || c == '=' || c == '>' || c == '/' { break }
+        i += 1
+    }
+    if i == start {
+        // Not a name (stray '=' or '/'): step over one byte so the loop always moves.
+        return start + 1
+    }
+    let aname = lower_slice(html, start, i)
+    // Skip white space before '='.
+    let j = i
+    while j < end && is_ws(html[j]) { j += 1 }
+    let value: str = ""
+    if j < end && html[j] == '=' {
+        j += 1
+        while j < end && is_ws(html[j]) { j += 1 }
+        if j < end && (html[j] == 34 || html[j] == 39) {
+            let quote = html[j]
+            j += 1
+            let vstart = j
+            while j < end && html[j] != quote { j += 1 }
+            value = decode_run(html, vstart, j)
+            if j < end { j += 1 }
+        } else {
+            let vstart = j
+            while j < end && !is_ws(html[j]) && html[j] != '>' { j += 1 }
+            value = decode_run(html, vstart, j)
+        }
+    }
+    if aname == "href" && href.is_none() { href = .Some(value.clone()) }
+    if aname == "alt" && alt.is_none() { alt = .Some(value.clone()) }
+    i = j
+    i
+}
+
+/// Handles an end tag `</name>`: pops the stack up to and including the matching
+/// open element. Stray end tags are ignored.
+priv fn close_element(mut s: St, name: str) {
+    // Scan from the top: the innermost match is the one that closes.
+    let found = false
+    let idx: u64 = 0
+    for k in 0..s.stack.len() {
+        let j = s.stack.len() - 1 - k
+        if s.stack[j].name == name { found = true; idx = j; break }
+    }
+    if !found { return }
+    // Walk the popped elements from the top down, undoing their state.
+    let popped_bottom: u64 = 0
+    let popped_line_break = false
+    let n_pop = s.stack.len() - idx
+    for k in 0..n_pop {
+        let j = s.stack.len() - 1 - k
+        if s.stack[j].line_break { close_block(mut s); popped_line_break = true }
+        if s.stack[j].bottom_margin > popped_bottom { popped_bottom = s.stack[j].bottom_margin }
+        if s.stack[j].is_pre { s.pre_depth -= 1 }
+        if s.stack[j].is_skip { s.skip_depth -= 1 }
+        if s.stack[j].bold { s.bold_depth -= 1 }
+        if s.stack[j].code { s.code_depth -= 1 }
+        if s.stack[j].heading > 0 { s.heading = s.stack[j].prev_heading }
+        if s.stack[j].link >= 0 { s.link_idx = s.stack[j].prev_link }
+        if s.stack[j].name == "title" {
+            // Only a title that was actually capturing marks the page title done.
+            if s.in_title { s.title_done = true }
+            s.in_title = false
+        }
+        if s.stack[j].name == "head" { s.in_head = false }
+        if s.stack[j].name == "tr" { s.cells_in_row = s.stack[j].prev_cells }
+    }
+    s.stack.truncate(idx)
+    // Collapsed margins: keep the larger of the new and the still-pending bottom.
+    s.last_bottom = std.num.max(popped_bottom, s.last_bottom)
+    s.indent = if s.stack.len() > 0 { s.stack[s.stack.len() - 1].indent } else { 0 }
+    // fresh reflects the innermost remaining block; with none left, content decides.
+    let found_block = false
+    s.fresh = true
+    for k in 0..s.stack.len() {
+        let j = s.stack.len() - 1 - k
+        if s.stack[j].is_block { s.fresh = s.stack[j].fresh; found_block = true; break }
+    }
+    if !found_block && s.ever_content { s.fresh = false }
+    if popped_line_break { s.x = s.indent.to_i64() }
+}
+
+/// Handles an open tag: void elements, raw text, skipped elements, blocks and inline formatting.
+priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str) -> u64 {
+    let i = from
+    // Attributes.
+    let href: Option<str> = .None
+    let alt: Option<str> = .None
+    while i < end {
+        // Skip white space and '/'.
+        while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
+        if i >= end || html[i] == '>' { i += 1; break }
+        let before = i
+        i = parse_attr(html, i, end, mut href, mut alt)
+        if i == before { i = before + 1 }
+    }
+    // Void elements never open.
+    if is_void_name(name) {
+        if name == "br" {
+            // Every br ends a line, so two br's leave a blank one.
+            s.y += s.line_h.to_i64()
+            s.line_has_text = false
+            s.x = s.indent.to_i64()
+            s.pending_space = false
+        } else if name == "hr" {
+            open_block(mut s, 8, 8, 0)
+            if s.rules.len() < MAX_RULES {
+                let w = s.width - s.indent.to_i64() - RIGHT_MARGIN
+                if w < 0 { w = 0 }
+                s.rules.push(Rule { x: s.indent.to_i64(), y: s.y + 8, w })
+                note_content(mut s, false)
+            }
+            s.y += 20
+            s.x = s.indent.to_i64()
+            s.pending_space = false
+        } else if name == "img" {
+            let label = match alt { .Some(a) => a, .None => "" }
+            if label.len() > 0 {
+                flush_run(mut s, "[")
+                flush_run(mut s, label)
+                flush_run(mut s, "]")
+            }
+        }
+        return i
+    }
+    // Raw text: script and style swallow everything up to their end tag.
+    if is_raw_name(name) {
+        let raw_end = find_raw_end(html, i, end, name)
+        // Skip past the end tag itself.
+        i = skip_to_gt(html, raw_end, end)
+        return i
+    }
+    // An unclosed head ends when body or any visible element starts.
+    if s.in_head && name != "head" && !is_head_element(name) { close_element(mut s, "head") }
+    // Implied closing: missing end tags are normal HTML. A new block closes an
+    // open p; li, dt/dd, tr and td/th close their siblings. The search scans
+    // from the top and never crosses an enclosing boundary.
+    if is_block_name(name) && name != "td" && name != "th" && name != "li" {
+        let hit = false
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let bname = s.stack[j].name
+            if bname == "p" { hit = true; break }
+            if is_boundary(bname) { break }
+        }
+        if hit { close_element(mut s, "p") }
+    }
+    if name == "li" {
+        let hit_name: str = ""
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let bname = s.stack[j].name
+            if bname == "li" { hit_name = bname.clone(); break }
+            if is_boundary(bname) { break }
+        }
+        if hit_name.len() > 0 { close_element(mut s, hit_name) }
+    }
+    if name == "dt" || name == "dd" {
+        let hit_name: str = ""
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let bname = s.stack[j].name
+            if bname == "dt" || bname == "dd" { hit_name = bname.clone(); break }
+            if is_boundary(bname) { break }
+        }
+        if hit_name.len() > 0 { close_element(mut s, hit_name) }
+    }
+    if name == "tr" {
+        let hit = false
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let bname = s.stack[j].name
+            if bname == "tr" { hit = true; break }
+            if is_boundary(bname) { break }
+        }
+        if hit { close_element(mut s, "tr") }
+    }
+    if name == "td" || name == "th" {
+        let hit_name: str = ""
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let bname = s.stack[j].name
+            if bname == "td" || bname == "th" { hit_name = bname.clone(); break }
+            if is_boundary(bname) { break }
+        }
+        if hit_name.len() > 0 { close_element(mut s, hit_name) }
+    }
+    // Nesting cap: tags past the limit are ignored, their content still flows.
+    if s.stack.len() >= MAX_DEPTH { return i }
+    // Content skipping for head, svg, noscript, template (title is still kept).
+    let skip = is_skip_name(name)
+    let block = is_block_name(name)
+    let inline_cell = name == "td" || name == "th"
+    let pre = name == "pre"
+    let title = name == "title"
+    let heading: u64 = if name == "h1" { 1 } else if name == "h2" { 2 } else if name == "h3" { 3 }
+        else if name == "h4" { 4 } else if name == "h5" { 5 } else if name == "h6" { 6 } else { 0 }
+    let (top, bottom, indent_delta) = block_metrics(name)
+    if block && !inline_cell { open_block(mut s, top, bottom, indent_delta) }
+    if name == "li" {
+        // Bullet or number, 24 pixels to the left of the text.
+        let bullet = "*"
+        let list_found = false
+        for k in 0..s.stack.len() {
+            let j = s.stack.len() - 1 - k
+            let c = s.stack[j]
+            if c.name == "ul" || c.name == "ol" {
+                list_found = true
+                if c.name == "ol" {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_u64(c.list_count + 1)
+                    nb.push_str(".")
+                    bullet = nb.to_str() ?? "?"
+                    s.stack[j].list_count += 1
+                }
+                break
+            }
+        }
+        if !list_found && s.indent < 24 { s.indent += 24 }
+        let bx: i64 = if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
+        if s.items.len() < MAX_ITEMS {
+            s.items.push(Item { x: bx, y: s.y, text: bullet, style: current_style(s), scale: heading_scale(s.heading), link: s.link_idx })
+            note_content(mut s, true)
+        }
+        s.x = s.indent.to_i64()
+        s.pending_space = false
+    }
+    if name == "td" || name == "th" {
+        if s.cells_in_row > 0 && s.items.len() < MAX_ITEMS {
+            s.items.push(Item { x: s.x, y: s.y, text: "  ", style: .Normal, scale: 1, link: -1 })
+            note_content(mut s, true)
+            s.x += 16
+        }
+        s.cells_in_row += 1
+        s.pending_space = false
+    }
+    // Push the context.
+    let link_idx: i64 = -1
+    if name == "a" {
+        let h = match href { .Some(h) => h, .None => "" }
+        if h.len() > 0 && s.links.len() < MAX_LINKS {
+            s.links.push(h)
+            link_idx = s.links.len().to_i64() - 1
+        }
+    }
+    let bold = name == "b" || name == "strong" || name == "th"
+    let code = name == "code" || name == "kbd" || name == "tt"
+    let prev_cells = if name == "tr" { s.cells_in_row } else { 0 }
+    let opens_head = name == "head"
+    if name == "tr" { s.cells_in_row = 0 }
+    s.stack.push(Ctx {
+        name,
+        is_block: block,
+        line_break: block && !inline_cell,
+        is_skip: skip,
+        is_pre: pre,
+        heading,
+        prev_heading: s.heading,
+        bold,
+        code,
+        link: link_idx,
+        prev_link: s.link_idx,
+        indent: s.indent,
+        bottom_margin: bottom,
+        fresh: true,
+        list_count: 0,
+        prev_cells,
+    })
+    if opens_head { s.in_head = true }
+    if title {
+        // Only the first title outside svg counts.
+        let in_svg = false
+        for k in 0..s.stack.len() {
+            if s.stack[k].name == "svg" { in_svg = true; break }
+        }
+        if !s.title_done && !in_svg { s.in_title = true }
+    }
+    if heading > 0 { s.heading = heading }
+    if link_idx >= 0 { s.link_idx = link_idx }
+    if bold { s.bold_depth += 1 }
+    if code { s.code_depth += 1 }
+    if pre { s.pre_depth += 1; s.pre_fresh = true }
+    if skip { s.skip_depth += 1 }
+    i
+}
+
+/// Parses one `<`-led construct at `html[i]` and returns the position after it.
+priv fn parse_tag(mut s: St, html: [u8], i: u64, end: u64) -> u64 {
+    // A "<" with nothing after it is text; the caller keeps it in the run.
+    if i + 1 >= end { return i }
+    let c1 = html[i + 1]
+    if c1 == '!' {
+        // Comment, doctype or bogus markup.
+        if i + 4 <= end && html[i + 2] == '-' && html[i + 3] == '-' {
+            // Comment: scan to "-->", tolerating a missing close.
+            let j = i + 4
+            while j + 3 <= end {
+                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { return j + 3 }
+                j += 1
+            }
+            return end
+        }
+        return skip_to_gt(html, i, end)
+    }
+    if c1 == '/' {
+        // End tag.
+        let j = i + 2
+        let start = j
+        while j < end {
+            let c = html[j]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            j += 1
+        }
+        let name = lower_slice(html, start, j)
+        let next = skip_to_gt(html, j, end)
+        if name.len() > 0 { close_element(mut s, name) }
+        return next
+    }
+    if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') {
+        // Start tag.
+        let j = i + 1
+        let start = j
+        while j < end {
+            let c = html[j]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            j += 1
+        }
+        let name = lower_slice(html, start, j)
+        return open_element(mut s, html, j, end, name)
+    }
+    if c1 == '?' {
+        // Processing instruction: skip to '>'.
+        return skip_to_gt(html, i, end)
+    }
+    // A lone '<' is text.
+    i
+}
+
+/// Parses and lays out `html` for a page `width` pixels wide.
+pub fn render(html: [u8], width: i64) -> Page {
+    let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
+    let s = St {
+        width: w,
+        stack: Vec.new(),
+        items: Vec.new(),
+        rules: Vec.new(),
+        links: Vec.new(),
+        y: 0,
+        x: 0,
+        line_h: 20,
+        indent: 0,
+        heading: 0,
+        bold_depth: 0,
+        code_depth: 0,
+        link_idx: -1,
+        pre_depth: 0,
+        skip_depth: 0,
+        cells_in_row: 0,
+        ever_content: false,
+        line_has_text: false,
+        fresh: true,
+        last_bottom: 0,
+        pending_space: false,
+        in_title: false,
+        title_done: false,
+        title_buf: "",
+        in_head: false,
+        pre_fresh: false,
+    }
+    let i: u64 = 0
+    let text_start: u64 = 0
+    let in_text = false
+    while i < end {
+        if html[i] == '<' {
+            if in_text {
+                flush_run(mut s, decode_run(html, text_start, i))
+                in_text = false
+            }
+            let next = parse_tag(mut s, html, i, end)
+            if next == i {
+                // A lone '<' is text; keep it in the run and move on.
+                in_text = true
+                text_start = i
+                i += 1
+            } else {
+                i = next
+                text_start = i
+            }
+        } else {
+            if !in_text { in_text = true; text_start = i }
+            i += 1
+        }
+    }
+    if in_text { flush_run(mut s, decode_run(html, text_start, end)) }
+    // Finish the last line.
+    if s.line_has_text { s.y += s.line_h.to_i64() }
+    Page {
+        title: s.title_buf.trim(),
+        items: s.items,
+        rules: s.rules,
+        links: s.links,
+        height: s.y,
+    }
+}
+
+/// The link target under the point (x, y), or .None. Items are 8x16 pixels at
+/// their scale; link runs answer with their target.
+pub fn Page.link_at(p: Page, x: i64, y: i64) -> Option<str> {
+    for it in p.items {
+        if it.link < 0 { continue }
+        if x < it.x || y < it.y { continue }
+        let cw: i64 = (8 * it.scale).to_i64()
+        let ch: i64 = 16 * it.scale.to_i64()
+        if x >= it.x + it.text.len().to_i64() * cw { continue }
+        if y >= it.y + ch { continue }
+        if it.link.to_u64() >= p.links.len() { continue }
+        return .Some(p.links[it.link.to_u64()].clone())
+    }
+    .None
+}
+
+/// True when `s[i]` can be part of a URL scheme.
+priv fn scheme_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
+/// True when `s` starts with its own scheme, like `http:` or `mailto:`.
+priv fn has_scheme(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let c0 = s.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return true }
+        if c == '/' || c == '?' || c == '#' { return false }
+        if !scheme_char(c) { return false }
+    }
+    false
+}
+
+/// Normalizes "." and ".." segments of an absolute path, keeping the leading '/'.
+/// ".." never climbs above the root.
+priv fn normalize_path(path: str) -> str {
+    let segs = path.split("/")
+    let out: Vec<str> = Vec.new()
+    for seg in segs {
+        if seg == "." { continue }
+        if seg == ".." {
+            if out.len() > 1 { let _ = out.pop() ?? "" }
+            continue
+        }
+        out.push(seg.clone())
+    }
+    std.text.join(out, "/")
+}
+
+/// Splits `s` at its first '?' or '#' and returns the part before it.
+priv fn path_only(s: str) -> str {
+    let cut = s.len()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '?' || c == '#' { cut = i; break }
+    }
+    s[0..cut].clone()
+}
+
+/// Resolves `href` against the absolute URL `base`: absolute references, `//host`,
+/// `/path`, relative paths with `.` and `..`, `?query` and `#fragment`.
+/// A base without a scheme leaves `href` unchanged.
+pub fn join_url(base: str, href: str) -> str {
+    if href.len() == 0 { return base.clone() }
+    if has_scheme(href) { return href.clone() }
+    if !has_scheme(base) { return href.clone() }
+    // Split the base at its first ':': scheme://authority...
+    let colon: u64 = 0
+    let found = false
+    for i in 0..base.len() {
+        if base.byte(i) == ':' { colon = i; found = true; break }
+    }
+    if !found { return href.clone() }
+    let scheme = base[0..colon].clone()
+    // Authority runs from after "://" to the next '/', '?' or '#'.
+    let auth_end = base.len()
+    if colon + 3 <= base.len() {
+        let j = colon + 3
+        while j < base.len() {
+            let c = base.byte(j)
+            if c == '/' || c == '?' || c == '#' { auth_end = j; break }
+            j += 1
+        }
+    } else {
+        auth_end = colon
+    }
+    let origin = base[0..auth_end].clone()
+    let bpath = path_only(base[auth_end..base.len()].clone())
+    if href.starts_with("//") {
+        // Protocol-relative: keep the base scheme, take the new authority.
+        let ae = href.len()
+        let j = 2
+        while j < href.len() {
+            let c = href.byte(j)
+            if c == '/' || c == '?' || c == '#' { ae = j; break }
+            j += 1
+        }
+        let auth = href[0..ae].clone()
+        let rest = href[ae..href.len()].clone()
+        let path = path_only(rest)
+        let suffix = rest[path.len()..rest.len()].clone()
+        return "${scheme}:${auth}${normalize_path(path)}${suffix}"
+    }
+    if href.starts_with("/") {
+        let hpath = path_only(href)
+        let hsuffix = href[hpath.len()..href.len()].clone()
+        return "${origin}${normalize_path(hpath)}${hsuffix}"
+    }
+    if href.starts_with("?") || href.starts_with("#") {
+        return "${origin}${bpath}${href}"
+    }
+    // Relative: the base directory is the path up to and including its last '/'.
+    let dir: str = "/"
+    for i in 0..bpath.len() {
+        if bpath.byte(i) == '/' { dir = bpath[0..i + 1].clone() }
+    }
+    let full = "${dir}${href}"
+    let fpath = path_only(full)
+    let fsuffix = full[fpath.len()..full.len()].clone()
+    "${origin}${normalize_path(fpath)}${fsuffix}"
+}
