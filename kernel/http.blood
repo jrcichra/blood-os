@@ -473,3 +473,109 @@ priv fn head_done(mut p: Parser) {
     }
     // no framing header at all: the body ends when the connection closes
 }
+// ---------------------------------------------------------------- forms
+
+/// One field of a form: its name, what it holds and whether a check box or a
+/// radio button is ticked.
+pub struct Field {
+    name: str = "",
+    value: str = "",
+    on: bool = false,
+}
+
+/// Percent-encodes one byte of `application/x-www-form-urlencoded`: the
+/// letters, digits and `-._*` stand as they are, a space is a `+`, and every
+/// other byte — a UTF-8 one included — becomes `%XX`.
+pub fn form_byte(c: u8, mut out: std.bytes.Bytes) {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '*' {
+        out.push_byte(c)
+        return
+    }
+    if c == ' ' { out.push_byte('+'); return }
+    let hex: str = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(hex.byte(((c >> 4) & 0xF).to_u64()))
+    out.push_byte(hex.byte((c & 0xF).to_u64()))
+}
+
+/// One field as `name=value`, encoded the way a form sends it: a line break is
+/// `%0D%0A`, a space a `+`, and nothing a server could mistake for markup of
+/// its own stays bare.
+pub fn form_pair(name: str, value: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() { form_byte(name.byte(i), mut b) }
+    b.push_byte('=')
+    for i in 0..value.len() { form_byte(value.byte(i), mut b) }
+    b.to_str() ?? ""
+}
+
+/// The body of a form: its fields in order, joined with `&`.
+pub fn form_body(fields: Vec<Field>) -> str {
+    let b = std.bytes.Bytes.new()
+    let first = true
+    for f in fields {
+        if !first { b.push_byte('&') }
+        first = false
+        let pair = form_pair(f.name, f.value)
+        b.push_str(pair)
+    }
+    b.to_str() ?? ""
+}
+
+/// The query of a GET form: the body of a POST form, after the "?".
+pub fn form_query(fields: Vec<Field>) -> str {
+    let body = form_body(fields)
+    if body.len() == 0 { return "" }
+    "?$body"
+}
+
+/// Appends a query to a URL that may already carry one: `a?b` takes `&c`, and
+/// a "#fragment" stays at the end, where it belongs.
+pub fn with_query(move url: str, query: str) -> str {
+    if query.len() == 0 { return url }
+    let q = if query.starts_with("?") || query.starts_with("&") { query.clone() } else { "?$query" }
+    let frag = url.find("#") ?? url.len()
+    let head = url[0..frag].clone()
+    let tail = url[frag..url.len()].clone()
+    let joiner = if head.contains("?") { "&" } else { "?" }
+    let cut: u64 = if q.starts_with("?") || q.starts_with("&") { 1 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    out.push_str(joiner)
+    out.push_str(q[cut..q.len()].clone())
+    out.push_str(tail)
+    out.to_str() ?? url
+}
+
+/// Builds the POST request for `path` on `host:port`, with `body` as
+/// `application/x-www-form-urlencoded`.
+pub fn post_request(host: str, port: u16, path: str, body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1")
+    crlf(mut b)
+    b.push_str("Host: ")
+    b.push_str(host)
+    if port != 80 {
+        b.push_str(":")
+        let p: str = ""
+        std.text.push_u64(mut p, port.to_u64())
+        b.push_str(p)
+    }
+    crlf(mut b)
+    b.push_str("User-Agent: BloodOS")
+    crlf(mut b)
+    b.push_str("Content-Type: application/x-www-form-urlencoded")
+    crlf(mut b)
+    let n = std.bytes.Bytes.new()
+    n.push_u64(body.len())
+    b.push_str("Content-Length: ")
+    b.push_bytes(n.view_of())
+    crlf(mut b)
+    b.push_str("Connection: close")
+    crlf(mut b)
+    crlf(mut b)
+    b.push_str(body)
+    b.into_vec()
+}

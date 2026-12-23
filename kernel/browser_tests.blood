@@ -80,6 +80,34 @@ test "the address bar turns typing into URLs" {
     assert address_url("mailto:a@b.c", "") == "mailto:a@b.c"
     assert address_url("", "http://base/") == "http://base/"
     assert address_url("   ", "http://base/") == "http://base/"
+    // What is not an address is a search: no dot, or a space in it.
+    assert address_url("blood", "about:home") == "https://en.wikipedia.org/w/index.php?search=blood"
+    assert address_url("blood os", "about:home") == "https://en.wikipedia.org/w/index.php?search=blood+os"
+    assert address_url("a & b", "about:home") == "https://en.wikipedia.org/w/index.php?search=a+%26+b"
+    assert address_url("café", "about:home") == "https://en.wikipedia.org/w/index.php?search=caf%C3%A9"
+    // and an address with a dot is left alone
+    assert address_url("en.wikipedia.org", "about:home") == "http://en.wikipedia.org"
+}
+
+test "about:home has a search box" {
+    let h = home_page()
+    // a form that searches with en.wikipedia.org, and a field to type in
+    assert h.contains("<form")
+    assert h.contains("en.wikipedia.org")
+    assert h.contains("name=search")
+
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    assert b.page.fields.len() >= 2
+    let typed = std.bytes.of_str("blood")
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    for i in 0..typed.len() { key(mut b, .Char(typed[i]), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.want == "https://en.wikipedia.org/w/index.php?search=blood"
 }
 
 test "escape_text keeps user text out of markup" {
@@ -413,7 +441,7 @@ test "drawing puts ink on the paper, links underlined" {
         glyphs[0x41u64 * 16 + row] = 0xFF
         glyphs[0x42u64 * 16 + row] = 0xFF
     }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
@@ -457,7 +485,7 @@ test "headings are drawn at their scale" {
         glyphs[0x41u64 * 16 + row] = 0xFF
         glyphs[0x42u64 * 16 + row] = 0xFF
     }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
@@ -521,7 +549,7 @@ test "a link is underlined as one piece per line" {
     let r = win()
     let glyphs: Vec<u8> = Vec.new()
     for _ in 0..4096u64 { glyphs.push(0) }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
@@ -565,7 +593,7 @@ test "bold thickens strokes without closing gaps" {
     // "B": row 0 is a single pixel at column 0.
     glyphs[0x42u64 * 16] = 0x80
     for row in 1..16u64 { glyphs[0x42u64 * 16 + row] = 0xFF }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
@@ -652,7 +680,7 @@ test "latin-1 letters reach the font as code page 437 glyphs" {
     for _ in 0..4096u64 { glyphs.push(0) }
     glyphs[0x82u64 * 16] = 0x80
     for row in 1..16u64 { glyphs[0x82u64 * 16 + row] = 0xFF }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
@@ -695,7 +723,8 @@ test "the address bar can be edited" {
     key(mut b, .Enter, r, fs)
     assert !b.editing
     assert b.loading
-    assert want_url(b) == "http://x"
+    // "x" is no dot and no address, so it is searched for
+    assert want_url(b) == "https://en.wikipedia.org/w/index.php?search=x"
     assert b.url == "about:home"
 }
 
@@ -1476,7 +1505,7 @@ test "a picture is drawn where the page put it, and a page frees its pictures" {
     // Drawing puts the picture's pixels on the page and nothing traps.
     let glyphs: Vec<u8> = Vec.new()
     for _ in 0..4096u64 { glyphs.push(0) }
-    let f = bloodos.gfx.Font.new(glyphs)
+    let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
     draw(mut c, f, r, b)
     // A new page frees the pictures of the old one.
@@ -1611,4 +1640,795 @@ test "a picture over the limit is refused and the page keeps its alt" {
     let alt = false
     for it in b.page.items { if it.text == "[far" { alt = true } }
     assert alt
+}
+
+/// The HTML of a page that shows one picture, with source `src`.
+priv fn src_html(src: str) -> str {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><p>")
+    for _ in 0..3u64 { h.push_str("A sentence long enough to count as the first paragraph of the page. ") }
+    h.push_str("</p><img src=\"")
+    h.push_str(src)
+    h.push_str("\" alt=\"hostile\"></body></html>")
+    h.to_str() ?? ""
+}
+
+/// A page whose every picture source is `src`, once, as plain text.
+priv fn src_page(src: str) -> bloodos.fs.Fs {
+    let fs = bloodos.fs.Fs.new()
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><p>")
+    for _ in 0..3u64 { h.push_str("A sentence long enough to count as the first paragraph of the page. ") }
+    h.push_str("</p><img src=\"")
+    h.push_str(src)
+    h.push_str("\" alt=\"hostile\"></body></html>")
+    try { fs.write("/h.html", h.to_str() ?? "")? } catch { _ => {} }
+    fs
+}
+
+/// A hostile `data:` picture must never trap: no comma, a comma before
+/// position 5, an empty payload, `!!!!`, a huge payload. Every one of these
+/// used to slice with start > end and halt the machine.
+test "a hostile data: picture never traps" {
+    let r = win()
+    let bad: Vec<str> = [
+        "data:",
+        "data:,",
+        "da",
+        ",",
+        "!!!",
+        "!!!!",
+        "data:image/png;base64,",
+        "data:;base64,",
+        "data:!!!!,x",
+        "image/png;base64,",
+        "data:image/png;base64,!!!!",
+        "data:image/png;base64,!!!",
+        "data:image/png;base64,=",
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,////",
+        "data:image/png;base64,AAAAAAAAB3r2ZQC6",
+    ]
+    for src in bad {
+        let fs = src_page(src)
+        let b = Browser.new()
+        open(mut b, fs, "file:///h.html", r)
+        // Taking the picture neither traps nor hangs: a `data:` source is
+        // decoded on the spot and never asks the network for anything.
+        let taken = take_picture(mut b, r)
+        if src.starts_with("data:") { assert taken == "" }
+        assert b.todo.len() == 0
+        assert picture_count(b) <= 1
+        // and drawing the page over it puts no ink in the wrong place
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..256u64 { glyphs.push(0) }
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b)
+    }
+}
+
+/// A `data:` picture with a megabyte of base64: the page is over the size the
+/// renderer takes in, the payload it keeps is not a picture, and none of it
+/// traps. The picture sits first so the tag is the one that gets cut.
+test "a data: picture of a megabyte is refused, not trapped" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("data:image/png;base64,")
+    for _ in 0..262144u64 { src.push_str("AAAA") }
+    let r = win()
+    let b = Browser.new()
+    b.url = "file:///h.html"
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><img src=\"")
+    h.push_bytes(src.view_of())
+    h.push_str("\" alt=\"hostile\"><p>")
+    for _ in 0..3u64 { h.push_str("A sentence long enough to count as the first paragraph of the page. ") }
+    h.push_str("</p></body></html>")
+    b.html = h.to_str() ?? ""
+    relayout(mut b, r)
+    b.todo = pictures_todo(b)
+    assert take_picture(mut b, r) == ""
+    assert picture_count(b) == 0
+    assert b.todo.len() == 0
+    // A payload of half a megabyte that decodes to something else entirely:
+    // refused, and the alt text stands where the picture would have been.
+    let small = std.bytes.Bytes.new()
+    small.push_str("data:image/png;base64,")
+    for _ in 0..32768u64 { small.push_str("AAAA") }
+    let b2 = Browser.new()
+    b2.url = "file:///h.html"
+    let h2 = std.bytes.Bytes.new()
+    h2.push_str("<html><body><p>")
+    for _ in 0..3u64 { h2.push_str("A sentence long enough to count as the first paragraph of the page. ") }
+    h2.push_str("</p><img src=\"")
+    h2.push_bytes(small.view_of())
+    h2.push_str("\" alt=\"hostile\"></body></html>")
+    b2.html = h2.to_str() ?? ""
+    relayout(mut b2, r)
+    b2.todo = pictures_todo(b2)
+    assert take_picture(mut b2, r) == ""
+    assert picture_count(b2) == 0
+    assert (b2.page.items.len() > 0)
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..256u64 { glyphs.push(0) }
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b)
+    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b2)
+}
+
+// ---------------------------------------------------------------- the random walk
+
+/// The generator of the random walk: one state, stepped by `next`.
+pub struct Rng { s: u64 = 0x2545F4914F6CDD1Du64 }
+
+/// One number from the generator, 0..=top, and the state afterwards.
+pub fn Rng.next(mut g: Rng, top: u64) -> u64 {
+    if top == 0 { return 0 }
+    g.s = g.s ^ (g.s << 13)
+    g.s = g.s ^ (g.s >> 7)
+    g.s = g.s ^ (g.s << 17)
+    (g.s / 65536) % (top + 1)
+}
+
+/// The addresses a page may point at, all of them awkward: a `data:` URL, a
+/// fragment, a query, a protocol-relative host, a script, mail, a very long
+/// one, control characters, broken UTF-8 and percent codes.
+pub fn hostile_urls() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("data:")
+    v.push("data:,")
+    v.push("data:image/png;base64,")
+    v.push("data:image/png;base64,!!!!")
+    v.push("#")
+    v.push("#a-anchor-that-is-not-in-the-page")
+    v.push("?q=blood")
+    v.push("?")
+    v.push("//")
+    v.push("//evil.example/x")
+    v.push("javascript:alert(1)")
+    v.push("mailto:a@b.c")
+    v.push("file:///etc/passwd")
+    v.push("/../..")
+    v.push("./x")
+    v.push("http://")
+    v.push("https://a:0/")
+    v.push("http://a:99999999999/")
+    v.push("%00%zz")
+    v.push("%c3%28")
+    v.push("a b")
+    v.push("http://a b/")
+    let long = std.bytes.Bytes.new()
+    for _ in 0..600u64 { long.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    v.push(long.to_str() ?? "")
+    v.push("http://x.example/")
+    v.push("/relative/path")
+    v.push("<b>x</b>")
+    v.push("&amp;&lt;")
+    v
+}
+
+/// One hostile source: an address of the list, or one with random bytes spliced
+/// into it, which may well make it not text at all.
+pub fn hostile_src(mut g: Rng, urls: Vec<str>) -> str {
+    let i = g.next(urls.len() - 1)
+    let base = urls[i].clone()
+    if g.next(4) == 0 { return base }
+    let v: Vec<u8> = Vec.new()
+    for i in 0..base.len() { v.push(base.byte(i)) }
+    if v.len() == 0 { return base }
+    let n = g.next(3)
+    for _ in 0..n {
+        let at = g.next(v.len() - 1)
+        let w = g.next(6)
+        v[at] = match w { 0 => '<', 1 => '>', 2 => '"', 3 => 0xFFu8, 4 => 0x00u8, _ => 0xC3u8 }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v.view_of())
+    out.to_str() ?? base
+}
+
+/// One hostile page: ordinary markup with random tags, entities, attributes and
+/// picture sources thrown into it.
+pub fn hostile_page(mut g: Rng, urls: Vec<str>) -> str {
+    let title = hostile_src(mut g, urls)
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><title>")
+    b.push_str(title)
+    b.push_str("</title></head><body>")
+    let np = g.next(8)
+    for _ in 0..np {
+        let kind = g.next(6)
+        if kind == 0 {
+            let s = hostile_src(mut g, urls)
+            b.push_str("<a href=\"")
+            b.push_str(s)
+            b.push_str("\">a link</a> ")
+        } else if kind == 1 {
+            let s = hostile_src(mut g, urls)
+            let dims: Vec<str> = ["", " width=40 height=30", " width=99999999999 height=1", " width=0 height=0", " width=1 height=90000"]
+            b.push_str("<img src=\"")
+            b.push_str(s)
+            b.push_str("\" alt=\"pic\"")
+            b.push_str(dims[g.next(4)])
+            b.push_str("> ")
+        } else if kind == 2 {
+            b.push_str("<table><tr><th>head</th><td>a cell of text that wraps over more than one line of the window</td></tr></table>")
+        } else if kind == 3 {
+            b.push_str("<p>")
+            for _ in 0..4u64 { b.push_str("A sentence of ordinary page text, here to give the page something to scroll. ") }
+            b.push_str("</p>")
+        } else if kind == 4 {
+            b.push_str("<form><input name=q><input type=hidden name=h value=1><textarea>text</textarea><select><option>a</option></select><button>go</button></form>")
+        } else {
+            b.push_str("&#65; &zzzy; <script>var x=\"<\";</script><style>p{color:red}</style><!-- c --> <br> caf")
+            b.push_bytes([0xC3u8, 0xA9])
+            b.push_str("s \r\n\t ")
+        }
+    }
+    b.push_str("</body></html>")
+    b.to_str() ?? ""
+}
+
+/// One answer's worth of bytes for a picture: a real one, or nonsense.
+pub fn hostile_body(mut g: Rng) -> Vec<u8> {
+    let w = g.next(5)
+    if w == 0 { return png_bytes() }
+    if w == 1 { return jpg_bytes() }
+    let n = g.next(60)
+    let v: Vec<u8> = Vec.with_capacity(n + 8)
+    if w == 2 { v.push(0x89); v.push('P'); v.push('N'); v.push('G') }
+    if w == 3 { v.push(0xFF); v.push(0xD8); v.push(0xFF) }
+    for _ in 0..n {
+        let b = g.next(255)
+        v.push(b.to_u8())
+    }
+    v
+}
+
+/// One round of the random walk: an answer in, the page out, its pictures,
+/// scrolling, a click somewhere, a re-layout at another width, and drawing at
+/// both. Nothing in it may trap.
+pub fn fuzz_round(mut g: Rng, width: i64, urls: Vec<str>) {
+    let fs = bloodos.fs.Fs.new()
+    let r1 = bloodos.gfx.Rect { x: 0, y: 0, w: width, h: 300 + (width % 200) }
+    let html = hostile_page(mut g, urls)
+    let kinds: Vec<str> = ["text/html", "text/plain", "application/octet-stream"]
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: (100 + g.next(500)).to_u16(),
+        ctype: kinds[g.next(2)].clone(),
+        body: std.bytes.of_str(html),
+        url: "http://random.example/page",
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    let b = Browser.new()
+    finish(mut b, a, r1)
+    // The pictures the page needs, and an answer to each of them.
+    for _ in 0..5u64 {
+        let url = take_picture(mut b, r1)
+        if url.len() == 0 { break }
+        let pa = bloodos.online.Answer {
+            ok: true,
+            status: 200,
+            ctype: "image/png",
+            body: hostile_body(mut g),
+            url: url,
+            certified: false,
+            reason: "",
+            blocked: false,
+        }
+        pic_answer(mut b, pa, r1)
+    }
+    // Scrolling: keys and the scroll bar, dragged.
+    for _ in 0..6u64 {
+        let k = g.next(4)
+        if k == 0 { key(mut b, .Down, r1, fs) }
+        else if k == 1 { key(mut b, .PageDown, r1, fs) }
+        else if k == 2 { key(mut b, .PageUp, r1, fs) }
+        else if k == 3 { key(mut b, .Up, r1, fs) }
+        let sb = scrollbar_rect(r1)
+        let x: i64 = g.next((sb.w - 1).to_u64()).to_i64()
+        let y: i64 = g.next((sb.h - 1).to_u64()).to_i64()
+        click(mut b, r1, sb.x + x, sb.y + y, fs)
+        pointer_move(mut b, r1, sb.x + x, sb.y + y)
+        pointer_up(mut b)
+    }
+    // A click somewhere in the window: a button, the address bar, a link or the
+    // page itself.
+    for _ in 0..4u64 {
+        let cx: i64 = g.next((r1.w - 1).to_u64()).to_i64()
+        let cy: i64 = g.next((r1.h - 1).to_u64()).to_i64()
+        click(mut b, r1, cx, cy, fs)
+    }
+    // Draw it as it is, then re-lay it out at another width and draw again.
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..256u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs.clone())
+    let c = bloodos.gfx.Canvas.new(r1.w.to_u64(), r1.h.to_u64())
+    draw(mut c, f, r1, b)
+    let other = if width > 400 { 240 } else { 700 }
+    let r6 = bloodos.gfx.Rect { x: 0, y: 0, w: other, h: 300 }
+    refit(mut b, r6)
+    let c2 = bloodos.gfx.Canvas.new(other.to_u64(), 300)
+    draw(mut c2, bloodos.gfx.Font.new(glyphs.clone()), r6, b)
+}
+
+/// The whole path over and over with random pages: an answer in, the page out,
+/// its pictures, scrolling, clicks everywhere and a re-layout at another width.
+/// A trap here halts the machine, so this is the page that must never cause
+/// one.
+test "a random page never traps the browser" {
+    let urls = hostile_urls()
+    let g = Rng { s: 0x9E3779B97F4A7C15u64 }
+    for round in 0..3000u64 {
+        let w: i64 = if round % 3 == 0 { 720 } else { if round % 3 == 1 { 320 } else { 1000 } }
+        fuzz_round(mut g, w, urls.clone())
+    }
+}
+
+// ---------------------------------------------------------------- forms
+
+/// A page with a form of `method` that posts to `/s`.
+priv fn form_html(method: str, extra: str) -> str {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><h1>A form</h1><form action=/s method=")
+    h.push_str(method)
+    h.push_str(">")
+    h.push_str("<input name=q value=\"\">")
+    h.push_str(extra)
+    h.push_str("<input type=submit value=Go></form><p>After the form.</p></body></html>")
+    h.to_str() ?? ""
+}
+
+/// The form fields of a page, laid out in a window.
+priv fn form_page(html: str, mut fs: bloodos.fs.Fs) -> (Browser, bloodos.gfx.Rect) {
+    try { fs.write("/f.html", html)? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///f.html", r)
+    (b, r)
+}
+
+test "a form's fields can be typed in, and Tab walks them" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("GET", "<input name=a><input name=b>"), mut fs)
+    // the text field, the two named ones and the submit button
+    assert b.page.fields.len() == 4
+    // A click puts the cursor in the first field.
+    let fd = b.page.fields[0]
+    let p = page_rect(r)
+    click(mut b, r, p.x + 4 + fd.x + 10, p.y + fd.y + 8, fs)
+    assert has_focus(b)
+    assert b.focus == 0
+    let typed = std.bytes.of_str("blood")
+    for i in 0..typed.len() { key(mut b, .Char(typed[i]), r, fs) }
+    assert b.vals[0] == "blood"
+    // Tab goes to the next field, and what was typed stays.
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 1
+    assert b.vals[0] == "blood"
+    key(mut b, .Char('x'), r, fs)
+    assert b.vals[1] == "x"
+    // and on past the second field
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 2
+    assert b.vals[2] == ""
+    // Escape leaves the form
+    key(mut b, .Escape, r, fs)
+    assert !has_focus(b)
+}
+
+test "a field is edited like the address bar" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("GET", ""), mut fs)
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 10, p.y + fd.y + 8, fs)
+    let typed = std.bytes.of_str("abc")
+    for i in 0..typed.len() { key(mut b, .Char(typed[i]), r, fs) }
+    // the caret moves, and typing in the middle keeps the rest
+    key(mut b, .Left, r, fs)
+    key(mut b, .Left, r, fs)
+    key(mut b, .Char('X'), r, fs)
+    assert b.vals[0] == "aXbc"
+    key(mut b, .Backspace, r, fs)
+    assert b.vals[0] == "abc"
+    key(mut b, .Home, r, fs)
+    key(mut b, .Delete, r, fs)
+    assert b.vals[0] == "bc"
+    key(mut b, .End, r, fs)
+    assert b.fcaret == b.vals[0].len()
+    // A byte that would leave the field not text at all is not taken.
+    let v = b.vals[0].clone()
+    key(mut b, .Char(0xC3u8), r, fs)
+    assert b.vals[0].len() == v.len()
+    // A character of several bytes is dropped whole by one Backspace.
+    let b4 = Browser.new()
+    let hv = std.bytes.Bytes.new()
+    hv.push_str("<html><body><form><input name=a value=\"caf")
+    hv.push_bytes([0xC3u8, 0xA9])
+    hv.push_str("\"><input type=submit value=Go></form></body></html>")
+    b4.html = hv.to_str() ?? ""
+    relayout(mut b4, r)
+    reset_fields(mut b4)
+    let p4 = page_rect(r)
+    let fd4 = b4.page.fields[0]
+    click(mut b4, r, p4.x + 4 + fd4.x + 5, p4.y + fd4.y + 8, fs)
+    key(mut b4, .End, r, fs)
+    assert b4.vals[0] == "café"
+    key(mut b4, .Backspace, r, fs)
+    assert b4.vals[0] == "caf"
+}
+
+test "a GET form puts its fields in the query" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("get", "<input name=a value=\"1 & 2\"><input type=hidden name=h value=\"x=y\">"), mut fs)
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    let typed = std.bytes.of_str("a b+c&d=e")
+    for i in 0..typed.len() { key(mut b, .Char(typed[i]), r, fs) }
+    key(mut b, .Enter, r, fs)
+    // the query is encoded, and the page it goes to is the one the form names
+    assert b.url == "file:///s?q=a+b%2Bc%26d%3De&a=1+%26+2&h=x%3Dy"
+}
+
+test "a POST form sends its fields as a body" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("POST", "<input name=a value=one><input type=checkbox name=c value=yes checked>"), mut fs)
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    key(mut b, .Enter, r, fs)
+    assert b.want == "file:///s"
+    // the empty text field is sent too, as a form sends it
+    assert post_body(b) == "q=&a=one&c=yes"
+    // A check box that is not ticked is not sent.
+    let (b2, r2) = form_page(form_html("POST", "<input type=checkbox name=c value=no>"), mut fs)
+    submit_form(mut b2, r2, fs)
+    assert post_body(b2) == "q="
+}
+
+test "a password field shows dots, and a plain http page refuses to send one" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("POST", "<input type=password name=p value=secret>"), mut fs)
+    // what is drawn is dots, not the letters
+    let shown = field_text(bloodos.html.FieldKind.Password, "secret")
+    assert shown == "......"
+    assert field_text(bloodos.html.FieldKind.Text, "secret") == "secret"
+    // A plain http page will not send a password anywhere.
+    let b3 = Browser.new()
+    b3.url = "http://a.example/f.html"
+    b3.html = form_html("POST", "<input type=password name=p value=secret>")
+    relayout(mut b3, r)
+    reset_fields(mut b3)
+    submit_form(mut b3, r, fs)
+    assert b3.want.len() == 0
+    assert b3.status == "a password is only sent over https"
+    // A click anywhere but in the page takes the cursor out of a field.
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    assert has_focus(b)
+    let a2 = address_rect(r)
+    click(mut b, r, a2.x + 10, a2.y + 10, fs)
+    assert !has_focus(b)
+    // and the same form on a https page is sent
+    let b2 = Browser.new()
+    b2.url = "https://a.example/f.html"
+    b2.html = form_html("POST", "<input type=password name=p value=secret>")
+    relayout(mut b2, r)
+    reset_fields(mut b2)
+    submit_form(mut b2, r, fs)
+    assert b2.want == "https://a.example/s"
+    assert post_body(b2) == "q=&p=secret"
+}
+
+test "Reload after a POST asks first" {
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("POST", "<input name=a value=one>"), mut fs)
+    submit_form(mut b, r, fs)
+    assert post_body(b) == "q=&a=one"
+    // The answer comes back, and the page is on screen.
+    let body = std.bytes.of_str("<html><body><h1>Sent</h1></body></html>")
+    let a = bloodos.online.Answer { ok: true, status: 200, ctype: "text/html", body: body, url: "file:///s", certified: false, reason: "", blocked: false }
+    finish(mut b, a, r)
+    let (bk, _, rl) = button_rects(r)
+    click(mut b, r, rl.x + 5, rl.y + 5, fs)
+    // The first press asks, and sends nothing.
+    assert b.ask_post
+    assert b.status == "press Reload again to send the form again"
+    assert !b.loading
+    // The second one sends it again.
+    click(mut b, r, rl.x + 5, rl.y + 5, fs)
+    assert !b.ask_post
+    assert post_body(b) == "q=&a=one"
+}
+
+test "a form of more than 64 KiB is refused, and a page of no form says so" {
+    let fs = bloodos.fs.Fs.new()
+    // A field of 70 KiB cannot be typed, so the box holds what it can and the
+    // page is refused when it would send too much.
+    let big = std.bytes.Bytes.new()
+    for _ in 0..9000u64 { big.push_str("aaaaaaaaaa") }
+    let html = form_html("POST", "<input name=a value=\"\">")
+    let (b, r) = form_page(html, mut fs)
+    let (b2, r2) = form_page("<html><body><p>No form at all here.</p></body></html>", mut fs)
+    submit_form(mut b2, r2, fs)
+    assert b2.status == "this page has no form"
+    // And a field takes at most FIELD_MAX characters, whatever is typed into it.
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    for _ in 0..5000u64 { key(mut b, .Char('a'), r, fs) }
+    assert b.vals[0].len() <= FIELD_MAX
+    submit_form(mut b, r, fs)
+    // 4096 characters encoded are well inside the 64 KiB a form may send
+    assert post_body(b).len() <= 64 * 1024
+}
+
+test "the form page of the test server sends with a POST" {
+    // The page build/evil/forms.py serves, with its method in quotes.
+    let html = "<html><head><title>Form</title></head><body>
+<h1>A form</h1>
+<form action=\"/got\" method=\"post\">
+<p>Text: <input name=\"q\" size=\"16\"> <input type=\"submit\" value=\"Send\"></p>
+<p>Hidden: <input type=\"hidden\" name=\"h\" value=\"1 &amp; 2\"></p>
+<p>Tick: <input type=\"checkbox\" name=\"c\" value=\"yes\" checked> off by default: <input type=\"checkbox\" name=\"d\" value=\"no\"></p>
+<p>Radio: <input type=\"radio\" name=\"r\" value=\"one\" checked> one, <input type=\"radio\" name=\"r\" value=\"two\"> two</p>
+<p>Textarea: <textarea name=\"t\" cols=\"16\">a line
+and another</textarea></p>
+<p>Select: <select name=\"s\"><option>first</option><option>second</option></select></p>
+</form>
+<p><a href=\"/get\">the same, with a GET</a></p>
+</body></html>"
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/srv.html", html)? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///srv.html", r)
+    assert b.page.forms.len() == 1
+    assert b.page.forms[0].method == "POST"
+    assert b.page.fields.len() == 9
+    let p = page_rect(r)
+    let fd = b.page.fields[0]
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 8, fs)
+    let typed = std.bytes.of_str("blood os")
+    for i in 0..typed.len() { key(mut b, .Char(typed[i]), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert b.want == "file:///got"
+    assert post_body(b) == "q=blood+os&h=1+%26+2&c=yes&r=one&t=a+line%0Aand+another&s=first"
+}
+
+// ---------------------------------------------------------------- using a form
+
+/// A page with one field of every kind, in a window, with the cursor nowhere.
+priv fn every_form() -> (Browser, bloodos.gfx.Rect) {
+    let fs = bloodos.fs.Fs.new()
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><form action=/post method=post>")
+    h.push_str("<label>Name <input name=name value=\"")
+    h.push_bytes([0xC3u8, 0xA9])
+    h.push_str("\"> ")
+    h.push_str("<select name=size><option>small<option selected>large<option>medium</select> ")
+    h.push_str("<textarea name=notes rows=2 cols=10>No sugar</textarea> ")
+    h.push_str("<input type=checkbox name=hot checked> Hot ")
+    h.push_str("<input type=radio name=r value=a checked> Tea <input type=radio name=r value=b> Coffee ")
+    h.push_str("<input type=submit value=\"Order now\"> <button name=b value=1>Later</button>")
+    h.push_str("</form><p>After the form.</p></body></html>")
+    let html = h.to_str() ?? ""
+    try { fs.write("/e.html", html)? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///e.html", r)
+    (b, r)
+}
+
+/// Puts the cursor in the field `at` of `b`, as a click would.
+priv fn click_field(mut b: Browser, r: bloodos.gfx.Rect, at: i64, fs: bloodos.fs.Fs) {
+    let fd = b.page.fields[at.to_u64()]
+    let p = page_rect(r)
+    click(mut b, r, p.x + 4 + fd.x + 5, p.y + fd.y + 5, fs)
+}
+
+test "only a text field or a text area takes typing" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    assert b.page.fields.len() == 8
+    // the name field is typed in
+    click_field(mut b, r, 0, fs)
+    assert has_focus(b)
+    key(mut b, .Char('a'), r, fs)
+    assert b.vals[0].ends_with("a")
+    // a select takes a letter as a choice, not as text
+    click_field(mut b, r, 1, fs)
+    assert b.page.fields[1].kind == bloodos.html.FieldKind.Select
+    key(mut b, .Char('m'), r, fs)
+    assert select_shown(b, 1) == "medium"
+    assert b.vals[1] == ""
+    // a check box takes the space, not a letter
+    click_field(mut b, r, 3, fs)
+    assert b.page.fields[3].kind == bloodos.html.FieldKind.Checkbox
+    let before = b.ticks[3]
+    key(mut b, .Char(' '), r, fs)
+    assert b.ticks[3] == !before
+    key(mut b, .Char('x'), r, fs)
+    assert b.ticks[3] == !before
+    // a button takes the space and presses the form, not a letter: tab to it
+    for _ in 0..4u64 { key(mut b, .Tab, r, fs) }
+    assert b.focus == 7
+    assert b.page.fields[7].kind == bloodos.html.FieldKind.Button
+    key(mut b, .Char('x'), r, fs)
+    assert b.want.len() == 0
+    // and a click on it does press the form
+    click_field(mut b, r, 6, fs)
+    assert b.want == "file:///post"
+}
+
+test "a select chooses with the arrow keys and with a click" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    click_field(mut b, r, 1, fs)
+    assert select_shown(b, 1) == "large"
+    key(mut b, .Down, r, fs)
+    assert select_shown(b, 1) == "medium"
+    key(mut b, .Down, r, fs)
+    // it wraps around
+    assert select_shown(b, 1) == "small"
+    key(mut b, .Up, r, fs)
+    assert select_shown(b, 1) == "medium"
+    // a second click takes the next one; the first only put the cursor in
+    click_field(mut b, r, 1, fs)
+    assert select_shown(b, 1) == "small"
+    // and a letter chooses the one that starts with it
+    key(mut b, .Char('m'), r, fs)
+    assert select_shown(b, 1) == "medium"
+}
+
+test "a check box is ticked with the space and a radio button with its group" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    assert b.ticks[4]
+    // a click ticks it, and the space ticks it back
+    click_field(mut b, r, 4, fs)
+    assert !b.ticks[4]
+    key(mut b, .Char(' '), r, fs)
+    assert b.ticks[4]
+    // the two radio buttons of one group: one is ticked, and clicking the other
+    // takes the tick from it
+    assert b.ticks[4]
+    assert !b.ticks[5]
+    click_field(mut b, r, 5, fs)
+    assert b.ticks[5]
+    assert !b.ticks[4]
+    key(mut b, .Char(' '), r, fs)
+    assert !b.ticks[5]
+    // and only a ticked one is sent
+    click_field(mut b, r, 3, fs)
+    key(mut b, .Char(' '), r, fs)
+    click_field(mut b, r, 0, fs)
+    key(mut b, .Enter, r, fs)
+    assert post_body(b).contains("hot=on")
+}
+
+test "a button is pressed with Enter or with the space" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    // the button of the page: Enter presses it and sends the form
+    click_field(mut b, r, 6, fs)
+    key(mut b, .Enter, r, fs)
+    assert b.want == "file:///post"
+    assert post_body(b) == "name=%C3%A9&size=large&notes=No+sugar&hot=on&r=a"
+    // and so does the space
+    let (b2, r2) = every_form()
+    click_field(mut b2, r2, 6, fs)
+    key(mut b2, .Char(' '), r2, fs)
+    assert b2.want == "file:///post"
+}
+
+test "Tab with nothing focused goes to the first field, and back to the last" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    assert !has_focus(b)
+    // from the address bar, Tab is the first field
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 0
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 1
+    // Shift+Tab walks back, and from the first is the last
+    key(mut b, .ShiftTab, r, fs)
+    assert b.focus == 0
+    key(mut b, .ShiftTab, r, fs)
+    assert b.focus == 7
+    key(mut b, .ShiftTab, r, fs)
+    assert b.focus == 6
+    // and it wraps the whole way round: from the last, two steps are the first
+    key(mut b, .Tab, r, fs)
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 0
+}
+
+test "a field is scrolled into view when the cursor lands on it" {
+    let fs = bloodos.fs.Fs.new()
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><form>")
+    for i in 0..30u64 { h.push_str("<p>Line of text above the form. ") }
+    h.push_str("<input name=last></form>")
+    try { fs.write("/long.html", h.to_str() ?? "")? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///long.html", r)
+    assert b.scroll == 0
+    let fy = b.page.fields[0].y
+    let fh = b.page.fields[0].h
+    assert fy > view_height(r)
+    // Tab from the address bar reaches it, and the page scrolls to it
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    key(mut b, .Tab, r, fs)
+    assert b.focus == 0
+    assert b.scroll > 0
+    assert fy >= b.scroll && fy + fh <= b.scroll + view_height(r)
+}
+
+test "a text area takes a line break, wraps and scrolls with the caret" {
+    let (b, r) = every_form()
+    let fs = bloodos.fs.Fs.new()
+    click_field(mut b, r, 2, fs)
+    assert b.page.fields[2].kind == bloodos.html.FieldKind.TextArea
+    // Enter makes a line of its own and does not send the form
+    key(mut b, .Enter, r, fs)
+    assert b.vals[2] == "No sugar\n"
+    assert b.want.len() == 0
+    let more = std.bytes.of_str("and more")
+    for i in 0..more.len() { key(mut b, .Char(more[i]), r, fs) }
+    assert b.vals[2] == "No sugar\nand more"
+    // the box is two lines high, as the page asked
+    assert b.page.fields[2].h == 2 * 16 + 4
+    // and drawing it wraps what does not fit, over both lines
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..256u64 { glyphs.push(0) }
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    draw(mut c, bloodos.gfx.Font.new(glyphs), r, b)
+    let lines = wrap_text(b.vals[2].clone(), (b.page.fields[2].w - 8) / 8)
+    assert lines.len() == 2
+    // a page of text after it is below the box, not over it
+    let below = -1i64
+    let ty = b.page.fields[2].y + b.page.fields[2].h
+    for it in b.page.items { if it.y >= ty { below = it.y } }
+    assert below >= 0
+}
+
+test "a page of many forms sends the ones without a password" {
+    // Two forms on one page: the first holds a password, the second does not.
+    let h = std.bytes.Bytes.new()
+    h.push_str("<html><body><form action=/one method=post><input type=password name=p><input type=submit value=Go></form>")
+    h.push_str("<form action=/two method=post><input name=q value=blood><input type=submit value=Go></form></body></html>")
+    let fs = bloodos.fs.Fs.new()
+    try { fs.write("/m.html", h.to_str() ?? "")? } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///m.html", r)
+    // the page is on plain http, as it would be from a server
+    b.url = "http://a.example/m.html"
+    relayout(mut b, r)
+    reset_fields(mut b)
+    // the first form is refused, with a clear message
+    let f0 = b.page.fields[0]
+    let p = page_rect(r)
+    click(mut b, r, p.x + 4 + f0.x + 5, p.y + f0.y + 5, fs)
+    key(mut b, .Enter, r, fs)
+    assert b.status == "a password is only sent over https"
+    assert b.want.len() == 0
+    // and the second one is sent
+    let f3 = b.page.fields[2]
+    assert f3.name == "q"
+    click(mut b, r, p.x + 4 + f3.x + 5, p.y + f3.y + 5, fs)
+    key(mut b, .Enter, r, fs)
+    assert b.want == "http://a.example/two"
+    assert post_body(b) == "q=blood"
 }

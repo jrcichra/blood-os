@@ -869,13 +869,17 @@ test "hidden elements and display:none show nothing" {
 }
 
 test "input fields and buttons" {
+    // A field of a form is a box the window draws, not text of the page.
     let p = render(b("<form><input name=q></form>"), 160)
-    assert p.items.len() == 1
-    assert p.items[0].text == "[______]"
-    // The size attribute sets the width of the box.
-    let p2 = render(b("<input size=4>"), 160)
-    assert p2.items[0].text == "[____]"
-    // A button shows its text between brackets.
+    assert p.items.len() == 0
+    assert p.fields.len() == 1
+    // and a box is never wider than the page it is laid out for
+    assert p.fields[0].w == 152
+    // A field of no form is not one of the page's fields, and shows nothing.
+    let p2 = render(b("<p><input size=4></p>"), 160)
+    assert p2.items.len() == 0
+    assert p2.fields.len() == 0
+    // A button of no form shows its text between brackets.
     let p3 = render(b("<button>Go now</button>"), 160)
     assert p3.items.len() == 4
     assert p3.items[0].text == "["
@@ -1160,23 +1164,27 @@ test "a long menu list joins the Menus part" {
 }
 
 test "check boxes, radios and menu labels" {
-    let p = render(b("<p><input type=checkbox> <input type=radio> <input type=hidden> <input type=text></p>"), 160)
-    // "[ ]", "( )", nothing, and the field.
-    assert p.items.len() == 5
-    assert p.items[0].text == "["
-    assert p.items[1].text == "]"
-    assert p.items[2].text == "("
-    assert p.items[3].text == ")"
-    assert p.items[4].text == "[______]"
+    // A check box, a radio button, a hidden field and a text field of a form are
+    // boxes of their own kinds; the page's text is only what is around them.
+    let p = render(b("<form><p><input type=checkbox name=a> <input type=radio name=b> <input type=hidden name=c> <input type=text name=d></p></form>"), 400)
+    assert p.fields.len() == 4
+    assert p.fields[0].kind == .Checkbox
+    assert p.fields[0].w == 14
+    assert p.fields[1].kind == .Radio
+    assert p.fields[2].kind == .Hidden
+    assert p.fields[2].w == 0
+    assert p.fields[3].kind == .Text
     // A label whose only field is a check box the page uses to open a menu
-    // goes with it.
-    let p2 = render(b("<input type=checkbox id=c aria-haspopup=\"true\"><label for=\"c\">211 languages</label><p>x</p>"), 160)
+    // goes with it, and neither shows anything.
+    let p2 = render(b("<form><input type=checkbox id=c name=a aria-haspopup=\"true\"><label for=\"c\">211 languages</label><p>x</p></form>"), 400)
     assert p2.items.len() == 1
     assert p2.items[0].text == "x"
+    assert p2.fields.len() == 0
     // An ordinary check box keeps its label.
-    let p3 = render(b("<input type=checkbox id=d><label for=\"d\">Tick</label>"), 160)
-    assert p3.items.len() == 3
-    assert p3.items[2].text == "Tick"
+    let p3 = render(b("<form><input type=checkbox id=d name=a><label for=\"d\">Tick</label></form>"), 400)
+    let last = ""
+    for it in p3.items { last = it.text.clone() }
+    assert last == "Tick"
 }
 
 test "a run of missing glyphs is one question mark" {
@@ -1388,4 +1396,453 @@ test "a small article inside a page is not the page" {
     h2.push_str("</p></article><footer><nav><a href=\"/a\">a link</a></nav></footer></body></html>")
     let p2 = render(h2.view_of(), 400)
     assert y_of(p2, "Main") == 0
+}
+
+// ---------------------------------------------------------------- random bytes
+
+/// One step of a wrapping xorshift, so a fuzz run is the same every time.
+priv fn fz_step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let a = a ^ (a >> 7)
+    a ^ (a << 17)
+}
+
+/// One number from the generator, 0..=top.
+priv fn fz_next(s: u64, top: u64) -> (u64, u64) {
+    let n = fz_step(s)
+    if top == 0 { return (0, n) }
+    ((n / 65536) % (top + 1), n)
+}
+
+/// The page a page of hostile markup is built out of: every element the
+/// renderer knows, with awkward attributes, in every quoting style.
+priv fn fz_base() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("<style>.a,.b{display:none}#x,p.c{visibility:hidden}@media x{.d{}}</style>")
+    s.push_str("<img src=p.png width=99999999999999999999 height=-3><a href=u><img src=q.png width=5 height=900000000></a>")
+    s.push_str("<img src=r.png width=0 height=0><img src=s.png><img src='data:,'><img src=data:image/png;base64,!!!!>")
+    s.push_str("<main id=y><p class=c>k<img src=p.png></p><table><tr><td colspan=9>t<td>x</table>")
+    s.push_str("<form><input name=a value=\"1\"><input type=checkbox checked><textarea>hi</textarea><select><option>a</option></select>")
+    s.push_str("<button>go</button></form><a href=//x/y>z</a><a href=#frag>f</a><a href=?q=1>q</a><a href=javascript:alert(1)>j</a>")
+    s.push_str("<h1>H</h1><h2 id=anchor>2</h2><blockquote>b</blockquote><pre>p\np</pre><hr><ul><li>i</li></ul>")
+    s.push_str("<p>&amp;&lt;&gt;&quot;&apos;&nbsp;&copy;&#65;&#x42;&zzz; café</p>")
+    s.to_str() ?? ""
+}
+
+/// Corrupts random bytes of a page and lays it out at a random width with
+/// random picture sizes: a hostile page must be laid out, never trap.
+test "random markup never traps the renderer" {
+    let src = std.bytes.of_str(fz_base())
+    let s = 0x9E3779B97F4A7Cu64
+    for round in 0..2000u64 {
+        let v: Vec<u8> = Vec.new()
+        for i in 0..src.len() { v.push(src[i]) }
+        let (n, s2) = fz_next(s, 40)
+        s = s2
+        for _ in 0..n {
+            let (at, s3) = fz_next(s, v.len() - 1)
+            let (what, s4) = fz_next(s3, 8)
+            let (rnd, _) = fz_next(s4, 255)
+            let byte: u8 = match what {
+                0 => '<', 1 => '>', 2 => '&', 3 => '"', 4 => '/', 5 => 0xFFu8, 6 => 0u8, 7 => 0xC3u8, _ => rnd.to_u8(),
+            }
+            v[at] = byte
+        }
+        let (end, s5) = if round % 3 == 0 { fz_next(s, v.len() - 1) } else { (v.len(), s) }
+        s = s5
+        let (w, s6) = fz_next(s, 900)
+        s = s6
+        let sizes: Vec<(str, u64, u64)> = Vec.new()
+        sizes.push(("p.png", 0xFFFF_FFFF_FFFF_FFFFu64, 1u64))
+        sizes.push(("q.png", 0u64, 0xFFFF_FFFF_FFFF_FFFFu64))
+        sizes.push(("r.png", 1u64, 0x7FFF_FFFF_FFFF_FFFFu64))
+        sizes.push(("s.png", 3000u64, 2000u64))
+        let page = render_with(v.view_of()[0..end], 160 + w.to_i64(), sizes)
+        // Hit testing and anchors over the layout that came out.
+        for q in 0..6i64 {
+            let _ = page.link_at(q * 97, q * 131)
+            let _ = page.image_at(q * 97, q * 131)
+        }
+        let _ = page.anchor_y("anchor")
+        let _ = page.anchor_y("ÿ")
+        for im in page.images { assert im.w >= 0 && im.h >= 0 && im.h <= 2000 && im.x >= 0 }
+        assert page.height >= 0
+        // and every link resolves against a random base without trapping
+        for lk in page.links {
+            let _ = join_url("http://a.example/x/y.html", lk)
+            let _ = join_url("about:home", lk)
+            let _ = join_url("file:///a/b.html", lk)
+        }
+    }
+}
+
+test "a line is as high as its highest picture" {
+    let p = render(b("<p>Before the picture.</p><p><img src=a.png width=40 height=30>after it</p><p>The line after the picture.</p>"), 400)
+    // the picture sits in the line with "after it"
+    assert p.images.len() == 1
+    let im = p.images[0]
+    assert im.w == 40
+    assert im.h == 30
+    let after = -1i64
+    let next = -1i64
+    for it in p.items {
+        if it.text == "after" && after < 0 { after = it.y }
+        if it.text == "The" && next < 0 { next = it.y }
+    }
+    assert after >= 0
+    assert next >= 0
+    // The text of the next line is below the picture, not over it.
+    assert next >= im.y + im.h
+    // and the page is tall enough to show all of it
+    assert p.height >= next + 20
+}
+
+test "a line of pictures is as high as the tallest of them" {
+    let p = render(b("<p><img src=a.png width=40 height=30><img src=b.png width=20 height=60><img src=c.png width=20 height=10>text</p><p>Next line.</p>"), 400)
+    assert p.images.len() == 3
+    let tall = 0i64
+    for im in p.images { if im.h > tall { tall = im.h } }
+    assert tall == 60
+    let top = p.images[0].y
+    let next = -1i64
+    for it in p.items { if it.text == "Next" { next = it.y } }
+    assert next >= 0
+    assert next >= top + tall
+}
+
+test "a tall picture in a line pushes the line down, and a short one does not" {
+    // 30 high is taller than the 20 of a line of text; 10 is shorter.
+    let tall = render(b("<p><img src=a.png width=20 height=30>x</p><p>Y</p>"), 400)
+    let short = render(b("<p><img src=a.png width=20 height=10>x</p><p>Y</p>"), 400)
+    let ty = -1i64
+    let sy = -1i64
+    for it in tall.items { if it.text == "Y" { ty = it.y } }
+    for it in short.items { if it.text == "Y" { sy = it.y } }
+    assert ty >= 0
+    assert sy >= 0
+    assert ty > sy
+    // and both keep the text of their own line beside the picture
+    assert tall.height > short.height
+}
+
+test "a form's fields are laid out as boxes in the page" {
+    let p = render(b("<form action=/s method=get><p>Search: <input name=q size=10> <input type=submit value=Go></p><input type=hidden name=h value=7></form>"), 400)
+    assert p.forms.len() == 1
+    assert p.forms[0].action == "/s"
+    assert p.forms[0].method == "GET"
+    assert p.fields.len() == 3
+    let q = p.fields[0]
+    let go = p.fields[1]
+    let h = p.fields[2]
+    // the text field, then the button, side by side on one line
+    assert q.name == "q"
+    assert q.kind == .Text
+    assert q.x == 0 || q.x > 0
+    assert go.x > q.x
+    assert q.y == go.y
+    assert q.h == 16
+    // a text field of size 10 is 10 characters wide
+    assert q.w == 10 * 8 + 10
+    // the hidden field is sent and drawn nowhere
+    assert h.kind == .Hidden
+    assert h.w == 0
+    // and the boxes do not run past the page
+    for fd in p.fields { assert fd.x + fd.w <= 400 }
+}
+
+test "every kind of field is recognised" {
+    let p = render(b("<form><input name=a><input type=text name=b><input type=search name=c><input type=password name=d><input type=hidden name=e value=1><input type=checkbox name=f checked><input type=radio name=g><input type=submit name=s value=Send><button name=t>Push</button><textarea name=ta>hi there</textarea><select name=sel><option>first</option><option>second</option></select></form>"), 700)
+    assert p.fields.len() == 11
+    let kinds: Vec<FieldKind> = [p.fields[0].kind, p.fields[1].kind, p.fields[2].kind, p.fields[3].kind, p.fields[4].kind, p.fields[5].kind, p.fields[6].kind, p.fields[7].kind, p.fields[8].kind, p.fields[9].kind, p.fields[10].kind]
+    assert kinds[0] == .Text
+    assert kinds[1] == .Text
+    assert kinds[2] == .Search
+    assert kinds[3] == .Password
+    assert kinds[4] == .Hidden
+    assert kinds[5] == .Checkbox
+    assert kinds[6] == .Radio
+    assert kinds[7] == .Submit
+    assert kinds[8] == .Button
+    assert kinds[9] == .TextArea
+    assert kinds[10] == .Select
+    // what each one starts holding
+    assert p.fields[4].value == "1"
+    assert p.fields[5].on
+    assert p.fields[5].value == "on"
+    assert p.fields[7].value == "Send"
+    assert p.fields[8].value == "Push"
+    // a select shows the text of the option it chose, and sends its value
+    assert p.fields[10].options.len() == 2
+    assert p.fields[10].options[0].0 == "first"
+    assert p.fields[10].chosen == 0
+    // a password box is drawn, and so is a check box
+    assert p.fields[3].w > 0
+    assert p.fields[5].w == 14
+    // the text of a <textarea> and of an <option> is not drawn as page text
+    assert p.fields[9].kind == .TextArea
+    let body = std.bytes.Bytes.new()
+    for it in p.items { body.push_str(it.text); body.push_str(" ") }
+    let text = body.to_str() ?? ""
+    assert !text.contains("second")
+    // and a textarea keeps its own text as its value
+    assert p.fields[9].value == "hi there"
+    assert p.fields[10].options[0].0 == "first"
+}
+
+test "a field of no form is not a field, and a form is capped" {
+    let p = render(b("<input name=q><form><input name=a><form><input name=b><form><input name=c>"), 400)
+    // the input outside any form is not one of the page's fields
+    assert p.fields.len() == 3
+    assert p.forms.len() == 3
+    assert p.fields[0].name == "a"
+    assert p.fields[0].form == 0
+    assert p.fields[2].form == 2
+    // and a page of many fields is capped
+    let many = std.bytes.Bytes.new()
+    many.push_str("<form>")
+    for i in 0..300u64 {
+        let n = std.bytes.Bytes.new()
+        n.push_u64(i)
+        many.push_str("<input name=f")
+        many.push_bytes(n.view_of())
+        many.push_str(">")
+    }
+    many.push_str("</form>")
+    let p2 = render(b(many.to_str() ?? ""), 400)
+    // every field is placed, and the browser uses the first 200 of them
+    assert p2.fields.len() == 300
+    let used = 0u64
+    for fd in p2.fields { if fd.usable { used += 1 } }
+    assert used == 200
+}
+
+test "a form's boxes stay inside the page and on their lines" {
+    // narrow window: the boxes wrap instead of running off the page
+    let p = render(b("<form><p><input name=a size=20><input name=b size=20><input name=c size=20></p></form>"), 200)
+    assert p.fields.len() == 3
+    for fd in p.fields {
+        assert fd.x >= 0
+        assert fd.x + fd.w <= 200
+        assert fd.y >= 0
+    }
+    // they are on more than one line, and in the order the page shows them
+    assert p.fields[1].y > p.fields[0].y || p.fields[1].x > p.fields[0].x
+}
+
+// ---------------------------------------------------------------- usable forms
+
+test "an option ends at the next option, whether or not it was closed" {
+    let p = render(b("<form><select name=size><option>small<option selected>large</select></form>"), 400)
+    assert p.fields.len() == 1
+    let fd = p.fields[0]
+    assert fd.kind == .Select
+    // the chosen one is what the box shows and what the form sends
+    assert fd.chosen == 1
+    assert fd.options.len() == 2
+    assert fd.options[0].0 == "small"
+    assert fd.options[1].0 == "large"
+    // closed options work as well, and a value= wins over the text
+    let p2 = render(b("<form><select name=s><option value=1>One</option><option value=2>Two</option></select></form>"), 400)
+    // what the box shows is the text, what the form sends is the value
+    assert p2.fields[0].options[0].0 == "One"
+    assert p2.fields[0].options[0].1 == "1"
+    assert p2.fields[0].options.len() == 2
+    // an optgroup is stepped over, and its options are the select's
+    let p3 = render(b("<form><select name=s><optgroup label=g><option>a<option>b</optgroup></select></form>"), 400)
+    assert p3.fields[0].options.len() == 2
+    assert p3.fields[0].options[0].0 == "a"
+    // and a page of many options is capped
+    let many = std.bytes.Bytes.new()
+    many.push_str("<form><select name=s>")
+    for i in 0..300u64 { many.push_str("<option>o") }
+    many.push_str("</select></form>")
+    let p4 = render(b(many.to_str() ?? ""), 400)
+    assert p4.fields[0].options.len() == 100
+}
+
+test "a form tolerates unclosed p, li and label" {
+    let p = render(b("<form><label>Name <input name=a><label>Hot <input type=checkbox name=b><p>Tea <input name=c><li>x <input name=d></form>"), 400)
+    // every one of them is a field of the page, in the order the page shows them
+    assert p.fields.len() == 4
+    assert p.fields[0].name == "a"
+    assert p.fields[1].name == "b"
+    assert p.fields[2].name == "c"
+    assert p.fields[3].name == "d"
+    // and there is a space between the label and its field
+    for fd in p.fields { assert fd.usable }
+}
+
+test "no two field boxes overlap, and no text runs over one" {
+    // A page of forms with fields of every kind, in a window of 400 by 1.
+    let html = std.bytes.Bytes.new()
+    for f in 0..6u64 {
+        html.push_str("<form action=/post method=post>")
+        for i in 0..7u64 {
+            match i {
+                0 => html.push_str("<label>Name <input name=a size=20> "),
+                1 => html.push_str("<select name=s><option>small<option selected>large<option>medium</select> "),
+                2 => html.push_str("<textarea name=t rows=3 cols=20>line one\nline two</textarea> "),
+                3 => html.push_str("<input type=checkbox name=c checked> Hot "),
+                4 => html.push_str("<input type=radio name=r value=a checked> Tea <input type=radio name=r value=b> Coffee "),
+                5 => html.push_str("<input type=submit value=\"Order now\"> <button name=b value=1>Later</button> "),
+                _ => html.push_str("<input type=password name=p size=10> "),
+            }
+        }
+        html.push_str("</form>")
+    }
+    let p = render(b(html.to_str() ?? ""), 400)
+    assert p.fields.len() > 20
+    // No two boxes overlap.
+    for i in 0..p.fields.len() {
+        let a = p.fields[i]
+        if a.w <= 0 || a.h <= 0 { continue }
+        for j in i + 1..p.fields.len() {
+            let z = p.fields[j]
+            if z.w <= 0 || z.h <= 0 { continue }
+            let across = a.x < z.x + z.w && z.x < a.x + a.w
+            let down = a.y < z.y + z.h && z.y < a.y + a.h
+            assert !(across && down)
+        }
+    }
+    // No run of text is drawn over a box.
+    for it in p.items {
+        let tw = char_count(it.text).to_i64() * 8 * it.scale.to_i64()
+        for fd in p.fields {
+            if fd.w <= 0 || fd.h <= 0 { continue }
+            let across = it.x < fd.x + fd.w && fd.x < it.x + tw
+            let down = it.y < fd.y + fd.h && fd.y < it.y + 16 * it.scale.to_i64()
+            assert !(across && down)
+        }
+    }
+}
+
+test "a field is as high as its box plus a gap" {
+    let p = render(b("<form><textarea name=t rows=3 cols=20>three lines here</textarea><p><input type=submit value=Go></form>"), 400)
+    let ta = p.fields[0]
+    let go = p.fields[1]
+    // three lines of text and a border
+    assert ta.h == 3 * 16 + 4
+    // the button is below the box, with a gap, and never over it
+    assert go.y >= ta.y + ta.h
+    // and the columns set the width
+    let p2 = render(b("<form><textarea name=t cols=10>x</textarea></form>"), 400)
+    assert p2.fields[0].w == 10 * 8 + 10
+    // a text area with no rows asks for two, and none asks for more than twenty
+    let p3 = render(b("<form><textarea name=t>x</textarea><textarea name=u rows=0>y</textarea><textarea name=v rows=99>z</textarea></form>"), 400)
+    assert p3.fields[0].h == 2 * 16 + 4
+    assert p3.fields[1].h == 2 * 16 + 4
+    assert p3.fields[2].h == 20 * 16 + 4
+}
+
+test "a page of many forms keeps its fields, and caps them" {
+    // The page build/evil/formpages.py serves: form after form of random
+    // fields. Every form's fields are laid out, so no button of a form is left
+    // as the "[ Text ]" of a button of no form.
+    let h = std.bytes.Bytes.new()
+    for f in 0..10u64 {
+        h.push_str("<form action=/post method=post>")
+        for i in 0..6u64 {
+            let n = std.bytes.Bytes.new()
+            n.push_u64(i)
+            h.push_str("<input name=n")
+            h.push_bytes(n.view_of())
+            h.push_str(" value=v")
+            h.push_bytes(n.view_of())
+            h.push_str("> <button name=b")
+            h.push_bytes(n.view_of())
+            h.push_str(">Go ")
+            h.push_bytes(n.view_of())
+            h.push_str("</button> ")
+        }
+        h.push_str("<input type=submit value=Send></form>")
+    }
+    let p = render(b(h.to_str() ?? ""), 400)
+    // 10 forms of 6 fields, 6 buttons and a submit button each: 130 fields
+    assert p.fields.len() == 130
+    // and none of them is the "[ Go 0]" text of a button outside a form
+    let body = std.bytes.Bytes.new()
+    for it in p.items { body.push_str(it.text); body.push_str(" ") }
+    let text = body.to_str() ?? ""
+    assert !text.contains("[ Go")
+    assert !text.contains("[Send]")
+    // the fields past the limit are drawn but not usable
+    let used = 0u64
+    for fd in p.fields { if fd.usable { used += 1 } }
+    assert used == 130
+    // and a page of few forms has every one of them
+    let few = render(b("<form action=/p><input name=a><button>Go</button></form><form action=/p><input name=b><button>Go</button></form>"), 400)
+    assert few.fields.len() == 4
+    for fd in few.fields { assert fd.usable }
+    let body2 = std.bytes.Bytes.new()
+    for it in few.items { body2.push_str(it.text); body2.push_str(" ") }
+    assert !(body2.to_str() ?? "").contains("[ Go")
+}
+
+test "a field past the limit of the page is drawn and marked" {
+    let h = std.bytes.Bytes.new()
+    h.push_str("<form>")
+    for i in 0..205u64 { h.push_str("<input name=n value=v>") }
+    h.push_str("</form>")
+    let p = render(b(h.to_str() ?? ""), 400)
+    // every one of them is placed, and the browser uses the first 200
+    assert p.fields.len() == 205
+    let used = 0u64
+    for fd in p.fields { if fd.usable { used += 1 } }
+    assert used == 200
+    // and the ones past it are boxes all the same, and refused
+    let last = p.fields[204]
+    assert last.w > 0
+    assert !last.usable
+}
+
+test "random forms never overlap their boxes or their text" {
+    // Random markup with fields of every kind, at random widths: no two boxes
+    // intersect, no box runs past the page, and no run of text is drawn over a
+    // box.
+    let s = 0x2545F4914F6CDD1Du64
+    for round in 0..400u64 {
+        let h = std.bytes.Bytes.new()
+        for f in 0..4u64 {
+            h.push_str("<form action=/p method=")
+            h.push_str(if round % 2 == 0 { "post" } else { "get" })
+            h.push_str(">")
+            for i in 0..6u64 {
+                let (k, s2) = fz_next(s, 6)
+                s = s2
+                if k == 0 { h.push_str("<label>Name <input name=a size=20> ") }
+                else if k == 1 { h.push_str("<select name=s><option>small<option selected>large</select> ") }
+                else if k == 2 { h.push_str("<textarea name=t rows=3 cols=20>line one\nline two</textarea> ") }
+                else if k == 3 { h.push_str("<input type=checkbox name=c checked> Hot <input type=radio name=r value=a checked> Tea ") }
+                else if k == 4 { h.push_str("<input type=submit value=\"Order now\"> <button name=b>Later</button> ") }
+                else { h.push_str("<input type=password name=p size=10> <input type=hidden name=h value=1> ") }
+            }
+            h.push_str("</form><p>Text after the form. ")
+        }
+        let (w, s2) = fz_next(s, 700)
+        s = s2
+        let page = render(b(h.to_str() ?? ""), 160 + w.to_i64())
+        for i in 0..page.fields.len() {
+            let a = page.fields[i]
+            if a.w <= 0 || a.h <= 0 { continue }
+            assert a.x >= 0
+            assert a.x + a.w <= 160 + w.to_i64()
+            for j in i + 1..page.fields.len() {
+                let z = page.fields[j]
+                if z.w <= 0 || z.h <= 0 { continue }
+                let across = a.x < z.x + z.w && z.x < a.x + a.w
+                let down = a.y < z.y + z.h && z.y < a.y + a.h
+                assert !(across && down)
+            }
+        }
+        for it in page.items {
+            let tw = char_count(it.text).to_i64() * 8 * it.scale.to_i64()
+            for fd in page.fields {
+                if fd.w <= 0 || fd.h <= 0 { continue }
+                let across = it.x < fd.x + fd.w && fd.x < it.x + tw
+                let down = it.y < fd.y + fd.h && fd.y < it.y + 16 * it.scale.to_i64()
+                assert !(across && down)
+            }
+        }
+        assert page.height >= 0
+    }
 }

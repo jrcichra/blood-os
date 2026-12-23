@@ -376,3 +376,143 @@ test "a finished parser stays finished" {
     assert p.finished()
     assert p.event() is .Done
 }
+
+// ---------------------------------------------------------------- random bytes
+
+/// One step of a wrapping xorshift, so a fuzz run is the same every time.
+priv fn fz_step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let a = a ^ (a >> 7)
+    a ^ (a << 17)
+}
+
+/// One number from the generator, 0..=top.
+priv fn fz_next(s: u64, top: u64) -> (u64, u64) {
+    let n = fz_step(s)
+    if top == 0 { return (0, n) }
+    ((n / 65536) % (top + 1), n)
+}
+
+/// Feeds the parser random bytes, in random pieces, until it is finished: a
+/// server that sends nonsense must be refused, never trapped.
+test "random bytes never trap the response parser" {
+    let s = 0x9E3779B97F4A7Cu64
+    for round in 0..2000u64 {
+        let p = Parser.new()
+        let done = false
+        while !done {
+            let (npieces, s2) = fz_next(s, 4)
+            s = s2
+            let feed: Vec<u8> = Vec.new()
+            // now and then a head that gets as far as a body, so the chunked
+            // and counted framings are walked into too
+            let head = if round % 3 == 0 { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" } else { if round % 3 == 1 { "HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 12\r\n\r\n" } else { "" } }
+            for i in 0..head.len() { feed.push(head.byte(i)) }
+            for _ in 0..npieces {
+                let (n, s3) = fz_next(s, 24)
+                s = s3
+                for _ in 0..n {
+                    let (b, s4) = fz_next(s, 255)
+                    s = s4
+                    let c: u8 = if b < 40 { match b { 0 => '\r', 1 => '\n', 2 => ':', 3 => ';', _ => '0' } } else { b.to_u8() }
+                    feed.push(c)
+                }
+            }
+            let ev = Parser.feed(mut p, feed.view_of())
+            // whatever the body is, taking it out is safe
+            let _ = Parser.take_body(mut p)
+            let _ = Parser.header(p, "Content-Length")
+            let _ = Parser.header(p, "Transfer-Encoding")
+            if Parser.finished(p) { done = true }
+            if Parser.feed(mut p, feed.view_of()) is .Bad { done = true }
+        }
+        let _ = Parser.peer_closed(mut p)
+    }
+}
+
+/// Random URLs through the parser and the location resolver: a server that
+/// sends nonsense as a Location must be refused, never trapped.
+test "random URLs never trap parsing or resolution" {
+    let s = 0x2545F4914F6CDD1Du64
+    let parts: Vec<str> = ["http://", "https://", "//", "/", "?", "#", ":", "@", "a", "ab", "0", "9", "%", " ", "\t", "..", "//x", "a:0", "a:99999999999"]
+    for round in 0..4000u64 {
+        let (n, s2) = fz_next(s, 8)
+        s = s2
+        let b = std.bytes.Bytes.new()
+        for _ in 0..n {
+            let (i, s3) = fz_next(s, parts.len() - 1)
+            s = s3
+            b.push_str(parts[i])
+        }
+        let url = b.to_str() ?? ""
+        let parsed = parse_url(url)
+        if parsed is .Some(p) {
+            // the pieces it parsed out are usable by the resolver too
+            let loc = resolve_location((p.0, p.1.clone(), p.2, p.3.clone()), url)
+            if loc is .Some(l) { let _ = parse_url(l) }
+            let _ = get_request(p.1.clone(), p.2, p.3.clone())
+        }
+        // and as a Location header of a page at a random place
+        let (h, s4) = fz_next(s, parts.len() - 1)
+        let (pt, s5) = fz_next(s4, parts.len() - 1)
+        let base = (round % 2 == 0, parts[h].clone(), (80 + (round % 700)).to_u16(), parts[pt].clone())
+        let loc = resolve_location(base, url)
+        if loc is .Some(l) { let _ = parse_url(l) }
+    }
+}
+
+test "a form field is encoded the way a form sends it" {
+    assert form_pair("q", "blood") == "q=blood"
+    // a space is a plus, and a plus or an ampersand in a value is encoded
+    assert form_pair("q", "a b") == "q=a+b"
+    assert form_pair("q", "a+b") == "q=a%2Bb"
+    assert form_pair("q", "a&b=c") == "q=a%26b%3Dc"
+    assert form_pair("q", "100%") == "q=100%25"
+    // UTF-8 goes out byte by byte
+    assert form_pair("q", "é") == "q=%C3%A9"
+    assert form_pair("q", "café") == "q=caf%C3%A9"
+    // a line break is %0D%0A, and a tab is %09
+    assert form_pair("t", "a\nb") == "t=a%0Ab"
+    assert form_pair("t", "a\r\nb") == "t=a%0D%0Ab"
+    assert form_pair("t", "a\tb") == "t=a%09b"
+    // the name is encoded too, and nothing is left bare that a server reads
+    assert form_pair("a b", "c/d") == "a+b=c%2Fd"
+    assert form_pair("", "") == "="
+    // the body of a form is its fields in order, joined with &
+    let fs: Vec<Field> = Vec.new()
+    fs.push(Field { name: "q", value: "blood os", on: false })
+    fs.push(Field { name: "x", value: "", on: false })
+    fs.push(Field { name: "h", value: "1&2", on: false })
+    assert form_body(fs) == "q=blood+os&x=&h=1%262"
+    assert form_query(fs) == "?q=blood+os&x=&h=1%262"
+    assert form_query(Vec.new()) == ""
+}
+
+test "a query joins a URL that may already carry one" {
+    assert with_query("http://a.example/s", "?q=blood") == "http://a.example/s?q=blood"
+    assert with_query("http://a.example/s", "q=blood") == "http://a.example/s?q=blood"
+    assert with_query("http://a.example/s?a=1", "?q=blood") == "http://a.example/s?a=1&q=blood"
+    // the fragment stays at the end
+    assert with_query("http://a.example/s#top", "?q=blood") == "http://a.example/s?q=blood#top"
+    assert with_query("http://a.example/s?a=1#top", "&q=blood") == "http://a.example/s?a=1&q=blood#top"
+    // and an empty query changes nothing
+    assert with_query("http://a.example/s", "") == "http://a.example/s"
+}
+
+test "a POST request carries the body and its length" {
+    let r = post_request("a.example", 80, "/s", "q=blood+os")
+    let text = std.text.from_utf8_slice(r.view_of()) ?? ""
+    assert text.starts_with("POST /s HTTP/1.1\r\n")
+    assert text.contains("Host: a.example\r\n")
+    assert text.contains("Content-Type: application/x-www-form-urlencoded\r\n")
+    assert text.contains("Content-Length: 10\r\n")
+    assert text.ends_with("q=blood+os")
+    // a port other than 80 is named, and https keeps its own
+    let r2 = post_request("a.example", 443, "/s", "")
+    let t2 = std.text.from_utf8_slice(r2.view_of()) ?? ""
+    assert t2.contains("Host: a.example:443\r\n")
+    assert t2.contains("Content-Length: 0\r\n")
+    // and a GET request never carries one
+    let g = std.text.from_utf8_slice(get_request("a.example", 80, "/s").view_of()) ?? ""
+    assert !g.contains("Content-Length")
+}

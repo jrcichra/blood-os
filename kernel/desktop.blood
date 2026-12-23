@@ -297,9 +297,9 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         if loading == 0 {
             let id = first_waiting(slots)
             if id != 0 {
-                let url = next_url(mut slots, wm, id)
+                let (url, body) = next_request(mut slots, wm, id)
                 if url.len() > 0 {
-                    sys.online.begin(url)
+                    sys.online.begin_with(url, body)
                     loading = id
                     event = true
                 }
@@ -382,17 +382,20 @@ priv fn first_waiting(slots: Vec<Slot>) -> u64 {
     0
 }
 
-/// The address window `id` wants next: the page it asked for, or the next
-/// picture of the page on screen, which this starts.
-priv fn next_url(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> str {
+/// What window `id` wants sent next: the address, and the body of a form when
+/// the page is sent with a POST rather than asked for; the next picture of the
+/// page on screen, which is always a GET.
+priv fn next_request(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> (str, str) {
     for s in mut slots {
         if s.id == id && s.kind == .Browser {
-            if bloodos.browser.want_url(s.browser).len() > 0 { return bloodos.browser.want_url(s.browser) }
-            if bloodos.wm.WM.window(wm, s.id) is .Some(win) { return bloodos.browser.take_picture(mut s.browser, win.rect) }
-            return ""
+            if bloodos.browser.want_url(s.browser).len() > 0 {
+                return (bloodos.browser.want_url(s.browser), bloodos.browser.post_body(s.browser))
+            }
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) { return (bloodos.browser.take_picture(mut s.browser, win.rect), "") }
+            return ("", "")
         }
     }
-    ""
+    ("", "")
 }
 
 /// Tells the window how long its picture took.

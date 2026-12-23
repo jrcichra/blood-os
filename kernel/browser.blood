@@ -112,18 +112,35 @@ pub fn address_url(input: str, base: str) -> str {
     if t.starts_with("about:") { return t.clone() }
     if has_scheme(t) { return t.clone() }
     if t.starts_with("/") { return "file://$t" }
+    // Something with no dot in it, or with a space in it, is a search and not
+    // an address: it goes to the search engine, encoded.
+    if !t.contains(".") || t.contains(" ") {
+        let q = std.bytes.Bytes.new()
+        for i in 0..t.len() { bloodos.http.form_byte(t.byte(i), mut q) }
+        let text = q.to_str() ?? ""
+        if text.len() == 0 { return base.clone() }
+        return "${SEARCH_URL}$text"
+    }
     "http://$t"
 }
 
 // ---------------------------------------------------------------- loading
 
-/// The start page: a few sites that work over TLS 1.3, the built-in pages and
-/// one line about what this browser cannot do.
+/// The search the address bar falls back to: an address with no dot in it, or
+/// with spaces in it, is a search rather than an address.
+pub const SEARCH_URL: str = "https://en.wikipedia.org/w/index.php?search="
+
+/// The start page: a search box, a few sites that work over TLS 1.3, the
+/// built-in pages and one line about what this browser cannot do.
 pub fn home_page() -> str {
     """
 <html><head><title>BloodOS Browser</title></head><body>
 <h1>BloodOS Browser</h1>
-<p>Type an address in the bar above, or pick one of these:</p>
+<form action="https://en.wikipedia.org/w/index.php" method=get>
+<p><input name=search size=24> <input type=submit value="Search"> &mdash; a search
+on en.wikipedia.org, which serves plain HTML pages. Or type an address in the bar
+above, or pick one of these:</p>
+</form>
 <ul>
 <li><a href="https://example.com/">example.com</a> &mdash; reserved for documentation</li>
 <li><a href="https://news.ycombinator.com/">news.ycombinator.com</a> &mdash; Hacker News</li>
@@ -132,8 +149,8 @@ pub fn home_page() -> str {
 </ul>
 <p>Or look at <a href="about:test">about:test</a>, a page that uses every supported
 element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
-<p>This browser cannot show pictures, run JavaScript, send a form, or load two
-pages at once: it shows text, one page at a time.</p>
+<p>This browser shows pictures and sends a form, but it cannot run JavaScript,
+keep cookies, or load two pages at once: it shows one page at a time.</p>
 </body></html>
 """
 }
@@ -599,6 +616,23 @@ pub struct Browser {
     page_status: str = "",
     /// Where the reader was on each page they left, so Back puts them back.
     left_at: Vec<(str, i64)> = Vec.new(),
+    /// What the page's fields hold, in the order the page shows them, and
+    /// whether a check box or a radio button is ticked. Both are rebuilt when
+    /// the page is laid out, so a re-layout keeps what the reader typed.
+    vals: Vec<str> = Vec.new(),
+    ticks: Vec<bool> = Vec.new(),
+    /// Which option of each `<select>` the reader has chosen, by index into the
+    /// field's options.
+    choice: Vec<u64> = Vec.new(),
+    /// The field the cursor is in, an index into the page's fields, or -1.
+    focus: i64 = -1,
+    /// The caret inside the focused field.
+    fcaret: u64 = 0,
+    /// The body of the POST that brought the page on screen, "" for a GET.
+    /// Reload asks before sending a form again.
+    post: str = "",
+    /// True while Reload waits to be pressed twice to send a form again.
+    ask_post: bool = false,
 }
 
 /// One picture of the page on screen: where it came from and what it is.
@@ -622,6 +656,9 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     b.page = bloodos.html.render_with(std.bytes.of_str(b.html), w, b.sizes.clone())
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
+    // The boxes moved; what the reader typed stays, and so does the cursor.
+    if b.vals.len() != b.page.fields.len() { reset_fields(mut b) }
+    if b.focus >= b.vals.len().to_i64() { b.focus = -1; b.fcaret = 0 }
 }
 
 /// Loads `url` into the window: on success the page replaces the old one; on
@@ -669,6 +706,9 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
 /// screen stays until the new one is there.
 priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
     remember_scroll(mut b)
+    // A page the reader asked for is not the answer to a form.
+    b.post = ""
+    b.ask_post = false
     let sch = scheme_of(url)
     if sch == "http" || sch == "https" {
         begin_load(mut b, url, true)
@@ -713,6 +753,9 @@ pub fn is_editing(b: Browser) -> bool { b.editing }
 /// The address of the page on its way in; "" when nothing is loading.
 pub fn want_url(b: Browser) -> str { b.want.clone() }
 
+/// The body of the form the page on its way in is sent with, "" for a GET.
+pub fn post_body(b: Browser) -> str { b.post.clone() }
+
 /// Gives up on the page on its way in, and on the pictures of the page on
 /// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
@@ -735,6 +778,10 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.reported = false
     relayout(mut b, r)
     b.todo = pictures_todo(b)
+    // A new page starts with nothing typed and no cursor in a field.
+    reset_fields(mut b)
+    b.focus = -1
+    b.fcaret = 0
 }
 
 // ---------------------------------------------------------------- the scroll
@@ -789,6 +836,8 @@ priv fn start_scroll(b: Browser, url: str) -> i64 {
 
 /// The most pictures one page fetches.
 const PICS_MAX: u64 = 40
+/// The most bytes one field may hold, and the most one form may send.
+const FIELD_MAX: u64 = 4096
 /// The most bytes one picture may be, however long it runs.
 const PIC_BYTES_MAX: u64 = 4 * 1024 * 1024
 /// The most pixels one page keeps decoded: 16 MiB of them at four bytes each.
@@ -1124,6 +1173,9 @@ pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
     b.want = ""
     b.caret = 0
     b.sel = false
+    b.focus = -1
+    b.fcaret = 0
+    b.ask_post = false
     let record = b.record
     b.record = true
     b.url = a.url.clone()
@@ -1169,6 +1221,11 @@ priv fn scroll_step(mut b: Browser, r: bloodos.gfx.Rect, dy: i64) {
 /// One key press. In the address bar: typing, backspace, Enter to go, Escape
 /// to cancel. Otherwise: the arrow keys and the page keys scroll the page.
 pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
+    // A field of the page takes the keys while the cursor is in it.
+    if has_focus(b) {
+        field_key(mut b, k, r, fs)
+        return
+    }
     if b.editing {
         match k {
             .Char(c) => {
@@ -1238,13 +1295,29 @@ pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: blo
                 if want.len() > 0 { navigate(mut b, fs, want, r) }
             }
             .Escape => { b.address = b.url.clone(); b.caret = 0; b.sel = false; b.editing = false }
+            // Tab leaves the bar and takes the cursor to the page's fields.
+            .Tab => {
+                b.editing = false
+                b.sel = false
+                focus_field(mut b, next_field(b, false))
+                scroll_to_field(mut b, r)
+            }
+            .ShiftTab => {
+                b.editing = false
+                b.sel = false
+                focus_field(mut b, next_field(b, true))
+                scroll_to_field(mut b, r)
+            }
             _ => {}
         }
         return
     }
-    // Escape stops a page on its way in; the arrow and page keys scroll.
+    // Escape stops a page on its way in; the arrow and page keys scroll; Tab
+    // takes the cursor to the page's fields, the first or the last.
     let step = view_height(r)
     match k {
+        .Tab => { focus_field(mut b, next_field(b, false)); scroll_to_field(mut b, r) }
+        .ShiftTab => { focus_field(mut b, next_field(b, true)); scroll_to_field(mut b, r) }
         .Escape => stop(mut b)
         .Up => scroll_step(mut b, r, -20)
         .Down => scroll_step(mut b, r, 20)
@@ -1276,13 +1349,39 @@ priv fn scheme_of(url: str) -> str {
 /// One click at (x, y) in a window of rect `r`: the buttons, the address bar,
 /// a link under the pointer, or the scroll bar, which starts a drag.
 pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs.Fs) {
-    match hit(r, x, y) {
-        .Back => { if b.hist.back() is .Some(url) { navigate_without_history(mut b, fs, url, r) } }
-        .Forward => { if b.hist.forward() is .Some(url) { navigate_without_history(mut b, fs, url, r) } }
+    let h = hit(r, x, y)
+    // Anything but the page takes the cursor out of a field of the page.
+    if h != .Page { b.focus = -1; b.fcaret = 0 }
+    match h {
+        // Back and Forward are pages the reader asked for, not the answer to a
+        // form, so the body of one goes with them.
+        .Back => {
+            if b.hist.back() is .Some(url) {
+                b.post = ""
+                b.ask_post = false
+                navigate_without_history(mut b, fs, url, r)
+            }
+        }
+        .Forward => {
+            if b.hist.forward() is .Some(url) {
+                b.post = ""
+                b.ask_post = false
+                navigate_without_history(mut b, fs, url, r)
+            }
+        }
         // While a page is on its way in the button is Stop; otherwise it loads
-        // the address again, over the network when it is a web address.
+        // the address again, over the network when it is a web address. A page
+        // that came from a POST is not sent again by accident.
         .Reload => {
-            if b.loading { stop(mut b) } else { navigate_without_history(mut b, fs, b.url.clone(), r) }
+            if b.loading {
+                stop(mut b)
+            } else if b.post.len() > 0 && !b.ask_post {
+                b.ask_post = true
+                b.status = "press Reload again to send the form again"
+            } else {
+                b.ask_post = false
+                navigate_without_history(mut b, fs, b.url.clone(), r)
+            }
         }
         // Clicking selects everything, so typing replaces it.
         .Address => { b.editing = true; b.address = b.url.clone(); b.sel = true; b.caret = 0 }
@@ -1291,6 +1390,33 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             let p = page_rect(r)
             let lx = x - (p.x + PAGE_PAD)
             let ly = y - p.y + b.scroll
+            // A field of the page takes the cursor, a check box is ticked and a
+            // button sends the form.
+            let at = field_at(b.page, lx, ly)
+            if at >= 0 {
+                let fd = b.page.fields[at.to_u64()]
+                // A field past the limit of the page is shown but not used.
+                if !fd.usable { b.status = "this page has more fields than the browser will use"; return }
+                if fd.kind == bloodos.html.FieldKind.Checkbox || fd.kind == bloodos.html.FieldKind.Radio {
+                    // A click ticks it, and leaves the cursor there so the space
+                    // can tick it back.
+                    focus_field(mut b, at)
+                    tick_field(mut b, at.to_u64())
+                    return
+                }
+                if fd.kind == bloodos.html.FieldKind.Submit || fd.kind == bloodos.html.FieldKind.Button {
+                    submit_form(mut b, r, fs)
+                    return
+                }
+                // A click on a `<select>` that already has the cursor takes its
+                // next option; the first click only puts the cursor in it, and
+                // the arrow keys and a letter choose one as well.
+                let was = b.focus == at
+                focus_field(mut b, at)
+                if fd.kind == bloodos.html.FieldKind.Select && was { choose_option(mut b, at.to_u64(), 1) }
+                return
+            }
+            b.focus = -1
             // A picture with a link is that link.
             if bloodos.html.Page.image_at(b.page, lx, ly) is .Some(at) {
                 let im = b.page.images[at]
@@ -1354,6 +1480,451 @@ pub fn pointer_up(mut b: Browser) {
 
 /// True while the scroll bar is being dragged.
 pub fn is_dragging(b: Browser) -> bool { b.dragging }
+
+// ---------------------------------------------------------------- forms
+
+/// The most bytes one page's form may send.
+const FORM_BYTES_MAX: u64 = 64 * 1024
+/// The height of one line of text inside a field box.
+const FIELD_LINE_H: i64 = 16
+
+/// Starts the fields of the page over: each one holds what the page wrote, and
+/// a check box is ticked as the page had it.
+priv fn reset_fields(mut b: Browser) {
+    let v: Vec<str> = Vec.new()
+    let t: Vec<bool> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    for fd in b.page.fields {
+        v.push(fd.value.clone())
+        t.push(fd.on)
+        c.push(fd.chosen)
+    }
+    b.vals = v
+    b.ticks = t
+    b.choice = c
+    // The cursor stays in the field it was in, when the new page has one.
+    if b.focus >= b.vals.len().to_i64() { b.focus = -1; b.fcaret = 0 }
+}
+
+/// The field under the point (lx, ly) of the page, or -1.
+pub fn field_at(page: bloodos.html.Page, lx: i64, ly: i64) -> i64 {
+    for i in 0..page.fields.len() {
+        let fd = page.fields[i]
+        if fd.w <= 0 || fd.h <= 0 { continue }
+        if lx >= fd.x && lx < fd.x + fd.w && ly >= fd.y && ly < fd.y + fd.h { return i.to_i64() }
+    }
+    -1
+}
+
+/// True when the cursor is in one of the page's fields.
+pub fn has_focus(b: Browser) -> bool { b.focus >= 0 && b.focus < b.vals.len().to_i64() }
+
+/// The index of the field the Tab key reaches: the one after the focused one
+/// that the reader can use, wrapping to the first when there is none after it.
+/// With nothing focused, Tab takes the first field and Shift+Tab the last.
+pub fn next_field(b: Browser, back: bool) -> i64 {
+    let n = b.page.fields.len()
+    if n == 0 { return -1 }
+    if b.focus < 0 { return if back { (n - 1).to_i64() } else { 0 } }
+    let from = b.focus.to_u64()
+    let i = from
+    for _ in 0..n {
+        if back {
+            if i == 0 { i = n - 1 } else { i -= 1 }
+        } else {
+            i = (i + 1) % n
+        }
+        let fd = b.page.fields[i]
+        if fd.usable && fd.w > 0 { return i.to_i64() }
+    }
+    -1
+}
+
+/// Puts the cursor in the field `at`, at the end of what it holds. A field that
+/// is past the limit of the page is shown but not used.
+priv fn focus_field(mut b: Browser, at: i64) {
+    if at < 0 || at.to_u64() >= b.page.fields.len() { b.focus = -1; b.fcaret = 0; return }
+    let fd = b.page.fields[at.to_u64()]
+    if !fd.usable { b.focus = -1; b.fcaret = 0; return }
+    b.focus = at
+    b.fcaret = b.vals[at.to_u64()].len()
+}
+
+/// The value of the focused field, or "".
+priv fn focused_value(b: Browser) -> str {
+    if !has_focus(b) { return "" }
+    b.vals[b.focus.to_u64()].clone()
+}
+
+/// Types `c` into the focused field.
+priv fn type_in_field(mut b: Browser, c: u8) {
+    if !has_focus(b) { return }
+    let i = b.focus.to_u64()
+    let v = b.vals[i].clone()
+    if v.len() >= FIELD_MAX { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(v[0..b.fcaret].clone())
+    out.push_byte(c)
+    out.push_str(v[b.fcaret..v.len()].clone())
+    b.vals[i] = out.to_str() ?? v
+    b.fcaret += 1
+}
+
+/// Drops the character before the caret of the focused field, all of it when it
+/// is a UTF-8 one of several bytes.
+priv fn backspace_field(mut b: Browser) {
+    if !has_focus(b) { return }
+    let i = b.focus.to_u64()
+    if b.fcaret == 0 { return }
+    let v = b.vals[i].clone()
+    let start = v.floor_char_boundary(b.fcaret - 1)
+    let out = std.bytes.Bytes.new()
+    out.push_str(v[0..start].clone())
+    out.push_str(v[b.fcaret..v.len()].clone())
+    b.vals[i] = out.to_str() ?? v
+    b.fcaret = start
+}
+
+/// Drops the character under the caret of the focused field.
+priv fn delete_field(mut b: Browser) {
+    if !has_focus(b) { return }
+    let i = b.focus.to_u64()
+    let v = b.vals[i].clone()
+    if b.fcaret >= v.len() { return }
+    let cut = b.fcaret + 1
+    while cut < v.len() && !v.is_char_boundary(cut) { cut += 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_str(v[0..b.fcaret].clone())
+    out.push_str(v[cut..v.len()].clone())
+    b.vals[i] = out.to_str() ?? v
+}
+
+/// Moves the caret of the focused field one character, or to an end.
+priv fn move_field(mut b: Browser, dir: i64) {
+    if !has_focus(b) { return }
+    let v = b.vals[b.focus.to_u64()].clone()
+    if dir < 0 {
+        if b.fcaret > 0 { b.fcaret = v.floor_char_boundary(b.fcaret - 1) }
+        return
+    }
+    b.fcaret += 1
+    while b.fcaret < v.len() && !v.is_char_boundary(b.fcaret) { b.fcaret += 1 }
+    if b.fcaret > v.len() { b.fcaret = v.len() }
+}
+
+/// The fields of the form the cursor is in, or of the page's first form, as the
+/// pairs a form sends: the named text fields, the hidden ones, and the check
+/// boxes and radio buttons that are ticked.
+priv fn form_fields_of(b: view Browser, want: u64) -> Vec<bloodos.http.Field> {
+    let out: Vec<bloodos.http.Field> = Vec.new()
+    if b.page.fields.len() == 0 { return out }
+    for i in 0..b.page.fields.len() {
+        let fd = b.page.fields[i]
+        if fd.form != want { continue }
+        if fd.name.len() == 0 { continue }
+        if !fd.usable { continue }
+        if fd.kind == bloodos.html.FieldKind.Hidden {
+            out.push(bloodos.http.Field { name: fd.name.clone(), value: b.vals[i].clone(), on: false })
+            continue
+        }
+        if fd.kind == bloodos.html.FieldKind.Submit || fd.kind == bloodos.html.FieldKind.Button { continue }
+        if fd.kind == bloodos.html.FieldKind.Checkbox || fd.kind == bloodos.html.FieldKind.Radio {
+            // Only a ticked one is sent, and with its value.
+            if i < b.ticks.len() && b.ticks[i] { out.push(bloodos.http.Field { name: fd.name.clone(), value: fd.value.clone(), on: true }) }
+            continue
+        }
+        if fd.kind == bloodos.html.FieldKind.Select {
+            // A select sends the value of the option that is chosen.
+            let opts = fd.options.clone()
+            let at = if i < b.choice.len() { b.choice[i] } else { 0 }
+            let sends = if at < opts.len() { opts[at].1.clone() } else { "" }
+            out.push(bloodos.http.Field { name: fd.name.clone(), value: sends, on: false })
+            continue
+        }
+        out.push(bloodos.http.Field { name: fd.name.clone(), value: b.vals[i].clone(), on: false })
+    }
+    out
+}
+
+/// True when the form `want` holds a password field, which a plain http page
+/// must never be allowed to send. Only that form counts: a page of many forms
+/// sends the ones without a password.
+priv fn form_has_password(b: view Browser, want: u64) -> bool {
+    for fd in b.page.fields { if fd.form == want && fd.kind == bloodos.html.FieldKind.Password { return true } }
+    false
+}
+
+/// The form the cursor is in, or the page's first one: its index in the page.
+priv fn form_of(b: view Browser) -> u64 {
+    if b.page.fields.len() == 0 { return 0 }
+    let want = if has_focus(b) { b.page.fields[b.focus.to_u64()].form } else { b.page.fields[0].form }
+    if want >= b.page.forms.len() { 0 } else { want }
+}
+
+/// The form of the field `at`, or of the field the cursor is in when it is -1.
+priv fn form_of_at(b: view Browser, at: i64) -> u64 {
+    if at >= 0 && at.to_u64() < b.page.fields.len() {
+        let f = b.page.fields[at.to_u64()].form
+        return if f >= b.page.forms.len() { 0 } else { f }
+    }
+    form_of(b)
+}
+
+/// The address a form sends to, from its action and the page's address.
+priv fn form_url_of(b: view Browser, want: u64) -> str {
+    if b.page.forms.len() == 0 { return "" }
+    let form = b.page.forms[want]
+    let action = form.action.trim()
+    // With no action the form sends to the page itself, and its "#part" is not
+    // a part of an address.
+    let cut = fragment_cut(b.url)
+    let own = if cut >= 0 { b.url[0..cut.to_u64()].clone() } else { b.url.clone() }
+    let base = if action.len() == 0 { own } else { bloodos.html.join_url(b.url.clone(), action) }
+    if base.len() == 0 { "" } else { base }
+}
+
+/// True when the form sends its fields with a POST rather than in the query.
+priv fn form_is_post_of(b: view Browser, want: u64) -> bool {
+    if b.page.forms.len() == 0 { return false }
+    b.page.forms[want].method == "POST"
+}
+
+/// Sends the form the cursor is in.
+pub fn submit_form(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
+    submit_field(mut b, r, fs, -1)
+}
+
+/// Sends the form of the field `at`, which is the one a click on a button knew
+/// about; -1 means the form of the field the cursor is in, or the page's first.
+priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at: i64) {
+    if b.page.fields.len() == 0 { b.status = "this page has no form"; return }
+    let want = form_of_at(b, at)
+    let url = form_url_of(b, want)
+    if url.len() == 0 { b.status = "this form has nowhere to send"; return }
+    if form_has_password(b, want) && scheme_of(url) == "http" {
+        b.status = "a password is only sent over https"
+        return
+    }
+    let fields = form_fields_of(b, want)
+    if fields.len() == 0 { b.status = "this form has nothing to send"; return }
+    let body = bloodos.http.form_body(fields)
+    if body.len() > FORM_BYTES_MAX {
+        b.status = "this form has more than 64 KiB to send"
+        return
+    }
+    b.focus = -1
+    b.fcaret = 0
+    let sch = scheme_of(url)
+    if form_is_post_of(b, want) {
+        b.post = body
+        b.ask_post = false
+        begin_load(mut b, url, true)
+        b.status = "sending the form"
+        return
+    }
+    // A GET puts the fields in the query, and the body of the last page goes.
+    let want = bloodos.http.with_query(url, bloodos.http.form_query(fields))
+    b.post = ""
+    b.ask_post = false
+    if sch == "http" || sch == "https" {
+        begin_load(mut b, want, true)
+        return
+    }
+    b.want = ""
+    b.loading = false
+    load(mut b, fs, want, r, true)
+}
+
+/// One key press in the field the cursor is in. What a field takes depends on
+/// what it is: a text field is typed in, a check box and a radio button are
+/// ticked with the space, a `<select>` chooses with the arrow keys and a letter,
+/// a button is pressed with the space or Enter, and Tab and Shift+Tab walk the
+/// fields either way. Enter sends the form, except in a text area, where it
+/// makes a new line.
+priv fn field_key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) -> bool {
+    if !has_focus(b) { return false }
+    let at = b.focus.to_u64()
+    let kind = b.page.fields[at].kind
+    // Tab walks the fields, either way, and scrolls the one it lands on into view.
+    if k == .Tab { focus_field(mut b, next_field(b, false)); scroll_to_field(mut b, r); return true }
+    if k == .ShiftTab { focus_field(mut b, next_field(b, true)); scroll_to_field(mut b, r); return true }
+    if k == .Escape { b.focus = -1; b.fcaret = 0; b.status = b.page_status.clone(); return true }
+    if kind == .Submit || kind == .Button {
+        // A button is pressed with the space or with Enter.
+        if k == .Enter || k == .Char(' ') { submit_form(mut b, r, fs) }
+        return true
+    }
+    if kind == .Checkbox || kind == .Radio {
+        // The space ticks it, and Enter sends the form as it does anywhere else.
+        if k == .Char(' ') { tick_field(mut b, at) }
+        if k == .Enter { submit_form(mut b, r, fs) }
+        return true
+    }
+    if kind == .Select {
+        match k {
+            .Down => choose_option(mut b, at, 1),
+            .Up => choose_option(mut b, at, -1),
+            .Char(c) => choose_letter(mut b, at, c),
+            .Enter => submit_form(mut b, r, fs),
+            _ => {}
+        }
+        return true
+    }
+    match k {
+        .Char(c) => type_in_field(mut b, c),
+        .Backspace => backspace_field(mut b),
+        .Delete => delete_field(mut b),
+        .Left => move_field(mut b, -1),
+        .Right => move_field(mut b, 1),
+        .Home => { b.fcaret = 0 }
+        .End => { b.fcaret = b.vals[at].len() }
+        .Enter => {
+            // A line break in a text area, and the form sent by anything else.
+            if kind == .TextArea { type_in_field(mut b, '\n') } else { submit_form(mut b, r, fs) }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Ticks or unticks the check box or radio button at `at`.
+priv fn tick_field(mut b: Browser, at: u64) {
+    if at >= b.ticks.len() { return }
+    let kind = b.page.fields[at].kind
+    let on = !b.ticks[at]
+    b.ticks[at] = on
+    if kind == .Radio {
+        // A radio button belongs to a group: its neighbours give up their tick.
+        let name = b.page.fields[at].name.clone()
+        for i in 0..b.page.fields.len() {
+            let fd = b.page.fields[i]
+            if i != at && fd.kind == .Radio && fd.name == name { b.ticks[i] = false }
+        }
+    }
+}
+
+/// Moves the choice of the `<select>` at `at` by `step` options.
+priv fn choose_option(mut b: Browser, at: u64, step: i64) {
+    if at >= b.page.fields.len() || at >= b.choice.len() { return }
+    let n = b.page.fields[at].options.len()
+    if n == 0 { return }
+    let base = b.choice[at].to_i64()
+    let at_i = (base + step) % n.to_i64()
+    let where = if at_i < 0 { at_i + n.to_i64() } else { at_i }
+    b.choice[at] = where.to_u64()
+}
+
+/// Chooses the first option of the `<select>` at `at` that starts with `c`.
+priv fn choose_letter(mut b: Browser, at: u64, c: u8) {
+    if at >= b.page.fields.len() { return }
+    let opts = b.page.fields[at].options.clone()
+    for i in 0..opts.len() {
+        if opts[i].0.len() > 0 && lower_byte(opts[i].0.byte(0)) == lower_byte(c) {
+            b.choice[at] = i
+            return
+        }
+    }
+}
+
+/// What a `<select>` shows in its box: the text of the option that is chosen.
+pub fn select_shown(b: Browser, at: u64) -> str {
+    if at >= b.page.fields.len() { return "" }
+    let opts = b.page.fields[at].options.clone()
+    let i = if at < b.choice.len() { b.choice[at] } else { 0 }
+    if i >= opts.len() { return "" }
+    opts[i].0.clone()
+}
+
+/// One ASCII letter, lowercased.
+priv fn lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Scrolls the focused field into the viewport, so the reader sees the box they
+/// have just tabbed to.
+priv fn scroll_to_field(mut b: Browser, r: bloodos.gfx.Rect) {
+    if !has_focus(b) { return }
+    let fd = b.page.fields[b.focus.to_u64()]
+    let view = view_height(r)
+    let top = fd.y - 8
+    let bottom = fd.y + fd.h + 8
+    if top < b.scroll { b.scroll = std.num.max(top, 0) }
+    else if bottom > b.scroll + view { b.scroll = std.num.min(bottom - view, max_scroll(b.page.height, view)) }
+    b.scroll = clamp_scroll(b.scroll, b.page.height, view)
+}
+
+/// The text a field shows in its box: a password is dots, a line break is a
+/// space, and everything else is what the reader typed.
+pub fn field_text(kind: bloodos.html.FieldKind, move value: str) -> str {
+    if kind == bloodos.html.FieldKind.Password {
+        let out = std.bytes.Bytes.new()
+        for _ in 0..value.len() { out.push_byte(0x2E) }
+        return out.to_str() ?? ""
+    }
+    if value.contains("\n") || value.contains("\r") {
+        let out = std.bytes.Bytes.new()
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            out.push_byte(if c == '\n' || c == '\r' { ' ' } else { c })
+        }
+        return out.to_str() ?? value.clone()
+    }
+    value
+}
+
+/// One text, in a list of its own.
+priv fn vec_one(move t: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(t)
+    v
+}
+
+/// Splits `text` into lines of at most `room` characters, breaking on its line
+/// breaks and wrapping the rest, so a text area shows what it holds.
+priv fn wrap_text(text: str, room: i64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if room <= 0 { return out }
+    let n = text.len()
+    let start = 0u64
+    let i = 0u64
+    let cols: i64 = 0
+    while i <= n {
+        if i == n || text.byte(i) == '\n' {
+            let line = text[start..i].clone()
+            out.push(if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line })
+            i += 1
+            start = i
+            continue
+        }
+        // Step over one character.
+        i += 1
+        while i < n && !text.is_char_boundary(i) { i += 1 }
+        if i - start >= room.to_u64() {
+            out.push(text[start..i].clone())
+            start = i
+        }
+    }
+    if start < n { out.push(text[start..n].clone()) }
+    if out.len() == 0 { out.push("") }
+    out
+}
+
+/// The line and the column of the caret in text laid out `room` characters wide.
+priv fn caret_line_col(text: str, room: i64, caret: u64) -> (i64, i64) {
+    let n = text.len()
+    let at = std.num.min(caret, n)
+    let row: i64 = 0
+    let col: i64 = 0
+    let i = 0u64
+    while i < n {
+        if i == at { return (row, col) }
+        if text.byte(i) == '\n' { row += 1; col = 0; i += 1; continue }
+        i += 1
+        while i < n && !text.is_char_boundary(i) { i += 1 }
+        col += 1
+        if col >= room && i < n { row += 1; col = 0 }
+    }
+    (row, col)
+}
+
 
 // ---------------------------------------------------------------- drawing
 
@@ -1419,6 +1990,58 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     let top = b.scroll
     let x0 = p.x + PAGE_PAD
     let bf = bloodos.gfx.bold_font(f)
+    // The form fields: their boxes, what they hold, and the caret in the one the
+    // cursor is in. The focused field is marked with a thick frame, so the
+    // reader can see where the next key goes.
+    for fi in 0..b.page.fields.len() {
+        let fd = b.page.fields[fi]
+        if fd.w <= 0 || fd.h <= 0 { continue }
+        if fd.y + fd.h <= top || fd.y >= top + p.h { continue }
+        let bx = bloodos.gfx.Rect { x: p.x + PAGE_PAD + fd.x, y: p.y + fd.y - top, w: fd.w, h: fd.h }
+        let held = if fi < b.vals.len() { b.vals[fi].clone() } else { fd.value.clone() }
+        let marked = b.focus == fi.to_i64()
+        if fd.kind == bloodos.html.FieldKind.Checkbox || bloodos.html.FieldKind.Radio == fd.kind {
+            // A box, and a mark in it when it is ticked.
+            c.fill(bx, FIELD)
+            c.frame(bx, if marked { INK } else { FIELD_EDGE })
+            if fi < b.ticks.len() && b.ticks[fi] {
+                c.fill(bloodos.gfx.Rect { x: bx.x + 3, y: bx.y + 3, w: bx.w - 6, h: bx.h - 6 }, INK)
+            }
+            continue
+        }
+        c.fill(bx, FIELD)
+        c.frame(bx, if marked { INK } else { FIELD_EDGE })
+        if fd.kind == bloodos.html.FieldKind.Submit || bloodos.html.FieldKind.Button == fd.kind {
+            // A button shows its label, centred.
+            let w = bloodos.html.char_count(held).to_i64() * 8
+            let lx = bx.x + std.num.max((bx.w - w) / 2, 2)
+            let gs = glyphs_of(held)
+            let _ = c.text_glyphs(f, lx, bx.y + 1, gs.view_of(), if fd.usable { INK } else { RULE_COL }, 1)
+            continue
+        }
+        // A text field, a text area or a `<select>`: what it holds, wrapped to
+        // the box and scrolled so the caret is on screen.
+        let shown = if fd.kind == bloodos.html.FieldKind.Select { select_shown(b, fi) } else { field_text(fd.kind, held.clone()) }
+        let room = std.num.max((fd.w - 8) / 8, 1)
+        let lines = if fd.kind == bloodos.html.FieldKind.TextArea { wrap_text(shown, room) } else { vec_one(shown) }
+        let vrows = std.num.max((fd.h - 4) / FIELD_LINE_H, 1)
+        let (row, col): (i64, i64) = if marked { caret_line_col(held, room, b.fcaret) } else { (0, 0) }
+        let last = lines.len().to_i64() - vrows
+        let first = if last > 0 { std.num.min(row, last) } else { 0 }
+        let ly = bx.y + 2
+        for k in 0..vrows {
+            let idx = first + k
+            if idx < 0 || idx.to_u64() >= lines.len() { break }
+            let text = lines[idx.to_u64()].clone()
+            let gs = glyphs_of(text)
+            let _ = c.text_glyphs(f, bx.x + 4, ly, gs.view_of(), INK, 1)
+            if marked && idx == row {
+                let cx = bx.x + 4 + std.num.min(col, bloodos.html.char_count(text).to_i64()) * 8
+                c.fill(bloodos.gfx.Rect { x: cx, y: ly, w: 2, h: 16 }, INK)
+            }
+            ly += FIELD_LINE_H
+        }
+    }
     // The pictures the page placed, under the text and over the paper.
     for pi in 0..b.page.images.len() {
         let im = b.page.images[pi]

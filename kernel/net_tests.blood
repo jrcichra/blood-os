@@ -1676,3 +1676,66 @@ test "close defers the FIN until buffered data is out" {
     assert (f.4 & 0x01) != 0 // then the FIN
     assert f.2 == t_wadd(t_wadd(isn, 1), 10)
 }
+
+// ---------------------------------------------------------------- random frames
+
+/// One step of a wrapping xorshift, so a fuzz run is the same every time.
+priv fn fz_step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let a = a ^ (a >> 7)
+    a ^ (a << 17)
+}
+
+/// One number from the generator, 0..=top.
+priv fn fz_next(s: u64, top: u64) -> (u64, u64) {
+    let n = fz_step(s)
+    if top == 0 { return (0, n) }
+    ((n / 65536) % (top + 1), n)
+}
+
+/// Random frames of every kind into the stack: whatever the card hands up is
+/// bytes off the wire, and no byte of it may trap the machine.
+test "random frames never trap the stack" {
+    let s0 = 0x9E3779B97F4A7Cu64
+    let n0 = Net.new(T_MAC, 7)
+    for round in 0..3000u64 {
+        let (len, s) = fz_next(s0, 200)
+        let frame: Vec<u8> = Vec.with_capacity(len + 1)
+        // to us, or to the broadcast address
+        if round % 2 == 0 {
+            for i in 0..6 { frame.push(T_MAC[i]) }
+        } else {
+            for _ in 0..6 { frame.push(0xFF) }
+        }
+        // the ether type: what the stack looks for, and nonsense
+        match round % 4 {
+            0 => { frame.push(0x08); frame.push(0x00) }
+            1 => { frame.push(0x08); frame.push(0x06) }
+            2 => { frame.push(0x86); frame.push(0xDD) }
+            _ => { let (t, _) = fz_next(s, 255); frame.push(t.to_u8()); frame.push(0) }
+        }
+        for _ in 0..len {
+            let (b, s2) = fz_next(s, 255)
+            s = s2
+            frame.push(b.to_u8())
+        }
+        let n = Net.new(T_MAC, round + 1)
+        n.receive(frame.view_of(), round * 7)
+        n.tick(round * 7 + 1)
+        let _ = n.take_out()
+        // and the same again with an address, so the stack gets as far as DHCP,
+        // DNS and TCP
+        let n2 = Net.new(T_MAC, round + 1)
+        n2.ip = T_IP
+        n2.mask = T_MASK
+        n2.dns = T_DNS
+        n2.lookup("www.example.com", 0)
+        let _ = n2.take_out()
+        n2.dhcp(round * 7)
+        n2.receive(frame.view_of(), round * 7)
+        n2.tick(round * 7 + 2)
+        let _ = n2.take_out()
+        let _ = n2.lookup_result()
+        let _ = n2.pong()
+    }
+}

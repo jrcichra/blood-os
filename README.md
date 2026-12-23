@@ -8,7 +8,7 @@ a desktop with a mouse (movable windows, a terminal, a file browser and an edito
 TCP/IP stack: `net`, `ping` and `get https://...` work on the real internet. HTTPS uses Blood's own TLS 1.3
 library (`vendor/tls`, pre-alpha and not audited), so do not trust it with secrets.
 
-**In progress:** web forms and search, a small JavaScript engine, and long-running health. The goal is an operating
+**In progress:** smooth text on web pages, a file manager and Paint, a small JavaScript engine, and long-running health. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots

@@ -2,7 +2,7 @@
 namespace bloodos.keyboard
 
 @derive(Copy, Eq, Show)
-pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete }
+pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Tab, ShiftTab }
 
 pub struct Keyboard {
     shift: bool = false
@@ -42,7 +42,8 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
         0x47 => .Some(.Home),
         0x4F => .Some(.End),
         0x53 => .Some(.Delete),
-        0x0F | 0x1D | 0x38 => .None,
+        0x0F => .Some(if k.shift { .ShiftTab } else { .Tab }),
+        0x1D | 0x38 => .None,
         _ => {
             if code.to_u64() >= PLAIN.len() { return .None }
             let c = PLAIN.byte(code.to_u64())
@@ -73,6 +74,7 @@ pub fn Keyboard.serial(mut k: Keyboard, b: u8) -> Option<Key> {
         27 => { k.escape = 1; k.quiet = 0; .None }
         '\r' | '\n' => .Some(.Enter),
         8 | 127 => .Some(.Backspace),
+        '\t' => .Some(.Tab),
         _ => if b >= 32 && b < 127 { .Some(.Char(b)) } else { .None },
     }
 }

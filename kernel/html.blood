@@ -31,6 +31,10 @@ pub struct Page {
     images: Vec<Picture>,
     /// (id or name, y) of every element that carries one, for `#part` links.
     anchors: Vec<(str, i64)>,
+    /// The fields of the page's forms, in the order the page shows them.
+    fields: Vec<Field>,
+    /// The page's `<form>` elements, by index in a field.
+    forms: Vec<Form>,
     height: i64,
 }
 
@@ -45,6 +49,59 @@ pub struct Picture {
     h: i64,
     link: i64,
 }
+
+/// What a form field is, and how the window draws and edits it.
+@derive(Copy, Eq, Show)
+pub enum FieldKind {
+    /// A line of text, edited in the page.
+    Text
+    /// A text field a search page means it.
+    Search
+    /// A text field shown as dots.
+    Password
+    /// Sent with the form, shown nowhere.
+    Hidden
+    /// A box that is ticked or not.
+    Checkbox
+    /// A box of a group, ticked or not.
+    Radio
+    /// Sends the form when it is clicked.
+    Submit
+    /// Several lines of text; one line is drawn and edited here.
+    TextArea
+    /// A choice; the first option stands in the box.
+    Select
+    /// A button that sends the form when it is clicked.
+    Button
+}
+
+/// One field of a form: where its box sits in the page, what it is called, and
+/// what it starts holding.
+pub struct Field {
+    /// Which form it belongs to, an index into `Page.forms`.
+    form: u64,
+    name: str,
+    kind: FieldKind,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    value: str,
+    /// A check box or radio, ticked to start with.
+    on: bool,
+    /// The options of a `<select>`, in the order the page shows them: what the
+    /// box shows and what the form sends. Empty for every other kind.
+    options: Vec<(str, str)>,
+    /// Which option a `<select>` shows to start with: the one with `selected`,
+    /// or the first.
+    chosen: u64 = 0,
+    /// False when the page has more fields or forms than the browser will use:
+    /// it is drawn, but not typed in and not sent.
+    usable: bool,
+}
+
+/// One `<form>` of the page: where it sends and how.
+pub struct Form { action: str, method: str }
 
 // Limits. Every loop and counter in this file stays under these, so nothing
 // runs away and every allocation is bounded by the input size.
@@ -63,6 +120,18 @@ const MAX_DIM: u64 = 1000000
 /// How many pictures and anchors a page may place.
 const MAX_PICS: u64 = 200
 const MAX_ANCHORS: u64 = 5000
+/// How many fields and forms one page may hold, and how many options one
+/// `<select>` may list. Past the first two the rest are drawn but not usable.
+const MAX_FIELDS: u64 = 200
+const MAX_FORMS: u64 = 64
+const MAX_OPTIONS: u64 = 100
+/// The gap between a field's box and the next line, and the height of one line
+/// of a text area.
+const FIELD_GAP: i64 = 6
+const FIELD_LINE: i64 = 16
+/// The most rows and columns a text area may ask for.
+const MAX_ROWS: u64 = 20
+const MAX_COLS: u64 = 40
 /// How many CSS rules are kept.
 const MAX_CSS_RULES: u64 = 2000
 
@@ -569,6 +638,13 @@ priv struct St {
     cells_in_row: u64,
     ever_content: bool,
     line_has_text: bool,
+    /// The height of the tallest picture on the line being laid out: a line is
+    /// as high as its highest picture, so the text of the next line cannot be
+    /// drawn over one.
+    line_pic_h: u64,
+    /// The height the field boxes on the line ask for, gap included: the line is
+    /// as high as them too.
+    line_field_h: u64,
     /// The link of the last run placed on the line, -1 when it was not a link.
     /// Two links that follow each other with no white space between are two
     /// words, not one: a page's bold name and its first link meet that way.
@@ -602,6 +678,14 @@ priv struct St {
     menu_boxes: Vec<str>,
     // Buffered tables, innermost last; empty outside any table.
     tbls: Vec<TBuf>,
+    // The page's forms and fields, and the form a field element is in right now,
+    // -1 when it is in none.
+    forms: Vec<Form>,
+    fields: Vec<Field>,
+    in_form: i64,
+    /// The field an open <button> is, so its label can fill it in; -1 when the
+    /// button is not one of the page's fields.
+    btn_field: i64,
     // Compact-li state: an <li> in nav/header/footer holding one short link
     // goes on one line with its neighbours, separated by " | ".
     cl_active: bool,
@@ -834,10 +918,168 @@ priv fn chunk_end(word: str, b: u64, want: i64, split: bool) -> u64 {
     e3
 }
 
+/// The height the line being laid out takes: the text's, the tallest picture on
+/// it or the tallest field box on it, whichever is the most.
+priv fn line_height(s: St) -> i64 {
+    let h = s.line_h.to_i64()
+    let p = s.line_pic_h.to_i64()
+    let f = s.line_field_h.to_i64()
+    std.num.max(h, std.num.max(p, f))
+}
+
+/// Ends the line being laid out when it holds anything at all: text, a picture
+/// or a field box.
+priv fn flush_line(mut s: St) {
+    if s.line_has_text || s.line_pic_h > 0 || s.line_field_h > 0 { end_line(mut s) }
+}
+
+/// Ends the line being laid out: the next one starts below the tallest thing on
+/// this one, and the pictures and fields of it are forgotten with the line.
+priv fn end_line(mut s: St) {
+    s.y += line_height(s)
+    s.line_has_text = false
+    s.line_pic_h = 0
+    s.line_field_h = 0
+}
+
+/// What a field of `type_name` is, from its `type` attribute.
+priv fn field_kind(t: str) -> FieldKind {
+    if t == "search" { return .Search }
+    if t == "password" { return .Password }
+    if t == "hidden" { return .Hidden }
+    if t == "checkbox" { return .Checkbox }
+    if t == "radio" { return .Radio }
+    if t == "submit" || t == "image" { return .Submit }
+    if t == "button" || t == "reset" { return .Button }
+    .Text
+}
+
+/// The text between the tag that just ended and the end tag of `name`: the
+/// default value of a `<textarea>`, cut at the end of the input.
+priv fn raw_between(html: [u8], from: u64, end: u64, name: str) -> u64 {
+    let i = from
+    while i + 1 < end {
+        if html[i] == '<' && html[i + 1] == '/' && tag_name_is(html, i + 2, end, name) { return i }
+        i += 1
+    }
+    end
+}
+
+/// True when `</name>` starts at `i`.
+priv fn close_tag_is(html: [u8], i: u64, end: u64, name: str) -> bool {
+    if i + 2 >= end { return false }
+    if html[i] != '<' || html[i + 1] != '/' { return false }
+    tag_name_is(html, i + 2, end, name)
+}
+
+/// One `<option>` whose name starts at `from`: its text, its value and whether
+/// it is chosen to start with, and where its text ends. The text stops at the
+/// next '<', so an option that was never closed ends at the next tag.
+priv fn scan_option(html: [u8], from: u64, end: u64, cs: u64) -> (str, str, bool, u64) {
+    let gt = skip_to_gt(html, from, end)
+    let a = Attrs { href: "", has_href: false, alt: "", has_alt: false, src: "", has_src: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false, value: "", has_value: false, checked: false, action: "", method: "", rows: 0, cols: 0 }
+    let i = from
+    while i < gt {
+        let before = i
+        i = parse_attr(html, i, gt, mut a, cs)
+        if i == before { i = before + 1 }
+    }
+    let stop = gt
+    while stop < end && html[stop] != '<' { stop += 1 }
+    (decode_run(html, gt, stop, cs).trim(), a.value.clone(), a.checked, stop)
+}
+
+/// The options of a `<select>`: what each one sends and the one that is chosen
+/// to start with. An option ends at the next `<option>`, `<optgroup>` or
+/// `</select>`, closed or not, and the text before the first one is not an
+/// option at all.
+priv fn select_options(html: [u8], from: u64, end: u64, cs: u64) -> (Vec<(str, str)>, i64, u64) {
+    let out: Vec<(str, str)> = Vec.new()
+    let chosen: i64 = -1
+    let i = from
+    let stop = end
+    while i + 1 < end && out.len() < MAX_OPTIONS {
+        if html[i] != '<' { i += 1; continue }
+        if close_tag_is(html, i, end, "select") { stop = i; break }
+        if tag_name_is(html, i + 1, end, "option") {
+            let (text, value, sel, after) = scan_option(html, i + 1 + 6, end, cs)
+            // What the box shows is the text; what the form sends is the value,
+            // or the text when the page wrote no value.
+            if text.len() > 0 || value.len() > 0 {
+                let sends = if value.len() > 0 { value } else { text.clone() }
+                out.push((text, sends))
+                if sel && chosen < 0 { chosen = out.len().to_i64() - 1 }
+            }
+            i = after
+            continue
+        }
+        // An `<optgroup>` opens a group whose options follow, and any other tag
+        // is stepped over.
+        i = if tag_name_is(html, i + 1, end, "optgroup") { i + 1 } else { skip_to_gt(html, i, end) }
+    }
+    (out, chosen, stop)
+}
+
+/// Places one form field in the page: its box where the text is, and the line
+/// moved on past it. `chars` is how wide the box is in characters of the font,
+/// `bh` how tall, and `opts` the options of a `<select>`.
+///
+/// A box that does not fit the room left starts a line of its own, so none ever
+/// runs past the page or over its neighbours, and the line is as high as the
+/// tallest box on it plus a gap, so the lines below never cover one. A field of
+/// a page with no form goes nowhere; a field past the limit is placed but not
+/// usable.
+priv fn push_field(mut s: St, kind: FieldKind, name: str, value: str, on: bool, chars: i64, bh: i64, move opts: Vec<(str, str)>, chosen: u64) {
+    if s.in_form < 0 { return }
+    // Only a field a form can name is worth drawing, and a button is one.
+    if name.len() == 0 && kind != .Submit && kind != .Button { return }
+    let right = s.width - RIGHT_MARGIN
+    // A page may hold twice the limit: the fields past MAX_FIELDS are drawn in
+    // their place, greyed and refused, so nothing of the page goes missing.
+    if s.fields.len() >= MAX_FIELDS * 2 { return }
+    let usable = s.fields.len() < MAX_FIELDS
+    if kind == .Hidden && usable {
+        s.fields.push(Field { form: s.in_form.to_u64(), name: name.clone(), kind: kind, x: s.x, y: s.y, w: 0, h: 0, value: value.clone(), on: on, options: Vec.new(), chosen: 0, usable: true })
+        return
+    }
+    // The width the kind wants, in pixels.
+    let bw: i64 = if kind == .Checkbox || kind == .Radio { 14 }
+        else if kind == .Submit || kind == .Button { std.num.max(chars * 8 + 16, 48) }
+        else if kind == .Select { std.num.max(chars * 8 + 24, 64) }
+        else { std.num.max(chars, 1) * 8 + 10 }
+    // A space between the text of the line and the box, so "Name [Zoë]" reads
+    // as two things and not one word.
+    if s.x > s.indent.to_i64() { s.x += 8 }
+    if s.x + bw > right {
+        // It does not fit here: a line of its own, and no wider than the page.
+        if s.x > s.indent.to_i64() { end_line(mut s) }
+        s.x = s.indent.to_i64()
+    }
+    let x = s.x
+    let w = std.num.min(bw, std.num.max(right - x, 40))
+    let y = s.y
+    s.fields.push(Field { form: s.in_form.to_u64(), name: name.clone(), kind: kind, x: x, y: y, w: w, h: bh, value: value.clone(), on: on, options: opts, chosen: if chosen < opts.len() { chosen } else { 0 }, usable: usable })
+    // The line is now as high as this box, plus the gap under it.
+    let tall: u64 = (bh + FIELD_GAP).to_u64()
+    if tall > s.line_field_h { s.line_field_h = tall }
+    s.x += w + 8
+    s.line_has_text = true
+    s.pending_space = false
+}
+
+/// The height of a field of `kind`, in pixels: one line, or `rows` of them for
+/// a text area.
+priv fn field_h(kind: FieldKind, rows: u64) -> i64 {
+    if kind == .Checkbox || kind == .Radio { return 14 }
+    if kind != .TextArea { return FIELD_LINE }
+    let n = if rows == 0 { 2u64 } else { if rows > MAX_ROWS { MAX_ROWS } else { rows } }
+    n.to_i64() * FIELD_LINE + 4
+}
+
 /// Ends the current line. Inside a link the window draws underlines per row of
 /// link items, so a marker closes the row above and keeps every row underlined.
 priv fn wrap_line(mut s: St, scale: u64) {
-    s.y += s.line_h.to_i64()
+    s.y += line_height(s)
     s.x = s.indent.to_i64()
     s.line_has_text = false
     if current_style(s) == .Link && s.items.len() < MAX_ITEMS {
@@ -1000,10 +1242,7 @@ priv fn flush_run(mut s: St, text: str) {
 /// Finishes the current line and applies the margins of a new block, collapsing
 /// them with the previous block's bottom margin.
 priv fn open_block(mut s: St, top: u64, bottom: u64, indent_delta: u64) {
-    if s.line_has_text {
-        s.y += s.line_h.to_i64()
-        s.line_has_text = false
-    }
+    flush_line(mut s)
     if s.ever_content && !s.fresh {
         let gap = std.num.max(s.last_bottom.to_i64(), top.to_i64())
         s.y += gap
@@ -1018,10 +1257,7 @@ priv fn open_block(mut s: St, top: u64, bottom: u64, indent_delta: u64) {
 
 /// Ends the current block: finishes its line and remembers its bottom margin.
 priv fn close_block(mut s: St) {
-    if s.line_has_text {
-        s.y += s.line_h.to_i64()
-        s.line_has_text = false
-    }
+    flush_line(mut s)
 }
 
 // ---------------------------------------------------------------- table layout
@@ -1396,10 +1632,7 @@ priv fn cancel_compact(mut s: St) {
     s.cl_active = false
     s.cl_text.clear()
     s.cl_items = 0
-    if s.line_has_text {
-        s.y += s.line_h.to_i64()
-        s.line_has_text = false
-    }
+    flush_line(mut s)
     push_bullet(mut s, .Normal)
     flush_text(mut s, t)
 }
@@ -1416,8 +1649,7 @@ priv fn evaluate_compact(mut s: St) {
     if ok {
         // A line that already holds other content starts fresh.
         if s.line_has_text && s.cl_items == 0 {
-            s.y += s.line_h.to_i64()
-            s.line_has_text = false
+            end_line(mut s)
             s.x = s.indent.to_i64()
         }
         // The separator is plain text; only the link keeps its style.
@@ -1430,10 +1662,7 @@ priv fn evaluate_compact(mut s: St) {
         return
     }
     // Not one short link: an ordinary item on a line of its own.
-    if s.line_has_text {
-        s.y += s.line_h.to_i64()
-        s.line_has_text = false
-    }
+    flush_line(mut s)
     s.cl_items = 0
     push_bullet(mut s, .Normal)
     flush_text(mut s, t)
@@ -1502,6 +1731,13 @@ priv struct Attrs {
     height: u64,
     for_attr: str,
     has_popup: bool,
+    value: str,
+    has_value: bool,
+    checked: bool,
+    action: str,
+    method: str,
+    rows: u64,
+    cols: u64,
 }
 
 /// True when a `style` value hides the element with `display:none`.
@@ -1807,6 +2043,12 @@ priv fn parse_attr(html: [u8], from: u64, end: u64, mut a: Attrs, cs: u64) -> u6
     if aname == "width" { a.width = attr_num(value, 0, MAX_DIM) }
     if aname == "height" { a.height = attr_num(value, 0, MAX_DIM) }
     if aname == "for" && a.for_attr.len() == 0 { a.for_attr = value.clone() }
+    if aname == "value" && !a.has_value { a.value = value.clone(); a.has_value = true }
+    if aname == "checked" || aname == "selected" { a.checked = true }
+    if aname == "action" && a.action.len() == 0 { a.action = value.clone() }
+    if aname == "method" && a.method.len() == 0 { a.method = value.clone() }
+    if aname == "rows" && a.rows == 0 { a.rows = attr_num(value, 0, MAX_ROWS) }
+    if aname == "cols" && a.cols == 0 { a.cols = attr_num(value, 0, MAX_COLS) }
     if aname == "aria-haspopup" { a.has_popup = true }
     if aname == "type" {
         // Lowercased, for comparing with "hidden" and friends.
@@ -1857,13 +2099,23 @@ priv fn close_element(mut s: St, name: str) {
         if s.stack[j].name == "tr" { s.cells_in_row = s.stack[j].prev_cells }
         // Compact-li bookkeeping: a counted link stops being counted.
         if s.stack[j].cl_link && s.cl_in_link > 0 { s.cl_in_link -= 1 }
-        // A closed <button> shows its buffered text as [ Text ].
+        // A closed <button> shows its buffered text as [ Text ], or fills in the
+        // box the form gave it.
         if s.stack[j].is_button {
             s.btn_depth -= 1
             if s.btn_depth == 0 {
                 let bt = s.btn_buf.to_str() ?? ""
                 s.btn_buf.clear()
-                flush_run(mut s, "[ ${bt.trim()} ]")
+                let label = bt.trim()
+                let at = s.btn_field
+                if at >= 0 && at.to_u64() < s.fields.len() {
+                    let w = std.num.max(label.len().to_i64() * 8 + 16, 48)
+                    s.fields[at.to_u64()].value = label
+                    s.fields[at.to_u64()].w = w
+                    s.btn_field = -1
+                } else {
+                    flush_run(mut s, "[ ${label} ]")
+                }
             }
         }
         // Buffered tables: a row is filed when it ends, and the innermost table
@@ -1875,6 +2127,8 @@ priv fn close_element(mut s: St, name: str) {
         }
         // The compact <li> decides its fate when it closes.
         if s.stack[j].compact && s.cl_active { evaluate_compact(mut s) }
+        // A closed <form> takes its fields out of the page's flow.
+        if s.stack[j].name == "form" && s.in_form >= 0 { s.in_form = -1 }
     }
     s.stack.truncate(idx)
     // The table that closed is laid out, unless it was never buffered.
@@ -1899,7 +2153,7 @@ priv fn close_element(mut s: St, name: str) {
 priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str) -> u64 {
     let i = from
     // Attributes.
-    let a = Attrs { href: "", has_href: false, src: "", has_src: false, alt: "", has_alt: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false }
+    let a = Attrs { href: "", has_href: false, src: "", has_src: false, alt: "", has_alt: false, hidden: false, style_hidden: false, colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false, value: "", has_value: false, checked: false, action: "", method: "", rows: 0, cols: 0 }
     while i < end {
         // Skip white space and '/'.
         while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
@@ -1911,6 +2165,16 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     // The hidden attribute, display:none, and hidden inputs show nothing.
     let hidden = a.hidden || a.style_hidden || (name == "input" && a.type_name == "hidden")
         || css_hides(s.css, name, a.class, a.id)
+    // A <form> opens: everything until its end tag is a field of it. A page with
+    // more forms than MAX_FORMS keeps the fields of the ones it did keep.
+    if name == "form" {
+        if s.forms.len() < MAX_FORMS {
+            let m = lower_of(a.method)
+            let method = if m == "post" { "POST" } else { "GET" }
+            s.forms.push(Form { action: a.action.clone(), method: method })
+            s.in_form = (s.forms.len() - 1).to_i64()
+        } else { s.in_form = -1 }
+    }
     // An id or a name is an anchor: where it sits now is where #part scrolls to.
     if s.anchors.len() < MAX_ANCHORS {
         if a.id.len() > 0 { s.anchors.push((a.id.clone(), s.y)) }
@@ -1924,6 +2188,11 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
         if s.drop_first && a.href.starts_with("#") { drop = true }
     }
     if name == "label" && a.for_attr.len() > 0 && s.menu_boxes.contains(a.for_attr.clone()) { drop = true }
+    // A hidden field of a form is part of the form even though nothing is drawn
+    // for it, so it is recorded before the hidden elements are skipped.
+    if name == "input" && a.type_name == "hidden" {
+        push_field(mut s, .Hidden, a.name.clone(), a.value.clone(), false, 0, 0, Vec.new(), 0)
+    }
     // Void elements never open.
     if is_void_name(name) {
         if !hidden {
@@ -1935,8 +2204,7 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
                     s.tbls[ti].row[ri].lines.push(CellLine { segs: Vec.new() })
                 } else {
                     // Every br ends a line, so two br's leave a blank one.
-                    s.y += s.line_h.to_i64()
-                    s.line_has_text = false
+                    end_line(mut s)
                     s.x = s.indent.to_i64()
                 }
                 s.cl_items = 0
@@ -1988,14 +2256,16 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
                     if pw > avail / 2 || ph > 4 * 20 {
                         // Wider than half the page, or taller than a few lines:
                         // the text continues below it, not over it.
-                        if s.line_has_text { s.y += s.line_h.to_i64(); s.line_has_text = false }
+                        flush_line(mut s)
                         s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.indent.to_i64(), y: s.y, w: pw, h: ph, link: s.link_idx })
                         s.y += ph + 8
                         s.x = s.indent.to_i64()
                     } else {
-                        // Small: it sits in the line.
+                        // Small: it sits in the line, and the line is as high
+                        // as the tallest picture on it.
                         s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.x, y: s.y, w: pw, h: ph, link: s.link_idx })
                         s.x += pw + 8
+                        if ph.to_u64() > s.line_pic_h { s.line_pic_h = ph.to_u64() }
                         s.line_has_text = true
                     }
                     s.pending_space = false
@@ -2006,30 +2276,49 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
                     nb.push_str("]")
                     flush_run(mut s, nb.to_str() ?? "")
                 }
-            } else if name == "input" {
-                // Check boxes and radios are not text fields: a menu toggle
-                // shows nothing, the others a bracket or a paren.
-                if a.type_name == "hidden" {
-                    // nothing at all
-                } else if a.type_name == "checkbox" {
+                        } else if name == "input" {
+                // A field is a box the window draws and the reader types in. A
+                // hidden one is sent with the form and drawn nowhere, and a
+                // check box a menu uses to open shows nothing either.
+                let kind = field_kind(a.type_name)
+                if kind == .Checkbox || kind == .Radio {
                     if a.has_popup || a.class.contains("dropdown") || a.class.contains("menu") {
                         if a.id.len() > 0 { s.menu_boxes.push(a.id.clone()) }
                     } else {
-                        flush_run(mut s, "[ ]")
+                        let val = if a.has_value { a.value.clone() } else { "on" }
+                        push_field(mut s, kind, a.name.clone(), val, a.checked, 0, field_h(kind, 0), Vec.new(), 0)
                     }
-                } else if a.type_name == "radio" {
-                    flush_run(mut s, "( )")
+                } else if kind == .Submit || kind == .Button {
+                    let val = if a.has_value { a.value.clone() } else { if kind == .Submit { "Submit" } else { "Button" } }
+                    push_field(mut s, kind, a.name.clone(), val, false, val.len().to_i64(), field_h(kind, 0), Vec.new(), 0)
                 } else {
-                    // A field is a box of underscores, as wide as its size.
-                    let w = if a.size > 0 { a.size } else { 6 }
-                    let nb = std.bytes.Bytes.new()
-                    nb.push_str("[")
-                    for _ in 0..w { nb.push_byte('_') }
-                    nb.push_str("]")
-                    flush_run(mut s, nb.to_str() ?? "")
+                    let n = if a.size > 0 { if a.size > 30 { 30 } else { a.size } } else { 20 }
+                    push_field(mut s, kind, a.name.clone(), a.value.clone(), false, n.to_i64(), field_h(kind, 0), Vec.new(), 0)
                 }
             }
         }
+        return i
+    }
+    // A <textarea> holds the text between its tags, as many lines as it asks
+    // for, and a <select> shows the option that is chosen; neither shows what it
+    // holds as the text of the page.
+    if name == "textarea" || name == "select" {
+        let gt = skip_to_gt(html, i - 1, end)
+        if name == "textarea" {
+            let stop = raw_between(html, gt, end, name)
+            let val = decode_run(html, gt, stop, s.charset).trim()
+            let cols = if a.cols > 0 { a.cols } else { 20 }
+            push_field(mut s, .TextArea, a.name.clone(), val, false, cols.to_i64(), field_h(.TextArea, a.rows), Vec.new(), 0)
+            i = if stop < end { skip_to_gt(html, stop, end) } else { end }
+            return i
+        }
+        // A <select> ends at its </select>, wherever its options do.
+        let (opts, chosen, stop) = select_options(html, gt, end, s.charset)
+        let at = if chosen >= 0 { chosen.to_u64() } else { 0 }
+        let wide = 0i64
+        for o in opts { if o.0.len().to_i64() > wide { wide = o.0.len().to_i64() } }
+        push_field(mut s, .Select, a.name.clone(), "", false, wide, field_h(.Select, 0), opts, at)
+        i = if stop < end { skip_to_gt(html, stop, end) } else { end }
         return i
     }
     // Raw text: script and style swallow everything up to their end tag.
@@ -2185,6 +2474,12 @@ priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str)
     if is_button {
         if s.btn_depth == 0 { s.btn_buf.clear() }
         s.btn_depth += 1
+        // A button of a form is a box of its own, and its label fills it in when
+        // the button closes; a button of no form is [ Text ].
+        if s.in_form >= 0 && s.fields.len() < MAX_FIELDS * 2 {
+            s.btn_field = s.fields.len().to_i64()
+            push_field(mut s, .Button, a.name.clone(), "", false, 4, field_h(.Button, 0), Vec.new(), 0)
+        }
     }
     let prev_cells = if name == "tr" { s.cells_in_row } else { 0 }
     let opens_head = name == "head"
@@ -2312,6 +2607,8 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         cells_in_row: 0,
         ever_content: false,
         line_has_text: false,
+        line_pic_h: 0,
+        line_field_h: 0,
         fresh: true,
         last_bottom: 0,
         pending_space: false,
@@ -2344,6 +2641,10 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         cl_in_text: 0,
         cl_out_text: 0,
         cl_items: 0,
+        forms: Vec.new(),
+        fields: Vec.new(),
+        in_form: -1,
+        btn_field: -1,
         btn_depth: 0,
         btn_buf: std.bytes.Bytes.new(),
     }
@@ -2386,8 +2687,8 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         flush_text(mut s, t)
     }
     while s.tbls.len() > 0 { finish_table(mut s) }
-    // Finish the last line.
-    if s.line_has_text { s.y += s.line_h.to_i64() }
+    // Finish the last line, as high as the tallest picture or field on it.
+    flush_line(mut s)
     Page {
         title: s.title_buf.trim(),
         items: s.items,
@@ -2395,6 +2696,8 @@ priv fn render_pass(html: [u8], width: i64, sizes: [(str, u64, u64)], drop_first
         links: s.links,
         images: s.images,
         anchors: s.anchors,
+        fields: s.fields,
+        forms: s.forms,
         height: s.y,
     }
 }
@@ -2884,7 +3187,7 @@ priv fn main_range(html: [u8], end: u64) -> (i64, i64) {
 priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     let title = if p2.title.len() > 0 { p2.title.clone() } else { p1.title.clone() }
     if p2.items.len() == 0 && p2.rules.len() == 0 && p2.images.len() == 0 {
-        return Page { title, items: p1.items, rules: p1.rules, links: p1.links, images: p1.images, anchors: p1.anchors, height: p1.height }
+        return Page { title, items: p1.items, rules: p1.rules, links: p1.links, images: p1.images, anchors: p1.anchors, fields: p1.fields, forms: p1.forms, height: p1.height }
     }
     let nl = p1.links.len().to_i64()
     let rule_y = p1.height + 16
@@ -2919,6 +3222,12 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     for an in p1.anchors { anchors.push((an.0.clone(), an.1)) }
     for an in p2.anchors { anchors.push((an.0.clone(), an.1 + off)) }
     let h2 = p2.height + off
+    let fields: Vec<Field> = Vec.new()
+    for fd in p1.fields { fields.push(Field { form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
+    for fd in p2.fields { fields.push(Field { form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y + off, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
+    let forms: Vec<Form> = Vec.new()
+    for fm in p1.forms { forms.push(Form { action: fm.action.clone(), method: fm.method.clone() }) }
+    for fm in p2.forms { forms.push(Form { action: fm.action.clone(), method: fm.method.clone() }) }
     Page {
         title,
         items,
@@ -2926,6 +3235,8 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
         links,
         images,
         anchors,
+        fields,
+        forms,
         height: if h2 > p1.height + 32 { h2 } else { p1.height + 32 },
     }
 }

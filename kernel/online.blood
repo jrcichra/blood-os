@@ -68,6 +68,9 @@ pub struct Load {
     total_at: u64 = 0
     /// True while the address itself is still being asked for.
     dhcp: bool = false
+    /// The body of a form the load sends with a POST; "" is a GET. A redirect
+    /// that turns into a GET empties it, and one that repeats the POST keeps it.
+    post: str = "" 
     id: u64 = 0
     ip: u32 = 0
     deadline: u64 = 0
@@ -307,6 +310,10 @@ priv fn is_redirect(code: u16) -> bool {
     code == 301 || code == 302 || code == 303 || code == 307 || code == 308
 }
 
+/// True when a redirect of `code` turns a POST into a GET: 301, 302 and 303 do,
+/// and 307 and 308 ask for the very same POST again.
+pub fn redirect_is_get(code: u16) -> bool { code == 301 || code == 302 || code == 303 }
+
 /// True when `hay` holds `needle`, ignoring case.
 priv fn holds(hay: str, needle: str) -> bool {
     if hay.len() < needle.len() { return false }
@@ -373,6 +380,11 @@ pub fn body_end(event: bloodos.http.Feed, fr: bloodos.http.Framing, https: bool,
 /// Starts loading `url`, dropping whatever load was under way. Nothing is
 /// fetched here: `step` does the work, a little at a time.
 pub fn Online.begin(mut o: Online, url: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    Online.begin_with(mut o, url, "")
+}
+
+/// The same, sending `body` as a form with a POST rather than asking with a GET.
+pub fn Online.begin_with(mut o: Online, url: str, body: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.drop_connection()
     if !o.started { let _ = o.open(bloodos.hw.Hw.tsc()) }
     if !o.started {
@@ -399,6 +411,8 @@ pub fn Online.begin(mut o: Online, url: str) -> () needs { bloodos.hw.Hw, std.Un
         o.load.path = p.3.clone()
     }
     o.load.target = t.clone()
+    let t2 = body.trim()
+    o.load.post = if t2.len() > 0 { body.clone() } else { "" }
     o.load.hops = 0
     o.restart()
 }
@@ -674,7 +688,12 @@ priv fn Online.step_secure(mut o: Online, move tls: Option<bloodos.secure.Client
 /// Puts the request on the wire, sealed when the page is https, and waits for the
 /// answer's head. `held` is the session, which comes back for the driver.
 priv fn Online.send_request(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
-    let req = bloodos.http.get_request(o.load.host, o.load.port, o.load.path)
+    // A form that sends a body goes out as a POST; anything else is a GET.
+    let req = if o.load.post.len() > 0 {
+        bloodos.http.post_request(o.load.host.clone(), o.load.port, o.load.path.clone(), o.load.post.clone())
+    } else {
+        bloodos.http.get_request(o.load.host.clone(), o.load.port, o.load.path.clone())
+    }
     if !o.load.https {
         // a plain page has no sealed side: whatever came in is wiped
         match held {
@@ -775,6 +794,8 @@ priv fn Online.body_after(mut o: Online, plain: std.bytes.Bytes, dead: bool, tls
     if is_redirect(bloodos.http.Parser.status(o.load.parser)) {
         let loc = bloodos.http.Parser.header(o.load.parser, "Location")
         if loc is .Some(l) {
+            // 301, 302 and 303 turn a POST into a GET; 307 and 308 repeat it.
+            if redirect_is_get(bloodos.http.Parser.status(o.load.parser)) { o.load.post = "" }
             match redirect_target(o.load.https, o.load.host, o.load.port, o.load.path, l) {
                 .Follow { to } => { o.follow(to); return }
                 .Bad => { o.fail("bad redirect"); return }
