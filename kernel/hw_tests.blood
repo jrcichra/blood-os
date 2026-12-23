@@ -1,0 +1,34 @@
+/// Tests for the pure date arithmetic in `hw.blood`. The expected seconds come from
+/// `date -u -d "..." +%s` on this machine; the January/February dates are the ones the
+/// inline arithmetic used to get wrong (it forgot that those months belong to the year
+/// before in a March-based year).
+namespace bloodos.hw
+
+test "unix_time matches date -u on the tricky dates" {
+    // 1970-01-01 00:00:00
+    assert unix_time(1970, 1, 1, 0, 0, 0) == 0
+    // 2000-02-29 00:00:00, a leap day
+    assert unix_time(2000, 2, 29, 0, 0, 0) == 951782400
+    // 2024-02-29 12:34:56
+    assert unix_time(2024, 2, 29, 12, 34, 56) == 1709210096
+    // 2026-12-23 04:05:06
+    assert unix_time(2026, 12, 23, 4, 5, 6) == 1797998706
+    // 2027-01-01 00:00:00: the year boundary the old arithmetic got wrong
+    assert unix_time(2027, 1, 1, 0, 0, 0) == 1798761600
+    // 2027-02-28 23:59:59, the last second before March
+    assert unix_time(2027, 2, 28, 23, 59, 59) == 1803859199
+    // 2027-03-01 00:00:00
+    assert unix_time(2027, 3, 1, 0, 0, 0) == 1803859200
+    // 2028-02-29 06:00:00, a leap day
+    assert unix_time(2028, 2, 29, 6, 0, 0) == 1835416800
+    // 2028-12-31 23:59:59
+    assert unix_time(2028, 12, 31, 23, 59, 59) == 1861919999
+}
+
+test "days_from_civil counts days around the boundaries" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert days_from_civil(1970, 3, 1) == 59
+    assert days_from_civil(2000, 3, 1) == 11017
+    assert days_from_civil(1969, 12, 31) == -1
+    assert days_from_civil(2027, 1, 1) == 20819
+}

@@ -21,6 +21,17 @@ extern service Hw {
     /// Copies pixels to a physical address (a slice crosses as pointer and count).
     fn copy(to: u64, from: [u32]) -> () = "hw_copy";
     fn cpuid(leaf: u32, reg: u32) -> u32 = "hw_cpuid";
+    /// One RDRAND word into a fixed slot; 1 when the CPU produced it, 0 when it kept refusing.
+    /// Trap-free only when the CPU has RDRAND: check `has_rdrand` first.
+    fn rdrand() -> u32 = "hw_rdrand";
+    /// The word the last `rdrand` call stored.
+    fn rdrand_out() -> u64 = "hw_rdrand_out";
+    /// Bytes of the kernel stack in use right now; also records the peak ever.
+    fn stack_used() -> u64 = "hw_stack_used";
+    /// The deepest the kernel stack has gone since the last reset.
+    fn stack_peak() -> u64 = "hw_stack_peak";
+    /// Forgets the recorded stack peak.
+    fn stack_reset() -> () = "hw_stack_reset";
     fn vector(n: u32) -> u64 = "hw_vector";
     fn idt_load(table: u64) -> () = "hw_idt_load";
     fn heap_free() -> u64 = "hw_heap_free";
@@ -85,12 +96,72 @@ priv fn cmos(reg: u8) -> u64 needs { Hw } {
     (v >> 4) * 10 + (v & 15)
 }
 
-/// The date and time as `2026-12-23 04:05:06` (UTC under QEMU).
-pub fn now() -> str needs { Hw } {
+/// The clock's fields as [second, minute, hour, day, month, year]. The clock can be
+/// read in the middle of an update, so the six registers are read twice and only two
+/// reads that agree are returned.
+priv fn clock_fields() -> [u64; 6] needs { Hw } {
     Hw.outb(0x70, 0x0A)
     while Hw.inb(0x71) & 0x80 != 0 { Hw.outb(0x70, 0x0A) }
-    let day = "20${two(cmos(9))}-${two(cmos(8))}-${two(cmos(7))}"
-    "$day ${two(cmos(4))}:${two(cmos(2))}:${two(cmos(0))}"
+    let first: [u64; 6] = [cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9)]
+    let second: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    loop {
+        second = [cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9)]
+        let same = true
+        for i in 0..6 { if first[i] != second[i] { same = false } }
+        if same { return first }
+        first = second
+    }
+}
+
+/// The date and time as `2026-12-23 04:05:06` (UTC under QEMU).
+pub fn now() -> str needs { Hw } {
+    let f = clock_fields()
+    let day = "20${two(f[5])}-${two(f[4])}-${two(f[3])}"
+    "$day ${two(f[2])}:${two(f[1])}:${two(f[0])}"
+}
+
+/// True when the CPU offers RDRAND (CPUID.1:ECX.RDRAND, bit 30).
+pub fn has_rdrand() -> bool needs { Hw } { Hw.cpuid(1, 2) & 0x40000000 != 0 }
+
+/// 32 fresh random bytes from RDRAND, or `.None` when the CPU has none or RDRAND keeps
+/// refusing. Never falls back to the timer: HTTPS must refuse to start without it.
+pub fn random32() -> Option<[u8; 32]> needs { Hw } {
+    if !has_rdrand() { return .None }
+    let out: [u8; 32] = [0; 32]
+    let at: u64 = 0
+    for _ in 0..4u64 {
+        if Hw.rdrand() == 0 { return .None }
+        let word = Hw.rdrand_out()
+        for i in 0..8u64 {
+            out[at] = ((word >> (i * 8)) & 255).to_u8()
+            at += 1
+        }
+    }
+    .Some(out)
+}
+
+/// Days from 1970-01-01 to `year-month-day` (Howard Hinnant's days_from_civil). January
+/// and February belong to the year before in a March-based year, so the year drops by
+/// one first. Pure, so the tests can check it against `date -u`.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let year_of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146097 + day_of_era - 719468
+}
+
+/// Seconds since 1970-01-01T00:00:00Z for a UTC date and time. Pure.
+pub fn unix_time(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+/// Seconds since 1970-01-01T00:00:00Z from the CMOS clock (UTC under QEMU).
+pub fn now_unix() -> i64 needs { Hw } {
+    let f = clock_fields()
+    unix_time(2000 + f[5].to_i64(), f[4].to_i64(), f[3].to_i64(), f[2].to_i64(), f[1].to_i64(), f[0].to_i64())
 }
 
 pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

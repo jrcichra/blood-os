@@ -7,15 +7,12 @@ namespace bloodos.http
 /// The most a response body may grow to before the parser gives up.
 pub const LIMIT: u64 = 2 * 1024 * 1024
 
-/// The longest single line (status, header or chunk size) the parser accepts.
-const MAX_LINE: u64 = 1024
+/// The longest single line (status, header or chunk size) the parser accepts. Real
+/// pages carry security policies of several KiB in one header, so the cap is generous.
+const MAX_LINE: u64 = 16384
 
 /// The most headers one response may carry.
 const MAX_HEADERS: u64 = 64
-
-/// Why a URL could not be parsed.
-@derive(Copy, Eq)
-pub enum UrlError { BadUrl, Https }
 
 /// What one `feed` found out, or `event` reports.
 @derive(Copy, Eq, Show)
@@ -64,45 +61,57 @@ priv fn contains_ci(hay: view str, needle: str) -> bool {
     false
 }
 
-/// Splits an `http://` URL into host, port and path. The port defaults to 80
-/// and the path always starts with "/". An `https://` URL is reported as not
-/// supported yet; anything else malformed is `.BadUrl`.
-pub fn parse_url(url: str) -> Result<(str, u16, str), UrlError> {
+/// Splits a URL into whether it is https, the host, the port and the path. The host ends
+/// at the first "/", "?", "#" or ":"; the port defaults to 80, or 443 for https, and the
+/// path always starts with "/". The "#fragment" is never sent, and a query without a path
+/// asks for "/?query". Anything malformed is `.None`.
+pub fn parse_url(url: str) -> Option<(bool, str, u16, str)> {
     let u = url.trim()
-    if starts_ci(u, "https://") { return .Err(.Https) }
-    if !starts_ci(u, "http://") { return .Err(.BadUrl) }
-    let rest: view str = u[7..u.len()]
-    // the host runs to the first colon or slash
+    let https = starts_ci(u, "https://")
+    if !https && !starts_ci(u, "http://") { return .None }
+    let head: u64 = if https { 8 } else { 7 }
+    let rest: view str = u[head..u.len()]
+    // the host ends at the first colon, slash, question mark or hash
     let cut: u64 = rest.len()
     for i in 0..rest.len() {
         let b = rest.byte(i)
-        if b == ':' || b == '/' { cut = i; break }
-        if b < 33 || b > 126 || b == '@' { return .Err(.BadUrl) }
+        if b == ':' || b == '/' || b == '?' || b == '#' { cut = i; break }
+        if b < 33 || b > 126 || b == '@' { return .None }
     }
-    if cut == 0 { return .Err(.BadUrl) }
+    if cut == 0 { return .None }
     let host: str = rest[0..cut].clone()
-    let port: u16 = 80
+    let port: u16 = if https { 443 } else { 80 }
     let pos: u64 = cut
     if cut < rest.len() && rest.byte(cut) == ':' {
         let j: u64 = cut + 1
-        while j < rest.len() && rest.byte(j) != '/' { j += 1 }
+        while j < rest.len() && rest.byte(j) != '/' && rest.byte(j) != '?' && rest.byte(j) != '#' { j += 1 }
         let digits: view str = rest[cut + 1..j]
-        if digits.len() == 0 || digits.len() > 5 { return .Err(.BadUrl) }
+        if digits.len() == 0 || digits.len() > 5 { return .None }
         let val: u64 = 0
         for i in 0..digits.len() {
             let b = digits.byte(i)
-            if b < '0' || b > '9' { return .Err(.BadUrl) }
+            if b < '0' || b > '9' { return .None }
             val = val * 10 + (b - '0').to_u64()
         }
-        if val == 0 || val > 65535 { return .Err(.BadUrl) }
+        if val == 0 || val > 65535 { return .None }
         port = val.to_u16()
         pos = j
     }
+    // the fragment is never sent; the path keeps everything up to it
+    let frag: u64 = rest.len()
     for i in pos..rest.len() {
-        if rest.byte(i) < 33 { return .Err(.BadUrl) }
+        if rest.byte(i) == '#' { frag = i; break }
     }
-    let path: str = if pos < rest.len() { rest[pos..rest.len()].clone() } else { "/" }
-    .Ok((host, port, path))
+    for i in pos..frag {
+        let b = rest.byte(i)
+        if b < 33 || b == ' ' { return .None }
+    }
+    let tail: view str = rest[pos..frag]
+    let path: str = "/"
+    if tail.len() > 0 {
+        if tail.starts_with("/") { path = tail.to_owned() } else { path.push(tail) }
+    }
+    .Some((https, host, port, path))
 }
 
 /// Builds the GET request for `path` on `host:port`: HTTP/1.1, a Host and
@@ -138,34 +147,75 @@ priv fn crlf(mut b: std.bytes.Bytes) {
     b.push_byte(10)
 }
 
-/// Resolves a `Location` header against the URL it came from: an absolute URL
-/// stands as it is (an `https://` one is reported unsupported when the caller
-/// parses it), a rooted path stays on the same host, and anything else is
-/// resolved against the directory of the base path.
-pub fn resolve_location(base: (str, u16, str), location: str) -> Option<str> {
+/// Resolves a `Location` header against the URL it came from (`https`, host, port,
+/// path): an absolute URL stands as it is, a protocol-relative `//host/path` takes the
+/// page's scheme, a rooted path stays on the same host, `?query` replaces the query,
+/// and anything else is resolved against the directory of the base path, applying
+/// "." and "..".
+pub fn resolve_location(base: (bool, str, u16, str), location: str) -> Option<str> {
     let loc = location.trim()
     if loc.len() == 0 { return .None }
-    if starts_ci(loc, "http://") || starts_ci(loc, "https://") { return .Some(loc.clone()) }
-    let url: str = "http://"
-    url.push(base.0)
-    if base.1 != 80 {
+    if starts_ci(loc, "http://") || starts_ci(loc, "https://") { return .Some(loc) }
+    if loc.starts_with("//") {
+        // protocol-relative: the scheme comes from the page we are on
+        let url: str = if base.0 { "https:" } else { "http:" }
+        url.push(loc)
+        return .Some(url)
+    }
+    let url: str = if base.0 { "https://" } else { "http://" }
+    url.push(base.1)
+    let default_port: u16 = if base.0 { 443 } else { 80 }
+    if base.2 != default_port {
         url.push(":")
         let p: str = ""
-        std.text.push_u64(mut p, base.1.to_u64())
+        std.text.push_u64(mut p, base.2.to_u64())
         url.push(p)
     }
     if loc.starts_with("/") {
         url.push(loc)
         return .Some(url)
     }
-    // relative: against the directory of the base path
-    let cut: u64 = 0
-    for i in 0..base.2.len() {
-        if base.2.byte(i) == '/' { cut = i + 1 }
+    if loc.starts_with("?") {
+        // the same document, a new query
+        let base_path = base.3
+        let q = base_path.find("?") ?? base_path.len()
+        let stem: str = base_path[0..q]
+        url.push(stem)
+        url.push(loc)
+        return .Some(url)
     }
-    if cut > 0 { url.push(base.2[0..cut].clone()) }
-    url.push(loc)
+    // a relative path: the base path's directory, then the segments of loc
+    let base_path = base.3
+    let cut: u64 = 0
+    for i in 0..base_path.len() {
+        if base_path.byte(i) == '/' { cut = i + 1 }
+    }
+    let dir: str = base_path[0..cut]
+    url.push(join_path(dir, loc))
     .Some(url)
+}
+
+/// `dir` plus `rel`, as a rooted path: "." drops, ".." goes up (never above "/").
+priv fn join_path(dir: str, rel: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for seg in dir.split("/") {
+        if seg.len() > 0 && seg != "." { parts.push(seg.clone()) }
+    }
+    for seg in rel.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 { let _ = parts.pop() ?? "" }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        b.push_str("/")
+        b.push_str(p)
+    }
+    let out = b.to_str() ?? "/"
+    if out.len() == 0 { "/" } else { out }
 }
 
 /// The incremental response parser. Feed it the bytes as they arrive; ask for

@@ -41,49 +41,62 @@ priv fn t_response(status: str, headers: [str], body: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
-/// Asserts a URL parses to the expected host, port and path.
-priv fn t_url_ok(url: str, host: str, port: u16, path: str) {
+/// Asserts a URL parses to the expected https flag, host, port and path.
+priv fn t_url_ok(url: str, https: bool, host: str, port: u16, path: str) {
     let r = parse_url(url)
-    assert r.is_ok()
-    if r is .Ok(t) {
-        assert t.0 == host
-        assert t.1 == port
-        assert t.2 == path
+    assert r.is_some()
+    if r is .Some(t) {
+        assert t.0 == https
+        assert t.1 == host
+        assert t.2 == port
+        assert t.3 == path
     }
 }
 
-/// Asserts a URL is refused with the expected error.
-priv fn t_url_err(url: str, want: UrlError) {
-    let r = parse_url(url)
-    assert r.is_err()
-    if r is .Err(e) { assert e == want }
+/// Asserts a URL is refused.
+priv fn t_url_bad(url: str) {
+    assert parse_url(url).is_none()
 }
 
 test "parse_url splits hosts, ports and paths" {
-    t_url_ok("http://example.com/", "example.com", 80, "/")
-    t_url_ok("http://example.com", "example.com", 80, "/")
-    t_url_ok("http://example.com:8080/a/b?c=d", "example.com", 8080, "/a/b?c=d")
-    t_url_ok("http://10.0.2.2:8000/", "10.0.2.2", 8000, "/")
-    t_url_ok("  http://EXAMPLE.com/x  ", "EXAMPLE.com", 80, "/x")
-    t_url_ok("http://host:65535/", "host", 65535, "/")
-    t_url_ok("http://host:1/", "host", 1, "/")
+    t_url_ok("http://example.com/", false, "example.com", 80, "/")
+    t_url_ok("http://example.com", false, "example.com", 80, "/")
+    t_url_ok("http://example.com:8080/a/b?c=d", false, "example.com", 8080, "/a/b?c=d")
+    t_url_ok("http://10.0.2.2:8000/", false, "10.0.2.2", 8000, "/")
+    t_url_ok("  http://EXAMPLE.com/x  ", false, "EXAMPLE.com", 80, "/x")
+    t_url_ok("http://host:65535/", false, "host", 65535, "/")
+    t_url_ok("http://host:1/", false, "host", 1, "/")
+    // https answers true and defaults to port 443
+    t_url_ok("https://example.com/", true, "example.com", 443, "/")
+    t_url_ok("https://example.com", true, "example.com", 443, "/")
+    t_url_ok("https://example.com:8443/x", true, "example.com", 8443, "/x")
 }
 
-test "parse_url reports https and malformed URLs" {
-    t_url_err("https://example.com/", .Https)
-    t_url_err("HTTPS://example.com/", .Https)
-    t_url_err("ftp://example.com/", .BadUrl)
-    t_url_err("example.com/", .BadUrl)
-    t_url_err("http://", .BadUrl)
-    t_url_err("http:///x", .BadUrl)
-    t_url_err("http://host:0/", .BadUrl)
-    t_url_err("http://host:99999/", .BadUrl)
-    t_url_err("http://host:abc/", .BadUrl)
-    t_url_err("http://host:80x/", .BadUrl)
-    t_url_err("http://host:/", .BadUrl)
-    t_url_err("http://user@host/", .BadUrl)
-    t_url_err("http://ho st/", .BadUrl)
-    t_url_err("", .BadUrl)
+test "parse_url ends the host and never sends the fragment" {
+    // the host ends at "?", "#" or ":" as well as at "/"
+    t_url_ok("http://host?x", false, "host", 80, "/?x")
+    t_url_ok("http://host?q=1", false, "host", 80, "/?q=1")
+    t_url_ok("http://host#frag", false, "host", 80, "/")
+    t_url_ok("http://host/a#frag", false, "host", 80, "/a")
+    t_url_ok("http://host:80#frag", false, "host", 80, "/")
+    t_url_ok("http://host:8080?a=1#frag", false, "host", 8080, "/?a=1")
+    t_url_ok("https://host#f", true, "host", 443, "/")
+    t_url_ok("http://ho/st", false, "ho", 80, "/st")
+}
+
+test "parse_url refuses malformed URLs" {
+    t_url_bad("ftp://example.com/")
+    t_url_bad("example.com/")
+    t_url_bad("http://")
+    t_url_bad("http:///x")
+    t_url_bad("http://host:0/")
+    t_url_bad("http://host:99999/")
+    t_url_bad("http://host:abc/")
+    t_url_bad("http://host:80x/")
+    t_url_bad("http://host:/")
+    t_url_bad("http://user@host/")
+    t_url_bad("http://ho st/")
+    t_url_bad("")
 }
 
 test "the GET request matches the wire format" {
@@ -102,17 +115,38 @@ test "the GET request matches the wire format" {
 }
 
 test "redirect locations resolve against the base" {
-    let base: (str, u16, str) = ("example.com", 80, "/old/page")
+    let base: (bool, str, u16, str) = (false, "example.com", 80, "/old/page")
     assert resolve_location(base, "http://other.org/x") == .Some("http://other.org/x")
     assert resolve_location(base, "/new") == .Some("http://example.com/new")
     assert resolve_location(base, "page2") == .Some("http://example.com/old/page2")
     assert resolve_location(base, "") == .None
     assert resolve_location(base, "   ") == .None
-    // an https location stands as it is; the caller reports it unsupported
+    // an https location stands as it is
     assert resolve_location(base, "https://x.org/") == .Some("https://x.org/")
-    let base2: (str, u16, str) = ("10.0.2.2", 8080, "/")
+    let base2: (bool, str, u16, str) = (false, "10.0.2.2", 8080, "/")
     assert resolve_location(base2, "/x") == .Some("http://10.0.2.2:8080/x")
     assert resolve_location(base2, "y") == .Some("http://10.0.2.2:8080/y")
+}
+
+test "redirect locations handle protocol, query and dot-dot" {
+    // protocol-relative: the scheme comes from the page
+    let http_base: (bool, str, u16, str) = (false, "example.com", 80, "/a/b")
+    assert resolve_location(http_base, "//other.org/p") == .Some("http://other.org/p")
+    let https_base: (bool, str, u16, str) = (true, "example.com", 443, "/a/b")
+    assert resolve_location(https_base, "//other.org/p") == .Some("https://other.org/p")
+    assert resolve_location(https_base, "/x") == .Some("https://example.com/x")
+    // a query replaces the old one
+    assert resolve_location(http_base, "?q=2") == .Some("http://example.com/a/b?q=2")
+    let qbase: (bool, str, u16, str) = (false, "example.com", 80, "/a/b?old=1")
+    assert resolve_location(qbase, "?q=2") == .Some("http://example.com/a/b?q=2")
+    // dot-dot goes up, never above the root
+    assert resolve_location(http_base, "../c") == .Some("http://example.com/c")
+    assert resolve_location(http_base, "../../c") == .Some("http://example.com/c")
+    assert resolve_location(http_base, "../../../c") == .Some("http://example.com/c")
+    assert resolve_location(http_base, "./c") == .Some("http://example.com/a/c")
+    // the port joins the host when it is not the default
+    let pbase: (bool, str, u16, str) = (true, "10.0.2.2", 8443, "/")
+    assert resolve_location(pbase, "/x") == .Some("https://10.0.2.2:8443/x")
 }
 
 test "the parser reads status and headers whatever their case" {

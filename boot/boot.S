@@ -184,7 +184,7 @@ irq_ignore:
     iretq
 
 // ---- the hardware primitives Blood calls (extern service Hw) -----------------
-.global hw_outb, hw_inb, hw_outw, hw_inw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy, hw_load, hw_store
+.global hw_outb, hw_inb, hw_outw, hw_inw, hw_inl, hw_outl, hw_ticks, hw_key, hw_wait, hw_idt_load, hw_vector, hw_tsc, hw_cpuid, hw_mouse, hw_copy, hw_load, hw_store, hw_rdrand, hw_rdrand_out, hw_stack_used, hw_stack_peak, hw_stack_reset
 hw_outb:  mov %edi, %edx; mov %esi, %eax; outb %al, %dx; ret
 hw_inb:   mov %edi, %edx; xor %eax, %eax; inb %dx, %al; ret
 hw_outw:  mov %edi, %edx; mov %esi, %eax; outw %ax, %dx; ret
@@ -249,6 +249,31 @@ hw_idt_load:                           // (table address): load it, enable inter
     add $16, %rsp
     sti
     ret
+hw_rdrand:                             // one RDRAND word into the fixed slot below;
+    push %rbx                          // eax = 1 when it came, 0 when the CPU kept refusing
+    mov $32, %ecx
+1:  rdrand %rax
+    jnc 2f
+    mov %rax, rdrand_slot(%rip)
+    mov $1, %eax
+    pop %rbx
+    ret
+2:  pause
+    dec %ecx
+    jnz 1b
+    xor %eax, %eax
+    pop %rbx
+    ret
+hw_rdrand_out: mov rdrand_slot(%rip), %rax; ret
+hw_stack_used:                         // bytes of the kernel stack in use right now, and the peak ever
+    lea stack_top(%rip), %rax
+    sub %rsp, %rax
+    cmp stack_peak(%rip), %rax
+    jbe 1f
+    mov %rax, stack_peak(%rip)
+1:  ret
+hw_stack_peak: mov stack_peak(%rip), %rax; ret
+hw_stack_reset: movq $0, stack_peak(%rip); ret
 
 // ---- setjmp/longjmp, which Blood uses to unwind out of a trap ----------------
 .global _setjmp, _longjmp
@@ -300,6 +325,8 @@ tss:
     .skip 58                           // ist2-7, reserved
     .word 104                          // no I/O permission map
 ticks: .quad 0
+rdrand_slot: .quad 0
+stack_peak: .quad 0
 key_head: .long 0
 key_tail: .long 0
 mouse_head: .long 0

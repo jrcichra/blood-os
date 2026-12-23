@@ -1,0 +1,394 @@
+/// Tests for the HTTPS client. Everything runs against the vendored `tls` library's own
+/// server side in memory — no hardware, no network — and every certificate comes from the
+/// test PKI compiled into `secure.blood`, never from the public roots: checking is never
+/// switched off here, so these tests exercise it. The expected failures are checked by
+/// their reason.
+namespace bloodos.secure
+
+// ---- the test PKI and the in-memory server --------------------------------------
+//
+// Moved here from `secure.blood` so that no private key and no test certificate is
+// part of the kernel image; the image only ever carries `public_roots()`.
+
+// ---- the test PKI the demo and the tests use --------------------------------------
+
+/// Test root CA the tests and the demo trust (RSA-2048, 2020..2035), /tmp/pki/testroot.pem
+pub const TEST_ROOT_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIC1jCCAb6gAwIBAgIBATANBgkqhkiG9w0BAQsFADAcMRowGAYDVQQDDBFCbG9v
+ZE9TIFRlc3QgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBwx
+GjAYBgNVBAMMEUJsb29kT1MgVGVzdCBSb290MIIBIjANBgkqhkiG9w0BAQEFAAOC
+AQ8AMIIBCgKCAQEAvI2zaPsVsg8d5145XnGAneW8gfMQjgH37gZK3ukDLtWBjG2c
+9mN/VnDrfmHWAQCymuKVi1f+fYgswbsQ/o1QNkyoIBNVo3hzZWz6U7l01yN3DH6i
+Q1jsNr2rrM3olUyoUAnO//yZcYkpQcJ3dOPxmODH5+HoGGDTG9/kQG9ugCl5rp0o
+0Fpfi4lPISd/DFyH5022M/nM/IbXJu86aUvzrv5h/GIBWbmRr/y86XMMYj0+aiBf
+dDXq3zJS1xaBOaziDiq+GDr6W8Bes/B9g8CcWVXZqE9ivkQxBAHoxCkOAO4EGRqn
+f18RpPtE7eUaMSVa/Lc6TftklqnU3GddLgpfpQIDAQABoyMwITAPBgNVHRMBAf8E
+BTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEACUgdrJ7j
+R6flv+5haELHTfjyG0X44CAH4OWWjgpNvBbPayr3XSnKJAx1QlfPbZBMMVaN4Jhy
+UMUVG20j/xoJbwFBCrEw1szm8QvUUI7yfJbLMnkB49CVb0JtLh5Y7cybfun5QMgq
+wBNu0EAY9Y8Oq4WM3Llva7mmrghZVojXzzUtJhV5pak1WFJczcadJMGkczB7bmn4
+wmlH/GKzSIWCUXMJGF5MsagLkqRWAugauk+T00unUcbTvwEe92KpoIMIL/QSLmj0
+3qxMwFhnE9r9pp3DHgMqnyO0Ny/yp88o7nio/t5DGGB50AYuweNr/lsjZ+4CJiwZ
+l+eVtnSjSJ+dnQ==
+-----END CERTIFICATE-----
+"""
+
+
+/// Test leaf for test.example, signed by TEST_ROOT_PEM (Ed25519), /tmp/pki/leaf.pem
+pub const TEST_LEAF_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIB4zCBzKADAgECAgECMA0GCSqGSIb3DQEBCwUAMBwxGjAYBgNVBAMMEUJsb29k
+T1MgVGVzdCBSb290MB4XDTIwMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFzEV
+MBMGA1UEAwwMdGVzdC5leGFtcGxlMCowBQYDK2VwAyEANyyGIGx4zqJH81YObgx7
+K6Zu5vk3Ij6bWOH4Tq10vFWjMDAuMBcGA1UdEQQQMA6CDHRlc3QuZXhhbXBsZTAT
+BgNVHSUEDDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEABKDGrqzYkWnR
+PrC3ttHsI8WTNXKqRVoeRmLxxAVG3b//M/aDBwkgZ+p57+uMvSdb7kmoHCg54vMI
+NFENAokQtQVtmYKxaQnJvsD7TXxt17g5Rmn7fNJln0xj/HpXp6Hg8tHKlG3DyLcq
++fZ74Guk302sIt8VsCeBMje1buv7HZn6VGKmlZzggwVartBmzU1qP2AgnsHi6IDz
+EDyXVuBFZSQhRoA61pAd/9yTXHq78XpdY1W+eICfUIfIUjlMai2aRx1m37pjqgn1
+oe3MsDuDqMno63tSa+lt8qNlg3Q/RUt1INPzTDJ4BaDPMD/1weji4U28EzkxAgbl
+lRzDj4HRTw==
+-----END CERTIFICATE-----
+"""
+
+
+/// The test leaf's key (Ed25519 PKCS#8), /tmp/pki/leaf_key.pem
+pub const TEST_LEAF_KEY_PEM: str = """
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAITLv0Y3Bv/7VA9Bflh4LhJyGls96JX1Gx5fF7jZWsu
+-----END PRIVATE KEY-----
+"""
+
+
+/// Test leaf expired 2021-01-01, signed by TEST_ROOT_PEM, /tmp/pki/expired.pem
+pub const TEST_EXPIRED_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIB6TCB0qADAgECAgEDMA0GCSqGSIb3DQEBCwUAMBwxGjAYBgNVBAMMEUJsb29k
+T1MgVGVzdCBSb290MB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowGjEY
+MBYGA1UEAwwPZXhwaXJlZC5leGFtcGxlMCowBQYDK2VwAyEANyyGIGx4zqJH81YO
+bgx7K6Zu5vk3Ij6bWOH4Tq10vFWjMzAxMBoGA1UdEQQTMBGCD2V4cGlyZWQuZXhh
+bXBsZTATBgNVHSUEDDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEAOAhS
+9Oitaodx1wgr45Ok4KIP8WmGXn+4zRsxPKsdqRx+/9zFu/WS/TLYlw6sFZFCtBb2
+i6d7NJNcNV9sJJY84o5rjEcFBuIJTm+7YuZTN5zJ6ssa76CmBsRwdWWwNygaDKJa
+OR6aKE+c4ECSJAYwkWhVH5CDy7ysjNgd2vBg4a59y0FEcYl5isfbpZLdeyz3IIUx
+h3MzlUTI2Pyddu2S3UahP66pcquO9sYfxXyS/cdfcRTKpfpRr+5UjhXODvPQL5Em
+kXNrBSADAn9Bo/fBQx0YT/bix5sLA6cgo/YMtWI3LTThlwKillMtfc8E0p673gtU
+QyCy2bXijh4hSllsSg==
+-----END CERTIFICATE-----
+"""
+
+
+/// Test leaf whose SAN is only wronghost.example, signed by TEST_ROOT_PEM, /tmp/pki/wronghost.pem
+pub const TEST_WRONGHOST_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIB7TCB1qADAgECAgEEMA0GCSqGSIb3DQEBCwUAMBwxGjAYBgNVBAMMEUJsb29k
+T1MgVGVzdCBSb290MB4XDTIwMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowHDEa
+MBgGA1UEAwwRd3Jvbmdob3N0LmV4YW1wbGUwKjAFBgMrZXADIQA3LIYgbHjOokfz
+Vg5uDHsrpm7m+TciPptY4fhOrXS8VaM1MDMwHAYDVR0RBBUwE4IRd3Jvbmdob3N0
+LmV4YW1wbGUwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDQYJKoZIhvcNAQELBQADggEB
+ALcIoMhLgZdyXVzS22nsm/q3ww9UL04mzB6blxZyhnZLXRslkjMPlWiTk7yOMRQ9
+yVxV+/mn9S9ZWKUQZC8z+NV2zIk0HAwGidvz9nMM/SLY5d52ebN2W92MYzVhS+xN
+pImBp31pjebMVr6uo/D0Wx2fwtjGbF9JjzuAyJ8/dO1Ad0tfDhGtlY6HilJMPgoI
+jKnSSgz24bJ3k1cfX25Y/5cms6WJDwn1bPeaIv1ldP+DktHIIUgjerFpjI5p9WBq
+WdKNJfYnAiUykJwya6ZzK590GJ0HbqucRCCL024Z6AUDFh7s9QjYxeqfAxL2c7+j
+rISoHdflT68A5oyc0huPSlA=
+-----END CERTIFICATE-----
+"""
+
+
+/// Unrelated self-signed test root (Ed25519), /tmp/pki/otherroot.pem
+pub const OTHER_ROOT_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIBDTCBwKADAgECAgEBMAUGAytlcDAeMRwwGgYDVQQDDBNVbnJlbGF0ZWQgVGVz
+dCBSb290MB4XDTIwMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowHjEcMBoGA1UE
+AwwTVW5yZWxhdGVkIFRlc3QgUm9vdDAqMAUGAytlcAMhAIDuforATI9UQjBdG8c8
+q/hh9+UVBeZJ3dkNg2Ow5Fn+oyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB
+/wQEAwIBBjAFBgMrZXADQQA4fmQyHk9qE0Y9uexdJx/UhbFv0SRk2N3cxJTM5+NY
+AStOraHqnkh5Xg8wtswENNphgUo3JLJyMTdn8PfbAEgN
+-----END CERTIFICATE-----
+"""
+
+/// The in-memory server the demo and the tests handshake against: the built-in test
+/// leaf (SAN `test.example`) signed by `TEST_ROOT_PEM`, with its Ed25519 key.
+pub fn test_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let id = tls.ServerIdentity.from_pem(std.bytes.of_str(TEST_LEAF_PEM).view_of(), std.bytes.of_str(TEST_LEAF_KEY_PEM).view_of(), ["test.example"])?
+    let ids: Vec<tls.ServerIdentity> = Vec.new()
+    ids.push(id)
+    tls.TlsServer.from_config(tls.ServerConfig { identities: ids })?
+}
+
+/// The same fresh random bytes every time: a handshake is deterministic under a seed, and
+/// the tests replay recorded server bytes against a client with the same seed.
+priv const SEED: [u8; 32] = [0xA5u8; 32]
+priv const SSEED: [u8; 32] = [0x5Au8; 32]
+/// 2026-12-23: inside every test certificate's validity except the expired one's.
+priv const NOW_S: i64 = 1797984000
+
+/// A state in words, so a failed assertion prints the reason, not just the variant.
+priv fn show(st: State) -> str {
+    match st {
+        .Handshaking => "Handshaking",
+        .Open => "Open",
+        .Closed => "Closed",
+        .Failed { reason } => "Failed: $reason",
+    }
+}
+
+/// Drive a client and an in-memory server presenting chain/key to host. Stops when the
+/// client fails, the server establishes, or the exchanges run out. Returns the client's
+/// final state and every byte the server sent.
+priv fn record_exchange(host: str, chain: str, key: str, roots_pem: str) -> (State, std.bytes.Bytes) fails { tls.Error, tls.ServerConfigError } {
+    let roots = store_of(roots_pem)?
+    let id = tls.ServerIdentity.from_pem(std.bytes.of_str(chain).view_of(), std.bytes.of_str(key).view_of(), [host.clone()])?
+    let ids: Vec<tls.ServerIdentity> = [id]
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: ids })?
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let result = loop (sh: Option<tls.ServerHandshake> = .None, c: Client = start(host, SEED, now, move roots), s2c: std.bytes.Bytes = std.bytes.Bytes.new(), cap: std.bytes.Bytes = std.bytes.Bytes.new(), c2s: std.bytes.Bytes = std.bytes.Bytes.new(), rounds: u64 = 0) {
+        if rounds > 64 {
+            kill(c)
+            match sh { .Some(hs) => { let _at = hs.abort() }, .None => () }
+            server.close()
+            break (.Failed { reason: "deadlock" }, cap)
+        }
+        if state(c) is .Failed {
+            let st = state(c)
+            kill(c)
+            match sh { .Some(hs) => { let _at = hs.abort() }, .None => () }
+            server.close()
+            break (st, cap)
+        }
+        c = feed(c, s2c.view_of())
+        s2c.clear()
+        c = wire_into(c, mut c2s)
+        let srv: tls.ServerHandshake = match sh {
+            .None => server.handshake(SSEED),
+            .Some(hs) => hs,
+        }
+        let outcome = try { srv.step(mut c2s, mut s2c)? } catch { err => {
+            // The server refused. The client's own verdict is the answer when it already
+            // has one; otherwise the server's failure is.
+            server.close()
+            if state(c) is .Failed {
+                let st = state(c)
+                kill(c)
+                break (st, cap)
+            }
+            let fed = feed(c, s2c.view_of())
+            let st = state(fed)
+            kill(fed)
+            break (match st { .Failed { .. } => st, waiting => .Failed { reason: tls_reason(err) } }, cap)
+        } }
+        match outcome {
+            tls.ServerProgress.Established { session, .. } => {
+                session.abort()
+                server.close()
+                let st = state(c)
+                kill(c)
+                break (st, cap)
+            }
+            tls.ServerProgress.NeedMore { hs: next } => {
+                cap.push_bytes(s2c.view_of())
+                let again: u64 = rounds + 1
+                continue(.Some(next), c, s2c, cap, c2s, again)
+            }
+        }
+    }
+    result
+}
+
+/// The same exchange, but it hands back the live pair: the client, open, and the server's
+/// session, so a test can carry application data both ways.
+priv fn pair_open(host: str, chain: str, key: str, roots_pem: str) -> (Client, tls.Session) fails { tls.Error, tls.ServerConfigError } {
+    let roots = store_of(roots_pem)?
+    let id = tls.ServerIdentity.from_pem(std.bytes.of_str(chain).view_of(), std.bytes.of_str(key).view_of(), [host.clone()])?
+    let ids: Vec<tls.ServerIdentity> = [id]
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: ids })?
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let result = loop (sh: Option<tls.ServerHandshake> = .None, c: Client = start(host, SEED, now, move roots), s2c: std.bytes.Bytes = std.bytes.Bytes.new(), c2s: std.bytes.Bytes = std.bytes.Bytes.new(), rounds: u64 = 0) {
+        if rounds > 64 {
+            server.close()
+            kill(c)
+            match sh { .Some(hs) => { let _at = hs.abort() }, .None => () }
+            fail tls.Error.Truncated { at: tls.Phase.Finished }
+        }
+        c = feed(c, s2c.view_of())
+        s2c.clear()
+        c = wire_into(c, mut c2s)
+        let srv: tls.ServerHandshake = match sh {
+            .None => server.handshake(SSEED),
+            .Some(hs) => hs,
+        }
+        let outcome: Option<tls.ServerProgress> = try { Option.Some(srv.step(mut c2s, mut s2c)?) } catch { err => {
+            server.close()
+            kill(c)
+            fail err
+        } }
+        match outcome {
+            .Some(tls.ServerProgress.Established { session, .. }) => { server.close(); break (c, session) }
+            .Some(tls.ServerProgress.NeedMore { hs: next }) => {
+                let again: u64 = rounds + 1
+                continue(.Some(next), c, s2c, c2s, again)
+            }
+            .None => {
+                server.close()
+                kill(c)
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+            }
+        }
+    }
+    result
+}
+
+test "an in-memory handshake opens the session and carries data both ways" {
+    let (c0, srv_sess) = pair_open("test.example", TEST_LEAF_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_PEM)?
+    assert state(c0) == .Open
+    // Client to server: seal "ping", hand the record over, the server opens it.
+    let c1 = send(c0, std.bytes.of_str("ping").view_of())
+    let wire = std.bytes.Bytes.new()
+    let c1 = wire_into(c1, mut wire)
+    let s_rx = std.bytes.Bytes.new()
+    s_rx.push_bytes(wire.view_of())
+    let s_plain = std.bytes.Bytes.new()
+    let s_tx = std.bytes.Bytes.new()
+    let opened = try { srv_sess.open(mut s_rx, mut s_plain, mut s_tx)? } catch { err => { srv_sess.abort(); kill(c1); fail err } }
+    assert opened is .Data
+    assert (s_plain.to_str() ?? "") == "ping"
+    // Server to client: seal "pong", feed it to the client, it decrypts.
+    s_tx.reserve(tls.sealed_len(4))
+    let sealed = try { srv_sess.seal(std.bytes.of_str("pong").view_of(), mut s_tx)? } catch { err => { srv_sess.abort(); kill(c1); fail err } }
+    let _ = sealed
+    let c2 = feed(c1, s_tx.view_of())
+    let plain = std.bytes.Bytes.new()
+    let c2 = plain_into(c2, mut plain)
+    assert (plain.to_str() ?? "") == "pong"
+    // The client closes politely; the server hears close_notify and nothing after.
+    let c3 = close(c2)
+    let wire2 = std.bytes.Bytes.new()
+    let c3 = wire_into(c3, mut wire2)
+    let s_rx2 = std.bytes.Bytes.new()
+    s_rx2.push_bytes(wire2.view_of())
+    let s_plain2 = std.bytes.Bytes.new()
+    let s_tx2 = std.bytes.Bytes.new()
+    let opened2 = try { srv_sess.open(mut s_rx2, mut s_plain2, mut s_tx2)? } catch { err => { srv_sess.abort(); kill(c3); fail err } }
+    assert opened2 is .PeerClosed
+    // Clean up: the server answers, the client is wiped, the exchange is over.
+    srv_sess.close_notify(mut s_tx2)
+    kill(c3)
+}
+
+test "a wrong host name is refused by name, not by chain" {
+    // The server presents a leaf whose SAN is only wronghost.example; the client asked
+    // for test.example, so the chain verifies but the name does not match.
+    let (st, _) = record_exchange("test.example", TEST_WRONGHOST_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_PEM)?
+    let words = show(st)
+    assert words.contains("NameMismatch")
+}
+
+test "an expired certificate is refused" {
+    // notAfter is 2021-01-01 and the client judges at 2026-12-23.
+    let (st, _) = record_exchange("expired.example", TEST_EXPIRED_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_PEM)?
+    let words = show(st)
+    assert words.contains("Expired")
+}
+
+test "a certificate from an unknown root is refused" {
+    // The leaf is signed by the test root, but the client only trusts an unrelated one.
+    let (st, _) = record_exchange("test.example", TEST_LEAF_PEM, TEST_LEAF_KEY_PEM, OTHER_ROOT_PEM)?
+    let words = show(st)
+    assert words.contains("UnknownIssuer")
+}
+
+test "every truncation of the server stream ends the handshake failed" {
+    let (_, stream) = record_exchange("test.example", TEST_LEAF_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_PEM)?
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let n = stream.len()
+    for k in 0..n {
+        let roots = store_of(TEST_ROOT_PEM)?
+        let c = start("test.example", SEED, now, move roots)
+        // The first k bytes arrive, then the transport ends.
+        let fed = feed(c, stream.view_of()[0..k])
+        let done = eof(fed)
+        let words = show(state(done))
+        kill(done)
+        // A cut stream never opens: it ends waiting, and eof names the wait.
+        assert words.contains("transport ended")
+    }
+}
+
+test "every corrupted byte of the server stream ends the handshake failed" {
+    let (_, stream) = record_exchange("test.example", TEST_LEAF_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_PEM)?
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let n = stream.len()
+    for i in 0..n {
+        let bad: Vec<u8> = std.slice.to_vec(stream.view_of())
+        bad[i] = bad[i] ^ 0x01
+        let roots = store_of(TEST_ROOT_PEM)?
+        let c = start("test.example", SEED, now, move roots)
+        let fed = feed(c, bad.view_of())
+        let done = eof(fed)
+        let words = show(state(done))
+        kill(done)
+        // One flipped bit never opens a session: it is a broken protocol rule, a fatal
+        // alert, or — in the record header's version and length bytes, which no record
+        // authenticates — a stream that ends waiting or an open session cut at eof.
+        assert words.starts_with("Failed:")
+        assert words.contains("broke the protocol") || words.contains("fatal alert") || words.contains("transport ended")
+    }
+}
+
+/// One step of a wrapping LCG: the fuzz input must never trap.
+@overflow(wrap)
+priv fn next_rand(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+test "random wire bytes never open a session and never trap" {
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    loop (i: u64 = 0) {
+        if i >= 64 { break }
+        // A deterministic stand-in for hostile TCP input.
+        let buf = std.bytes.Bytes.new()
+        let x: u64 = 0x12345678 + i * 7919
+        for _ in 0..96 {
+            x = next_rand(x)
+            buf.push_byte((x >> 33).to_u8())
+        }
+        let roots = store_of(TEST_ROOT_PEM)?
+        let c = start("test.example", SEED, now, move roots)
+        let fed = feed(c, buf.view_of())
+        let done = eof(fed)
+        let st = state(done)
+        kill(done)
+        assert st is .Failed { .. }
+        continue(i + 1)
+    }
+}
+
+test "the compiled-in public roots parse" {
+    let store = public_roots()?
+    assert tls.TrustStore.len(store) == 11
+    assert tls.TrustStore.skipped(store) == 0
+    assert ROOT_NAMES.len() == 11
+}
+
+test "a host name the library cannot use fails the client without trapping" {
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    for host in ["", "a b", "-x"] {
+        let c = start(host, SEED, now, store_of(TEST_ROOT_PEM)?)
+        let st = show(state(c))
+        kill(c)
+        assert st.contains("host name")
+    }
+}
+
+test "sending before the handshake is open leaves the client waiting" {
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let c = start("test.example", SEED, now, store_of(TEST_ROOT_PEM)?)
+    let c2 = send(c, std.bytes.of_str("x").view_of())
+    assert state(c2) == .Handshaking
+    kill(c2)
+}
+test "the built-in test server handshakes in memory" {
+    let now = std.time.Timestamp { ns: NOW_S * 1000000000 }
+    let rounds = in_memory(test_server()?, "test.example", SEED, SSEED, now, store_of(TEST_ROOT_PEM)?)?
+    assert rounds > 0
+}

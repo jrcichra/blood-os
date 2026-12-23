@@ -3,7 +3,7 @@
 # make test   unit tests, then boot it headless and drive the shell over serial
 BLOOD ?= $(or $(shell command -v blood),$(HOME)/.blood/bin/blood)
 B := build
-QEMU_ARGS := -m 128 -kernel $(B)/bloodos.elf -no-reboot $(if $(wildcard /dev/kvm),-accel kvm) -accel tcg
+QEMU_ARGS := -m 128 -kernel $(B)/bloodos.elf -no-reboot $(if $(wildcard /dev/kvm),-accel kvm -cpu host,-cpu max) -accel tcg
 CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-avx -Wall -Wextra
 
 all: $(B)/bloodos.elf
@@ -44,6 +44,7 @@ qemu-image:
 test: all
 	BLOOD_CPU=generic $(BLOOD) test
 	sh test/boot.sh session
+	sh test/boot.sh net
 	sh test/boot.sh crash 6
 	sh test/persist.sh
 

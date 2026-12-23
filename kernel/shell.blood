@@ -156,6 +156,38 @@ priv fn System.shutdown(mut sys: System, power: bool, cmd: str) -> () needs { bl
     if power { bloodos.hw.poweroff() } else { bloodos.hw.reboot() }
 }
 
+/// Prints the machine's addresses.
+priv fn System.show_net(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    sys.screen.println("mac ${sys.online.mac_text()}")
+    sys.screen.println("ip ${bloodos.net.ip_text(sys.online.net.ip)}")
+    sys.screen.println("mask ${bloodos.net.ip_text(sys.online.net.mask)}")
+    sys.screen.println("gateway ${bloodos.net.ip_text(sys.online.net.gateway)}")
+    sys.screen.println("dns ${bloodos.net.ip_text(sys.online.net.dns)}")
+}
+
+/// Resolves and pings HOST, reporting the round trip or the reason.
+priv fn System.do_ping(mut sys: System, host: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    match sys.online.resolve(host) {
+        .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
+        .Ok(ip) => match sys.online.ping(ip) {
+            .Ok(ms) => sys.screen.println("$host replied in $ms ms"),
+            .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
+        },
+    }
+}
+
+/// Text safe for the serial console: control characters other than newline and
+/// tab are removed, because the console would pass them to the user's real
+/// terminal.
+priv fn console_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\t' || (c >= 32 && c != 127) { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
 /// Runs one command line and records it.
 pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let (cmd, rest) = split(line)
@@ -237,16 +269,15 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         "net" => {
             if !sys.online_ready() {
                 sys.screen.color(.LightRed, "net: no network card\n")
-            } else {
-                if !sys.online.has_address() {
-                    sys.screen.println("no address yet; asking for one (Esc to stop)")
-                    if sys.online.start() is .Err(msg) { sys.screen.color(.LightRed, "net: $msg\n") }
+            } else if !sys.online.has_address() {
+                sys.screen.println("no address yet; asking for one (Esc to stop)")
+                if sys.online.start() is .Err(msg) {
+                    sys.screen.color(.LightRed, "net: $msg\n")
+                } else {
+                    sys.show_net()
                 }
-                sys.screen.println("mac ${sys.online.mac_text()}")
-                sys.screen.println("ip ${bloodos.net.ip_text(sys.online.net.ip)}")
-                sys.screen.println("mask ${bloodos.net.ip_text(sys.online.net.mask)}")
-                sys.screen.println("gateway ${bloodos.net.ip_text(sys.online.net.gateway)}")
-                sys.screen.println("dns ${bloodos.net.ip_text(sys.online.net.dns)}")
+            } else {
+                sys.show_net()
             }
         }
         "ping" => {
@@ -254,18 +285,15 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                 sys.screen.println("usage: ping HOST")
             } else if !sys.online_ready() {
                 sys.screen.color(.LightRed, "ping: no network card\n")
+            } else if !sys.online.has_address() {
+                sys.screen.println("no address yet; asking for one (Esc to stop)")
+                if sys.online.start() is .Err(msg) {
+                    sys.screen.color(.LightRed, "ping: $msg\n")
+                } else {
+                    sys.do_ping(rest)
+                }
             } else {
-                if !sys.online.has_address() {
-                    sys.screen.println("no address yet; asking for one (Esc to stop)")
-                    if sys.online.start() is .Err(msg) { sys.screen.color(.LightRed, "ping: $msg\n") }
-                }
-                match sys.online.resolve(rest) {
-                    .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
-                    .Ok(ip) => match sys.online.ping(ip) {
-                        .Ok(ms) => sys.screen.println("$rest replied in $ms ms"),
-                        .Err(msg) => sys.screen.color(.LightRed, "ping: $msg\n"),
-                    },
-                }
+                sys.do_ping(rest)
             }
         }
         "get" => {
@@ -276,13 +304,22 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                 sys.screen.color(.LightRed, "get: no network card\n")
             } else {
                 match sys.online.http_get(url) {
-                    .Ok(body) => {
+                    .Ok(pair) => {
+                        let code = pair.0
+                        let body = pair.1
                         // the file system keeps text; binary bodies are reported, not mangled
                         let text = std.text.from_utf8_slice(body.view_of()) ?? ""
                         let binary = body.len() > 0 && text.len() == 0
+                        if code != 200 { sys.screen.println("HTTP $code") }
                         if file.len() == 0 {
                             if binary { sys.screen.color(.LightRed, "get: binary response, ${body.len()} bytes, not shown\n") }
-                            else { sys.screen.print(text); if !text.ends_with("\n") { sys.screen.print("\n") } }
+                            else {
+                                // the serial console would pass control characters on to the
+                                // user's real terminal, so they are removed here
+                                let shown = console_text(text)
+                                sys.screen.print(shown)
+                                if !shown.ends_with("\n") { sys.screen.print("\n") }
+                            }
                         } else {
                             if binary { sys.screen.color(.LightRed, "get: binary response, cannot save\n") }
                             else {
