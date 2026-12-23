@@ -100,7 +100,7 @@ start_mitm() { # start_mitm MODE SERVER_PORT
 stop_server() {
     kill "$(cat "$PIDF")" 2>/dev/null
     wait "$(cat "$PIDF")" 2>/dev/null
-    rm -f "$PIDF"
+    rm -f "${PIDF:?}"
 }
 
 run_harness() { # run_harness [HOST] [MODE]
@@ -224,7 +224,7 @@ mitm_case() { # mitm_case NAME MODE EXPECT_FN
             "$3"
             kill "$(cat "$PIDF")" 2>/dev/null
             wait "$(cat "$PIDF")" 2>/dev/null
-            rm -f "$PIDF"
+            rm -f "${PIDF:?}"
         else
             note "mitm $2 did not come up"
             fails=$((fails + 1))

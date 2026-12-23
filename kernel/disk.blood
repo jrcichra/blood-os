@@ -450,6 +450,26 @@ priv fn is_blank(st: State) -> bool needs { bloodos.hw.Hw } {
     true
 }
 
+/// True when the first MiB of the disk is entirely zero: the region where
+/// every partition table and filesystem header lives. A disk with foreign
+/// content must stay untouched; only a blank top allows a takeover.
+pub fn blank_top(st: State) -> bool needs { bloodos.hw.Hw } {
+    let limit = st.sectors
+    let total = if limit < 2048 { limit } else { 2048 }
+    if total == 0 { return false }
+    let buf: Vec<u8> = Vec.with_capacity(MAX_RUN * bloodos.store.SECTOR)
+    let lba: u64 = 0
+    while lba < total {
+        let n = if total - lba > MAX_RUN { MAX_RUN } else { total - lba }
+        buf.clear()
+        if !read_run(lba, n, limit, mut buf) { return false }
+        let have = if buf.len() > n * bloodos.store.SECTOR { n * bloodos.store.SECTOR } else { buf.len() }
+        for i in 0..have { if buf[i] != 0 { return false } }
+        lba += n
+    }
+    true
+}
+
 /// Writes tree `f` into slot `target` with sequence `seq`: data sectors first,
 /// header last (the commit point), then a flush. Never touches the other slot.
 priv fn write_tree(mut st: State, target: u64, seq: u64, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
@@ -541,6 +561,9 @@ pub fn save(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
 /// header so an old slot can never win a pick again. Bypasses the Empty or
 /// Foreign verdict on purpose.
 pub fn format(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
+    // A foreign disk stays untouched unless the top MiB, where every header
+    // lives, is entirely zero.
+    if st.status == .Foreign && !blank_top(st) { return false }
     st.slot_sectors = geometry(st.sectors)
     if st.slot_sectors == 0 { return false }
     // A header that does not parse can never win, so only parseable headers

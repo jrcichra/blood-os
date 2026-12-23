@@ -1,11 +1,50 @@
-/// Graphics mode, through the Bochs/QEMU display adapter (`-vga std`).
+/// Graphics mode. The boot loader may already have chosen a VBE mode and left
+/// the framebuffer, its pitch and the size in the multiboot information block;
+/// then there is nothing to program. Otherwise the Bochs/QEMU adapter is
+/// programmed as before (`-vga std`), and when neither is there the caller
+/// stays in text mode.
 namespace bloodos.display
 
-pub const WIDTH: u64 = 1024
-pub const HEIGHT: u64 = 768
+/// Where to draw and how: the geometry open() settles on.
+pub struct Geo {
+    pub at: u64
+    pub pitch: u64
+    pub w: u64
+    pub h: u64
+}
 
 /// The adapter's PCI ID: device 1111, vendor 1234.
 const ADAPTER: u32 = 0x11111234
+
+// The loader's video fields in the information block: mode number, framebuffer
+// address (low and high), pitch, width, height, bits per pixel and the copy of
+// the text-mode font.
+const M_MODE: u64 = 80
+const M_FBLO: u64 = 88
+const M_FBHI: u64 = 92
+const M_PITCH: u64 = 96
+const M_WIDTH: u64 = 100
+const M_HEIGHT: u64 = 104
+const M_BPP: u64 = 108
+const M_GLYPH: u64 = 112
+// The loader stamps its own magic into the block: GRUB and QEMU's -kernel fill
+// the standard fields differently, and field 112 is not a font in either of
+// theirs, so the video fields below are trusted only behind this magic.
+const M_MAGIC: u64 = 116
+const LOADER_MAGIC: u64 = 0x424C4F53
+
+// What a graphics mode may be: exactly 32 bits per pixel, and no more than
+// 2560x1600, which is as much as the desktop ever draws.
+const MAX_W: u64 = 2560
+const MAX_H: u64 = 1600
+
+fn u32_at(info: u64, off: u64) -> u64 needs { std.Unsafe } {
+    if info == 0 { 0 } else { std.ffi.Ptr.from_raw<u32>(info).read_at(off / 4).to_u64() }
+}
+
+fn u16_at(info: u64, off: u64) -> u64 needs { std.Unsafe } {
+    if info == 0 { 0 } else { std.ffi.Ptr.from_raw<u16>(info).read_at(off / 2).to_u64() }
+}
 
 priv fn reg(index: u16, value: u16) -> () needs { bloodos.hw.Hw } {
     bloodos.hw.Hw.outw(0x1CE, index)
@@ -13,7 +52,16 @@ priv fn reg(index: u16, value: u16) -> () needs { bloodos.hw.Hw } {
 }
 
 /// Reads the 8x16 font the BIOS loaded for text mode. Call before `open`.
-pub fn font() -> Vec<u8> needs { bloodos.hw.Hw, std.Unsafe } {
+pub fn font(info: u64) -> Vec<u8> needs { bloodos.hw.Hw, std.Unsafe } {
+    // A graphics mode chosen before the kernel started means the glyph plane
+    // is already the framebuffer: take the copy the loader made.
+    if info != 0 && ours(info) && u16_at(info, M_MODE) != 0 {
+        // Field 112 holds the address of the loader's copy of the font.
+        let rows = std.ffi.Ptr.from_raw<u8>(u32_at(info, M_GLYPH))
+        let out = Vec.with_capacity<u8>(4096)
+        for i in 0..4096u64 { out.push(rows.read_at(i)) }
+        return out
+    }
     // Point the CPU at plane 2, where text mode keeps its glyphs, then put it back.
     let seq = [(2u8, 4u8), (4, 7)]
     let gfx = [(4u8, 2u8), (5, 0), (6, 0)]
@@ -28,23 +76,50 @@ pub fn font() -> Vec<u8> needs { bloodos.hw.Hw, std.Unsafe } {
     out
 }
 
-/// Switches to 1024x768 true colour. Returns the framebuffer's address, or
-/// `.None` when there is no such adapter.
-pub fn open() -> Option<u64> needs { bloodos.hw.Hw } {
+/// True when the information block was filled by our own loader: only then
+/// may the video fields and the font copy in it be trusted.
+priv fn ours(info: u64) -> bool needs { std.Unsafe } {
+    info != 0 && u32_at(info, M_MAGIC) == LOADER_MAGIC
+}
+
+/// Switches to the chosen graphics mode, or the loader's one if it chose a
+/// VBE mode. Returns the geometry, or `.None` when there is nothing to show
+/// on and the caller stays in text mode.
+pub fn open(info: u64) -> Option<Geo> needs { bloodos.hw.Hw, std.Unsafe } {
+    if ours(info) && u16_at(info, M_MODE) != 0 {
+        let fb = u32_at(info, M_FBLO)
+        let w = u32_at(info, M_WIDTH)
+        let h = u32_at(info, M_HEIGHT)
+        let pitch = u32_at(info, M_PITCH)
+        // Exactly 32 bits per pixel, a size the desktop covers, a framebuffer
+        // below 4 GiB and big enough to use.
+        if u32_at(info, M_BPP) == 32 && w <= MAX_W && h <= MAX_H
+            && fb != 0 && u32_at(info, M_FBHI) == 0 && w >= 640 && h >= 400 {
+            // A pitch of zero would make every row land on the first one.
+            if pitch == 0 { pitch = w * 4 }
+            return .Some(Geo { at: fb, pitch: pitch, w: w, h: h })
+        }
+    }
     let .Some(slot) = bloodos.hw.pci_find(ADAPTER) else { return .None }
     let at = (bloodos.hw.pci_read(slot, 0x10) & 0xFFFFFFF0).to_u64()
     reg(4, 0)
-    reg(1, WIDTH.to_u16())
-    reg(2, HEIGHT.to_u16())
+    reg(1, 1024u16)
+    reg(2, 768u16)
     reg(3, 32)
     reg(4, 0x41)
-    .Some(at)
+    .Some(Geo { at: at, pitch: 1024 * 4, w: 1024, h: 768 })
 }
 
-/// Copies rows `from..to` of a full-screen picture to the display.
-pub fn show(at: u64, px: [u32], from: u64, to: u64) -> () needs { bloodos.hw.Hw } {
-    let end = if to > HEIGHT { HEIGHT } else { to }
-    if from < end && px.len() >= end * WIDTH {
-        bloodos.hw.Hw.copy(at + from * WIDTH * 4, px[from * WIDTH..end * WIDTH])
+/// Copies rows `from..to` of a full-screen picture to the display. The pitch
+/// need not be the width in bytes: rows are copied one by one.
+pub fn show(g: Geo, px: [u32], from: u64, to: u64) -> () needs { bloodos.hw.Hw } {
+    let end = if to > g.h { g.h } else { to }
+    let y = from
+    while y < end {
+        let row = y * g.w
+        if px.len() >= row + g.w {
+            bloodos.hw.Hw.copy(g.at + y * g.pitch, px[row..row + g.w])
+        }
+        y += 1
     }
 }

@@ -13,7 +13,7 @@ The browser lays pages out with its own CSS engine (blocks, floats, flexbox, gri
 measurements in `test/layout-ref`. Its HTML parser follows the standard, broken markup included, and builds the same tree as
 Chromium for all 242 cases in `test/parse-ref`.
 
-**In progress:** a small JavaScript engine and a boot loader of our own. The goal is an operating
+**In progress:** a small JavaScript engine. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
@@ -33,6 +33,13 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | ![The Files window listing the root in its columns, the demo landscape in Pictures, and two strokes drawn in Paint](docs/files.png) |
 | Editor, Settings and System monitor |
 | ![The Editor with its line numbers and status line, the Settings window with its wallpaper and clock choices, and the System monitor with memory, uptime and the windows' time shares](docs/tools.png) |
+
+## Boot it
+
+`make iso` builds `build/bloodos.iso` and `make usb` builds `build/bloodos-usb.img`, both started by our own BIOS boot loader
+(no GRUB, no UEFI). They are tested in QEMU, with KVM and without, and **not on real hardware**: this is an experiment, so try it
+in a virtual machine first. BloodOS saves files only to a disk of its own or to one that is entirely empty; a disk with
+anything else on it is left alone.
 
 ## How it's made
 

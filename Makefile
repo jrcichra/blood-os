@@ -50,9 +50,77 @@ test: all
 	sh test/boot.sh crash 6
 	sh test/boot.sh quick
 	sh test/getnet.sh
+	sh test/bootiso.sh
 	sh test/persist.sh
 
-clean:
-	rm -rf $(B)
+# ---- boot images: our own loader on a CD or a USB stick -------------------------
+# Everything here is ours: no GRUB. The loader's geometry (where the kernel
+# sits, how many sectors it is, its checksum, where _start is) is generated
+# from the built kernel by tools/mkdefs.py. The ISO takes two passes: the
+# kernel's LBA inside the ISO is only known once the ISO exists, so the loader
+# is rebuilt with it and the ISO is built again; the LBA must not move.
+KERNEL_LBA_USB := 63
 
-.PHONY: all run test clean qemu-image
+.PHONY: iso usb
+
+$(B)/bloodos.bin: $(B)/bloodos64.elf
+	objcopy -O binary $< $@
+	# The loader reads the kernel in 2048-byte chunks, so the image is padded
+	# to a whole number of them: the last chunk is then full and the checksum
+	# covers exactly the bytes that were read.
+	python3 -c "import os,sys; p=sys.argv[1]; n=os.path.getsize(p); m=(n+2047)//2048*2048; open(p,'ab').write(b'\x00'*(m-n))" $@
+
+$(B)/loader-iso.bin: $(B)/bloodos.bin $(B)/bloodos64.elf boot/loader.S tools/mkdefs.py
+	@mkdir -p $(B)/isod
+	python3 tools/mkdefs.py $(B)/bloodos64.elf $(B)/bloodos.bin 0 $(B)/isod/loader_defs.inc 0
+	clang -c -I$(B)/isod boot/loader.S -o $(B)/loader-iso.o
+	ld -n --oformat binary -Ttext=0x8000 -e _loader $(B)/loader-iso.o -o $@
+
+$(B)/loader-usb.bin: $(B)/bloodos.bin $(B)/bloodos64.elf boot/loader.S tools/mkdefs.py
+	@mkdir -p $(B)/usbd
+	python3 tools/mkdefs.py $(B)/bloodos64.elf $(B)/bloodos.bin $(KERNEL_LBA_USB) $(B)/usbd/loader_defs.inc 0
+	clang -c -I$(B)/usbd boot/loader.S -o $(B)/loader-usb.o
+	ld -n --oformat binary -Ttext=0x8000 -e _loader $(B)/loader-usb.o -o $@
+
+# Stage 1 needs the loader's size in sectors; the two loaders are the same
+# code, so one number serves both.
+$(B)/stage1-et.bin: $(B)/loader-iso.bin boot/stage1.S
+	LS=$$(python3 -c "import os;print((os.path.getsize('$(B)/loader-iso.bin')+511)//512)"); \
+	python3 tools/mkdefs.py $(B)/bloodos64.elf $(B)/bloodos.bin 0 $(B)/isod/loader_defs.inc $$LS; \
+	clang -c -I$(B)/isod -DSTAGE1_ELTORITO boot/stage1.S -o $(B)/stage1-et.o; \
+	ld -n --oformat binary -Ttext=0x7C00 -e _stage1 $(B)/stage1-et.o -o $@; \
+	truncate -s 1024 $@    # two sectors: the loader must land at 0x8000
+
+$(B)/stage1-mbr.bin: $(B)/loader-usb.bin boot/stage1.S
+	LS=$$(python3 -c "import os;print((os.path.getsize('$(B)/loader-usb.bin')+511)//512)"); \
+	python3 tools/mkdefs.py $(B)/bloodos64.elf $(B)/bloodos.bin 0 $(B)/isod/loader_defs.inc $$LS; \
+	clang -c -I$(B)/isod boot/stage1.S -o $(B)/stage1-mbr.o; \
+	ld -n --oformat binary -Ttext=0x7C00 -e _stage1 $(B)/stage1-mbr.o -o $@
+
+iso: $(B)/bloodos.elf $(B)/loader-iso.bin $(B)/stage1-et.bin
+	set -e; \
+	[ $$(stat -c %s $(B)/stage1-et.bin 2>/dev/null) = 1024 ] || $(MAKE) $(B)/stage1-et.bin; \
+	mkdir -p $(B)/isoroot/boot; \
+	cp -f $(B)/bloodos.bin $(B)/isoroot/bloodos.bin; \
+	cat $(B)/stage1-et.bin $(B)/loader-iso.bin > $(B)/isoroot/boot/bootimg.bin; \
+	truncate -s $$(( ($$(stat -c %s $(B)/isoroot/boot/bootimg.bin) + 511) / 512 * 512 )) $(B)/isoroot/boot/bootimg.bin; \
+	python3 -c "open('$(B)/isoroot/boot/pad.bin','wb').write(b'BLOODOS-CAT-PAD'.ljust(2048, b'\x00'))"; \
+	python3 tools/mkiso.py $(B)/isoroot $(B)/bloodos.iso $(B)/stage1-et.bin $(B)/loader-iso.bin; \
+	L1=$$(python3 tools/findklba.py $(B)/bloodos.iso $(B)/bloodos.bin); \
+	LSL=$$(python3 -c "import os;print((os.path.getsize('$(B)/loader-iso.bin')+511)//512)"); \
+	python3 tools/mkdefs.py $(B)/bloodos64.elf $(B)/bloodos.bin $$((L1/4)) $(B)/isod/loader_defs.inc $$LSL; \
+	clang -c -I$(B)/isod boot/loader.S -o $(B)/loader-iso.o; \
+	ld -n --oformat binary -Ttext=0x8000 -e _loader $(B)/loader-iso.o -o $(B)/loader-iso.bin; \
+	cat $(B)/stage1-et.bin $(B)/loader-iso.bin > $(B)/isoroot/boot/bootimg.bin; \
+	truncate -s $$(( ($$(stat -c %s $(B)/isoroot/boot/bootimg.bin) + 511) / 512 * 512 )) $(B)/isoroot/boot/bootimg.bin; \
+	python3 tools/mkiso.py $(B)/isoroot $(B)/bloodos.iso $(B)/stage1-et.bin $(B)/loader-iso.bin; \
+	L2=$$(python3 tools/findklba.py $(B)/bloodos.iso $(B)/bloodos.bin); \
+	[ "$$L1" = "$$L2" ] || { echo "iso: kernel LBA moved: $$L1 -> $$L2"; exit 1; }
+
+usb: $(B)/loader-usb.bin $(B)/stage1-mbr.bin $(B)/disk.img
+	python3 tools/mkusb.py $(B)/stage1-mbr.bin $(B)/loader-usb.bin $(B)/bloodos.bin $(B)/disk.img $(B)/bloodos-usb.img
+
+clean:
+	rm -rf build
+
+.PHONY: all run test clean qemu-image iso usb

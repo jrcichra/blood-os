@@ -10,6 +10,8 @@ pub struct System {
     /// Earlier command lines, oldest first.
     history: Vec<str> = []
     heap: u64
+    /// The multiboot information block the loader handed over, zero on -kernel-less boots.
+    info: u64 = 0
     /// The disk to save to, and whether the tree changed since the last save.
     disk: bloodos.disk.State
     dirty: bool = false
@@ -410,7 +412,11 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                     sys.screen.color(.LightGreen, "format: disk taken over\n")
                     sys.dirty = false
                 } else {
-                    sys.screen.color(.LightRed, "format: failed\n")
+                    match sys.disk.status {
+                        .Foreign => sys.screen.color(.LightRed,
+                            "format: refused, the disk holds other content and stays untouched\n")
+                        _ => sys.screen.color(.LightRed, "format: failed\n")
+                    }
                 }
             } else {
                 sys.screen.color(.Yellow, "format: cancelled\n")

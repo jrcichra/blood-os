@@ -13,7 +13,7 @@ case $minutes in (*[!0-9]*|'') minutes=2 ;; esac
 action=${SOAK_ACTION:-}
 port=8975
 D=build/soak
-rm -rf "$D"
+rm -rf "${D:?}"
 mkdir -p "$D"
 truncate -s 16M "$D/disk.img"
 

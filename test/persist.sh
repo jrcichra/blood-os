@@ -9,9 +9,9 @@ cd "$(dirname "$0")/.." || exit 1
 kvm=$([ -w /dev/kvm ] && echo 1)
 ACC=${kvm:+-accel kvm}
 D=build/persist
-rm -rf "$D"
+rm -rf "${D:?}"
 mkdir -p "$D"
-trap 'rm -rf "$D"' EXIT
+trap 'rm -rf "${D:?}"' EXIT
 fails=0
 
 # Where slot 1 starts, for the images that are flipped by hand. The guest gives
@@ -97,11 +97,14 @@ nowant() { if grep -qF -- "$2" "$1"; then echo "UNEXPECTED in ${1##*/}: $2"; ret
 flip()   { python3 -c "import sys;f=sys.argv[1];o=int(sys.argv[2]);d=bytearray(open(f,'rb').read());d[o]^=0xFF;open(f,'wb').write(d)" "$1" "$2"; }
 sum()    { md5sum "$1" | cut -d' ' -f1; }
 report() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; fi; return "$2"; }
+# A disk that is not ours but whose top MiB is blank: the takeover rule allows
+# format there, while a top MiB with content must stay untouched (bootiso.sh
+# checks that side with real MBR/GPT/FAT/NTFS/ext4 headers).
 foreign() {
     python3 -c "
 import sys
 d=bytearray(16*1024*1024)
-for i in range(1024, 8192): d[i]=0xA5
+for i in range(1024*1024, 4*1024*1024): d[i]=0xA5
 open(sys.argv[1],'wb').write(d)
 " "$1"
 }
@@ -511,7 +514,7 @@ fi
 for n in a e f g desk big old set b c d h; do
     if [ -f "$D/$n.pid" ]; then
         wait "$(cat $D/$n.pid)" || fails=1
-        rm -f "$D/$n.pid"
+        rm -f "${D:?}/${n:?}.pid"
     fi
 done
 

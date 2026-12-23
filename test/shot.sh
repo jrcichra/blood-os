@@ -15,7 +15,7 @@ name=${1:?usage: sh test/shot.sh NAME [monitor-file]}
 script=${2:-test/$name.mon}
 [ -f "$script" ] || { echo "shot: no such monitor file: $script"; exit 1; }
 mkdir -p build/shots
-rm -f build/shots/$name.ppm build/shots/$name-[0-9]*.ppm build/shots/$name.log
+rm -f build/shots/${name:?}.ppm build/shots/${name:?}-[0-9]*.ppm build/shots/${name:?}.log
 
 kvm=""
 accel=tcg

@@ -3,8 +3,6 @@
 /// nothing changed the loop sleeps with Hw.wait(). Dark theme, deep red accent.
 namespace bloodos.desktop
 
-const W: u64 = 1024
-const H: u64 = 768
 
 // The theme.
 const BG_TOP: u32 = 0x261b26
@@ -182,7 +180,7 @@ struct Going {
 pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // The font comes out of text mode's glyph plane, so it must be read before
     // the adapter turns that plane into the framebuffer.
-    let font = bloodos.gfx.Font.new(bloodos.display.font())
+    let font = bloodos.gfx.Font.new(bloodos.display.font(sys.info))
     // The TrueType family is loaded once and kept for the whole session.
     let tf = match bloodos.type.family() {
         .Some(f) => f
@@ -194,10 +192,11 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The Terminal and the Editor are monospace windows: the mono face draws
     // them, and holds the box drawing and the rest the sans family lacks.
     let tm = match bloodos.type.mono() { .Some(f) => f, .None => tf.clone() }
-    let .Some(at) = bloodos.display.open() else {
+    let .Some(g) = bloodos.display.open(sys.info) else {
         sys.screen.println("desktop: no graphics adapter")
         return
     }
+    let at = g.at
     bloodos.mouse.init()
     // The settings come from the file system; a damaged file means defaults.
     sys.settings = bloodos.settings.Settings.load(sys.files)
@@ -207,16 +206,16 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let tsc0 = bloodos.hw.Hw.tsc()
     bloodos.hw.sleep(2)
     let tsc_per_ms = if bloodos.hw.Hw.tsc() > tsc0 { (bloodos.hw.Hw.tsc() - tsc0) / 2 } else { 1 }
-    let wm = bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() })
-    let canvas = bloodos.gfx.Canvas.new(W, H)
+    let wm = bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: g.w.to_i64(), h: g.h.to_i64() })
+    let canvas = bloodos.gfx.Canvas.new(g.w, g.h)
     // What the display last showed, so changed rows can be found.
-    let prev: Vec<u32> = Vec.with_capacity(W * H)
-    for _ in 0..(W * H) { prev.push(0xFFFF_FFFFu32) }
+    let prev: Vec<u32> = Vec.with_capacity(g.w * g.h)
+    for _ in 0..(g.w * g.h) { prev.push(0xFFFF_FFFFu32) }
     let mouse = bloodos.mouse.Mouse {
-        x: (W / 2).to_i64(),
-        y: (H / 2).to_i64(),
-        max_x: (W - 1).to_i64(),
-        max_y: (H - 1).to_i64(),
+        x: (g.w / 2).to_i64(),
+        y: (g.h / 2).to_i64(),
+        max_x: (g.w - 1).to_i64(),
+        max_y: (g.h - 1).to_i64(),
         speed: bloodos.settings.SPEEDS[if sys.settings.mouse > 2 { 2 } else { sys.settings.mouse }],
     }
     // The ticks each window's drawing took since the last sample, for the
@@ -260,7 +259,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let pics_mark: u64 = 0
 
     draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
-    let _ = flush(mut canvas, mut prev, at)
+    let _ = flush(mut canvas, mut prev, g)
     while true {
         // The pointer keeps the speed the settings ask for, and the wallpaper
         // follows the settings too.
@@ -281,7 +280,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             if mouse.left && !was_left {
                 if asking(going.ask) {
                     // A shutdown question is on screen; a click answers it.
-                    if shut_click(going.ask, mouse.x, mouse.y) is .Some(btn) { shut_choose(mut sys, mut slots, mut going, btn) }
+                    if shut_click(going.ask, mouse.x, mouse.y, g.w, g.h) is .Some(btn) { shut_choose(mut sys, mut slots, mut going, btn) }
                 } else {
                     let items = menu_items()
                     let act = bloodos.wm.WM.hit(wm, mouse.x, mouse.y, menu_open, items.len())
@@ -642,7 +641,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         }
         if event {
             draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
-            let _ = flush(mut canvas, mut prev, at)
+            let _ = flush(mut canvas, mut prev, g)
         }
         if !event && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
     }
@@ -1045,10 +1044,10 @@ priv fn shut_question(slots: Vec<Slot>, ask: Ask) -> str {
 }
 
 /// The centred dialog box for `n` buttons.
-priv fn shut_box(n: u64) -> bloodos.gfx.Rect {
+priv fn shut_box(n: u64, sw: u64, sh: u64) -> bloodos.gfx.Rect {
     let bw: i64 = if n > 2 { 480 } else { 420 }
     let bh: i64 = 150
-    bloodos.gfx.Rect { x: (W.to_i64() - bw) / 2, y: (H.to_i64() - bh) / 2, w: bw, h: bh }
+    bloodos.gfx.Rect { x: (sw.to_i64() - bw) / 2, y: (sh.to_i64() - bh) / 2, w: bw, h: bh }
 }
 
 /// Button `i` of `n` in the dialog box `bx`: evenly spread along the bottom.
@@ -1062,10 +1061,10 @@ priv fn shut_button(bx: bloodos.gfx.Rect, i: u64, n: u64) -> bloodos.gfx.Rect {
 }
 
 /// Which button (if any) a click at (x, y) hits in the `ask` dialog.
-priv fn shut_click(ask: Ask, x: i64, y: i64) -> Option<u64> {
+priv fn shut_click(ask: Ask, x: i64, y: i64, sw: u64, sh: u64) -> Option<u64> {
     let n = shut_labels(ask).len()
     if n == 0 { return .None }
-    let bx = shut_box(n)
+    let bx = shut_box(n, sw, sh)
     for i in 0..n {
         if shut_button(bx, i, n).contains(x, y) { return .Some(i) }
     }
@@ -2210,7 +2209,7 @@ priv fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, b
 /// every window go into `acc`, for the system monitor's time shares.
 priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
     c.reset_clip()
-    c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, top_col, bot_col)
+    c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }, top_col, bot_col)
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
@@ -2231,8 +2230,8 @@ priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bl
     let labels = shut_labels(going.ask)
     let n = labels.len()
     if n == 0 { return }
-    c.blend(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, 0x000000u32, 130)
-    let bx = shut_box(n)
+    c.blend(bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }, 0x000000u32, 130)
+    let bx = shut_box(n, c.w, c.h)
     c.round(bx, 6, POP)
     let q = bloodos.type.fit(tf, shut_question(slots, going.ask), UI, bx.w - 32)
     let _ = ui_text(mut c, mut tf, ui_mid(tf, bx.x + 16, bx.x + bx.w - 16, q), bx.y + 26, q, TEXT)
@@ -3046,13 +3045,13 @@ pub fn pointer(mut c: bloodos.gfx.Canvas, x: i64, y: i64) {
 
 /// Shows the rows of `c` that differ from what the display last showed, and remembers
 /// them. True when anything was shown.
-priv fn flush(mut c: bloodos.gfx.Canvas, mut prev: Vec<u32>, at: u64) -> bool needs { bloodos.hw.Hw } {
+priv fn flush(mut c: bloodos.gfx.Canvas, mut prev: Vec<u32>, g: bloodos.display.Geo) -> bool needs { bloodos.hw.Hw } {
     let from: i64 = -1
     let to: i64 = 0
-    for y in 0..H {
-        let base = y * W
+    for y in 0..g.h {
+        let base = y * g.w
         let diff = false
-        for x in 0..W {
+        for x in 0..g.w {
             if c.px[base + x] != prev[base + x] { diff = true; break }
         }
         if diff {
@@ -3061,10 +3060,10 @@ priv fn flush(mut c: bloodos.gfx.Canvas, mut prev: Vec<u32>, at: u64) -> bool ne
         }
     }
     if from < 0 { return false }
-    bloodos.display.show(at, c.px, from.to_u64(), to.to_u64())
+    bloodos.display.show(g, c.px, from.to_u64(), to.to_u64())
     for y in from..to {
-        let base = (y * W.to_i64()).to_u64()
-        for x in 0..W { prev[base + x] = c.px[base + x] }
+        let base = (y * g.w.to_i64()).to_u64()
+        for x in 0..g.w { prev[base + x] = c.px[base + x] }
     }
     true
 }

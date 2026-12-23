@@ -8,7 +8,7 @@ if [ $# = 2 ]; then
     m=$1 port=$2 log=build/evil-$1-run.log
     python3 test/evilhttp.py "$m" "$port" 60 > "build/evil-$m.log" 2>&1 &
     pid=$!
-    trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null; rm -f test/evil-$m.txt test/evil-$m.expect' EXIT
+    trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null; rm -f test/evil-${m:?}.txt test/evil-${m:?}.expect' EXIT
     printf 'cd /demo\nget http://10.0.2.2:%s/\necho still here\noff\n' "$port" > "test/evil-$m.txt"
     echo "still here" > "test/evil-$m.expect"
     bad() { echo "evil: $m: $1"; exit 1; }

@@ -16,7 +16,7 @@ fi
 log=$(mktemp)
 fifo="$log.in"
 mkfifo "$fifo"
-trap 'rm -f "$log" "$fifo"' EXIT
+trap 'rm -f "${log:?}" "${fifo:?}"' EXIT
 # Type only once the prompt is up; end the session with `off` so QEMU exits.
 $q <"$fifo" >"$log" 2>&1 &
 qpid=$!
@@ -69,7 +69,7 @@ while [ $i -lt $((secs * 10)) ]; do
   i=$((i + 1))
 done
 exec 9>&-
-rm -f "$fifo"
+rm -f "${fifo:?}"
 kill "$qpid" 2>/dev/null
 wait "$qpid" 2>/dev/null
 tr -d '\r' <"$log"

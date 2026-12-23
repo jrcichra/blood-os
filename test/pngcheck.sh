@@ -10,7 +10,7 @@ command -v magick >/dev/null || command -v convert >/dev/null || { echo "pngchec
 M=$(command -v magick || command -v convert)
 D=build/pngcheck
 G=${TMPDIR:-/tmp}/bloodos-pngcheck-gen.blood
-rm -rf "$D"
+rm -rf "${D:?}"
 mkdir -p "$D"
 { cat kernel/png_out.blood; grep -v "^namespace bloodos.pngcheck$" test/pngcheck_driver.blood; } > "$G"
 "$BLOOD" run "$G" || { echo "pngcheck: the encoder script failed"; exit 1; }

@@ -4,7 +4,7 @@
 # bytes whole through the text-only file system. Usage: sh test/getnet.sh
 cd "$(dirname "$0")/.." || exit 1
 srv=${TMPDIR:-/tmp}/bloodos-getnet-srv
-rm -rf "$srv"; mkdir -p "$srv"
+rm -rf "${srv:?}"; mkdir -p "$srv"
 magick -size 40x30 gradient:red-blue "$srv/one.png" || exit 1
 magick -size 40x30 gradient:blue-yellow -quality 85 "$srv/two.jpg" || exit 1
 python3 - "$srv" <<'PY'
@@ -20,6 +20,6 @@ for k in range(20):
 PY
 python3 -m http.server 8961 --directory "$srv" --bind 127.0.0.1 >/dev/null 2>&1 &
 pid=$!
-trap 'kill $pid 2>/dev/null; rm -rf "$srv"' EXIT
+trap 'kill $pid 2>/dev/null; rm -rf "${srv:?}"' EXIT
 sleep 1
 sh test/boot.sh getnet 40

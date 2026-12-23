@@ -27,7 +27,7 @@ PER=$((MOMENTS / WORKERS))
 kvm=$([ -w /dev/kvm ] && echo 1)
 if [ -n "$kvm" ]; then ACC="-accel kvm -cpu host"; else ACC="-accel tcg"; fi
 D=build/crashsave
-rm -rf "$D"
+rm -rf "${D:?}"
 mkdir -p "$D"
 QEMU="qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot -display none -monitor none"
 BIG=4194304  # bytes of payload, four 1 MiB files: a save of this tree
@@ -160,7 +160,7 @@ worker() {
         # load on the machine, and a stale number aims the kill past the end.
         # No timeout wrapper on QEMU: $! must be its own pid so the kill lands
         # on QEMU (a timeout child would be orphaned).
-        rm -f $log1
+        rm -f ${log1:?}
         $QEMU -serial stdio -drive file=$img,format=raw,if=ide,index=0,media=disk $ACC <$fifo >$log1 2>&1 &
         qpid=$!
         wait_prompt $log1 400
@@ -211,7 +211,7 @@ worker() {
         wait $qpid 2>/dev/null
         # Boot 2: the machine must come back with the old or the new marker and
         # a healthy disk verdict.
-        rm -f $log2
+        rm -f ${log2:?}
         timeout 40 $QEMU -serial stdio -drive file=$img,format=raw,if=ide,index=0,media=disk $ACC <$fifo >$log2 2>&1 &
         qpid2=$!
         wait_prompt $log2 400
