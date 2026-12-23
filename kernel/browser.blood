@@ -149,8 +149,8 @@ above, or pick one of these:</p>
 </ul>
 <p>Or look at <a href="about:test">about:test</a>, a page that uses every supported
 element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
-<p>This browser shows pictures and sends a form, but it cannot run JavaScript,
-keep cookies, or load two pages at once: it shows one page at a time.</p>
+<p>This browser shows pictures and sends a form, but it cannot run JavaScript
+or load two pages at once: it shows one page at a time.</p>
 </body></html>
 """
 }
@@ -304,10 +304,11 @@ priv fn file_error(e: bloodos.fs.FsError, path: str) -> str {
 /// Loads `url` into page HTML, for the pages that need no network: about:home,
 /// about:test and file:///PATH from the file system. A web address is fetched
 /// by the state machine in online.blood, a step at a time, and never comes here.
-pub fn fetch(url: str, fs: bloodos.fs.Fs) -> Result<str, str> {
+pub fn fetch(url: str, fs: bloodos.fs.Fs, sites: Vec<(str, str)> = Vec.new()) -> Result<str, str> {
     let u = url.trim()
     if u.starts_with("about:home") { return .Ok(home_page()) }
     if u.starts_with("about:test") { return .Ok(test_page()) }
+    if u.starts_with("about:cookies") { return .Ok(cookies_page(sites)) }
     if u.starts_with("file://") {
         // A "#part" is a place in the page, not a part of its name.
         let whole = u[7..u.len()].clone()
@@ -609,6 +610,11 @@ pub struct Browser {
     sheet_srcs: Vec<str> = Vec.new(),
     /// True when what is on its way in is a style sheet of the page on screen.
     sheet_fetch: bool = false,
+    /// The host of the page a request comes from: a link, a form, a picture or
+    /// a style sheet of that page; "" for the address bar, a bookmark, Back and
+    /// Reload, which have no page of their own. SameSite is judged on it.
+    want_from: str = "",
+    
     /// The sizes the page is laid out with: (source, width, height) of every
     /// picture that has arrived.
     sizes: Vec<(str, u64, u64)> = Vec.new(),
@@ -619,7 +625,15 @@ pub struct Browser {
     pause_us: u64 = 0,
     pause_src: str = "",
     /// True once the page's picture report has been written out.
-    reported: bool = true,
+    reported: bool = true
+    /// The sites and names the about:cookies page shows, refreshed by the
+    /// desktop while the page is on screen.
+    cookie_sites: Vec<(str, str)> = Vec.new()
+    /// True once the cookies page's delete button was pressed.
+    cookie_delete: bool = false
+    /// True when Reload asked for the server again: the next load comes from
+    /// the network, not from memory.
+    force: bool = false,
     /// The status line the page itself earned, which comes back when its
     /// pictures are all in.
     page_status: str = "",
@@ -723,7 +737,7 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
 
 /// The same, with the history position left alone.
 priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
-    match fetch(url, fs) {
+    match fetch(url, fs, b.cookie_sites) {
         .Ok(html) => {
             // Layout holds several times the page: when the heap cannot, the
             // window says so instead of trapping mid parse.
@@ -762,6 +776,7 @@ priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rec
         return
     }
     b.want = ""
+    b.want_from = ""
     b.loading = false
     load(mut b, fs, url, r, true)
 }
@@ -787,6 +802,7 @@ priv fn navigate_without_history(mut b: Browser, fs: bloodos.fs.Fs, url: str, r:
         return
     }
     b.want = ""
+    b.want_from = ""
     b.loading = false
     load_at(mut b, fs, url, r, false)
 }
@@ -800,8 +816,31 @@ pub fn is_editing(b: Browser) -> bool { b.editing }
 /// The address of the page on its way in; "" when nothing is loading.
 pub fn want_url(b: Browser) -> str { b.want.clone() }
 
+/// The host the request in hand comes from, for a SameSite judgment.
+pub fn want_from_of(b: Browser) -> str { b.want_from.clone() }
+
+/// True when what is on its way in is a top-level GET of its own: a link, the
+/// address bar, a form. A picture or a style sheet is not.
+pub fn want_top_level(b: Browser) -> bool { !b.sheet_fetch && !b.pic }
+
+/// The host of the page on screen, or "" when there is none.
+priv fn page_host_of(b: Browser) -> str {
+    let pu = bloodos.http.parse_url(b.url)
+    if pu is .Some(x) { x.1.clone() } else { "" }
+}
+
 /// The body of the form the page on its way in is sent with, "" for a GET.
 pub fn post_body(b: Browser) -> str { b.post.clone() }
+
+/// The address of the page on screen.
+pub fn page_url(b: Browser) -> str { b.url.clone() }
+
+/// True once, when Reload asked for the server again.
+pub fn take_force(mut b: Browser) -> bool {
+    let f = b.force
+    b.force = false
+    f
+}
 
 /// Gives up on the page on its way in, and on the pictures of the page on
 /// screen that are still to come. The old page stays and the status line says so.
@@ -811,6 +850,7 @@ pub fn stop(mut b: Browser) {
     b.sheet_fetch = false
     if !b.loading { return }
     b.want = ""
+    b.want_from = ""
     b.loading = false
     b.pic = false
     b.status = "stopped"
@@ -1079,6 +1119,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         for s in b.sheet_srcs { if s == url { known = true } }
         if known { continue }
         b.want = url.clone()
+        b.want_from = page_host_of(b)
         b.pic = true
         b.sheet_fetch = true
         b.loading = true
@@ -1096,6 +1137,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         let url = picture_url(b.url, src)
         if url.len() == 0 { continue }
         b.want = url.clone()
+        b.want_from = page_host_of(b)
         b.pic = true
         b.loading = true
         b.status = "fetching a picture"
@@ -1104,6 +1146,82 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     // Nothing left to fetch: the status line goes back to what the page earned.
     b.status = b.page_status.clone()
     ""
+}
+
+/// Takes up to `n` picture addresses at once: the same walk as `take_picture`,
+/// but it keeps going until the batch is full or a different host comes up, so
+/// the batch rides one connection and the pictures load side by side. `data:`
+/// pictures are decoded on the spot, as before.
+pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let (thost, tport, thttps): (str, u16, bool) = ("", 0, false)
+    while b.todo.len() > 0 && out.len() < n {
+        let src: str = b.todo[0].clone()
+        let trimmed = src.trim()
+        if trimmed.starts_with("data:") {
+            b.todo = b.todo.slice(1, b.todo.len())
+            inline_picture(mut b, src, r)
+            continue
+        }
+        if have_picture(b, src) {
+            b.todo = b.todo.slice(1, b.todo.len())
+            continue
+        }
+        let url = picture_url(b.url, src)
+        if url.len() == 0 {
+            b.todo = b.todo.slice(1, b.todo.len())
+            continue
+        }
+        let parsed = bloodos.http.parse_url(url)
+        let (uh, up, uscheme): (str, u16, bool) = match parsed {
+            .Some(q) => (q.1.clone(), q.2, q.0),
+            .None => ("", 0, false),
+        }
+        if uh.len() == 0 {
+            b.todo = b.todo.slice(1, b.todo.len())
+            continue
+        }
+        if out.len() == 0 {
+            thost = uh
+            tport = up
+            thttps = uscheme
+        } else if uh != thost || up != tport || uscheme != thttps {
+            // another host: it and everything after it wait for the next batch
+            break
+        }
+        b.todo = b.todo.slice(1, b.todo.len())
+        out.push(url)
+    }
+    if out.len() > 0 {
+        b.pic = true
+        b.loading = true
+        b.status = "fetching pictures"
+    } else if b.todo.len() == 0 {
+        // Nothing left to fetch: the status line goes back to what the page earned.
+        b.status = b.page_status.clone()
+    }
+    out
+}
+
+/// Puts addresses back at the head of the picture list, in order: a batch the
+/// machine could not use starts over from here.
+pub fn requeue_pics(mut b: Browser, urls: Vec<str>) {
+    let front: Vec<str> = Vec.new()
+    let n = urls.len()
+    let i = 0u64
+    while i < n {
+        let u: str = urls[i].clone()
+        front.push(u)
+        i += 1
+    }
+    let m = b.todo.len()
+    let j = 0u64
+    while j < m {
+        let u: str = b.todo[j].clone()
+        front.push(u)
+        j += 1
+    }
+    b.todo = front
 }
 
 /// Puts a picture in the page from a `data:` URL, which needs no network: the
@@ -1139,6 +1257,7 @@ pub fn pic_answer(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect)
     b.loading = false
     b.pic = false
     b.want = ""
+    b.want_from = ""
     if b.sheet_fetch {
         b.sheet_fetch = false
         store_sheet(mut b, a, r)
@@ -1290,6 +1409,7 @@ pub fn picture_count(b: Browser) -> u64 { b.pics.len() }
 pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
     b.loading = false
     b.want = ""
+    b.want_from = ""
     b.caret = 0
     b.sel = false
     b.focus = -1
@@ -1414,7 +1534,7 @@ pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: blo
                 let want = address_url(b.address, b.url)
                 b.editing = false
                 b.sel = false
-                if want.len() > 0 { navigate(mut b, fs, want, r) }
+                if want.len() > 0 { b.want_from = ""; navigate(mut b, fs, want, r) }
             }
             .Escape => { b.address = b.url.clone(); b.caret = 0; b.sel = false; b.editing = false }
             // Tab leaves the bar and takes the cursor to the page's fields.
@@ -1481,6 +1601,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             if b.hist.back() is .Some(url) {
                 b.post = ""
                 b.ask_post = false
+                b.want_from = ""
                 navigate_without_history(mut b, fs, url, r)
             }
         }
@@ -1488,6 +1609,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             if b.hist.forward() is .Some(url) {
                 b.post = ""
                 b.ask_post = false
+                b.want_from = ""
                 navigate_without_history(mut b, fs, url, r)
             }
         }
@@ -1502,6 +1624,8 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
                 b.status = "press Reload again to send the form again"
             } else {
                 b.ask_post = false
+                b.force = true
+                b.want_from = ""
                 navigate_without_history(mut b, fs, b.url.clone(), r)
             }
         }
@@ -1545,12 +1669,13 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
                 if im.link >= 0 {
                     let href = b.page.links[im.link.to_u64()]
                     let want = bloodos.html.join_url(b.url, href)
-                    if want.len() > 0 { navigate(mut b, fs, want, r) }
+                    if want.len() > 0 { b.want_from = page_host_of(b); navigate(mut b, fs, want, r) }
                     return
                 }
             }
             if bloodos.html.Page.link_at(b.page, lx, ly) is .Some(href) {
                 let want = bloodos.html.join_url(b.url, href)
+                b.want_from = page_host_of(b)
                 // A link to the page's own #part scrolls to it and reloads nothing.
                 if same_page(want, b.url) {
                     let part = fragment_of(want)
@@ -1602,6 +1727,44 @@ pub fn pointer_up(mut b: Browser) {
 
 /// True while the scroll bar is being dragged.
 pub fn is_dragging(b: Browser) -> bool { b.dragging }
+
+/// The about:cookies page: every site the machine keeps cookies for, the names
+/// under it, and the button that sends them all away.
+priv fn cookies_page(sites: Vec<(str, str)>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body>\n<h1>Cookies</h1>\n")
+    if sites.len() == 0 {
+        b.push_str("<p>The machine keeps no cookies.</p>\n")
+    } else {
+        b.push_str("<p>What the machine keeps, by site:</p>\n<ul>\n")
+        for s in sites {
+            b.push_str("<li><b>")
+            b.push_str(esc_html(s.0))
+            b.push_str("</b>: ")
+            b.push_str(esc_html(s.1))
+            b.push_str("</li>\n")
+        }
+        b.push_str("</ul>\n")
+    }
+    b.push_str("<form action=\"about:cookies-delete\" method=post><input type=submit value=\"delete all cookies\"></form>\n")
+    b.push_str("<p><a href=\"about:home\">Back to about:home</a></p>\n</body></html>\n")
+    b.to_str() ?? ""
+}
+
+/// The text with <, > and & escaped, so a cookie name cannot draw a page.
+priv fn esc_html(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '<' { b.push_str("&lt;") }
+        else if c == '>' { b.push_str("&gt;") }
+        else if c == '&' { b.push_str("&amp;") }
+        else { b.push_byte(c) }
+        i += 1
+    }
+    b.to_str() ?? ""
+}
 
 // ---------------------------------------------------------------- forms
 
@@ -1821,6 +1984,12 @@ pub fn submit_form(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
 priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at: i64) {
     if b.page.fields.len() == 0 { b.status = "this page has no form"; return }
     let want = form_of_at(b, at)
+    // the cookies page's button is not a form to a server: the machine obeys it
+    if want < b.page.forms.len() && b.page.forms[want].action.trim() == "about:cookies-delete" {
+        b.cookie_delete = true
+        b.status = "the cookies are going"
+        return
+    }
     let url = form_url_of(b, want)
     if url.len() == 0 { b.status = "this form has nowhere to send"; return }
     if form_has_password(b, want) && scheme_of(url) == "http" {
@@ -1840,6 +2009,7 @@ priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at:
     if form_is_post_of(b, want) {
         b.post = body
         b.ask_post = false
+        b.want_from = page_host_of(b)
         begin_load(mut b, url, true)
         b.status = "sending the form"
         return
@@ -1849,10 +2019,12 @@ priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at:
     b.post = ""
     b.ask_post = false
     if sch == "http" || sch == "https" {
+        b.want_from = page_host_of(b)
         begin_load(mut b, want, true)
         return
     }
     b.want = ""
+    b.want_from = ""
     b.loading = false
     load(mut b, fs, want, r, true)
 }

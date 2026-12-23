@@ -2532,3 +2532,31 @@ test "a page the heap cannot lay out says so" {
     open(mut c, fs, "about:home", r)
     assert !c.status.starts_with("error:")
 }
+
+test "the host a request comes from rides with it" {
+    let fs = bloodos.fs.Fs.new()
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    // the address bar and the built-in pages have no page of their own
+    assert want_from_of(b) == ""
+    let a = address_rect(r)
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    let want = "http://other.example/"
+    for i in 0..want.len() { key(mut b, .Char(want.byte(i)), r, fs) }
+    key(mut b, .Enter, r, fs)
+    assert want_url(b) == "http://other.example/"
+    assert want_from_of(b) == ""
+    // a link, a form, a picture or a sheet of the page on screen carries its
+    // host: the host of the page on screen, which an http page would give
+    b.url = "http://shop.example.com/page"
+    assert page_host_of(b) == "shop.example.com"
+    b.url = "file:///dir/page.html"
+    assert page_host_of(b) == ""
+    b.url = "about:home"
+    assert page_host_of(b) == ""
+    // and Back, which has no page of its own, leaves none behind
+    let (bk, _, _) = button_rects(r)
+    click(mut b, r, bk.x + bk.w / 2, bk.y + bk.h / 2, fs)
+    assert want_from_of(b) == ""
+}

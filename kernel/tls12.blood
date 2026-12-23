@@ -1,0 +1,1196 @@
+/// TLS 1.2 (RFC 5246) client primitives for sites that do not speak 1.3: the TLS 1.2 PRF
+/// (§5), master-secret derivation including the extended master secret (RFC 7627 §4), the
+/// key block for AEAD suites (§6.3, RFC 5288 §3), and the AES-GCM record layer
+/// (RFC 5288 §3-§4). Everything here is pure: no hardware, no clock, no I/O. The caller
+/// feeds bytes in and takes bytes out; every length and index is checked, because every
+/// byte on the wire comes from a stranger and a trap halts the machine.
+namespace bloodos.tls12
+
+/// The four ECDHE + AES-GCM suites of RFC 8422 §3, the only ones this client speaks.
+/// No CBC, no RC4, no static RSA: a server that picks anything else is refused.
+@derive(Eq, Show, Copy)
+pub enum Suite { Aes128GcmSha256, Aes256GcmSha384 }
+
+/// The authentication the server's certificate provides, which the suite code names.
+@derive(Eq, Show, Copy)
+pub enum CertKind { Rsa, Ecdsa }
+
+/// Wire codes from the IANA registry (RFC 8422 Table 2).
+pub const CODE_ECDSA_128: u16 = 0xC02B
+pub const CODE_RSA_128: u16 = 0xC02F
+pub const CODE_ECDSA_256: u16 = 0xC02C
+pub const CODE_RSA_256: u16 = 0xC030
+
+/// The suites offered in the ClientHello, in order: both certificate kinds at both
+/// key sizes. The server picks one; anything else fails the handshake.
+pub const OFFERED: [u16; 4] = [CODE_ECDSA_128, CODE_RSA_128, CODE_ECDSA_256, CODE_RSA_256]
+
+/// The suite and certificate kind a wire code names, or none when this client does
+/// not offer it.
+pub fn suite_from_code(code: u16) -> Option<(Suite, CertKind)> {
+    if code == CODE_ECDSA_128 { return .Some((.Aes128GcmSha256, .Ecdsa)) }
+    if code == CODE_RSA_128 { return .Some((.Aes128GcmSha256, .Rsa)) }
+    if code == CODE_ECDSA_256 { return .Some((.Aes256GcmSha384, .Ecdsa)) }
+    if code == CODE_RSA_256 { return .Some((.Aes256GcmSha384, .Rsa)) }
+    .None
+}
+
+/// The hash the suite's PRF, transcript and Finished use (§7.4.9).
+pub fn suite_hash(s: Suite) -> tls.HashAlg {
+    if s is .Aes128GcmSha256 { tls.HashAlg.Sha256 } else { tls.HashAlg.Sha384 }
+}
+
+/// The key length in bytes (§6.2.3.1).
+pub fn suite_key_len(s: Suite) -> u64 {
+    if s is .Aes128GcmSha256 { 16 } else { 32 }
+}
+
+/// The largest plaintext fragment: §6.2.3.2 caps it at 2^14, and the record budget of
+/// `tls.aes_gcm_*` allows exactly that much plus the explicit nonce and tag.
+pub const MAX_PLAIN: u64 = 16384
+
+/// Why a record was refused. `Malformed` covers header, length and sequence problems;
+/// `BadTag` is a GCM authentication failure, fatal per §6.2.3.3.
+pub enum RecFail { Malformed, BadTag }
+
+/// The largest label plus seed the PRF helpers take in one call. The longest seed this
+/// client uses is the 64-byte random pair or a 48-byte session hash.
+priv const PRF_SEED_MAX: u64 = 128
+
+/// The TLS 1.2 PRF (RFC 5246 §5): `PRF(secret, label, seed)` is
+/// `P_<hash>(secret, label || seed)`, where `A(0)` is that combined string,
+/// `A(i) = HMAC(secret, A(i-1))` and output block `i` is `HMAC(secret, A(i) || label ||
+/// seed)`, the last block cut to fit `out`.
+pub fn prf(alg: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8])
+    requires out.len <= PRF_SEED_MAX && label.len() + seed.len() <= PRF_SEED_MAX {
+    let hlen: u64 = alg.len()
+    let comb: [u8; 128] = [0; 128]
+    let clen: u64 = 0
+    for i in 0..label.len() {
+        comb[i] = label.byte(i)
+        clen += 1
+    }
+    for i in 0..seed.len() { comb[clen + i] = seed[i] }
+    let total: u64 = clen + seed.len()
+    // RFC 5246 §5: P_hash(secret, seed) = HMAC(secret, A(1) + seed) +
+    // HMAC(secret, A(2) + seed) + ..., where A(0) = seed and A(i) = HMAC(secret,
+    // A(i-1)); here the "seed" handed to P_hash is label + seed. So the A chain
+    // never re-concatenates the label, and every output block hashes an A(i) with
+    // the full label + seed.
+    let a: [u8; 48] = [0; 48]
+    let an: [u8; 48] = [0; 48]
+    let blk: [u8; 48] = [0; 48]
+    let filled: u64 = 0
+    while filled < out.len() {
+        // A(i) = HMAC(secret, A(i-1)), with A(0) the combined label and seed. The
+        // result goes to `an` so the live view of `a` never aliases the next input.
+        tls.hmac_into(alg, secret, if filled == 0 { comb[0..total] } else { a[0..hlen] }, mut an[0..hlen])
+        for j in 0..hlen { a[j] = an[j] }
+        // Block i = HMAC(secret, A(i) || label || seed).
+        let ab: [u8; 176] = [0; 176]
+        for j in 0..hlen { ab[j] = a[j] }
+        for j in 0..total { ab[hlen + j] = comb[j] }
+        tls.hmac_into(alg, secret, ab[0..hlen + total], mut blk[0..hlen])
+        let k: u64 = 0
+        while k < hlen && filled < out.len() {
+            out[filled] = blk[k]
+            filled += 1
+            k += 1
+        }
+    }
+}
+
+/// The classic master secret (§8.1): `PRF(pre_master, "master secret",
+/// client_random || server_random)`, 48 bytes.
+pub fn master_secret(alg: tls.HashAlg, pre_master: [u8], client_random: [u8; 32], server_random: [u8; 32], mut out: [u8])
+    requires out.len == 48 {
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(client_random[0..32])
+    seed.push_bytes(server_random[0..32])
+    prf(alg, pre_master, "master secret", seed.view_of(), mut out)
+}
+
+/// The extended master secret (RFC 7627 §4): `PRF(pre_master, "extended master secret",
+/// session_hash)`, where the session hash covers every handshake message from the
+/// ClientHello through the ClientKeyExchange. 48 bytes.
+pub fn extended_master_secret(alg: tls.HashAlg, pre_master: [u8], session_hash: [u8], mut out: [u8])
+    requires out.len == 48 {
+    prf(alg, pre_master, "extended master secret", session_hash, mut out)
+}
+
+/// The key block (§6.3) for an AEAD suite: no MAC keys (AEAD suites have none), then the
+/// client write key, the server write key and the two 4-byte GCM salts, in that order.
+/// The seed is the random pair. `out` must be exactly `2 * key_len + 8` bytes.
+pub fn key_block(alg: tls.HashAlg, master: [u8], client_random: [u8; 32], server_random: [u8; 32], key_len: u64, mut out: [u8])
+    requires (key_len == 16 || key_len == 32) && out.len == 2 * key_len + 8 {
+    // RFC 5246 §6.3: PRF(master, "key expansion", server_random + client_random) —
+    // the label is "key expansion" and the seed runs server random first, the reverse
+    // of the master secret's seed.
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(server_random[0..32])
+    seed.push_bytes(client_random[0..32])
+    prf(alg, master, "key expansion", seed.view_of(), mut out)
+}
+
+/// One direction of the record layer under an AES-GCM suite: the key, the 4-byte salt
+/// from the key block, the version bytes to put on the wire, and the sequence number of
+/// the next record. The explicit nonce of a sealed record is the sequence number itself
+/// (RFC 5288 §3 allows exactly that), so sender and receiver agree on it without
+/// exchanging anything.
+pub struct RecDir {
+    priv key: [u8; 32]
+    priv klen: u64
+    priv salt: [u8; 4]
+    priv seq: u64
+    priv ver: u16
+}
+
+/// A direction installed with its key, salt, wire version and starting sequence number.
+/// The handshake installs both directions at 0.
+pub fn RecDir.new(key: [u8], salt: [u8; 4], ver: u16, seq: u64) -> RecDir
+    requires key.len == 16 || key.len == 32 {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..key.len() { k[i] = key[i] }
+    RecDir { key: k, klen: key.len(), salt, seq, ver }
+}
+
+/// The sequence number of the next record.
+pub fn RecDir.seq(d: RecDir) -> u64 { d.seq }
+
+/// Wipes the key material in place and exhausts the sequence number, so a spent
+/// direction can never seal or open again.
+pub fn RecDir.wipe(mut d: RecDir) {
+    for i in 0..32 { d.key[i] = 0 }
+    for i in 0..4 { d.salt[i] = 0 }
+    d.seq = std.u64.MAX
+}
+
+/// Seals one fragment into a full record, the TLS 1.2 AEAD shape of RFC 5246 §6.2.3.3
+/// with the nonce of RFC 5288 §3: the 5-byte header, then the 8-byte explicit part of
+/// the nonce (this client uses its sequence number, which the RFC allows), then the
+/// ciphertext and tag. The AEAD nonce is the direction's salt and the explicit part,
+/// and the additional authentication data is `seq || type || version || length` where
+/// the length is the plaintext's, as TLSCompressed.length defines — not the length on
+/// the wire. The sequence number only moves once the seal is done.
+pub fn RecDir.seal(mut d: RecDir, kind: u8, plain: [u8], mut out: std.bytes.Bytes) fails { RecFail } {
+    if plain.len > MAX_PLAIN { fail RecFail.Malformed }
+    if !(kind == 20 || kind == 21 || kind == 22 || kind == 23) { fail RecFail.Malformed }
+    if d.seq == std.u64.MAX { fail RecFail.Malformed }
+    let plen: u64 = plain.len + 8 + 16
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4 { nonce[i] = d.salt[i] }
+    std.bytes.store_u64_be_slice(mut nonce, 4, d.seq)
+    let aad = std.bytes.Bytes.new()
+    aad.push_u64_be(d.seq)
+    aad.push_byte(kind)
+    aad.push_u16_be(d.ver)
+    aad.push_u16_be(plain.len().to_u16())
+    out.push_byte(kind)
+    out.push_u16_be(d.ver)
+    out.push_u16_be(plen.to_u16())
+    out.push_u64_be(d.seq)
+    let ct = std.bytes.Bytes.new()
+    tls.aes_gcm_seal(d.key[0..d.klen], nonce, aad.view_of(), plain, mut ct)
+    out.push_bytes(ct.view_of())
+    d.seq += 1
+}
+
+/// Opens one received record, header included: checks the content type, the version and
+/// the length against the buffer, decrypts under this direction's key with a nonce made
+/// of the salt and the 8 explicit bytes the record carries (RFC 5288 §3 — a peer free to
+/// number its records any way it likes, as long as the numbers stay distinct), and
+/// returns the content type. The AAD binds this side's sequence number, the received
+/// header bytes and the plaintext's length, which the header's length implies once the
+/// explicit part and the tag are taken out; a version the server chose for
+/// compatibility still binds. The sequence number only moves once the tag verifies.
+pub fn RecDir.open(mut d: RecDir, rec: [u8], mut plain: std.bytes.Bytes) -> u8 fails { RecFail } {
+    if rec.len < 29 { fail RecFail.Malformed }
+    let kind: u8 = rec[0]
+    if !(kind == 20 || kind == 21 || kind == 22 || kind == 23) { fail RecFail.Malformed }
+    if rec[1] != 3 || rec[2] > 3 { fail RecFail.Malformed }
+    let rlen: u64 = rec[3].to_u64() * 256 + rec[4].to_u64()
+    if rlen != rec.len - 5 { fail RecFail.Malformed }
+    if rlen < 24 { fail RecFail.Malformed }
+    if d.seq == std.u64.MAX { fail RecFail.Malformed }
+    // the plaintext's length: the header's length less the explicit part and the tag
+    let pt_len: u64 = rlen - 24
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4 { nonce[i] = d.salt[i] }
+    for i in 0..8 { nonce[4 + i] = rec[5 + i] }
+    let aad = std.bytes.Bytes.new()
+    aad.push_u64_be(d.seq)
+    aad.push_byte(kind)
+    aad.push_u16_be((rec[1].to_u64() * 256 + rec[2].to_u64()).to_u16())
+    aad.push_u16_be(pt_len.to_u16())
+    try {
+        tls.aes_gcm_open(d.key[0..d.klen], nonce, aad.view_of(), rec[13..rec.len], mut plain)?
+    } catch {
+        tls.BadTag => fail RecFail.BadTag
+    }
+    d.seq += 1
+    kind
+}
+/// Why a ClientHello could not be built.
+pub enum HelloFail { HostTooLong }
+
+/// Whether `host` is an IPv4-style literal of digits and dots, which takes no SNI
+/// (RFC 6066 §3: only host names go in the extension).
+priv fn is_ip_literal(host: str) -> bool {
+    if host.len() == 0 { return true }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 48 && c <= 57) || c == 46) { return false }
+    }
+    true
+}
+
+/// Appends one extension: type, 16-bit length, data.
+priv fn push_ext(mut out: std.bytes.Bytes, code: u16, data: [u8]) {
+    out.push_u16_be(code)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+}
+
+/// The handshake randomness: HKDF-Expand(SHA-256, PRK = seed, info = label), the same
+/// construction the TLS 1.3 client uses to stretch its seed. The seed must be 32 fresh
+/// random bytes from a cryptographic source.
+pub fn seed_expand(seed: [u8; 32], label: str, mut out: [u8; 32]) {
+    tls.hkdf_expand(tls.HashAlg.Sha256, seed, label, mut out)
+}
+
+/// The ephemeral P-256 scalar: rejection sampling over `tls12 p256 <i>` labels until
+/// `tls.p256_scalar_valid` accepts, mirroring the TLS 1.3 client.
+pub fn p256_scalar_of(seed: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    loop (i: u64 = 0) {
+        let label = "tls12 p256 $i"
+        seed_expand(seed, label, mut out)
+        if tls.p256_scalar_valid(out) { break }
+        for j in 0..32 { out[j] = 0 }
+        continue(i + 1)
+    }
+    out
+}
+
+/// The ephemeral X25519 scalar: any 32 bytes will do, the clamp is inside the exchange.
+pub fn x25519_scalar_of(seed: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    seed_expand(seed, "tls12 x25519", mut out)
+    out
+}
+
+/// The ClientHello handshake message, header included (RFC 5246 §7.4.1.2): version
+/// 1.2, the random, an empty session id, the four offered suites, null compression
+/// only, and the extensions server_name (DNS names only), elliptic_curves (secp256r1
+/// then x25519), ec_point_formats (uncompressed), signature_algorithms (the five
+/// schemes this client verifies) and extended_master_secret. No renegotiation_info:
+/// this client does not renegotiate.
+pub fn client_hello(host: str, client_random: [u8; 32], mut out: std.bytes.Bytes) fails { HelloFail } {
+    if host.len() > 255 { fail HelloFail.HostTooLong }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    body.push_bytes(client_random[0..32])
+    body.push_byte(0)
+    body.push_u16_be((OFFERED.len * 2).to_u16())
+    for code in OFFERED { body.push_u16_be(code) }
+    body.push_byte(1)
+    body.push_byte(0)
+    let exts = std.bytes.Bytes.new()
+    if !is_ip_literal(host) {
+        let sni = std.bytes.Bytes.new()
+        sni.push_byte(0)
+        sni.push_u16_be(host.len().to_u16())
+        sni.push_str(host)
+        let list = std.bytes.Bytes.new()
+        list.push_u16_be(sni.len().to_u16())
+        list.push_bytes(sni.view_of())
+        push_ext(mut exts, 0, list.view_of())
+    }
+    let curves = std.bytes.Bytes.new()
+    curves.push_u16_be(4)
+    curves.push_u16_be(23)
+    curves.push_u16_be(29)
+    push_ext(mut exts, 10, curves.view_of())
+    let epf = std.bytes.Bytes.new()
+    epf.push_byte(1)
+    epf.push_byte(0)
+    push_ext(mut exts, 11, epf.view_of())
+    let sa = std.bytes.Bytes.new()
+    // exactly what this client verifies, nothing more: no SHA-1 and no scheme it
+    // cannot judge, so a server that supports SHA-256 has to choose it (RFC 5246
+    // 7.4.1.4.1 is the extension this has to match byte for byte)
+    sa.push_u16_be(16)
+    sa.push_u16_be(0x0403)
+    sa.push_u16_be(0x0503)
+    sa.push_u16_be(0x0804)
+    sa.push_u16_be(0x0805)
+    sa.push_u16_be(0x0806)
+    sa.push_u16_be(0x0401)
+    sa.push_u16_be(0x0501)
+    sa.push_u16_be(0x0601)
+    push_ext(mut exts, 13, sa.view_of())
+    let empty: Vec<u8> = Vec.new()
+    push_ext(mut exts, 23, empty.view_of())
+    // The session ticket extension and the renegotiation marker: standard client fare
+    // (RFC 5746 §3.4, RFC 5077). Observed against OpenSSL's s_server: without the
+    // ticket extension the server answers with a session id of its own and the
+    // handshake then fails on its side; with it, the server behaves like it does for
+    // every ordinary client. The marker carries one zero byte, the form OpenSSL's own
+    // client uses; a zero-length one was seen refused with decode_error.
+    push_ext(mut exts, 35, empty.view_of())
+    let reneg = std.bytes.Bytes.new()
+    reneg.push_byte(0)
+    push_ext(mut exts, 0xFF01, reneg.view_of())
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+    out.push_byte(1)
+    out.push_byte((body.len() >> 16).to_u8())
+    out.push_byte((body.len() >> 8).to_u8())
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+}
+
+// ---- the client state machine -------------------------------------------------------
+
+/// The longest record body this client reads: the protocol's 2^14 fragment plus the
+/// explicit nonce and tag, with slack. A stranger's length field is never trusted past it.
+priv const RECORD_CAP: u64 = 18500
+
+/// The most handshake bytes held for reassembly at once.
+priv const HS_BUF_CAP: u64 = 131072
+
+/// The most a single handshake message may claim.
+priv const HS_MSG_CAP: u64 = 65536
+
+/// The most decrypted application bytes held for the reader.
+priv const PLAIN_CAP: u64 = 4194304
+
+/// The most sealed bytes held for the wire.
+priv const WIRE_CAP: u64 = 4259840
+
+/// The most certificates in a chain.
+priv const CHAIN_MAX: u64 = 16
+
+/// The downgrade markers of RFC 8446 Appendix E.1: a server that negotiates 1.1 or
+/// below ends its Random with `DOWNGRD\0`, and one that negotiates 1.2 with
+/// `DOWNGRD\1`. A 1.2 client refuses the first; the second is how a 1.3 server tells
+/// a 1.2-only peer it was downgraded, which is exactly this client's fallback, so it
+/// is accepted at version 1.2.
+const DOWNGRD0: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00]
+const DOWNGRD1: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]
+
+/// Big-endian reads of the two lengths the protocol uses, at an offset of `b`.
+priv fn be16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+
+priv fn be24_at(b: [u8], i: u64) -> u64 { b[i].to_u64() * 65536 + b[i + 1].to_u64() * 256 + b[i + 2].to_u64() }
+
+/// A TLS version number in words, for the refusal a server that picked another one hears.
+priv fn version_name(ver: u64) -> str {
+    if ver == 0x0300 { "SSL 3.0" } else if ver == 0x0301 { "TLS 1.0" } else if ver == 0x0302 { "TLS 1.1" } else { "an unknown version" }
+}
+
+/// An alert description in words, for the refusals and the log.
+priv fn alert_name(desc: u64) -> str {
+    if desc == 0 { "close_notify" } else if desc == 10 { "unexpected_message" }
+    else if desc == 20 { "bad_record_mac" } else if desc == 21 { "decryption_failed" }
+    else if desc == 22 { "record_overflow" } else if desc == 30 { "decompression_failure" }
+    else if desc == 40 { "handshake_failure" } else if desc == 42 { "bad_certificate" }
+    else if desc == 43 { "unsupported_certificate" } else if desc == 44 { "certificate_revoked" }
+    else if desc == 45 { "certificate_expired" } else if desc == 46 { "certificate_unknown" }
+    else if desc == 47 { "illegal_parameter" } else if desc == 48 { "unknown_ca" }
+    else if desc == 49 { "access_denied" } else if desc == 50 { "decode_error" }
+    else if desc == 51 { "decrypt_error" } else if desc == 52 { "record_overflow" }
+    else if desc == 70 { "protocol_version" } else if desc == 71 { "insufficient_security" }
+    else if desc == 80 { "internal_error" } else { "alert code $desc" }
+}
+
+/// Zeroes a 32-byte secret slot in place.
+priv fn zero32(mut b: [u8; 32]) {
+    for i in 0..32 { b[i] = 0 }
+}
+
+/// Zeroes a 48-byte secret slot in place.
+priv fn zero48(mut b: [u8; 48]) {
+    for i in 0..48 { b[i] = 0 }
+}
+
+/// What a client is doing, in the same four answers as the TLS 1.3 client.
+@derive(Eq, Show)
+pub enum State { Handshaking, Open, Closed, Failed { reason: str } }
+
+/// Why a handshake step gave up: the reason is what the driver reports.
+pub enum HsFail { Bad { reason: str } }
+
+/// Everything the handshake holds, from the ClientHello until the keys are installed.
+/// The directions start as spent placeholders and are replaced when the key block is
+/// cut; nothing can seal or open on a placeholder because `client_done` gates them.
+priv struct Hs {
+    priv seed: [u8; 32]
+    priv cr: [u8; 32]
+    priv sr: [u8; 32]
+    priv host: str
+    priv now: std.time.Timestamp
+    priv roots: Option<tls.TrustStore>
+    priv suite: Suite
+    priv auth: CertKind
+    priv ems: bool
+    priv got_sh: bool
+    priv got_cert: bool
+    priv got_ske: bool
+    priv got_shd: bool
+    /// The peer asked for a client certificate; this client has none and answers with
+    /// the empty one, queued so it leaves with the client's flight and lands in the
+    /// transcript after the request and the hello_done, in wire order.
+    priv cert_req: bool
+    priv client_done: bool
+    priv server_ccs: bool
+    /// True once this client's flight has gone out: a change_cipher_spec before
+    /// that is the peer getting ahead of itself, and refused.
+    priv flight_sent: bool
+    /// True when the 1.3 attempt failed with handshake_failure, so a DOWNGRD\1
+    /// marker in the 1.2 hello stands: the server does speak 1.3, but no group or
+    /// suite is common, and 1.2 is the only way through.
+    priv allow_marker: bool
+    /// Every handshake message of both sides in order, headers included: the seed of
+    /// the extended master secret and of both Finished verifications.
+    priv transcript: std.bytes.Bytes
+    /// Handshake record payloads not yet split into whole messages.
+    priv hs_buf: std.bytes.Bytes
+    /// The curve the ServerKeyExchange named: 23 (P-256), 29 (X25519), 0 for none.
+    priv curve: u16
+    /// The server's ephemeral public point, exactly as received.
+    priv peer_point: Vec<u8>
+    /// The Certificate message as received: the spans of the leaf's key point here.
+    priv cert_src: Vec<u8>
+    /// Where the leaf's own DER sits inside `cert_src`, and how long it is: the key's
+    /// spans are relative to the leaf, so that slice is what verification borrows.
+    priv leaf_at: u64
+    priv leaf_len: u64
+    priv leaf_key: tls.PublicKey
+    priv leaf_not_after: i64
+    priv master: [u8; 48]
+    priv w: RecDir
+    priv r: RecDir
+}
+
+/// Wipes every secret slot an Hs holds. The public bytes (transcripts, points,
+/// certificates) stay: they are already on the wire or public.
+priv fn hs_wipe(mut h: Hs) {
+    zero32(mut h.seed)
+    zero48(mut h.master)
+    h.w.wipe()
+    h.r.wipe()
+    h.roots = .None
+}
+
+/// One TLS 1.2 client, driven exactly like the TLS 1.3 one: bytes in through `feed`,
+/// sealed bytes out through `wire_into`, plain bytes out through `plain_into`.
+pub struct Client {
+    priv phase: Phase
+    /// Bytes that arrived from TCP and were not consumed whole yet.
+    priv rx: std.bytes.Bytes
+    /// Decrypted application bytes, waiting to be taken.
+    priv plain: std.bytes.Bytes
+    /// Sealed records waiting for the wire.
+    priv wire: std.bytes.Bytes
+}
+
+priv enum Phase {
+    Handshaking { hs: Hs }
+    Open { w: RecDir, r: RecDir }
+    Closed
+    Failed { reason: str }
+}
+
+/// The placeholder direction a fresh Hs starts with: a zero key and spent sequence,
+/// never used because `client_done` gates every seal and open on the real keys.
+priv fn placeholder_dir() -> RecDir {
+    let zk: [u8; 16] = [0; 16]
+    let zs: [u8; 4] = [0, 0, 0, 0]
+    RecDir.new(zk[0..16], zs, 0x0303, std.u64.MAX)
+}
+
+/// A client for `host`: `seed` are 32 fresh random bytes, `now` the verification time,
+/// `roots` the anchors the server's path must end at. The ClientHello is queued on the
+/// wire immediately. A host the name library cannot use fails the client instead of
+/// trapping, exactly as the TLS 1.3 client does.
+pub fn start(host: str, seed: [u8; 32], now: std.time.Timestamp, move roots: tls.TrustStore, allow_marker: bool = false) -> Client {
+    let name: Option<tls.ServerName> = try { Option.Some(tls.ServerName.parse(host)?) } catch { _ => Option.None }
+    let zk: [u8; 16] = [0; 16]
+    let cr: [u8; 32] = [0; 32]
+    seed_expand(seed, "tls12 client random", mut cr)
+    let hello = std.bytes.Bytes.new()
+    let hello_bad = false
+    try { client_hello(host, cr, mut hello)? } catch { HelloFail.HostTooLong => { hello_bad = true } }
+    if hello_bad || name.is_none() {
+        return Client {
+            phase: .Failed { reason: "the host name is not usable" },
+            rx: std.bytes.Bytes.new(),
+            plain: std.bytes.Bytes.new(),
+            wire: std.bytes.Bytes.new(),
+        }
+    }
+    let wire = std.bytes.Bytes.new()
+    tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, hello.view_of(), mut wire)
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_bytes(hello.view_of())
+    let hs = Hs {
+        seed,
+        cr,
+        sr: [0; 32],
+        host: host.clone(),
+        now,
+        roots: Option.Some(roots),
+        suite: .Aes128GcmSha256,
+        auth: .Rsa,
+        ems: false,
+        got_sh: false,
+        got_cert: false,
+        got_ske: false,
+        got_shd: false,
+        cert_req: false,
+        client_done: false,
+        server_ccs: false,
+        flight_sent: false,
+        allow_marker,
+        transcript,
+        hs_buf: std.bytes.Bytes.new(),
+        curve: 0,
+        peer_point: Vec.new(),
+        cert_src: Vec.new(),
+        leaf_at: 0,
+        leaf_len: 0,
+        leaf_key: tls.PublicKey.P256 { point: std.bytes.Span { off: 0, len: 0 } },
+        leaf_not_after: 0,
+        master: [0; 48],
+        w: placeholder_dir(),
+        r: placeholder_dir(),
+    }
+    Client { phase: .Handshaking { hs }, rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), wire }
+}
+
+/// What a handshake step left the driver holding.
+priv enum HsOut { Cont, Opened, PeerClosed, Bad { reason: str } }
+
+/// What an open step left the driver holding.
+priv enum OpenOut { Cont, PeerClosed, Bad { reason: str } }
+
+/// Steps the handshake until nothing more can be done without the wire.
+priv fn hs_step(mut hs: Hs, mut rx: std.bytes.Bytes, mut wire: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> HsOut fails { HsFail } {
+    while true {
+        let before: u64 = rx.len()
+        if rx.len() >= 5 {
+            let rxv: [u8] = rx.view_of()
+            let kind: u8 = rxv[0]
+            if kind < 20 || kind > 23 { fail HsFail.Bad { reason: "record type $kind is not a TLS record" } }
+            let rlen: u64 = be16_at(rxv, 3)
+            if rlen > RECORD_CAP { fail HsFail.Bad { reason: "a record of $rlen bytes is over the cap" } }
+            if rx.len() >= 5 + rlen {
+                if kind == 20 {
+                    if rlen != 1 || rxv[5] != 1 { fail HsFail.Bad { reason: "a change_cipher_spec that is not the single 01 byte" } }
+                    if !hs.flight_sent {
+                        fail HsFail.Bad { reason: "a change_cipher_spec arrived before this client sent its flight" }
+                    }
+                    hs.server_ccs = true
+                } else if kind == 21 {
+                    if rlen < 2 { fail HsFail.Bad { reason: "an alert record with no level or description" } }
+                    let level: u64 = rxv[5].to_u64()
+                    let desc: u64 = rxv[6].to_u64()
+                    if level == 2 { fail HsFail.Bad { reason: "the peer sent fatal alert $desc (${alert_name(desc)})" } }
+                    if desc == 0 { rx.consume(5 + rlen); return .PeerClosed }
+                } else if kind == 22 {
+                    if hs.client_done && hs.server_ccs {
+                        // The first record under the new keys is the server's Finished.
+                        let done = hs_server_finished(mut hs, mut rx, rlen)?
+                        return done
+                    }
+                    if hs.hs_buf.len() + rlen > HS_BUF_CAP { fail HsFail.Bad { reason: "handshake messages over the reassembly cap" } }
+                    for i in 0..rlen { hs.hs_buf.push_byte(rxv[5 + i]) }
+                    loop {
+                        if hs.hs_buf.len() < 4 { break }
+                        let hbv: [u8] = hs.hs_buf.view_of()
+                        let mtype: u8 = hbv[0]
+                        let mlen: u64 = be24_at(hbv, 1)
+                        if mlen > HS_MSG_CAP { fail HsFail.Bad { reason: "a handshake message of $mlen bytes is over the cap" } }
+                        if hbv.len() < 4 + mlen { break }
+                        let msg: [u8] = hbv[0..4 + mlen]
+                        // the order the server's flight may arrive in: ServerHello,
+                        // Certificate, (CertificateStatus), ServerKeyExchange,
+                        // (CertificateRequest), ServerHelloDone; after the done,
+                        // nothing but a session ticket
+                        if mtype == 2 {
+                            hs_on_server_hello(mut hs, msg)?
+                        } else if mtype == 11 {
+                            if hs.got_shd { fail HsFail.Bad { reason: "a certificate arrived after the server hello done" } }
+                            hs_on_certificate(mut hs, msg)?
+                        } else if mtype == 12 {
+                            if !hs.got_sh { fail HsFail.Bad { reason: "a signed key exchange arrived before the server hello" } }
+                            if !hs.got_cert { fail HsFail.Bad { reason: "a signed key exchange arrived before the certificate" } }
+                            if hs.got_ske { fail HsFail.Bad { reason: "a second signed key exchange arrived" } }
+                            if hs.got_shd { fail HsFail.Bad { reason: "a signed key exchange arrived after the server hello done" } }
+                            hs_on_ske(mut hs, msg)?
+                        } else if mtype == 13 {
+                            if !hs.got_sh { fail HsFail.Bad { reason: "a certificate request arrived before the server hello" } }
+                            if hs.got_shd { fail HsFail.Bad { reason: "a certificate request arrived after the server hello done" } }
+                            // CertificateRequest (§7.4.4): this client has no certificate and
+                            // answers with the empty one. The answer is queued for the client's
+                            // flight so that the transcript keeps wire order: the request, the
+                            // server's hello_done, then the empty certificate.
+                            hs.cert_req = true
+                        } else if mtype == 14 {
+                            if !hs.got_sh { fail HsFail.Bad { reason: "a server hello done arrived before the server hello" } }
+                            if !hs.got_cert || !hs.got_ske {
+                                fail HsFail.Bad { reason: "the server hello done arrived without a certificate and a signed key exchange" }
+                            }
+                            hs.got_shd = true
+                        } else if mtype == 4 {
+                            // a session ticket: the one message the done allows
+                            hs.transcript.push_bytes(msg)
+                            hs.hs_buf.consume(4 + mlen)
+                            continue
+                        } else if mtype == 0 {
+                            fail HsFail.Bad { reason: "the peer asked to renegotiate, which this client does not do" }
+                        } else if hs.got_shd {
+                            fail HsFail.Bad { reason: "a handshake message of type $mtype arrived after the server hello done" }
+                        }
+                        // Anything else (a session ticket, a status request) is ignored.
+                        hs.transcript.push_bytes(msg)
+                        hs.hs_buf.consume(4 + mlen)
+                    }
+                } else if kind == 23 {
+                    fail HsFail.Bad { reason: "application data arrived during the handshake" }
+                }
+                rx.consume(5 + rlen)
+            }
+        }
+        if hs.got_shd && !hs.client_done {
+            hs_emit_flight(mut hs, mut wire)?
+        }
+        if rx.len() == before { break }
+    }
+    .Cont
+}
+
+/// The server's ServerHello (§7.4.1.2): the version must be 1.2, the suite must be one
+/// this client offered, the session id is judged as below, the downgrade
+/// markers of RFC 8446 Appendix E.1 are judged, and the extended master secret stands
+/// when the server echoes extension 23.
+priv fn hs_on_server_hello(mut hs: Hs, msg: [u8]) fails { HsFail } {
+    if hs.got_sh { fail HsFail.Bad { reason: "the peer sent a second server hello" } }
+    if msg.len() < 4 { fail HsFail.Bad { reason: "a server hello with no body" } }
+    let b: [u8] = msg[4..msg.len]
+    // version(2) + random(32) + sid length(1) + suite(2) + compression(1) + ext length(2)
+    if b.len() < 40 { fail HsFail.Bad { reason: "a truncated server hello" } }
+    let ver: u64 = be16_at(b, 0)
+    if ver != 0x0303 {
+        fail HsFail.Bad { reason: "the peer chose ${version_name(ver)}; this client speaks TLS 1.2 only" }
+    }
+    for i in 0..32 { hs.sr[i] = b[2 + i] }
+    // The RFC 8446 E.1 markers: `DOWNGRD\0` means the peer went below 1.2 and is
+    // refused; `DOWNGRD\1` at 1.2 is a 1.3 server telling a 1.2-only peer it was
+    // downgraded, which is this client's own fallback, and stands.
+    let d0: bool = true
+    for i in 0..8 {
+        if hs.sr[24 + i] != DOWNGRD0[i] { d0 = false }
+    }
+    if d0 { fail HsFail.Bad { reason: "the peer signalled a downgrade below TLS 1.2 (illegal_parameter)" } }
+    // DOWNGRD\1: a server that speaks 1.3 telling a 1.2 peer it was downgraded.
+    // It stands only when the 1.3 attempt failed with handshake_failure and the
+    // driver said so; anywhere else it is a refusal with a word.
+    let d1: bool = true
+    for i in 0..8 {
+        if hs.sr[24 + i] != DOWNGRD1[i] { d1 = false }
+    }
+    if d1 && !hs.allow_marker {
+        fail HsFail.Bad { reason: "the server says it speaks TLS 1.3 (downgrade marker), and this client did not ask for a 1.2 hello" }
+    }
+    // The session id: RFC 5246 §7.4.1.3 says a server must echo the empty one this
+    // client offered, and some stacks do not (OpenSSL's s_server was seen answering
+    // with 32 bytes of its own). The id is transcript-only and this client never
+    // resumes, so a short one stands; an overlong one is refused.
+    let sid_len: u64 = b[34].to_u64()
+    if sid_len > 32 { fail HsFail.Bad { reason: "the peer answered with a session id longer than the protocol allows" } }
+    if b.len() < 40 + sid_len { fail HsFail.Bad { reason: "a truncated server hello" } }
+    let code: u64 = be16_at(b, 35 + sid_len)
+    let chosen = suite_from_code(code.to_u16())
+    if chosen.is_none() { fail HsFail.Bad { reason: "the peer picked cipher suite $code, which was not offered" } }
+    if chosen is .Some(pair) {
+        hs.suite = pair.0
+        hs.auth = pair.1
+    }
+    if b[37 + sid_len] != 0 { fail HsFail.Bad { reason: "the peer picked a compression method other than null" } }
+    // The extension block: a 16-bit total after the id, then the extensions.
+    let ext_total: u64 = be16_at(b, 38 + sid_len)
+    if b.len() < 40 + sid_len + ext_total { fail HsFail.Bad { reason: "a server hello extension runs past the message" } }
+    let i: u64 = 40 + sid_len
+    let ext_end: u64 = 40 + sid_len + ext_total
+    while i + 4 <= ext_end {
+        let etype: u64 = be16_at(b, i)
+        let elen: u64 = be16_at(b, i + 2)
+        if i + 4 + elen > ext_end { fail HsFail.Bad { reason: "a server hello extension runs past the message" } }
+        if etype == 23 {
+            if elen != 0 { fail HsFail.Bad { reason: "the extended_master_secret extension was not empty" } }
+            hs.ems = true
+        }
+        if etype == 43 { fail HsFail.Bad { reason: "the peer negotiated TLS 1.3, which this hello did not offer" } }
+        i += 4 + elen
+    }
+    if i != ext_end { fail HsFail.Bad { reason: "a server hello extension ends mid-header" } }
+    hs.got_sh = true
+}
+
+/// The word for a certificate kind in a refusal.
+priv fn kind_word(k: CertKind) -> str {
+    if k is CertKind.Rsa { "rsa" } else { "ecdsa" }
+}
+
+/// The server's Certificate (§7.4.2): copied into an owned buffer so the leaf's key
+/// ranges stay put while the ServerKeyExchange is judged, then verified by the very
+/// same chain check the TLS 1.3 client runs: the path, the trust, the dates and the
+/// name, all of it, with no way to skip any of it.
+priv fn hs_on_certificate(mut hs: Hs, msg: [u8]) fails { HsFail } {
+    if hs.got_cert { fail HsFail.Bad { reason: "the peer sent a second certificate message" } }
+    if msg.len() < 7 { fail HsFail.Bad { reason: "a certificate message with no body" } }
+    let total: u64 = be24_at(msg, 1)
+    if msg.len() != 4 + total { fail HsFail.Bad { reason: "the certificate message length does not fit its bytes" } }
+    // The body is the certificate list (RFC 5246 §7.4.2): a 24-bit total, then each
+    // certificate as its own 24-bit length and DER. The total names the list, not
+    // the message; both lengths are judged before a single byte is trusted.
+    let list_total: u64 = be24_at(msg, 4)
+    if list_total == 0 { fail HsFail.Bad { reason: "the peer sent an empty certificate chain" } }
+    if list_total > 65536 { fail HsFail.Bad { reason: "the certificate chain is over 64 KiB" } }
+    if 7 + list_total != msg.len() { fail HsFail.Bad { reason: "the certificate list length does not fit its bytes" } }
+    for i in 0..msg.len() { hs.cert_src.push(msg[i]) }
+    let certs: Vec<std.bytes.Span> = Vec.new()
+    let off: u64 = 7
+    while off + 3 <= msg.len() {
+        let clen: u64 = be24_at(msg, off)
+        if clen == 0 { fail HsFail.Bad { reason: "a zero-length certificate in the chain" } }
+        if off + 3 + clen > msg.len() { fail HsFail.Bad { reason: "a certificate runs past the message" } }
+        if certs.len() >= CHAIN_MAX { fail HsFail.Bad { reason: "too many certificates in the chain" } }
+        // The certificate itself starts after its own three length bytes.
+        certs.push(std.bytes.Span { off: (off + 3).to_u32(), len: clen.to_u32() })
+        off += 3 + clen
+    }
+    if off != msg.len() { fail HsFail.Bad { reason: "the certificate message has trailing bytes" } }
+    let roots: tls.TrustStore = match hs.roots { .Some(rv) => rv, .None => fail HsFail.Bad { reason: "internal: the roots vanished" } }
+    let name = try { tls.ServerName.parse(hs.host)? } catch { _ => fail HsFail.Bad { reason: "the host name is not usable" } }
+    let verified = try {
+        tls.verify_server_chain(roots, hs.cert_src.view_of(), certs, name, hs.now)?
+    } catch {
+        err => { let d = err.depth; let f = err.fault; fail HsFail.Bad { reason: "certificate refused at depth $d: $f" } }
+    }
+    hs.roots = .None
+    hs.leaf_key = verified.leaf.key
+    // the suite's kind must fit the certificate's key: an ECDSA suite with an
+    // RSA leaf (or the reverse) cannot have produced this signature
+    let leaf_kind = if hs.leaf_key is tls.PublicKey.Rsa { CertKind.Rsa } else { CertKind.Ecdsa }
+    if hs.auth != leaf_kind {
+        fail HsFail.Bad { reason: "the suite is for ${kind_word(hs.auth)} certificates and the leaf holds a ${kind_word(leaf_kind)} key" }
+    }
+    hs.leaf_at = certs[0].off.to_u64()
+    hs.leaf_len = certs[0].len.to_u64()
+    hs.leaf_not_after = verified.leaf.not_after
+    hs.got_cert = true
+}
+
+/// The server's ServerKeyExchange (§7.4.1.5.1, RFC 4492 §5.4): the ECDH parameters and
+/// their signature over `client_random || server_random || params`. The sandbox's
+/// OpenSSL and GnuTLS both sign with an explicit RFC 8446 scheme prefix
+/// (`u16 scheme, u16 length, signature`); the legacy prefix-less form is judged
+/// against the suite's hash as a fallback. P-256 and X25519 points only.
+priv fn hs_on_ske(mut hs: Hs, msg: [u8]) fails { HsFail } {
+    if !hs.got_sh { fail HsFail.Bad { reason: "the peer sent a key exchange before its hello" } }
+    if hs.got_ske { fail HsFail.Bad { reason: "the peer sent a second key exchange" } }
+    if !hs.got_cert { fail HsFail.Bad { reason: "the peer sent a key exchange before its certificate" } }
+    if msg.len() < 8 { fail HsFail.Bad { reason: "a truncated key exchange" } }
+    let b: [u8] = msg[4..msg.len]
+    let ct: u8 = b[0]
+    if ct != 3 { fail HsFail.Bad { reason: "the key exchange named curve type $ct, not a named curve" } }
+    let curve: u64 = be16_at(b, 1)
+    if curve != 23 && curve != 29 { fail HsFail.Bad { reason: "the key exchange picked curve $curve, which this client does not exchange on" } }
+    let plen: u64 = b[3].to_u64()
+    if b.len() < 4 + plen { fail HsFail.Bad { reason: "the key exchange point runs past the message" } }
+    if curve == 23 && (plen != 65 || b[4] != 4) { fail HsFail.Bad { reason: "the P-256 point is not 65 bytes of uncompressed form" } }
+    if curve == 29 && plen != 32 { fail HsFail.Bad { reason: "the X25519 point is not 32 bytes" } }
+    hs.curve = curve.to_u16()
+    for i in 0..plen { hs.peer_point.push(b[4 + i]) }
+    let params_end: u64 = 4 + plen
+    let rest: u64 = b.len() - params_end
+    // The signed bytes: both randoms and the parameters exactly as received.
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(hs.cr[0..32])
+    signed.push_bytes(hs.sr[0..32])
+    signed.push_bytes(b[0..params_end])
+    let sig_at: u64 = params_end
+    let verified = false
+    let code: u64 = if rest >= 4 { be16_at(b, sig_at) } else { 0 }
+    if rest >= 4 {
+        let scheme = tls.SigScheme.from_code(code.to_u16())
+        // only the five codes the ClientHello offers are judged here; ed25519 and
+        // the pss-pss codes are not offered, and a server that insists on one is
+        // refused by the word below
+        if scheme.is_some() && (code == 0x0403 || code == 0x0503 || code == 0x0804 || code == 0x0805 || code == 0x0806) {
+            let slen: u64 = be16_at(b, sig_at + 2)
+            if 4 + slen == rest {
+                if scheme is .Some(sc) {
+                    if !sc.takes(hs.leaf_key) { fail HsFail.Bad { reason: "the peer signed the key exchange with a scheme its certificate cannot use" } }
+                    let sig: [u8] = b[sig_at + 4..b.len]
+                    let cv: [u8] = hs.cert_src.view_of()
+                    let key_src: [u8] = cv[hs.leaf_at..hs.leaf_at + hs.leaf_len]
+                    try { tls.verify_signature(sc.alg(), hs.leaf_key, key_src, signed.view_of(), sig)? }
+                    catch { tls.BadSignature => fail HsFail.Bad { reason: "the key exchange signature is not valid" } }
+                }
+                verified = true
+            }
+        } else if code == 0x0401 || code == 0x0501 || code == 0x0601 {
+            // rsa_pkcs1 over sha256, sha384 or sha512: judged against the key
+            let slen: u64 = be16_at(b, sig_at + 2)
+            if 4 + slen == rest {
+                if !(hs.leaf_key is tls.PublicKey.Rsa) {
+                    fail HsFail.Bad { reason: "the peer signed the key exchange with a scheme its certificate cannot use" }
+                }
+                let hash = if code == 0x0401 { tls.HashAlg.Sha256 } else if code == 0x0501 { tls.HashAlg.Sha384 } else { tls.HashAlg.Sha512 }
+                let sig: [u8] = b[sig_at + 4..b.len]
+                let cv: [u8] = hs.cert_src.view_of()
+                let key_src: [u8] = cv[hs.leaf_at..hs.leaf_at + hs.leaf_len]
+                try { tls.verify_signature(tls.SigAlg.RsaPkcs1 { hash }, hs.leaf_key, key_src, signed.view_of(), sig)? }
+                catch { tls.BadSignature => fail HsFail.Bad { reason: "the key exchange signature is not valid" } }
+                verified = true
+            }
+        }
+    }
+    if !verified { fail HsFail.Bad { reason: "the peer signed the key exchange with scheme $code, which this client does not accept" } }
+    hs.got_ske = true
+}
+
+/// The client's flight (§7.4.9): the ephemeral key exchange, the change_cipher_spec
+/// and the sealed Finished, in that order, after the master secret and the key block
+/// are cut. The premaster secret is the ECDH x-coordinate (RFC 4492 §5.10), and the
+/// master secret is the extended one when the server echoed extension 23 (RFC 7627).
+priv fn hs_emit_flight(mut hs: Hs, mut wire: std.bytes.Bytes) fails { HsFail } {
+    hs.flight_sent = true
+    if hs.cert_req {
+        // The empty certificate (§7.4.4) leaves first, then the key exchange: wire
+        // order, and so the transcript keeps it too. Its body is a 3-byte list
+        // length of nothing: 0B 00 00 03 00 00 00.
+        let empty: [u8; 7] = [11, 0, 0, 3, 0, 0, 0]
+        tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, empty[0..7], mut wire)
+        hs.transcript.push_bytes(empty[0..7])
+    }
+    if hs.curve != 23 && hs.curve != 29 { fail HsFail.Bad { reason: "the peer sent no usable key exchange" } }
+    if hs.peer_point.len() == 0 { fail HsFail.Bad { reason: "the peer sent no key exchange point" } }
+    let z: [u8; 32] = [0; 32]
+    let pub_point: Vec<u8> = Vec.new()
+    if hs.curve == 23 {
+        let d = p256_scalar_of(hs.seed)
+        let p65: [u8; 65] = [0; 65]
+        tls.p256_public_into(d, mut p65)
+        for i in 0..65 { pub_point.push(p65[i]) }
+        let secret = try { tls.p256_shared(d, hs.peer_point.view_of())? }
+        catch { tls.BadKeyShare => fail HsFail.Bad { reason: "the peer's P-256 point is not on the curve" } }
+        let zz = secret.expose()
+        for i in 0..32 { z[i] = zz[i] }
+        zero32(mut zz)
+        tls.Secret32.wipe(move secret)
+    } else {
+        let k = x25519_scalar_of(hs.seed)
+        let p = std.crypto.x25519_public(k)
+        for i in 0..32 { pub_point.push(p[i]) }
+        try { std.crypto.x25519_shared_into(k, tls.array32(hs.peer_point.view_of()), mut z)? }
+        catch { std.crypto.X25519Error.LowOrderPoint => fail HsFail.Bad { reason: "the peer's X25519 point is low order" } }
+    }
+    let all_zero = true
+    for i in 0..32 { if z[i] != 0 { all_zero = false } }
+    if all_zero { fail HsFail.Bad { reason: "the key exchange produced an all-zero secret" } }
+    // The ClientKeyExchange: the ephemeral public point, length-prefixed (RFC 4492 §5.7).
+    let cke = std.bytes.Bytes.new()
+    cke.push_byte(16)
+    let bodylen: u64 = 1 + pub_point.len()
+    cke.push_byte((bodylen >> 16).to_u8())
+    cke.push_byte((bodylen >> 8).to_u8())
+    cke.push_byte(bodylen.to_u8())
+    cke.push_byte(pub_point.len().to_u8())
+    cke.push_bytes(pub_point.view_of())
+    hs.transcript.push_bytes(cke.view_of())
+    tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, cke.view_of(), mut wire)
+    // The master secret: extended when negotiated, classic otherwise (§8.1, RFC 7627 §4).
+    let alg = suite_hash(hs.suite)
+    let hlen: u64 = alg.len()
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(alg, hs.transcript.view_of(), mut digest[0..hlen])
+    if hs.ems {
+        extended_master_secret(alg, z[0..32], digest[0..hlen], mut hs.master)
+    } else {
+        master_secret(alg, z[0..32], hs.cr, hs.sr, mut hs.master)
+    }
+    zero32(mut z)
+    // The key block: write key, read key and the two salts (§6.3, RFC 5288 §3).
+    let klen = suite_key_len(hs.suite)
+    let kb: [u8; 72] = [0; 72]
+    key_block(alg, hs.master, hs.cr, hs.sr, klen, mut kb[0..(2 * klen + 8)])
+    let civ: [u8; 4] = [0; 4]
+    let siv: [u8; 4] = [0; 4]
+    for i in 0..4 { civ[i] = kb[2 * klen + i] }
+    for i in 0..4 { siv[i] = kb[2 * klen + 4 + i] }
+    hs.w = RecDir.new(kb[0..klen], civ, 0x0303, 0)
+    hs.r = RecDir.new(kb[klen..2 * klen], siv, 0x0303, 0)
+    for i in 0..72 { kb[i] = 0 }
+    // The change_cipher_spec, then the sealed Finished (§7.4.9): the first record
+    // under the new keys is this one, and its verify_data covers everything up to
+    // and including the ClientKeyExchange, which is the extended master secret's
+    // session hash too.
+    let one: [u8; 1] = [1]
+    tls.push_plain_record(tls.RecordKind.ChangeCipherSpec, 0x0303, one[0..1], mut wire)
+    let vd: [u8; 12] = [0; 12]
+    prf(alg, hs.master, "client finished", digest[0..hlen], mut vd[0..12])
+    let fin = std.bytes.Bytes.new()
+    fin.push_byte(20)
+    fin.push_byte(0)
+    fin.push_byte(0)
+    fin.push_byte(12)
+    fin.push_bytes(vd[0..12])
+    hs.transcript.push_bytes(fin.view_of())
+    let rec = std.bytes.Bytes.new()
+    try { hs.w.seal(22, fin.view_of(), mut rec)? }
+    catch { RecFail.Malformed => fail HsFail.Bad { reason: "internal: the finished record could not be sealed" }, RecFail.BadTag => fail HsFail.Bad { reason: "internal: the finished record failed" } }
+    wire.push_bytes(rec.view_of())
+    zero48(mut digest)
+    hs.client_done = true
+}
+
+/// The server's Finished: the first record under the server's keys, decrypted, and
+/// its verify_data judged against the transcript that ends with the client's own
+/// Finished message. On success the two directions come back for the open phase.
+priv fn hs_server_finished(mut hs: Hs, mut rx: std.bytes.Bytes, rlen: u64) -> HsOut fails { HsFail } {
+    let rxv: [u8] = rx.view_of()
+    let rec: [u8] = rxv[0..5 + rlen]
+    let fin = std.bytes.Bytes.new()
+    let kind = try { hs.r.open(rec, mut fin)? }
+    catch {
+        RecFail.BadTag => fail HsFail.Bad { reason: "the server's finished record failed authentication" },
+        RecFail.Malformed => fail HsFail.Bad { reason: "the server's finished record was malformed" }
+    }
+    if kind != 22 { fail HsFail.Bad { reason: "a sealed record that was not a handshake message" } }
+    let finb: [u8] = fin.view_of()
+    let hlen = suite_hash(hs.suite).len()
+    if finb.len() != 4 + 12 { fail HsFail.Bad { reason: "a finished message of the wrong length" } }
+    if finb[0] != 20 { fail HsFail.Bad { reason: "the sealed record carried a message that was not finished" } }
+    if be24_at(finb, 1) != 12 { fail HsFail.Bad { reason: "a finished message of the wrong length" } }
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(suite_hash(hs.suite), hs.transcript.view_of(), mut digest[0..hlen])
+    let exp: [u8; 12] = [0; 12]
+    prf(suite_hash(hs.suite), hs.master, "server finished", digest[0..hlen], mut exp[0..12])
+    let diff: u64 = 0
+    for i in 0..12 { if finb[4 + i] != exp[i] { diff = 1 } }
+    if diff != 0 { fail HsFail.Bad { reason: "the server's finished did not verify" } }
+    rx.consume(5 + rlen)
+    .Opened
+}
+
+/// Steps the open connection. After the change everything the peer sends is sealed —
+/// application data, alerts and post-handshake messages alike — so every record but
+/// the change_cipher_spec is opened first and only then judged: application data goes
+/// to `plain`, a fatal alert refuses, an informational close_notify ends the session
+/// politely, and anything else the peer tacks on (a session ticket, say) is ignored
+/// because this client resumes nothing.
+priv fn open_step(mut r: RecDir, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> OpenOut fails { HsFail } {
+    while true {
+        let before: u64 = rx.len()
+        if rx.len() >= 5 {
+            let rxv: [u8] = rx.view_of()
+            let kind: u8 = rxv[0]
+            if kind < 20 || kind > 23 { fail HsFail.Bad { reason: "record type $kind is not a TLS record" } }
+            let rlen: u64 = be16_at(rxv, 3)
+            if rlen > RECORD_CAP { fail HsFail.Bad { reason: "a record of $rlen bytes is over the cap" } }
+            if rx.len() >= 5 + rlen {
+                if kind == 20 {
+                    // A change_cipher_spec after the handshake is ignored: the keys never move.
+                    ()
+                } else {
+                    if kind == 23 && plain.len() + rlen > PLAIN_CAP {
+                        fail HsFail.Bad { reason: "decrypted data over the cap" }
+                    }
+                    let out = std.bytes.Bytes.new()
+                    let rk = try { r.open(rx.view_of()[0..5 + rlen], mut out)? }
+                    catch {
+                        RecFail.BadTag => fail HsFail.Bad { reason: "a record failed authentication" },
+                        RecFail.Malformed => fail HsFail.Bad { reason: "a record was malformed" }
+                    }
+                    if rk != kind { fail HsFail.Bad { reason: "an encrypted record whose type did not match" } }
+                    let ov: [u8] = out.view_of()
+                    if kind == 23 {
+                        for i in 0..ov.len() { plain.push_byte(ov[i]) }
+                    } else if kind == 21 {
+                        if ov.len() < 2 { fail HsFail.Bad { reason: "an alert record with no level or description" } }
+                        let level: u64 = ov[0].to_u64()
+                        let desc: u64 = ov[1].to_u64()
+                        if level == 2 { fail HsFail.Bad { reason: "the peer sent fatal alert $desc (${alert_name(desc)})" } }
+                        if desc == 0 { rx.consume(5 + rlen); return .PeerClosed }
+                    } else if kind == 22 {
+                        if ov.len() > 0 && ov[0] == 0 {
+                            fail HsFail.Bad { reason: "the peer asked to renegotiate, which this client does not do" }
+                        }
+                    }
+                }
+                rx.consume(5 + rlen)
+            }
+        }
+        if rx.len() == before { break }
+    }
+    .Cont
+}
+
+/// Steps whatever phase is waiting until nothing more can be done without the wire.
+/// A step that moves bytes counts as progress; one that moves none ends the drive.
+/// Every exit from a phase that holds secrets wipes them first.
+priv fn drive(move start: Client) -> Client {
+    loop (cur: Client = start) {
+        let Client { phase, rx, plain, wire } = cur
+        let (next, moved): (Phase, bool) = match move phase {
+            .Failed { reason } => (.Failed { reason }, false),
+            .Closed => (.Closed, false),
+            .Handshaking { hs } => {
+                let was: u64 = rx.len() + wire.len()
+                let out = try { hs_step(mut hs, mut rx, mut wire, mut plain)? }
+                catch { HsFail.Bad { reason } => .Bad { reason } }
+                match out {
+                    .Cont => (.Handshaking { hs }, rx.len() + wire.len() != was),
+                    .Opened => {
+                        // The keys are installed; the handshake's secrets are done, so
+                        // they are zeroed before the two directions move into `Open`.
+                        zero32(mut hs.seed)
+                        zero48(mut hs.master)
+                        hs.roots = .None
+                        let w_dir = hs.w
+                        let r_dir = hs.r
+                        (.Open { w: w_dir, r: r_dir }, true)
+                    }
+                    .PeerClosed => { hs_wipe(mut hs); (.Closed, true) }
+                    .Bad { reason } => { hs_wipe(mut hs); (.Failed { reason }, true) }
+                }
+            }
+            .Open { w, r } => {
+                let was: u64 = rx.len() + plain.len() + wire.len()
+                let out = try { open_step(mut r, mut rx, mut plain)? }
+                catch { HsFail.Bad { reason } => .Bad { reason } }
+                match out {
+                    .Cont => (.Open { w, r }, rx.len() + plain.len() + wire.len() != was),
+                    .PeerClosed => { w.wipe(); r.wipe(); (.Closed, true) }
+                    .Bad { reason } => { w.wipe(); r.wipe(); (.Failed { reason }, true) }
+                }
+            }
+        }
+        let stepped: Client = Client { phase: next, rx, plain, wire }
+        if moved { continue(stepped) } else { break stepped }
+    }
+}
+
+/// Bytes from TCP arrive: push them in and step the handshake or open records as far
+/// as they carry. A client that already failed or closed keeps what it had.
+pub fn feed(move c: Client, bytes: [u8]) -> Client {
+    let d: Client = c
+    d.rx.push_bytes(bytes)
+    drive(move d)
+}
+
+/// Plain application bytes to send: seal them onto the wire in protocol-sized
+/// fragments. Only an open client can send; any other state passes the data by and
+/// keeps its state.
+pub fn send(move c: Client, data: [u8]) -> Client {
+    let Client { phase, rx, plain, wire } = c
+    let next: Phase = match phase {
+        .Open { w, r } => {
+            let w_dir = w
+            let ok = true
+            try {
+                if wire.len() > WIRE_CAP { fail RecFail.Malformed }
+                let off: u64 = 0
+                while off < data.len() {
+                    let room: u64 = if data.len() - off > MAX_PLAIN { MAX_PLAIN } else { data.len() - off }
+                    w_dir.seal(23, data[off..off + room], mut wire)?
+                    off += room
+                }
+            } catch {
+                RecFail.Malformed => { ok = false },
+                RecFail.BadTag => { ok = false }
+            }
+            if ok { .Open { w: w_dir, r } }
+            else { w_dir.wipe(); r.wipe(); .Failed { reason: "application data could not be sealed" } }
+        }
+        waiting => waiting,
+    }
+    Client { phase: next, rx, plain, wire }
+}
+
+/// The transport ended: whatever waits fails as truncated, and an open client wipes
+/// its keys rather than answer a close it did not cause.
+pub fn eof(move c: Client) -> Client {
+    let Client { phase, rx, plain, wire } = c
+    let next: Phase = match phase {
+        .Handshaking { hs } => { hs_wipe(mut hs); .Failed { reason: "the transport ended during the handshake" } }
+        .Open { w, r } => { w.wipe(); r.wipe(); .Failed { reason: "the transport ended while open, without close_notify" } }
+        waiting => waiting,
+    }
+    Client { phase: next, rx, plain, wire }
+}
+
+/// End the connection politely: an open client answers `close_notify`, a waiting
+/// handshake is wiped, and the client ends `Closed` either way.
+pub fn close(move c: Client) -> Client {
+    let Client { phase, rx, plain, wire } = c
+    let next: Phase = match phase {
+        .Open { w, r } => {
+            let w_dir = w
+            let alert: [u8; 2] = [1, 0]
+            let rec = std.bytes.Bytes.new()
+            let ok = try { w_dir.seal(21, alert[0..2], mut rec)?; true }
+            catch { RecFail.Malformed => false, RecFail.BadTag => false }
+            if ok { wire.push_bytes(rec.view_of()) }
+            w_dir.wipe()
+            r.wipe()
+            .Closed
+        }
+        .Handshaking { hs } => { hs_wipe(mut hs); .Closed }
+        waiting => waiting,
+    }
+    Client { phase: next, rx, plain, wire }
+}
+
+/// Wipes whatever a client holds and ends it, for a driver that gives up mid-handshake
+/// and must not leave keys behind.
+pub fn kill(move c: Client) -> () {
+    let Client { phase, .. } = c
+    match phase {
+        .Open { w, r } => { w.wipe(); r.wipe() }
+        .Handshaking { hs } => hs_wipe(mut hs),
+        .Closed | .Failed { .. } => ()
+    }
+}
+
+/// Move the sealed records waiting for the wire onto `out` and empty them.
+pub fn wire_into(move c: Client, mut out: std.bytes.Bytes) -> Client {
+    out.push_bytes(c.wire.view_of())
+    c.wire.clear()
+    c
+}
+
+/// Move the decrypted bytes onto `out` and empty them.
+pub fn plain_into(move c: Client, mut out: std.bytes.Bytes) -> Client {
+    out.push_bytes(c.plain.view_of())
+    c.plain.clear()
+    c
+}
+
+/// Bytes waiting for the wire, and decrypted bytes waiting to be taken.
+pub fn pending(c: Client) -> (u64, u64) { (c.wire.len(), c.plain.len()) }
+
+/// What a `Client` is doing.
+pub fn state(c: Client) -> State {
+    match c.phase {
+        .Handshaking { .. } => .Handshaking,
+        .Open { .. } => .Open,
+        .Closed => .Closed,
+        .Failed { reason } => .Failed { reason: reason.clone() }
+    }
+}

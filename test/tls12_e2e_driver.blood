@@ -1,0 +1,186 @@
+namespace bloodos.tls12
+
+// The driver half of the TLS 1.2 interop check. test/tls12_e2e.sh runs it as a
+// package entry against openssl s_server or gnutls-serv on localhost, with the
+// test CA the vectors mint. It never touches hardware and it never trusts a
+// server: every byte off the socket is fed to the client, which decides.
+//
+//   tls12_e2e PORT [HOST] [http|tls]
+//
+// http mode (the default) shakes hands, sends GET /marker.html with
+// Connection: close, and looks for the marker bytes in the answer. tls mode
+// shakes hands only, then closes politely and lets the peer go.
+//
+// The lines it prints are what the shell script parses:
+//   HANDSHAKE-OK            the handshake opened
+//   REFUSED <reason>        the client refused, and why
+//   TRANSPORT-ENDED <where> the peer went away mid-handshake
+//   STATUS <first line>     the answer's status line
+//   BODY-MARKER-OK|MISSING  whether the marker bytes arrived
+//   BYTES <n>               how many plaintext bytes arrived
+//   IO-ERROR                the socket itself failed
+//   GUARD-EXHAUSTED         the loop ran too long without a decision
+
+/// The bytes the marker file must contain.
+const MARKER: str = "BLOODOS-TLS12-E2E-OK"
+/// A fixed wall clock inside the test certificates' validity (2026-12-23).
+const NOW_NS: i64 = 1797984000 * 1000000000
+
+/// The first place `needle` occurs in `hay`, or none. Bounds hold because the
+/// scan only starts a match where a whole needle still fits.
+fn find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let same: bool = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { same = false; break }
+            j += 1
+        }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Pushes whatever the client wants on the wire onto the socket.
+fn flush_wire(move client: bloodos.tls12.Client, fd: std.os.Fd) -> bloodos.tls12.Client needs { std.sys.Net } fails { std.sys.IoError } {
+    while pending(client).0 > 0 {
+        let w = std.bytes.Bytes.new()
+        client = wire_into(client, mut w)
+        if w.len() > 0 { std.sys.Net.send(fd, w.view_of())? }
+    }
+    client
+}
+
+/// Prints what the answer was: the status line, whether the marker came through,
+/// and how many plaintext bytes arrived.
+fn report_answer(resp: std.bytes.Bytes) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cut = std.bytes.Bytes.new()
+    let end = if resp.len() < 120 { resp.len() } else { 120 }
+    cut.push_bytes(resp.view_range(0, end))
+    let head = cut.to_str() ?? ""
+    std.sys.Stdio.write_out("STATUS ${head.trim()}\n")?
+    let mb = std.bytes.Bytes.new()
+    mb.push_str(MARKER)
+    if find_bytes(resp.view_of(), mb.view_of()) is .Some(_) {
+        std.sys.Stdio.write_out("BODY-MARKER-OK\n")?
+    } else {
+        std.sys.Stdio.write_out("BODY-MARKER-MISSING\n")?
+    }
+    std.sys.Stdio.write_out("BYTES ${resp.len()}\n")?
+}
+
+/// `argv[i]` as a port, or 0 when it is not one or not there.
+fn parse_or_zero(argv: Vec<str>, i: u64) -> u16 {
+    if i >= argv.len() { return 0 }
+    try { std.num.parse_u16(argv[i])? } catch { _ => 0 }
+}
+
+/// One whole exchange on the connected socket: the handshake, then the request
+/// and the answer in http mode, or the polite close in tls mode. The socket is
+/// consumed here whatever happens, so the caller cannot leak it.
+fn exchange(move fd: std.os.Fd, host: str, mode: str, move store: tls.TrustStore) -> () needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let seed: [u8; 32] = [0xC7; 32]
+    let now = std.time.Timestamp { ns: NOW_NS }
+    let failed = try {
+        let client = start(host, seed, now, store)
+        let inbox = std.bytes.Bytes.with_capacity(65536)
+        let resp = std.bytes.Bytes.with_capacity(1024 * 1024)
+        let guard: u64 = 0
+        let sent: bool = false
+        let ok_printed: bool = false
+        let decided: bool = false
+        while guard < 200000 && !decided {
+            guard += 1
+            client = flush_wire(client, fd)?
+            inbox.clear()
+            let n = std.sys.Net.recv_upto(fd, mut inbox, 65536)?
+            if n == 0 {
+                // the peer went away: let the client see the end and say what it thinks
+                client = eof(client)
+                client = flush_wire(client, fd)?
+                match state(client) {
+                    .Failed { reason } => std.sys.Stdio.write_out("REFUSED $reason\n")?,
+                    .Closed => std.sys.Stdio.write_out("TRANSPORT-ENDED after open\n")?,
+                    _ => std.sys.Stdio.write_out("TRANSPORT-ENDED mid-handshake\n")?,
+                }
+                break
+            }
+            client = feed(client, inbox.view_of())
+            // the open phase decrypts onto the client's plain buffer; drain it every
+            // turn, because the turn that carries the answer can also be the turn
+            // that carries the peer's close_notify
+            let drained = std.bytes.Bytes.new()
+            client = plain_into(client, mut drained)
+            if drained.len() > 0 && mode == "http" { resp.push_bytes(drained.view_of()) }
+            match state(client) {
+                .Failed { reason } => {
+                    std.sys.Stdio.write_out("REFUSED $reason\n")?
+                    decided = true
+                }
+                .Open => {
+                    if !ok_printed {
+                        std.sys.Stdio.write_out("HANDSHAKE-OK\n")?
+                        ok_printed = true
+                    }
+                    if mode == "http" {
+                        if !sent {
+                            let req = std.bytes.Bytes.new()
+                            req.push_str("GET /marker.html HTTP/1.1\r\n")
+                            req.push_str("Host: ${host}\r\n")
+                            req.push_str("Connection: close\r\n\r\n")
+                            client = send(client, req.view_of())
+                            sent = true
+                        }
+                    } else {
+                        // handshake-only mode: close politely once, then let the peer go
+                        client = close(client)
+                        client = flush_wire(client, fd)?
+                        decided = true
+                    }
+                }
+                .Closed => decided = true,
+                .Handshaking => ()
+            }
+        }
+        if mode == "http" && sent && ok_printed { report_answer(resp)? }
+        if !decided { std.sys.Stdio.write_out("GUARD-EXHAUSTED\n")? }
+        false
+    } catch { std.sys.IoError { .. } => true }
+    std.sys.Net.close_quiet(move fd)
+    if failed { std.sys.Stdio.write_out("IO-ERROR\n")? }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let argv: Vec<str> = std.os.args()
+    // the port is the first argument that parses as one, so the driver works
+    // whether or not the runtime prepends a program name
+    let p0: u16 = parse_or_zero(argv, 0)
+    let p1: u16 = if argv.len() > 1 { parse_or_zero(argv, 1) } else { 0 }
+    let off: u64 = if p0 > 0 { 0 } else if p1 > 0 { 1 } else {
+        std.sys.Stdio.write_out("usage: tls12_e2e PORT [HOST] [http|tls] [ca.pem]\n")?
+        return
+    }
+    let port: u16 = if off == 0 { p0 } else { p1 }
+    let host: str = if argv.len() > off + 1 { argv[off + 1].clone() } else { "test.example" }
+    let mode: str = if argv.len() > off + 2 { argv[off + 2].clone() } else { "http" }
+    // the trust anchor comes from a file the script points at, so the driver does
+    // not depend on the test vectors: an unknown-issuer run hands the same CA while
+    // the server wears a leaf signed by someone else
+    let ca_path: str = if argv.len() > off + 3 { argv[off + 3].clone() } else { "build/tls12-e2e-pki/ca.pem" }
+    let ca: str = try { std.sys.Fs.read_text(ca_path)? } catch { _ => "" }
+    if ca.len() == 0 {
+        std.sys.Stdio.write_out("REFUSED the CA file is empty or missing\n")?
+        return
+    }
+    let roots: Option<tls.TrustStore> = try { .Some(tls.TrustStore.from_pem(ca)?) } catch { _ => .None }
+    let .Some(store) = roots else {
+        std.sys.Stdio.write_out("REFUSED the test CA does not parse\n")?
+        return
+    }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    exchange(fd, host, mode, store)?
+}

@@ -1,0 +1,817 @@
+/// Cookies by RFC 6265: what a server may ask the machine to keep, and what may
+/// come back with a request to it. Pure: text in, judgments and lists out, no
+/// hardware and no services, so the rules can be tested against hard cases —
+/// above all that a cookie of one site never reaches another.
+namespace bloodos.cookies
+
+/// The most one name and value pair may take, bytes together.
+pub const PAIR_MAX: u64 = 4096
+/// The most cookies one host may hold.
+pub const PER_HOST_MAX: u64 = 50
+/// The most cookies the machine holds in all.
+pub const TOTAL_MAX: u64 = 500
+
+/// One cookie: what it holds, where it may go, and when it dies.
+pub struct Cookie {
+    name: str = ""
+    value: str = ""
+    /// The domain it is kept under: the host itself for a host-only cookie, or
+    /// the attribute's domain when the host owns it.
+    domain: str = ""
+    path: str = "/"
+    secure: bool = false
+    http_only: bool = false
+    /// 0 says nothing, 1 is Strict, 2 is Lax and 3 is None.
+    same_site: u64 = 0
+    /// Unix seconds when it dies; 0 says a session cookie, which lives in memory.
+    expires_at: u64 = 0
+    /// True when the cookie came from the host alone and no other host may hold it.
+    host_only: bool = true
+}
+
+/// The jar: every cookie the machine keeps, in the order they arrived.
+pub struct Jar {
+    cookies: Vec<Cookie> = Vec.new()
+}
+
+/// What storing one Set-Cookie header came to.
+@derive(Show)
+pub enum Store {
+    Stored
+    Replaced
+    Refused { reason: str }
+}
+
+/// The short built-in list of public suffixes: a single label is a public suffix
+/// on its own, and these are the common two- and three-label ones.
+pub fn public_suffixes() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("co.uk")
+    v.push("org.uk")
+    v.push("ac.uk")
+    v.push("gov.uk")
+    v.push("me.uk")
+    v.push("ltd.uk")
+    v.push("plc.uk")
+    v.push("com.au")
+    v.push("net.au")
+    v.push("org.au")
+    v.push("edu.au")
+    v.push("gov.au")
+    v.push("co.jp")
+    v.push("co.kr")
+    v.push("co.nz")
+    v.push("com.br")
+    v.push("com.cn")
+    v.push("com.tr")
+    v.push("com.tw")
+    v.push("github.io")
+    v.push("gitlab.io")
+    v.push("pages.dev")
+    v.push("appspot.com")
+    v.push("blogspot.com")
+    v.push("herokuapp.com")
+    v.push("netlify.app")
+    v.push("vercel.app")
+    v.push("web.app")
+    v.push("firebaseapp.com")
+    v.push("workers.dev")
+    v.push("cloudfront.net")
+    v.push("amazonaws.com")
+    v.push("azurewebsites.net")
+    v.push("s3.amazonaws.com")
+    v.push("fly.dev")
+    v.push("onrender.com")
+    v
+}
+
+/// The second-to-last labels that make a two-letter last label a public suffix
+/// under the built-in rule: co.uk, ne.jp and their kin.
+pub fn suffix_set() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("com")
+    v.push("co")
+    v.push("net")
+    v.push("org")
+    v.push("gov")
+    v.push("edu")
+    v.push("ac")
+    v.push("ne")
+    v.push("go")
+    v.push("gob")
+    v.push("mil")
+    v.push("nom")
+    v
+}
+
+/// The index of the next dot at or after `at`, or none.
+priv fn dot_after(h: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < h.len() {
+        if h.byte(i) == '.' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// One ASCII letter, lowercased.
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// True when `a` starts with `prefix`, ignoring case.
+priv fn starts_ci(a: str, prefix: str) -> bool {
+    if a.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if lower(a.byte(i)) != lower(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+/// The host lowercased.
+priv fn down(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() { b.push_byte(lower(s.byte(i))) }
+    b.to_str() ?? ""
+}
+
+/// True when `host` is a public suffix on its own: a single label, or one of the
+/// built-in list.
+pub fn public_suffix(host: str) -> bool {
+    let h = down(host)
+    let dots = 0u64
+    for i in 0..h.len() { if h.byte(i) == '.' { dots = dots + 1 } }
+    if dots == 0 { return true }
+    for s in public_suffixes() { if h == s { return true } }
+    // the rule: a two-letter last label whose second-to-last label is one of the
+    // set makes the pair a public suffix, co.uk and ne.jp and their kin
+    if dots == 1 {
+        let cut = h.find(".") ?? h.len()
+        let last = h[cut + 1..h.len()].clone()
+        if last.len() == 2 {
+            let first = h[0..cut].clone()
+            for s in suffix_set() { if first == s { return true } }
+        }
+    }
+    false
+}
+
+/// True when the host is a dotted-quad IPv4 literal: an address is a site of its
+/// own, and no Domain attribute reaches it.
+pub fn is_ip_host(host: str) -> bool {
+    let h = down(host)
+    let parts = 0u64
+    let at = 0u64
+    while at < h.len() {
+        let nxt = dot_after(h, at)
+        let piece = if nxt is .Some(n) { h[at..n].clone() } else { h[at..h.len()].clone() }
+        if piece.len() == 0 || piece.len() > 3 { return false }
+        let v = 0u64
+        for i in 0..piece.len() {
+            let c = piece.byte(i)
+            if c < 48 || c > 57 { return false }
+            v = v * 10 + (c - 48).to_u64()
+        }
+        if v > 255 { return false }
+        parts += 1
+        at = if nxt is .Some(n) { n + 1 } else { h.len() }
+    }
+    parts == 4
+}
+
+/// The registrable domain a SameSite judgment is made on: an IP address is a site
+/// of its own, and otherwise the label before the public suffix plus the suffix.
+pub fn site_of_host(host: str) -> str {
+    let h = down(host)
+    if is_ip_host(h) { return h }
+    let dots = 0u64
+    for i in 0..h.len() { if h.byte(i) == '.' { dots = dots + 1 } }
+    if dots == 0 { return h }
+    // the longest listed or ruled suffix the host ends with, else the last label
+    let i = dots
+    let found = 0u64
+    while i >= 2 && found == 0 {
+        // where the last i labels start
+        let want = i
+        let seen = 0u64
+        let k = h.len()
+        while k > 0 && seen < want {
+            k -= 1
+            if h.byte(k) == '.' { seen += 1 }
+        }
+        if seen == want && k > 0 && k < h.len() {
+            let suffix = h[k + 1..h.len()].clone()
+            if public_suffix(suffix) { found = i }
+        }
+        i -= 1
+    }
+    if found == 0 { found = 1 }
+    // the label before the suffix, when there is one
+    let seen = 0u64
+    let k = h.len()
+    while k > 0 && seen < found {
+        k -= 1
+        if h.byte(k) == '.' { seen += 1 }
+    }
+    if k > 0 {
+        let suffix = h[k + 1..h.len()].clone()
+        let j = k
+        while j > 0 && h.byte(j - 1) != '.' { j -= 1 }
+        let pre = h[j..k].clone()
+        return "${pre}.${suffix}"
+    }
+    h
+}
+
+/// True when `domain` may be kept for `host`: the host must be the domain or sit
+/// under it, and neither the domain nor what it cuts off may be a public suffix.
+pub fn domain_ok(host: str, domain: str) -> bool {
+    let h = down(host)
+    let d = down(domain)
+    if d.len() == 0 { return false }
+    // an address host owns its own name alone: 10.0.0.1 must not take 0.0.1
+    if is_ip_host(h) { return h == d }
+    if h != d {
+        if !h.ends_with(".${d}") { return false }
+    }
+    if public_suffix(d) { return false }
+    true
+}
+
+/// True when a cookie kept under `domain` may go to `host`.
+pub fn domain_match(host: str, domain: str) -> bool {
+    let h = down(host)
+    let d = down(domain)
+    if h == d { return true }
+    h.ends_with(".${d}")
+}
+
+/// True when a request for `path` may carry a cookie of `cookie_path`
+/// (RFC 6265 §5.1.4).
+pub fn path_match(path: str, cookie_path: str) -> bool {
+    if path == cookie_path { return true }
+    if cookie_path.len() == 0 { return true }
+    if cookie_path.ends_with("/") {
+        return path.starts_with(cookie_path)
+    }
+    if path.starts_with(cookie_path) && path.len() > cookie_path.len() && path.byte(cookie_path.len()) == '/' {
+        return true
+    }
+    false
+}
+
+/// The directory a request path defaults to for its cookies (§5.1.4): the path
+/// up to but not including the last slash.
+pub fn default_path(path: str) -> str {
+    let cut: i64 = -1
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i.to_i64() } }
+    if cut < 0 { return "/" }
+    if cut.to_u64() == 0 { return "/" }
+    path[0..(cut.to_u64() + 1)].clone()
+}
+
+/// True when a cookie of `same_site` may ride a request from a page of
+/// `from_host` to `host`.
+pub fn same_site_ok(same_site: u64, from_host: str, host: str, top_level: bool, is_post: bool) -> bool {
+    // nothing said counts as Lax
+    let ss = if same_site == 0 { 2 } else { same_site }
+    if ss == 3 { return true }
+    // The address bar, a bookmark, Back and Reload: the user asked, no other site.
+    if from_host.len() == 0 { return top_level && !is_post }
+    let cross = site_of_host(down(host)) != site_of_host(down(from_host))
+    if !cross { return true }
+    if ss == 1 { return false }
+    // Lax rides a top-level GET, and never a picture, a sheet or a POST
+    top_level && !is_post
+}
+
+/// The months by their three letters, in order.
+pub fn months() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("Jan")
+    v.push("Feb")
+    v.push("Mar")
+    v.push("Apr")
+    v.push("May")
+    v.push("Jun")
+    v.push("Jul")
+    v.push("Aug")
+    v.push("Sep")
+    v.push("Oct")
+    v.push("Nov")
+    v.push("Dec")
+    v
+}
+
+/// Days from the epoch for a whole date, by the civil-days formula; -1 when the
+/// numbers are not a date.
+priv fn days_of(y: u64, m: u64, d: u64) -> i64 {
+    if m < 1 || m > 12 || d < 1 || d > 31 || y < 1970 || y > 2099 { return -1 }
+    let yy = if m <= 2 { y - 1 } else { y }
+    let mm = if m <= 2 { m + 12 } else { m }
+    let era = (yy / 400).to_i64()
+    let yoe = (yy - era.to_u64() * 400).to_i64()
+    let doy = ((153 * (mm - 3) + 2) / 5 + d - 1).to_i64()
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Reads an HTTP-date of the shapes servers really send: "Wed, 09 Jun 2021
+/// 10:18:14 GMT", "Wednesday, 09-Jun-21 10:18:14 GMT" and the two-digit-year
+/// form. 0 when it is none of them.
+pub fn parse_http_date(s: str) -> u64 {
+    let t = s.trim()
+    let comma = t.find(",") ?? 0
+    let at = if comma > 0 { comma + 1 } else { 0 }
+    // the day: one or two digits
+    let (d, a1) = read_digits(t, skip_to_digit(t, at), 2)
+    if a1 >= t.len() { return 0 }
+    // the month: three letters, past any spaces or dashes
+    let a2 = skip_to_letter(t, a1)
+    if a2 + 3 > t.len() { return 0 }
+    let mon = t[a2..a2 + 3].clone()
+    let m = month_of(mon)
+    if m == 0 { return 0 }
+    // the year: two to four digits, past any spaces or dashes
+    let a3 = skip_to_digit(t, a2 + 3)
+    let (y, a4) = read_digits(t, a3, 4)
+    let ny = a4 - a3
+    if ny < 2 { return 0 }
+    let yy = if ny == 2 { y + 2000 } else { y }
+    // the time: hh:mm:ss
+    let a5 = skip_to_digit(t, a4)
+    let (hh, _) = read_digits(t, a5, 2)
+    let (mm, _) = read_digits(t, a5 + 3, 2)
+    let (ss, _) = read_digits(t, a5 + 6, 2)
+    let days = days_of(yy, m, d)
+    if days < 0 { return 0 }
+    days.to_u64() * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+/// The digits at `at`, at most `max` of them, and where they ended.
+priv fn read_digits(t: str, at: u64, max: u64) -> (u64, u64) {
+    let v = 0u64
+    let acc = v
+    let a = at
+    let n = 0u64
+    while a < t.len() && n < max && t.byte(a) >= '0' && t.byte(a) <= '9' {
+        acc = acc * 10 + (t.byte(a) - '0').to_u64()
+        a += 1
+        n += 1
+    }
+    (acc, a)
+}
+
+/// Where the first letter from `at` stands.
+priv fn skip_to_letter(t: str, at: u64) -> u64 {
+    let a = at
+    while a < t.len() {
+        let b = t.byte(a)
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if is_letter { return a }
+        a += 1
+    }
+    a
+}
+
+/// Where the first digit from `at` stands.
+priv fn skip_to_digit(t: str, at: u64) -> u64 {
+    let a = at
+    while a < t.len() && !(t.byte(a) >= '0' && t.byte(a) <= '9') { a += 1 }
+    a
+}
+
+/// The month number of three letters, or 0.
+priv fn month_of(mon: str) -> u64 {
+    let mons = months()
+    let i = 0u64
+    while i < mons.len() {
+        if starts_ci(mon, mons[i]) { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+/// What one Set-Cookie header said: the pair and the attributes.
+pub struct SetLine {
+    name: str = ""
+    value: str = ""
+    domain: str = ""
+    path: str = ""
+    secure: bool = false
+    http_only: bool = false
+    same_site: u64 = 0
+    max_age: i64 = -1
+    expires: u64 = 0
+    had_expires: bool = false
+    had_domain: bool = false
+    had_max_age: bool = false
+}
+
+/// Reads one Set-Cookie header. The pair is what stands before the first
+/// semicolon; the rest are attributes, by name and case.
+pub fn parse_set_cookie(line: str) -> SetLine {
+    let out = SetLine {}
+    let semi = line.find(";") ?? line.len()
+    let pair = line[0..semi].clone()
+    let eq = pair.find("=") ?? pair.len()
+    if eq >= pair.len() {
+        out.name = pair.trim().clone()
+        out.value = ""
+    } else {
+        out.name = pair[0..eq].trim().clone()
+        out.value = pair[eq + 1..pair.len()].trim().clone()
+    }
+    if semi >= line.len() { return out }
+    let at = semi + 1
+    while at <= line.len() {
+        let nxt = find_from(line, at, ';')
+        let piece = if nxt is .Some(n) { line[at..n].clone() } else { line[at..line.len()].clone() }
+        let p = piece.trim()
+        if p.len() > 0 {
+            let v = value_of(p)
+            // the whole name, not a prefix of it: Pathological=x is no Path
+            let eq2 = p.find("=") ?? p.len()
+            let an = down(p[0..eq2].trim().clone())
+            if an == "domain" {
+                let d = v.clone()
+                if d.starts_with(".") { d = d[1..d.len()].clone() }
+                out.domain = d
+                out.had_domain = true
+            } else if an == "path" {
+                out.path = v.clone()
+            } else if an == "secure" {
+                out.secure = true
+            } else if an == "httponly" {
+                out.http_only = true
+            } else if an == "samesite" {
+                let sv = down(v)
+                if sv == "strict" { out.same_site = 1 }
+                else if sv == "lax" { out.same_site = 2 }
+                else if sv == "none" { out.same_site = 3 }
+            } else if an == "max-age" {
+                out.max_age = parse_signed(v)
+                out.had_max_age = true
+            } else if an == "expires" {
+                out.expires = parse_http_date(v)
+                out.had_expires = true
+            }
+        }
+        if nxt is .None { break }
+        at = nxt.unwrap_or(0) + 1
+    }
+    out
+}
+
+/// True when a name or a value carries a control character, the tab included:
+/// neither may ride in a header, so neither is kept.
+pub fn has_control(t: str) -> bool {
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 32 || c == 127 { return true }
+        i += 1
+    }
+    false
+}
+
+/// The part after the first "=", trimmed.
+priv fn value_of(p: str) -> str {
+    let eq = p.find("=") ?? p.len()
+    if eq >= p.len() { return "" }
+    p[eq + 1..p.len()].trim().clone()
+}
+
+/// Finds the next occurrence of `c` from `at`, or none.
+priv fn find_from(s: str, at: u64, c: u8) -> Option<u64> {
+    let i = at
+    while i < s.len() {
+        if s.byte(i) == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A whole number, signed, or -1 when it is not one.
+priv fn parse_signed(s: str) -> i64 {
+    let t = s.trim()
+    if t.len() == 0 { return -1 }
+    let neg = t.starts_with("-")
+    let acc = 0i64
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_i64()
+            if acc > 100000000000 { return -1 }
+            acc = acc * 10 + d
+        } else if !(i == 0 && b == '-') {
+            return -1
+        }
+        i += 1
+    }
+    if neg { -acc } else { acc }
+}
+
+/// Keeps one Set-Cookie header for `host`: the rules of §5.3, the limits of the
+/// machine, and the public-suffix rule, in that order.
+pub fn store(mut jar: Jar, host: str, req_path: str, https: bool, now: u64, line: str) -> Store {
+    let s = parse_set_cookie(line)
+    if s.name.len() == 0 { return .Refused { reason: "a cookie with no name" } }
+    if s.name.len() + s.value.len() > PAIR_MAX { return .Refused { reason: "a cookie over 4 KB" } }
+    if has_control(s.name) || has_control(s.value) {
+        return .Refused { reason: "a name or a value with a control character" }
+    }
+    // the prefix rules: __Secure- demands Secure, __Host- demands Secure, no
+    // Domain and a path of /
+    let nm = s.name.clone()
+    if nm.starts_with("__Secure-") && !s.secure {
+        return .Refused { reason: "a __Secure- cookie without Secure" }
+    }
+    if nm.starts_with("__Host-") && (!s.secure || s.had_domain || (s.path.len() > 0 && s.path != "/")) {
+        return .Refused { reason: "a __Host- cookie without Secure, a Domain or a path of /" }
+    }
+    // SameSite=None is kept only when it is Secure
+    if s.same_site == 3 && !s.secure {
+        return .Refused { reason: "a SameSite=None cookie without Secure" }
+    }
+    let domain = if s.domain.len() > 0 {
+        if !domain_ok(host, s.domain) { return .Refused { reason: "the domain is not the host or a parent of it" } }
+        down(s.domain)
+    } else {
+        down(host)
+    }
+    // an address host keeps host-only whatever the attribute says
+    let host_only = s.domain.len() == 0 || is_ip_host(down(host))
+    if s.secure && !https { return .Refused { reason: "a secure cookie over a plain connection" } }
+    let path = if s.path.len() > 0 { s.path.clone() } else { default_path(req_path) }
+    // the expiry: Max-Age wins, then Expires; a zero Max-Age or a date already
+    // past kills whatever was there under this name, domain and path
+    let expires = 0u64
+    let dead = false
+    if s.had_max_age && s.max_age <= 0 {
+        dead = true
+    } else if s.max_age > 0 {
+        expires = now + s.max_age.to_u64()
+    } else if s.had_expires {
+        if s.expires == 0 || s.expires <= now { dead = true } else { expires = s.expires }
+    }
+    if dead {
+        drop_at(mut jar, host, domain, path, s.name)
+        return .Stored
+    }
+    // the limits
+    let same_host = 0u64
+    for c in jar.cookies {
+        if domain_match(host, c.domain) { same_host = same_host + 1 }
+    }
+    let total = jar.cookies.len()
+    let replacing = find_of(jar, host, domain, path, s.name)
+    // a cookie from http must not replace or shadow a Secure one of the same
+    // name and site
+    if replacing is .Some(at) && jar.cookies[at].secure && !s.secure {
+        return .Refused { reason: "a plain cookie may not shadow a secure one" }
+    }
+    if replacing is .None && same_host >= PER_HOST_MAX { return .Refused { reason: "more than 50 cookies for one host" } }
+    if replacing is .None && total >= TOTAL_MAX { return .Refused { reason: "the jar is full" } }
+    let c = Cookie {
+        name: s.name.clone(),
+        value: s.value.clone(),
+        domain: domain,
+        path: path,
+        secure: s.secure,
+        http_only: s.http_only,
+        same_site: s.same_site,
+        expires_at: expires,
+        host_only: host_only,
+    }
+    match replacing {
+        .Some(at) => {
+            jar.cookies[at] = c
+            .Replaced
+        }
+        .None => {
+            jar.cookies.push(c)
+            .Stored
+        }
+    }
+}
+
+/// The index of the cookie under this name, domain and path, or none.
+pub fn find_of(jar: Jar, host: str, domain: str, path: str, name: str) -> Option<u64> {
+    let n = jar.cookies.len()
+    let i = 0u64
+    while i < n {
+        let c = jar.cookies[i]
+        if c.name == name && c.domain == domain && c.path == path { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Removes the cookie under this name, domain and path, if there is one.
+pub fn drop_at(mut jar: Jar, host: str, domain: str, path: str, name: str) -> () {
+    let at = find_of(jar, host, domain, path, name)
+    match at {
+        .Some(i) => { jar.cookies = without(jar.cookies, i) }
+        .None => {},
+    }
+}
+
+/// The list without the item at `i`.
+priv fn without(v: Vec<Cookie>, i: u64) -> Vec<Cookie> {
+    let out: Vec<Cookie> = Vec.new()
+    let n = v.len()
+    let k = 0u64
+    while k < n {
+        if k != i { out.push(v[k].clone()) }
+        k += 1
+    }
+    out
+}
+
+/// The Cookie header a request from `from_host` to `host` carries, or "".
+pub fn header(jar: Jar, host: str, req_path: str, https: bool, now: u64, from_host: str, top_level: bool = true, is_post: bool = false) -> str {
+    let n = jar.cookies.len()
+    // the ones that may ride, in arrival order
+    let pick: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let c = jar.cookies[i]
+        let rides = true
+        if c.expires_at != 0 && c.expires_at <= now { rides = false }
+        if c.secure && !https { rides = false }
+        // a host-only cookie rides the host alone, not its brothers
+        if c.host_only && down(host) != down(c.domain) { rides = false }
+        if !domain_match(host, c.domain) { rides = false }
+        if !path_match(req_path, c.path) { rides = false }
+        if !same_site_ok(c.same_site, from_host, host, top_level, is_post) { rides = false }
+        if rides { pick.push(i) }
+        i += 1
+    }
+    // the Cookie header lists the longer paths first (RFC 6265 5.4), arrivals
+    // keeping their order within a length
+    let m = pick.len()
+    let a = 1u64
+    while a < m {
+        let j = a
+        while j > 0 && jar.cookies[pick[j]].path.len() > jar.cookies[pick[j - 1]].path.len() {
+            let t = pick[j]
+            pick[j] = pick[j - 1]
+            pick[j - 1] = t
+            j -= 1
+        }
+        a += 1
+    }
+    let b = std.bytes.Bytes.new()
+    let first = true
+    for j in 0..m {
+        let c = jar.cookies[pick[j]]
+        if !first { b.push_str("; ") }
+        first = false
+        b.push_str(c.name)
+        b.push_str("=")
+        b.push_str(c.value)
+    }
+    if first { return "" }
+    b.to_str() ?? ""
+}
+
+/// The sites the jar holds, and the names under each, in arrival order.
+pub fn sites(jar: Jar, now: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let n = jar.cookies.len()
+    let i = 0u64
+    while i < n {
+        let c = jar.cookies[i]
+        i += 1
+        if c.expires_at != 0 && c.expires_at <= now { continue }
+        let at = site_of(out, c.domain)
+        match at {
+            .Some(k) => {
+                let site = out[k].0.clone()
+                let names = out[k].1.clone()
+                let joined = if names.len() == 0 { c.name.clone() } else { "${names}, ${c.name}" }
+                out[k] = (site, joined)
+            }
+            .None => out.push((c.domain.clone(), c.name.clone())),
+        }
+    }
+    out
+}
+
+/// Where a site already stands in the list, or none.
+priv fn site_of(list: Vec<(str, str)>, site: str) -> Option<u64> {
+    let n = list.len()
+    let i = 0u64
+    while i < n {
+        if list[i].0 == site { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Every cookie goes.
+pub fn clear(mut jar: Jar) -> () {
+    jar.cookies = Vec.new()
+}
+
+/// The cookies worth keeping across a restart: everything but the session ones,
+/// one per line, tab apart. A damaged file is the reader's problem, not this's.
+pub fn text(jar: Jar, now: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = jar.cookies.len()
+    let i = 0u64
+    while i < n {
+        let c = jar.cookies[i]
+        i += 1
+        if c.expires_at == 0 { continue }
+        if c.expires_at <= now { continue }
+        b.push_str(c.domain)
+        b.push_byte('\t')
+        b.push_str(c.path)
+        b.push_byte('\t')
+        b.push_str(c.name)
+        b.push_byte('\t')
+        b.push_str(c.value)
+        b.push_byte('\t')
+        if c.secure { b.push_str("secure") }
+        b.push_byte('\t')
+        if c.http_only { b.push_str("httponly") }
+        b.push_byte('\t')
+        b.push_u64(c.same_site)
+        b.push_byte('\t')
+        if c.host_only { b.push_str("hostonly") }
+        b.push_byte('\t')
+        let e = std.bytes.Bytes.new()
+        e.push_u64(c.expires_at)
+        b.push_bytes(e.view_of())
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+/// Reads a saved file back. A line that is not whole, or whose domain or name is
+/// not worth keeping, is skipped: a damaged file costs cookies, not the machine.
+pub fn from_text(mut jar: Jar, text: str, now: u64) -> () {
+    let n = text.len()
+    let at = 0u64
+    while at < n {
+        let nxt = find_from(text, at, '\n')
+        let line = if nxt is .Some(k) { text[at..k].clone() } else { text[at..n].clone() }
+        at = if nxt is .Some(k) { k + 1 } else { n }
+        let f = line.split("\t")
+        // a line of the old format is dropped: it carries neither SameSite nor
+        // host-only, and a cookie kept from it would be judged by weaker rules
+        if f.len() != 9 { continue }
+        let domain = f[0].clone()
+        let path = f[1].clone()
+        let name = f[2].clone()
+        let value = f[3].clone()
+        let secure = f[4] == "secure"
+        let http_only = f[5] == "httponly"
+        let same_site = parse_u64(f[6].clone())
+        let host_only = f[7] == "hostonly"
+        let expires = parse_u64(f[8].clone())
+        // judged by the same rules as a new cookie: no public suffix, no control
+        // character, no prefix rule broken, and the limits
+        if domain.len() == 0 || name.len() == 0 { continue }
+        if public_suffix(domain) { continue }
+        if has_control(name) || has_control(value) { continue }
+        if name.starts_with("__Secure-") && !secure { continue }
+        if name.starts_with("__Host-") && (!secure || !host_only || path != "/") { continue }
+        if same_site == 3 && !secure { continue }
+        if expires != 0 && expires <= now { continue }
+        if name.len() + value.len() > PAIR_MAX { continue }
+        let c = Cookie {
+            name: name,
+            value: value,
+            domain: domain,
+            path: path,
+            secure: secure,
+            http_only: http_only,
+            same_site: same_site,
+            expires_at: expires,
+            host_only: host_only,
+        }
+        jar.cookies.push(c)
+    }
+}
+
+/// A whole number, or 0.
+pub fn parse_u64(s: str) -> u64 {
+    let t = s.trim()
+    let v = 0u64
+    let v0 = v
+    let _ = v0
+    let acc = 0u64
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        if acc > 1000000000000000 { return 0 }
+        acc = acc * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    acc
+}

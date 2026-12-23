@@ -14,6 +14,9 @@ priv fn boot(heap: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
         disk: bloodos.disk.State { sectors: 0, seq: 0, slot: 1, status: .NoDisk },
     }
+    // The loop below never ends, but the machine's state is linear: a deferred
+    // end satisfies the one-consumption rule for however the loop might end.
+    defer bloodos.shell.system_end(move sys)
     sys.screen.clear()
     sys.screen.color(.LightRed, "BloodOS")
     sys.screen.println(" 0.1, written in Blood. ${heap / 1048576} MiB free. Type help.")
@@ -29,6 +32,8 @@ priv fn boot(heap: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         .Foreign => "foreign disk; files are memory only",
     }
     match loaded { .Some(f) => { sys.files = f }, .None => {} }
+    // the cookies a previous life kept, if the file is whole enough
+    sys.online.load_cookies(sys.files)
     sys.screen.color(.LightGreen, "$note\n")
     while true {
         sys.screen.color(.LightGreen, "\n> ")

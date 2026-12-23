@@ -25,7 +25,15 @@ const GET_TOTAL: u64 = 120000
 /// How long a TLS handshake may take.
 const TLS_TIMEOUT: u64 = 15000
 /// The most redirects one load follows.
-const MAX_REDIRECTS: u64 = 5
+const MAX_REDIRECTS: u64 = 10
+/// How many connections are kept warm for another request, in total and per
+/// host, and how long one may sit idle before it is refused.
+pub const POOL_MAX: u64 = 6
+pub const POOL_PER_HOST: u64 = 2
+const POOL_KEEP_MS: u64 = 60000
+/// How many pictures of a page are on the wire at once: their GETs go out
+/// together over one connection and the answers come back in order.
+pub const PICS_IN_FLIGHT: u64 = 4
 /// The most an answer may inflate to, whatever the server sent.
 pub const GZIP_LIMIT: u64 = 4 * 1024 * 1024
 
@@ -50,6 +58,70 @@ pub enum Stage {
     Failed
 }
 
+/// Where a batch of picture fetches is.
+@derive(Copy, Eq)
+priv enum PicStage {
+    Idle
+    Resolving
+    Connecting
+    Securing
+    Pipelining
+    Done
+    Failed
+}
+
+/// A batch of picture GETs pipelined over one connection: up to
+/// PICS_IN_FLIGHT requests are on the wire at once and the answers come back in
+/// order, so a page with twenty small pictures does not wait for twenty round
+/// trips. A server that cannot pipeline is noticed after one batch and the
+/// later ones go one at a time over the kept connection, which is still far
+/// quicker than twenty handshakes.
+priv struct Pics {
+    active: bool = false
+    stage: PicStage = .Idle
+    https: bool = false
+    host: str = ""
+    port: u16 = 0
+    ip: u32 = 0
+    id: u64 = 0
+    session: Option<Sealed> = .None
+    tls12_tried: bool = false
+    /// The pictures still to send, in the order the page shows them.
+    todo: Vec<str> = Vec.new()
+    /// The pictures sent and not answered yet, in send order; `next_ans` is the
+    /// one whose answer the parser is reading.
+    inflight: Vec<str> = Vec.new()
+    next_ans: u64 = 0
+    /// The answers that are whole, in order, for the driver to take.
+    answers: Vec<Answer> = Vec.new()
+    /// The bytes of the answers so far, and the parser of the response being read.
+    raw: Vec<u8> = Vec.new()
+    parser: bloodos.http.Parser = bloodos.http.Parser.new()
+    /// Set when a server proved it cannot pipeline: later batches go one at a
+    /// time over the kept connection.
+    no_pipeline: bool = false
+    /// How many times a dead connection has been retried for this batch: once.
+    restarts: u64 = 0
+    /// The last response allowed its connection to be kept warm.
+    last_reusable: bool = false
+    reason: str = ""
+    deadline: u64 = 0
+    total_at: u64 = 0
+}
+
+/// One connection kept warm for another request on the same host: where it goes,
+/// the id the stack knows it by, when it went idle and — for https — the session
+/// that keeps it sealed.
+priv struct Warm {
+    host: str = ""
+    port: u16 = 0
+    https: bool = false
+    ip: u32 = 0
+    id: u64 = 0
+    idle_at: u64 = 0
+    session: Option<Sealed> = .None
+}
+
 /// What one load is: the request, where it has got to, and what it ended with.
 pub struct Load {
     /// True from `begin` until the answer is taken or the load is cancelled.
@@ -60,6 +132,26 @@ pub struct Load {
     target: str = ""
     hops: u64 = 0
     https: bool = false
+    /// True once the TLS 1.2 fallback has been tried on this load: the 1.3 attempt
+    /// failed for a reason that is not about the certificate, and one retry over a
+    /// fresh connection with a 1.2 hello is allowed.
+    tls12_tried: bool = false
+    /// The host of the address the reader asked for: the origin a SameSite
+    /// cookie is judged against, and it stays put across redirects.
+    from_host: str = ""
+    /// True when Reload asked for the server again: no answer comes from memory.
+    force: bool = false
+    /// True when the request is a top-level GET of its own: a link, the address
+    /// bar, a form. A picture or a style sheet of a page is not, and Lax cookies
+    /// do not ride those.
+    top_level: bool = true
+    /// The cache entry this load may ask about, or -1.
+    cache_at: i64 = -1
+    /// True when the load rides a connection taken from the warm pool.
+    reused: bool = false
+    /// True once a dead reused connection has been replaced once already: the
+    /// replacement is silent, and it happens at most once per load.
+    retried: bool = false
     host: str = ""
     port: u16 = 80
     path: str = "/"
@@ -121,6 +213,68 @@ priv enum Session {
     Failed { reason: str }
 }
 
+/// The sealed side of an https load: a TLS 1.3 session, or — when the server does
+/// not speak 1.3 — a TLS 1.2 one. The driver holds one of these between turns; the
+/// fallback in `step_secure` swaps a 1.3 failure that is not about the certificate
+/// for a 1.2 attempt over a fresh connection, exactly once.
+pub enum Sealed {
+    V13 { c: bloodos.secure.Client }
+    V12 { c: bloodos.tls12.Client }
+}
+
+/// Feeds bytes to whichever session is held.
+priv fn sealed_feed(move s: Sealed, bytes: [u8]) -> Sealed {
+    match s {
+        .V13 { c } => .V13 { c: bloodos.secure.feed(c, bytes) },
+        .V12 { c } => .V12 { c: bloodos.tls12.feed(c, bytes) },
+    }
+}
+
+/// Seals plain data onto whichever session is held.
+priv fn sealed_send(move s: Sealed, data: [u8]) -> Sealed {
+    match s {
+        .V13 { c } => .V13 { c: bloodos.secure.send(c, data) },
+        .V12 { c } => .V12 { c: bloodos.tls12.send(c, data) },
+    }
+}
+
+/// Moves the sealed bytes waiting for the wire onto `out`.
+priv fn sealed_wire_into(move s: Sealed, mut out: std.bytes.Bytes) -> Sealed {
+    match s {
+        .V13 { c } => .V13 { c: bloodos.secure.wire_into(c, mut out) },
+        .V12 { c } => .V12 { c: bloodos.tls12.wire_into(c, mut out) },
+    }
+}
+
+/// Moves the decrypted bytes onto `out`.
+priv fn sealed_plain_into(move s: Sealed, mut out: std.bytes.Bytes) -> Sealed {
+    match s {
+        .V13 { c } => .V13 { c: bloodos.secure.plain_into(c, mut out) },
+        .V12 { c } => .V12 { c: bloodos.tls12.plain_into(c, mut out) },
+    }
+}
+
+/// Wipes whichever session is held.
+priv fn sealed_kill(move s: Sealed) -> () {
+    match s {
+        .V13 { c } => bloodos.secure.kill(c),
+        .V12 { c } => bloodos.tls12.kill(c),
+    }
+}
+
+/// What the held session is doing, in the TLS 1.3 client's words.
+priv fn sealed_state(s: Sealed) -> bloodos.secure.State {
+    match s {
+        .V13 { c } => bloodos.secure.state(c),
+        .V12 { c } => match bloodos.tls12.state(c) {
+            .Handshaking => .Handshaking,
+            .Open => .Open,
+            .Closed => .Closed,
+            .Failed { reason } => .Failed { reason: reason.clone() },
+        },
+    }
+}
+
 /// Where a `Location` header leads.
 @derive(Eq)
 pub enum Redirect {
@@ -153,6 +307,27 @@ pub struct Online {
     started: bool = false
     /// The load under way.
     load: Load = Load.none()
+    /// The sealed side of the load under way, held between turns; `.None` for a
+    /// plain load and while nothing is secured.
+    session: Option<Sealed> = .None
+    /// Connections kept warm for another request on the same host.
+    warm: Vec<Warm> = Vec.new()
+    /// Entries set aside while the pool is walked for a match; they go back.
+    side: Vec<Warm> = Vec.new()
+    /// The batch of pictures on the wire, if one is under way.
+    pics: Pics = Pics {}
+    /// The cookies the machine keeps, per RFC 6265.
+    jar: bloodos.cookies.Jar = bloodos.cookies.Jar {}
+    /// The host of the page a request comes from, set by the desktop: a link,
+    /// a form, a picture or a style sheet of that page; "" for the address bar,
+    /// a bookmark, Back and Reload. SameSite is judged on it.
+    page_host: str = "",
+    /// True when the 1.3 attempt failed with handshake_failure, so the 1.2 hello
+    /// may stand a DOWNGRD\1 marker: no group or suite is common in 1.3, and 1.2
+    /// is the only way through.
+    marker_ok: bool = false,
+    /// The answers already seen, in memory.
+    cache: bloodos.cache.Cache = bloodos.cache.Cache {}
     /// TSC ticks per millisecond, worked out once; 0 when it is unknown.
     tsc_per_ms: u64 = 0
     /// The longest one step has taken, in microseconds, and the longest of those
@@ -286,17 +461,14 @@ pub fn Online.ping(mut o: Online, ip: u32, mut keys: bloodos.keyboard.Keyboard) 
 /// request through bloodos.secure; a certificate failure is reported with its
 /// reason and there is no way past it.
 pub fn Online.http_get(mut o: Online, url: str, mut keys: bloodos.keyboard.Keyboard) -> Result<(u16, Vec<u8>), str> needs { bloodos.hw.Hw, std.Unsafe } {
-    let tls: Option<bloodos.secure.Client> = .None
     o.begin(url)
     loop {
         let st = o.stage()
         if st is .Done | .Failed | .Idle { break }
-        tls = o.step(move tls)
+        o.step()
         bloodos.hw.Hw.wait()
-        if escape_waiting(mut keys) { tls = o.cancel(move tls) }
+        if escape_waiting(mut keys) { o.cancel() }
     }
-    // the load is over: whatever session is left is wiped
-    wipe(move tls)
     match o.take() {
         .Some(a) => if a.ok { .Ok((a.status, a.body)) } else { .Err(a.reason) },
         .None => .Err("cancelled"),
@@ -385,6 +557,12 @@ pub fn Online.begin(mut o: Online, url: str) -> () needs { bloodos.hw.Hw, std.Un
 
 /// The same, sending `body` as a form with a POST rather than asking with a GET.
 pub fn Online.begin_with(mut o: Online, url: str, body: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    Online.begin_with_force(mut o, url, body, false, true)
+}
+
+/// The same, with `force` saying Reload asked for the server again: no answer
+/// comes from memory, and nothing is asked about with an ETag or a date.
+pub fn Online.begin_with_force(mut o: Online, url: str, body: str, force: bool, top: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.drop_connection()
     if !o.started { let _ = o.open(bloodos.hw.Hw.tsc()) }
     if !o.started {
@@ -409,11 +587,66 @@ pub fn Online.begin_with(mut o: Online, url: str, body: str) -> () needs { blood
         o.load.host = p.1.clone()
         o.load.port = p.2
         o.load.path = p.3.clone()
+        o.load.from_host = o.page_host.clone()
     }
     o.load.target = t.clone()
     let t2 = body.trim()
     o.load.post = if t2.len() > 0 { body.clone() } else { "" }
     o.load.hops = 0
+    o.load.tls12_tried = false
+    o.load.reused = false
+    o.load.retried = false
+    o.load.force = force
+    o.load.top_level = top
+    o.load.cache_at = -1
+    // whatever session the last load left is of no use here
+    let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    wipe(move old)
+    // an answer already in memory, when Reload did not ask for the server
+    if !force {
+        let (l, at) = bloodos.cache.look(o.cache, o.load.target.clone(), wall_now())
+        if l is .Fresh && at < o.cache.entries.len() {
+            let e = o.cache.entries[at]
+            o.load.status = 200
+            o.load.ctype = e.ctype.clone()
+            o.load.body = e.body.clone()
+            o.load.certified = e.certified
+            o.load.reason = ""
+            o.load.stage = .Done
+            return
+        }
+        if l is .Stale && at < o.cache.entries.len() { o.load.cache_at = at.to_i64() }
+    }
+    // a kept connection to this host saves the handshake and the slow start
+    let warm = o.warm_take(o.load.host.clone(), o.load.port, o.load.https)
+    match warm {
+        .Some(w) => {
+            let Warm { host, port, https, ip, id, idle_at, session } = w
+            let _ = host
+            let _ = port
+            let _ = https
+            let _ = idle_at
+            let put = std.mem.replace<Option<Sealed>>(mut o.session, session)
+            wipe(move put)
+            o.load.id = id
+            o.load.ip = ip
+            o.load.reused = true
+            o.load.active = true
+            // the answer of the last load must not leak into this one
+            o.load.parser = bloodos.http.Parser.new()
+            o.load.body = Vec.new()
+            o.load.received = 0
+            o.load.status = 0
+            o.load.ctype = ""
+            o.load.reason = ""
+            o.load.blocked = false
+            o.load.certified = false
+            o.load.total_at = 0
+            o.send_request()
+            return
+        }
+        .None => {},
+    }
     o.restart()
 }
 
@@ -457,20 +690,14 @@ pub fn Online.paused(mut o: Online, mark: u64, what: str) -> u64 needs { bloodos
 /// The longest pause outside a step, in microseconds, and what caused it.
 pub fn Online.worst_pause(o: Online) -> (u64, str) { (o.worst_pause_us, o.worst_pause_what.clone()) }
 
-/// Gives up on the load under way, and wipes whatever session the driver is
-/// holding. Its answer is never delivered, so whatever page was already there
-/// stays. The driver passes what it holds and takes back `.None`.
-pub fn Online.cancel(mut o: Online, move tls: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+/// Gives up on the load under way and wipes its session. The answer is never
+/// delivered, so whatever page was already there stays.
+pub fn Online.cancel(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.drop_connection()
     o.load.active = false
     o.load.stage = .Idle
-    match tls {
-        .Some(c) => {
-            bloodos.secure.kill(c)
-            .None
-        }
-        .None => .None,
-    }
+    let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    wipe(move old)
 }
 
 /// The answer once the load is over, or `.None` while it is still going or was
@@ -496,35 +723,35 @@ pub fn Online.take(mut o: Online) -> Option<Answer> {
 }
 
 /// One turn of the load: pump the card, do a little work for the state the load
-/// is in, and come straight back. `held` is the sealed side of an https load,
-/// which the driver holds between turns and hands back; the answer is the
-/// session to hold next, `.None` when the load is over or plain.
-pub fn Online.step(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
-    if !o.load.active { return held }
+/// is in, and come straight back. The sealed side of an https load lives in the
+/// machine between turns, so the pool can keep a warm session alive after the
+/// load that opened it is over.
+pub fn Online.step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let t0 = bloodos.hw.Hw.tsc()
     let in_tls = o.load.stage is .Securing
     o.pump()
-    if !o.load.active { return held }
-    let stage = o.load.stage
-    let back: Option<bloodos.secure.Client> = match stage {
-        .Resolving => {
-            o.step_resolve()
-            held
+    if o.load.active {
+        let stage = o.load.stage
+        match stage {
+            .Resolving => o.step_resolve(),
+            .Connecting => o.step_connect(),
+            .Securing => o.step_secure(),
+            .Waiting => o.step_body(),
+            .Receiving => o.step_body(),
+            .Idle | .Done | .Failed => {},
         }
-        .Connecting => o.step_connect(move held),
-        .Securing => o.step_secure(move held),
-        .Waiting => o.step_body(move held),
-        .Receiving => o.step_body(move held),
-        .Idle | .Done | .Failed => held,
+    }
+    if o.pics.stage is .Resolving | .Connecting | .Securing | .Pipelining {
+        o.pics_step()
     }
     let us = o.since_us(t0)
     if us > o.worst_step_us { o.worst_step_us = us }
     if in_tls && us > o.worst_tls_us { o.worst_tls_us = us }
-    back
 }
 
 /// Starts the address over: DHCP first when there is none, then DNS.
 priv fn Online.restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.load.reused = false
     o.drop_connection()
     o.load.parser = bloodos.http.Parser.new()
     o.load.body = Vec.new()
@@ -573,38 +800,586 @@ priv fn Online.step_resolve(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
     if now >= o.load.deadline { o.fail("dns timeout") }
 }
 
-/// One turn of connecting. Whatever session came in is wiped: a session only
-/// exists once the handshake has started, and this is where it starts.
-priv fn Online.step_connect(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+/// One turn of connecting. Whatever session the load held is wiped: a session
+/// only exists once the handshake has started, and this is where it starts.
+priv fn Online.step_connect(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let st = o.net.state(o.load.id)
     if st is .Open {
+        let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+        wipe(move old)
         if o.load.https {
-            wipe(held)
-            return o.begin_secure()
+            o.begin_secure()
+            return
         }
-        return o.send_request(move held)
+        o.send_request()
+        return
     }
-    wipe(held)
+    let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    wipe(move old)
     if st is .Failed {
         let ip = o.load.ip
         o.fail("cannot connect to ${bloodos.net.ip_text(ip)}")
-        return .None
+        return
     }
     if o.now_ms() >= o.load.deadline { o.fail("timeout connecting") }
-    .None
+}
+
+/// True when a sealed side is still open.
+priv fn sess_open(s: Option<Sealed>) -> bool {
+    match s {
+        .Some(c) => {
+            let st = sealed_state(c)
+            match st { .Open => true, _ => false }
+        }
+        .None => false,
+    }
+}
+
+/// Takes the first kept connection to this host that is still young enough and
+/// that the stack still holds open. The walk is a recursion over the pool, one
+/// entry per frame, so no linear value ever sits in a local across an exit;
+/// the entries set aside on the way go back before the answer.
+priv fn Online.warm_take(mut o: Online, host: str, port: u16, https: bool) -> Option<Warm> needs { bloodos.hw.Hw, std.Unsafe } {
+    o.warm_walk(host, port, https, o.now_ms())
+}
+
+/// One step of the walk: the newest entry is judged; a match that is still
+/// usable is the answer, a dead one is consumed, and anything else is set aside
+/// and judged after.
+priv fn Online.warm_walk(mut o: Online, host: str, port: u16, https: bool, now: u64) -> Option<Warm> needs { bloodos.hw.Hw, std.Unsafe } {
+    if o.warm.len() == 0 {
+        o.warm_settle()
+        return .None
+    }
+    let w = try { o.warm.pop()? } catch { NotFound => { o.warm_settle(); return .None } }
+    if w.host == host && w.port == port && w.https == https && now < w.idle_at + POOL_KEEP_MS {
+        let held_open = o.net.state(w.id) is .Open
+        let sess_ok = !w.https || sess_open(w.session)
+        if held_open && sess_ok {
+            o.warm_settle()
+            return .Some(w)
+        }
+        // dead or unusable: consume it
+        let Warm { id, session } = w
+        wipe(move session)
+        if id != 0 { o.net.forget(id) }
+        return o.warm_walk(host, port, https, now)
+    }
+    o.side.push(move w)
+    o.warm_walk(host, port, https, now)
+}
+
+/// Puts every entry set aside on the walk back into the pool.
+priv fn Online.warm_settle(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    while o.side.len() > 0 {
+        let sw = try { o.side.pop()? } catch { NotFound => break }
+        o.warm.push(move sw)
+    }
+}
+
+/// Keeps a finished connection warm for another request on the same host, when
+/// the pool has room and the answer allowed it; closes it otherwise.
+priv fn Online.warm_put(mut o: Online, host: str, port: u16, https: bool, ip: u32, id: u64, move session: Option<Sealed>) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let same = 0u64
+    for w in o.warm {
+        if w.host == host && w.port == port && w.https == https { same = same + 1 }
+    }
+    let total = o.warm.len()
+    let now = o.now_ms()
+    if same < POOL_PER_HOST && total < POOL_MAX {
+        o.warm.push(Warm { host: host.clone(), port: port, https: https, ip: ip, id: id, idle_at: now, session: session })
+        return
+    }
+    // no room: the connection goes
+    wipe(move session)
+    if id != 0 { o.net.forget(id) }
+}
+
+/// Forgets every kept connection: the stack they rode has been rebuilt or is
+/// gone, so none of them can carry anything any more.
+priv fn Online.warm_drop_all(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    while o.warm.len() > 0 {
+        let w = try { o.warm.pop()? } catch { NotFound => break }
+        let Warm { id, session } = w
+        wipe(move session)
+        if id != 0 { o.net.forget(id) }
+    }
 }
 
 /// Wipes a session the load has no use for.
-pub fn wipe_session(move tls: Option<bloodos.secure.Client>) -> () {
+pub fn wipe_session(move tls: Option<Sealed>) -> () {
     wipe(move tls)
 }
 
+/// The wall clock in unix seconds, never below zero.
+priv fn wall_now() -> u64 needs { bloodos.hw.Hw } {
+    let t = bloodos.hw.now_unix()
+    if t < 0 { 0 } else { t.to_u64() }
+}
+
+/// The path of a whole address, for the cookie of a picture request.
+priv fn path_of_url(u: str) -> str {
+    match bloodos.http.parse_url(u) {
+        .Some(p) => p.3,
+        .None => "/",
+    }
+}
+
+/// The cookies worth keeping, written to the file; a file system that refuses
+/// costs the restart, not the machine.
+pub fn Online.save_cookies(mut o: Online, mut fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
+    let text = bloodos.cookies.text(o.jar, wall_now())
+    let _ = try { fs.write("/cookies.txt", text)? } catch { _ => () }
+}
+
+/// Reads the kept cookies back; a damaged file costs cookies, not the machine.
+pub fn Online.load_cookies(mut o: Online, fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
+    let text = fs.read("/cookies.txt") ?? ""
+    bloodos.cookies.from_text(mut o.jar, text, wall_now())
+}
+
+/// The sites the jar holds and the names under each, for the cookies page.
+pub fn Online.cookie_sites(o: Online) -> Vec<(str, str)> needs { bloodos.hw.Hw } {
+    bloodos.cookies.sites(o.jar, wall_now())
+}
+
+/// Every cookie goes, and the file goes with them.
+pub fn Online.clear_cookies(mut o: Online, mut fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
+    bloodos.cookies.clear(mut o.jar)
+    let _ = try { fs.write("/cookies.txt", "")? } catch { _ => () }
+}
+
+/// Ends the network state for good: the load's session and every kept
+/// connection go with it. Nothing of the machine's is of use once the shell
+/// loop that owns it is over.
+pub fn online_end(move o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let Online { session, warm, side, net, pics, .. } = o
+    let Pics { session: psess, id, .. } = pics
+    wipe(move psess)
+    if id != 0 { net.forget(id) }
+    wipe(move session)
+    // every kept connection goes with the machine
+    let ids: Vec<u64> = Vec.new()
+    for w in warm { ids.push(w.id) }
+    for w in side { ids.push(w.id) }
+    for id in ids {
+        if id != 0 { net.forget(id) }
+    }
+    Vec.drain_with(move warm) { move w => {
+        let Warm { session } = w
+        wipe(move session)
+    } }
+    Vec.drain_with(move side) { move w => {
+        let Warm { session } = w
+        wipe(move session)
+    } }
+}
+
 /// Wipes a session the load has no use for.
-priv fn wipe(move tls: Option<bloodos.secure.Client>) -> () {
+priv fn wipe(move tls: Option<Sealed>) -> () {
     match tls {
-        .Some(c) => bloodos.secure.kill(c),
+        .Some(c) => sealed_kill(c),
         .None => {},
     }
+}
+
+// ---- picture batches ---------------------------------------------------------
+
+/// True while a batch of pictures is under way.
+pub fn Online.pics_active(o: Online) -> bool {
+    o.pics.stage is .Resolving | .Connecting | .Securing | .Pipelining
+}
+
+/// Starts a batch of picture fetches: the leading run of addresses that share a
+/// host goes over one connection, up to PICS_IN_FLIGHT GETs on the wire at
+/// once. The addresses it could not use (another host) come back for the driver
+/// to ask again.
+pub fn Online.begin_pics(mut o: Online, move urls: Vec<str>) -> Vec<str> needs { bloodos.hw.Hw, std.Unsafe } {
+    if o.pics.active { return urls }
+    if urls.len() == 0 { return urls }
+    let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+    wipe(move old)
+    let u0: str = urls[0].clone()
+    let p0 = bloodos.http.parse_url(u0)
+    let (thost, tport, thttps): (str, u16, bool) = match p0 {
+        .Some(p) => (p.1.clone(), p.2, p.0),
+        .None => ("", 0, false),
+    }
+    if thost.len() == 0 { return urls }
+    // the leading run of the same scheme, host and port
+    let run: Vec<str> = Vec.new()
+    let rest: Vec<str> = Vec.new()
+    let in_run = true
+    let n = urls.len()
+    let i = 0u64
+    while i < n {
+        let u: str = urls[i].clone()
+        let same = false
+        if in_run {
+            let pu = bloodos.http.parse_url(u)
+            match pu {
+                .Some(q) => { if q.0 == thttps && q.1 == thost && q.2 == tport { same = true } }
+                .None => { same = false }
+            }
+        }
+        if same {
+            run.push(u)
+        } else {
+            in_run = false
+            rest.push(u)
+        }
+        i += 1
+    }
+    if run.len() == 0 { return urls }
+    o.pics.todo = run
+    o.pics.inflight = Vec.new()
+    o.pics.next_ans = 0
+    o.pics.answers = Vec.new()
+    o.pics.raw = Vec.new()
+    o.pics.parser = bloodos.http.Parser.new()
+    o.pics.last_reusable = false
+    o.pics.tls12_tried = false
+    o.pics.restarts = 0
+    o.pics.reason = ""
+    o.pics.https = thttps
+    o.pics.host = thost.clone()
+    o.pics.port = tport
+    o.pics.id = 0
+    o.pics.active = true
+    let now = o.now_ms()
+    o.pics.total_at = now + GET_TOTAL
+    // a kept connection to this host starts the batch right away
+    let warm = o.warm_take(thost.clone(), tport, thttps)
+    match warm {
+        .Some(w) => {
+            let Warm { host: wh, port: wp, https: wq, ip, id, idle_at, session } = w
+            let _ = wh
+            let _ = wp
+            let _ = wq
+            let _ = idle_at
+            o.pics.id = id
+            o.pics.ip = ip
+            let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, session)
+            wipe(move put)
+            o.pics.stage = .Pipelining
+            o.pics.deadline = now + GET_TIMEOUT
+            return rest
+        }
+        .None => {},
+    }
+    o.pics.stage = .Resolving
+    o.pics.deadline = now + DNS_TIMEOUT
+    o.net.lookup(thost, now)
+    rest
+}
+
+/// The answers of a finished batch, in order; empty while one is still going.
+/// Taking them ends the batch.
+pub fn Online.take_pics(mut o: Online) -> Vec<Answer> {
+    if !(o.pics.stage is .Done | .Failed) { return Vec.new() }
+    let a = std.mem.replace<Vec<Answer>>(mut o.pics.answers, Vec.new())
+    let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+    wipe(move old)
+    o.pics.stage = .Idle
+    o.pics.active = false
+    a
+}
+
+/// Ends a batch with a reason: every picture not answered yet comes back as a
+/// failure of its own, so the page keeps its [alt] text and nothing is lost.
+priv fn Online.pics_fail(mut o: Online, reason: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let i = o.pics.next_ans
+    let m = o.pics.inflight.len()
+    while i < m {
+        let u: str = o.pics.inflight[i].clone()
+        o.pics.answers.push(Answer { ok: false, status: 0, ctype: "", body: Vec.new(), url: u, certified: false, reason: reason.clone(), blocked: false })
+        i += 1
+    }
+    for u in o.pics.todo {
+        o.pics.answers.push(Answer { ok: false, status: 0, ctype: "", body: Vec.new(), url: u.clone(), certified: false, reason: reason.clone(), blocked: false })
+    }
+    o.pics.todo = Vec.new()
+    o.pics.inflight = Vec.new()
+    o.pics.next_ans = 0
+    let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+    wipe(move old)
+    if o.pics.id != 0 { o.net.forget(o.pics.id); o.pics.id = 0 }
+    o.pics.reason = reason.clone()
+    o.pics.stage = .Failed
+}
+
+/// Ends a batch well: the connection is kept warm when the last answer allowed
+/// it, and goes otherwise.
+priv fn Online.pics_end(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if o.pics.id != 0 {
+        if o.pics.last_reusable {
+            let sess = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+            let ok = !o.pics.https || sess_open(sess)
+            if ok {
+                o.warm_put(o.pics.host.clone(), o.pics.port, o.pics.https, o.pics.ip, o.pics.id, sess)
+                o.pics.id = 0
+                o.pics.stage = .Done
+                return
+            }
+            wipe(move sess)
+        }
+        let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+        wipe(move old)
+        o.net.forget(o.pics.id)
+        o.pics.id = 0
+    }
+    o.pics.stage = .Done
+}
+
+/// A connection that died before any answer came is retried once, one request
+/// at a time over a fresh connection; after that the batch fails and its
+/// pictures come back as failures.
+priv fn Online.pics_dead_retry(mut o: Online, reason: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if o.pics.raw.len() == 0 && o.pics.next_ans == 0 && o.pics.restarts < 1 && o.pics.todo.len() + o.pics.inflight.len() > 0 {
+        o.pics.restarts = o.pics.restarts + 1
+        o.pics.no_pipeline = true
+        let i = o.pics.next_ans
+        let m = o.pics.inflight.len()
+        while i < m {
+            let u: str = o.pics.inflight[i].clone()
+            o.pics.todo.push(u)
+        }
+        o.pics.inflight = Vec.new()
+        o.pics.next_ans = 0
+        let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+        wipe(move old)
+        if o.pics.id != 0 { o.net.forget(o.pics.id) }
+        o.pics.id = 0
+        o.pics.stage = .Connecting
+        o.pics.deadline = o.now_ms() + CONNECT_TIMEOUT
+        o.pics.id = o.net.connect(o.pics.ip, o.pics.port, o.now_ms())
+        return
+    }
+    o.pics_fail(reason)
+}
+
+/// One turn of the batch: the address, the connection, the handshake, then the
+/// GETs on the wire and the answers as they come whole.
+priv fn Online.pics_step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let stage = o.pics.stage
+    if stage is .Idle | .Done | .Failed { return }
+    let now = o.now_ms()
+    if stage is .Resolving {
+        let found = o.net.lookup_result()
+        if found is .Some(.Ok(ip)) {
+            o.pics.ip = ip
+            o.pics.id = o.net.connect(ip, o.pics.port, now)
+            o.pics.stage = .Connecting
+            o.pics.deadline = now + CONNECT_TIMEOUT
+            return
+        }
+        if found is .Some(.Err(msg)) { o.pics_fail(msg); return }
+        if now >= o.pics.deadline { o.pics_fail("dns timeout"); return }
+        return
+    }
+    if stage is .Connecting {
+        let st = o.net.state(o.pics.id)
+        if st is .Open {
+            if !o.pics.https {
+                o.pics.stage = .Pipelining
+                o.pics.deadline = now + GET_TIMEOUT
+                return
+            }
+            if !bloodos.hw.has_rdrand() { o.pics_fail("this CPU has no RDRAND; https refuses to start without it"); return }
+            let .Some(seed) = bloodos.hw.random32() else { o.pics_fail("RDRAND refused; https will not start without it"); return }
+            let roots = roots_parse()
+            match roots {
+                .Some(store) => {
+                    let ts = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
+                    let fresh: Option<Sealed> = if o.pics.tls12_tried {
+                        .Some(Sealed.V12 { c: bloodos.tls12.start(o.pics.host.clone(), seed, ts, store, o.marker_ok) })
+                    } else {
+                        .Some(Sealed.V13 { c: bloodos.secure.start(o.pics.host.clone(), seed, ts, store) })
+                    }
+                    let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, fresh)
+                    wipe(move put)
+                    o.pics.stage = .Securing
+                    o.pics.deadline = now + TLS_TIMEOUT
+                }
+                .None => o.pics_fail("the built-in roots do not parse"),
+            }
+            return
+        }
+        if st is .Failed { o.pics_fail("cannot connect to ${bloodos.net.ip_text(o.pics.ip)}"); return }
+        if now >= o.pics.deadline { o.pics_fail("timeout connecting"); return }
+        return
+    }
+    if stage is .Securing {
+        o.pics_secure(now)
+        return
+    }
+    o.pics_pipeline()
+}
+
+/// One turn of the batch's handshake, on the batch's own session.
+priv fn Online.pics_secure(mut o: Online, now: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let _ = now
+    let data = o.net.recv(o.pics.id)
+    let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+    let (back, session): (Option<Sealed>, Session) = match held {
+        .Some(c) => {
+            let is13 = !o.pics.tls12_tried
+            let c2 = sealed_feed(c, data.view_of())
+            let wire = std.bytes.Bytes.new()
+            let c3 = sealed_wire_into(c2, mut wire)
+            if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+            match sealed_state(c3) {
+                .Open => (Option.Some(c3), Session.Open),
+                .Handshaking => (Option.Some(c3), Session.Handshaking),
+                .Closed => {
+                    sealed_kill(c3)
+                    (Option.None, Session.Ended)
+                }
+                .Failed { reason } => {
+                    if is13 && !o.pics.tls12_tried && !bloodos.secure.cert_refused(reason) && Online.kind13(reason) <= 3 {
+                        sealed_kill(c3)
+                        o.pics.tls12_tried = true
+                        o.marker_ok = Online.kind13(reason) == 2
+                        if o.pics.id != 0 { o.net.forget(o.pics.id) }
+                        o.pics.id = 0
+                        o.pics.stage = .Connecting
+                        o.pics.deadline = o.now_ms() + CONNECT_TIMEOUT
+                        o.pics.id = o.net.connect(o.pics.ip, o.pics.port, o.now_ms())
+                        return
+                    }
+                    sealed_kill(c3)
+                    (Option.None, Session.Failed { reason: reason.clone() })
+                }
+            }
+        }
+        .None => (Option.None, Session.Failed { reason: "the sealed side is gone" }),
+    }
+    let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, back)
+    wipe(move put)
+    match session {
+        .Handshaking => {},
+        .Open => {
+            o.pics.stage = .Pipelining
+            o.pics.deadline = o.now_ms() + GET_TIMEOUT
+        }
+        .Ended => o.pics_fail("the server closed during the handshake"),
+        .Failed { reason } => o.pics_fail(reason),
+    }
+}
+
+/// One turn of the batch on the wire: the GETs that fit go out, the bytes that
+/// came in are fed to the parser of the response being read, and every answer
+/// that is whole is delivered in order.
+priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let cap = if o.pics.no_pipeline { 1u64 } else { PICS_IN_FLIGHT }
+    while o.pics.inflight.len() - o.pics.next_ans < cap && o.pics.todo.len() > 0 {
+        let url: str = o.pics.todo[0].clone()
+        o.pics.todo = o.pics.todo.slice(1, o.pics.todo.len())
+        let parsed = bloodos.http.parse_url(url)
+        let path = if parsed is .Some(q) { q.3.clone() } else { "/" }
+        let ck = bloodos.cookies.header(o.jar, o.pics.host.clone(), path.clone(), o.pics.https, wall_now(), o.page_host.clone(), false, false)
+        let req = bloodos.http.get_request(o.pics.host.clone(), o.pics.port, path, ck, "")
+        if o.pics.https {
+            let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+            match held {
+                .Some(c) => {
+                    let c2 = sealed_send(c, req.view_of())
+                    let wire = std.bytes.Bytes.new()
+                    let c3 = sealed_wire_into(c2, mut wire)
+                    if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+                    let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, Option.Some(c3))
+                    wipe(move put)
+                }
+                .None => {},
+            }
+        } else {
+            o.net.send(o.pics.id, req.view_of(), o.now_ms())
+        }
+        o.pics.inflight.push(url)
+    }
+    let data = o.net.recv(o.pics.id)
+    let dead = o.net.state(o.pics.id) is .PeerClosed | .Closed | .Failed
+    if data.len() > 0 {
+        o.pics.raw.push_bytes(data.view_of())
+        o.pics.deadline = o.now_ms() + GET_TIMEOUT
+    }
+    let fed = bloodos.http.Parser.fed(o.pics.parser)
+    if o.pics.raw.len() > fed {
+        let tail = o.pics.raw.slice(fed, o.pics.raw.len())
+        let _ = bloodos.http.Parser.feed(mut o.pics.parser, tail.view_of())
+    }
+    // every answer that is whole, in order
+    while o.pics.next_ans < o.pics.inflight.len() {
+        let ev = bloodos.http.Parser.event(o.pics.parser)
+        if ev is .More | .Headers { break }
+        if ev is .Bad | .TooBig {
+            let why = if ev is .Bad { "malformed answer" } else { "answer too big" }
+            o.pics_fail(why)
+            return
+        }
+        let url: str = o.pics.inflight[o.pics.next_ans].clone()
+        let status = bloodos.http.Parser.status(o.pics.parser)
+        let ctype = bloodos.http.Parser.header(o.pics.parser, "Content-Type") ?? ""
+        let keep = bloodos.http.reusable(o.pics.parser)
+        let enc = bloodos.http.Parser.header(o.pics.parser, "Content-Encoding") ?? ""
+        let body = bloodos.http.Parser.take_body(mut o.pics.parser)
+        let body2 = if holds(enc, "gzip") {
+            match bloodos.image.gunzip(body.view_of(), GZIP_LIMIT) {
+                .Ok(opened) => opened,
+                .Err(msg) => { o.pics_fail(msg); return }
+            }
+        } else {
+            body
+        }
+        o.pics.last_reusable = keep
+        let plines = bloodos.http.Parser.cookies(o.pics.parser)
+        let pnow = wall_now()
+        let pi = 0u64
+        while pi < plines.len() {
+            let _ = bloodos.cookies.store(mut o.jar, o.pics.host.clone(), path_of_url(url.clone()), o.pics.https, pnow, plines[pi].clone())
+            pi += 1
+        }
+        let why = if status == 200 { "" } else { "HTTP $status" }
+        o.pics.answers.push(Answer { ok: status == 200, status: status, ctype: ctype, body: body2, url: url, certified: o.pics.https, reason: why, blocked: false })
+        o.pics.next_ans = o.pics.next_ans + 1
+        // the bytes past this response belong to the next one
+        let cut = bloodos.http.Parser.fed(o.pics.parser)
+        o.pics.raw = o.pics.raw.slice(cut, o.pics.raw.len())
+        o.pics.parser = bloodos.http.Parser.new()
+    }
+    // the batch is done when every picture has its answer
+    if o.pics.todo.len() == 0 && o.pics.inflight.len() > 0 && o.pics.next_ans >= o.pics.inflight.len() {
+        o.pics.inflight = Vec.new()
+        o.pics.next_ans = 0
+        o.pics_end()
+        return
+    }
+    if dead && data.len() == 0 {
+        o.pics_dead_retry("the connection ended before the pictures were done")
+        return
+    }
+    let now = o.now_ms()
+    if now >= o.pics.total_at { o.pics_fail("the pictures took too long"); return }
+    if now >= o.pics.deadline { o.pics_fail("no answer for a long time"); return }
+}
+
+/// What a failed TLS 1.3 attempt says about the server's versions: 0 when its
+/// server hello spoke 1.2, 1 on a protocol_version alert, 2 on a handshake_failure
+/// alert, 3 when the server closed at once, and 4 for anything else — a broken
+/// record or a wrong Finished, which say nothing about versions.
+pub fn Online.kind13(reason: str) -> u64 {
+    if reason.contains("VersionDowngrade") { return 0 }
+    if reason.contains("fatal alert 70") { return 1 }
+    if reason.contains("fatal alert 40") { return 2 }
+    if reason.contains("the server closed during the handshake") { return 3 }
+    if reason.contains("the transport ended during the handshake") { return 3 }
+    4
+}
+
+/// The host of a URL, or "" when it has none.
+pub fn host_of_url(u: str) -> str {
+    let pu = bloodos.http.parse_url(u)
+    if pu is .Some(x) { x.1.clone() } else { "" }
 }
 
 /// The compiled-in trust roots, or none when they do not parse.
@@ -612,49 +1387,72 @@ priv fn roots_parse() -> Option<tls.TrustStore> {
     try { .Some(bloodos.secure.public_roots()?) } catch { _ => .None }
 }
 
-/// Opens the TLS handshake for the connection that is up. The session comes back
-/// for the driver to hold between turns.
-priv fn Online.begin_secure(mut o: Online) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
-    if !bloodos.hw.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return .None }
-    let .Some(seed) = bloodos.hw.random32() else { o.fail("RDRAND refused; https will not start without it"); return .None }
+/// Opens the TLS handshake for the connection that is up. The session stays in
+/// the machine between turns.
+priv fn Online.begin_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if !bloodos.hw.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return }
+    let .Some(seed) = bloodos.hw.random32() else { o.fail("RDRAND refused; https will not start without it"); return }
     let roots = roots_parse()
     match roots {
         .Some(store) => {
             let now = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
             o.load.stage = .Securing
             o.load.deadline = o.now_ms() + TLS_TIMEOUT
-            .Some(bloodos.secure.start(o.load.host, seed, now, store))
+            let fresh: Option<Sealed> = if o.load.tls12_tried {
+                .Some(Sealed.V12 { c: bloodos.tls12.start(o.load.host, seed, now, store, o.marker_ok) })
+            } else {
+                .Some(Sealed.V13 { c: bloodos.secure.start(o.load.host, seed, now, store) })
+            }
+            let old = std.mem.replace<Option<Sealed>>(mut o.session, fresh)
+            wipe(move old)
         }
         .None => {
             o.fail("the built-in roots do not parse")
-            .None
         }
     }
 }
 
 /// One turn of the handshake: what arrived is fed in, what the client sealed goes
-/// out, and the state decides where the load goes next. The session comes back
-/// for the driver to hold.
-priv fn Online.step_secure(mut o: Online, move tls: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+/// out, and the state decides where the load goes next. The session stays in the
+/// machine between turns.
+priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let data = o.net.recv(o.load.id)
-    let held = tls
-    let (back, session): (Option<bloodos.secure.Client>, Session) = match held {
-        .Some(c) => {
+    let held = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    let (back, session): (Option<Sealed>, Session) = match held {
+        .Some(s) => {
+            // the flag says which version this session is: 1.3 until the fallback
+            // has fired, 1.2 afterwards
+            let is13: bool = !o.load.tls12_tried
             // feeding empty bytes still steps the handshake: the ClientHello must
             // go out before anything arrives
-            let c2 = bloodos.secure.feed(c, data.view_of())
+            let c2 = sealed_feed(s, data.view_of())
             let wire = std.bytes.Bytes.new()
-            let c3 = bloodos.secure.wire_into(c2, mut wire)
+            let c3 = sealed_wire_into(c2, mut wire)
             if wire.len() > 0 { o.net.send(o.load.id, wire.view_of(), o.now_ms()) }
-            match bloodos.secure.state(c3) {
+            match sealed_state(c3) {
                 .Open => (Option.Some(c3), Session.Open),
                 .Handshaking => (Option.Some(c3), Session.Handshaking),
                 .Closed => {
-                    bloodos.secure.kill(c3)
+                    sealed_kill(c3)
                     (Option.None, Session.Ended)
                 }
                 .Failed { reason } => {
-                    bloodos.secure.kill(c3)
+                    // The fallback fires only when the answer says the server does
+                    // not speak 1.3: a 1.2 hello, a protocol_version or
+                    // handshake_failure alert, or a close at once. A broken record
+                    // or a wrong Finished says nothing about versions, and gets no
+                    // second try.
+                    if is13 && !o.load.tls12_tried && !bloodos.secure.cert_refused(reason) && Online.kind13(reason) <= 3 {
+                        sealed_kill(c3)
+                        o.load.tls12_tried = true
+                        o.marker_ok = Online.kind13(reason) == 2
+                        o.drop_connection()
+                        o.load.stage = .Connecting
+                        o.load.deadline = o.now_ms() + CONNECT_TIMEOUT
+                        o.load.id = o.net.connect(o.load.ip, o.load.port, o.now_ms())
+                        return
+                    }
+                    sealed_kill(c3)
                     (Option.None, Session.Failed { reason: reason.clone() })
                 }
             }
@@ -675,115 +1473,158 @@ priv fn Online.step_secure(mut o: Online, move tls: Option<bloodos.secure.Client
             2u64
         }
     }
-    if outcome == 2 { return back }
-    if outcome == 1 { return o.send_request(move back) }
+    let put = std.mem.replace<Option<Sealed>>(mut o.session, back)
+    wipe(move put)
+    if outcome == 2 { return }
+    if outcome == 1 {
+        o.send_request()
+        return
+    }
     if o.net.state(o.load.id) is .PeerClosed | .Closed | .Failed {
         o.fail("the connection ended during the handshake")
-        return back
+        return
     }
     if o.now_ms() >= o.load.deadline { o.fail("timeout during the handshake") }
-    back
 }
 
 /// Puts the request on the wire, sealed when the page is https, and waits for the
-/// answer's head. `held` is the session, which comes back for the driver.
-priv fn Online.send_request(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
-    // A form that sends a body goes out as a POST; anything else is a GET.
-    let req = if o.load.post.len() > 0 {
-        bloodos.http.post_request(o.load.host.clone(), o.load.port, o.load.path.clone(), o.load.post.clone())
+/// answer's head.
+priv fn Online.send_request(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    // A form that sends a body goes out as a POST; anything else is a GET. The
+    // cookies of this host ride along, and only of this host.
+    let ck = bloodos.cookies.header(o.jar, o.load.host.clone(), o.load.path.clone(), o.load.https, wall_now(), o.load.from_host.clone(), o.load.top_level, o.load.post.len() > 0)
+    let rv = if o.load.cache_at >= 0 && !o.load.force {
+        bloodos.cache.revalidate_header(o.cache.entries[o.load.cache_at.to_u64()])
     } else {
-        bloodos.http.get_request(o.load.host.clone(), o.load.port, o.load.path.clone())
+        ""
+    }
+    let req = if o.load.post.len() > 0 {
+        bloodos.http.post_request(o.load.host.clone(), o.load.port, o.load.path.clone(), o.load.post.clone(), ck, rv)
+    } else {
+        bloodos.http.get_request(o.load.host.clone(), o.load.port, o.load.path.clone(), ck, rv)
     }
     if !o.load.https {
         // a plain page has no sealed side: whatever came in is wiped
-        match held {
-            .Some(c) => bloodos.secure.kill(c),
-            .None => {},
-        }
+        let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+        wipe(move old)
         o.net.send(o.load.id, req.view_of(), o.now_ms())
         o.load.stage = .Waiting
         o.load.deadline = o.now_ms() + GET_TIMEOUT
         o.load.total_at = o.now_ms() + GET_TOTAL
-        return .None
+        return
     }
     let id = o.load.id
-    let out = match held {
+    let held = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    match held {
         .Some(c) => {
-            let c2 = bloodos.secure.send(c, req.view_of())
+            let c2 = sealed_send(c, req.view_of())
             let wire = std.bytes.Bytes.new()
-            let c3 = bloodos.secure.wire_into(c2, mut wire)
+            let c3 = sealed_wire_into(c2, mut wire)
             if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
-            .Some(c3)
+            let put = std.mem.replace<Option<Sealed>>(mut o.session, Option.Some(c3))
+            wipe(move put)
         }
-        .None => .None,
+        .None => {},
     }
     o.load.stage = .Waiting
     o.load.deadline = o.now_ms() + GET_TIMEOUT
     o.load.total_at = o.now_ms() + GET_TOTAL
-    out
 }
 
 /// One turn of the body, plain or sealed: the bytes in, the parser fed, a redirect
-/// followed as soon as its head is in, and the end looked for. `held` is the
-/// session of an https load, which comes back for the driver.
-priv fn Online.step_body(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
-    if !o.load.https { return o.body_plain(move held) }
-    o.body_sealed(move held)
+/// followed as soon as its head is in, and the end looked for.
+priv fn Online.step_body(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if !o.load.https { o.body_plain(); return }
+    o.body_sealed()
 }
 
 /// The plain side of one turn of the body.
-priv fn Online.body_plain(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn Online.body_plain(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let id = o.load.id
     let data = o.net.recv(id)
     let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
     let plain = std.bytes.Bytes.new()
     plain.push_bytes(data.view_of())
     o.body_after(plain, dead && data.len() == 0, false)
-    held
 }
 
 /// The sealed side of one turn of the body.
-priv fn Online.body_sealed(mut o: Online, move held: Option<bloodos.secure.Client>) -> Option<bloodos.secure.Client> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn Online.body_sealed(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let id = o.load.id
     let data = o.net.recv(id)
     let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
     let plain = std.bytes.Bytes.new()
-    let (back, session): (Option<bloodos.secure.Client>, Session) = match held {
+    let held = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    let (back, session): (Option<Sealed>, Session) = match held {
         .Some(c) => {
-            let c2 = bloodos.secure.feed(c, data.view_of())
-            let c3 = bloodos.secure.plain_into(c2, mut plain)
+            let c2 = sealed_feed(c, data.view_of())
+            let c3 = sealed_plain_into(c2, mut plain)
             let wire = std.bytes.Bytes.new()
-            c3 = bloodos.secure.wire_into(c3, mut wire)
+            c3 = sealed_wire_into(c3, mut wire)
             if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
-            match bloodos.secure.state(c3) {
+            match sealed_state(c3) {
                 .Open => (Option.Some(c3), Session.Open),
                 .Handshaking => (Option.Some(c3), Session.Handshaking),
                 .Closed => {
-                    bloodos.secure.kill(c3)
+                    sealed_kill(c3)
                     (Option.None, Session.Ended)
                 }
                 .Failed { reason } => {
-                    bloodos.secure.kill(c3)
+                    sealed_kill(c3)
                     (Option.None, Session.Failed { reason: reason.clone() })
                 }
             }
         }
         .None => (Option.None, Session.Failed { reason: "the sealed side is gone" }),
     }
+    // whatever the session became, the load's slot takes it: the live one goes
+    // back for the next turn, and the ended or failed one is already gone.
+    let put = std.mem.replace<Option<Sealed>>(mut o.session, back)
+    wipe(move put)
     match session {
         .Open | .Handshaking => o.body_after(plain, dead && data.len() == 0, false),
         .Ended => o.body_after(plain, dead && data.len() == 0, true),
         .Failed { reason } => {
+            if dead && data.len() == 0 && retry_silent(o.load.reused, o.load.retried, o.load.post.len() > 0, head_in(o.load.parser)) {
+                o.silent_restart()
+                return
+            }
             let blocked = bloodos.secure.cert_refused(reason)
             o.fail_now(reason, blocked)
         }
     }
-    back
+}
+
+/// True when a load may replace its dead connection once and quietly: the
+/// connection came from the pool, has not been replaced already, the request is
+/// a GET, and no answer has started coming.
+pub fn retry_silent(reused: bool, retried: bool, is_post: bool, head_in: bool) -> bool {
+    reused && !retried && !is_post && !head_in
+}
+
+/// True once the parser has a status line and headers: an answer has begun.
+priv fn head_in(p: bloodos.http.Parser) -> bool {
+    !(bloodos.http.Parser.event(p) is .More)
+}
+
+/// Replaces a dead pooled connection once, silently: the load starts over from
+/// the address, over a fresh connection.
+priv fn Online.silent_restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    o.load.reused = false
+    o.load.retried = true
+    o.restart()
 }
 
 /// The rest of one turn of the body: the parser fed, redirects followed, the end
 /// looked for and the state moved from waiting to receiving.
 priv fn Online.body_after(mut o: Online, plain: std.bytes.Bytes, dead: bool, tls_closed: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    // A pooled connection that turned out to be dead is replaced once, silently —
+    // but only before any answer has come, and only for a GET: a POST is never
+    // repeated on its own, and a half-read answer is a failure, not a redo.
+    if dead && retry_silent(o.load.reused, o.load.retried, o.load.post.len() > 0, head_in(o.load.parser)) {
+        o.silent_restart()
+        return
+    }
     if plain.len() > 0 {
         let _ = bloodos.http.Parser.feed(mut o.load.parser, plain.view_of())
         // The timeout counts from the last byte, not from the request.
@@ -847,12 +1688,36 @@ priv fn Online.follow(mut o: Online, to: str) -> () needs { bloodos.hw.Hw, std.U
     o.restart()
 }
 
-/// The answer is in: unpack it and remember it. The connection was ended
-/// politely by whoever was holding the session.
+/// The answer is in: unpack it and remember it. When the answer allowed it and
+/// the pool has room, the connection stays warm for the next request to the
+/// same host; otherwise it is ended and forgotten.
 priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let status = bloodos.http.Parser.status(o.load.parser)
     let ctype = bloodos.http.Parser.header(o.load.parser, "Content-Type") ?? ""
     let enc = bloodos.http.Parser.header(o.load.parser, "Content-Encoding") ?? ""
+    let keep = bloodos.http.reusable(o.load.parser) && o.load.id != 0
+    // a 304 says the body already in memory is the answer
+    if status == 304 && o.load.cache_at >= 0 {
+        let at = o.load.cache_at.to_u64()
+        if at < o.cache.entries.len() {
+            let etag = bloodos.http.Parser.header(o.load.parser, "ETag") ?? ""
+            let lm = bloodos.http.Parser.header(o.load.parser, "Last-Modified") ?? ""
+            let when = wall_now()
+            o.cache.entries[at].stored_at = when
+            if etag.len() > 0 { o.cache.entries[at].etag = etag }
+            if lm.len() > 0 { o.cache.entries[at].last_modified = lm }
+            let e = o.cache.entries[at]
+            o.load.status = 200
+            o.load.ctype = e.ctype.clone()
+            o.load.body = e.body.clone()
+            o.load.certified = e.certified
+            o.load.reason = ""
+            o.load.stage = .Done
+            o.load.cache_at = -1
+            o.finish_connection(keep)
+            return
+        }
+    }
     let body = bloodos.http.Parser.take_body(mut o.load.parser)
     if holds(enc, "gzip") {
         match bloodos.image.gunzip(body.view_of(), GZIP_LIMIT) {
@@ -861,10 +1726,65 @@ priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         }
     }
     o.load.status = status
-    o.load.ctype = ctype
-    o.load.body = body
+    o.load.ctype = ctype.clone()
+    o.load.body = body.clone()
     o.load.certified = o.load.https
     o.load.stage = .Done
+    // whatever cookies the answer asked for, kept under this host only
+    let lines = bloodos.http.Parser.cookies(o.load.parser)
+    let cnow = wall_now()
+    let ci = 0u64
+    while ci < lines.len() {
+        let _ = bloodos.cookies.store(mut o.jar, o.load.host.clone(), o.load.path.clone(), o.load.https, cnow, lines[ci].clone())
+        ci += 1
+    }
+    // what may be kept in memory is kept, when the answer allows it
+    let cc = bloodos.cache.cache_control(bloodos.http.Parser.header(o.load.parser, "Cache-Control") ?? "")
+    let etag = bloodos.http.Parser.header(o.load.parser, "ETag") ?? ""
+    let lm = bloodos.http.Parser.header(o.load.parser, "Last-Modified") ?? ""
+    // an answer to a POST and an answer that asked for cookies are never kept
+    if bloodos.cache.keepable(status, o.load.post.len(), lines.len(), cc.0, cc.1, etag.len() > 0, lm.len() > 0) {
+        let entry = bloodos.cache.Entry {
+            url: o.load.target.clone(), ctype: ctype.clone(), body: body.clone(),
+            etag: etag, last_modified: lm, stored_at: wall_now(), max_age: cc.0,
+            no_cache: cc.2, certified: o.load.certified,
+        }
+        let cap = bloodos.cache.cap_for(bloodos.hw.Hw.heap_free())
+        bloodos.cache.put(mut o.cache, entry, cap)
+    }
+    o.finish_connection(keep)
+}
+
+/// What happens to the connection once the answer is in: kept warm for the next
+/// request when the answer allowed it, ended otherwise.
+priv fn Online.finish_connection(mut o: Online, keep: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if keep {
+        let host = o.load.host.clone()
+        let port = o.load.port
+        let https = o.load.https
+        let ip = o.load.ip
+        let id = o.load.id
+        let sess = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+        // a sealed side that ended with the answer cannot keep anything warm
+        if https && !sess_is_open(sess) {
+            wipe(move sess)
+            o.net.forget(id)
+            o.load.id = 0
+            return
+        }
+        o.warm_put(host, port, https, ip, id, sess)
+        o.load.id = 0
+        return
+    }
+    let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
+    wipe(move old)
+    if o.load.id != 0 { o.net.forget(o.load.id) }
+    o.load.id = 0
+}
+
+/// True when a session taken out of the machine is still open.
+priv fn sess_is_open(s: Option<Sealed>) -> bool {
+    sess_open(s)
 }
 
 /// Ends the load with a reason.

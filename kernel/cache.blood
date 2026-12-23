@@ -1,0 +1,229 @@
+/// The cache in memory: what of the answers already seen may be answered again
+/// without asking, when the machine must ask, and how much of it may stay.
+/// Pure: bytes and judgments in, answers out, no hardware and no services.
+namespace bloodos.cache
+
+/// The most the cache holds when memory is ample.
+pub const CAP: u64 = 4 * 1024 * 1024
+/// The most it holds when memory is short.
+pub const CAP_PRESSED: u64 = 1024 * 1024
+/// Below this much free memory the cache keeps to CAP_PRESSED.
+pub const PRESSURE_BELOW: u64 = 16 * 1024 * 1024
+
+/// One answer the machine may answer again.
+pub struct Entry {
+    url: str = ""
+    ctype: str = ""
+    body: Vec<u8> = Vec.new()
+    /// The ETag the answer carried, "" when it carried none.
+    etag: str = ""
+    /// The Last-Modified the answer carried, "" when it carried none.
+    last_modified: str = ""
+    /// Unix seconds when it was stored.
+    stored_at: u64 = 0
+    /// How long it may be answered from memory: 0 says ask every time.
+    max_age: u64 = 0
+    /// The answer said no-cache: ask every time, but the body may stay.
+    no_cache: bool = false
+    /// True when the page came over https and its certificate checked out.
+    certified: bool = false
+}
+
+/// The cache: the entries in arrival order, and the bytes they hold.
+pub struct Cache {
+    entries: Vec<Entry> = Vec.new()
+    bytes: u64 = 0
+}
+
+/// What a lookup found.
+@derive(Copy, Eq)
+pub enum Look {
+    /// Answer it from memory, without asking.
+    Fresh
+    /// Ask with the ETag or the date, and answer from memory on a 304.
+    Stale
+    /// Nothing to ask about: fetch it whole.
+    Miss
+}
+
+/// The room the cache keeps with this much free memory.
+pub fn cap_for(free: u64) -> u64 {
+    if free < PRESSURE_BELOW { CAP_PRESSED } else { CAP }
+}
+
+/// True when an entry may be answered from memory without asking.
+pub fn fresh(e: Entry, now: u64) -> bool {
+    if e.no_cache { return false }
+    if e.max_age == 0 { return false }
+    now < e.stored_at + e.max_age
+}
+
+/// True when an entry is worth asking about with its ETag or date.
+pub fn revalidatable(e: Entry) -> bool {
+    e.etag.len() > 0 || e.last_modified.len() > 0
+}
+
+/// What the lookup of one address says.
+pub fn look(cache: Cache, url: str, now: u64) -> (Look, u64) {
+    let n = cache.entries.len()
+    let i = 0u64
+    while i < n {
+        let e = cache.entries[i]
+        if e.url == url {
+            if fresh(e, now) { return (.Fresh, i) }
+            if revalidatable(e) { return (.Stale, i) }
+            return (.Miss, i)
+        }
+        i += 1
+    }
+    (.Miss, n)
+}
+
+/// The header a stale entry asks with, "" when it has nothing to ask with.
+pub fn revalidate_header(e: Entry) -> str {
+    if e.etag.len() > 0 { return "If-None-Match: ${e.etag}" }
+    if e.last_modified.len() > 0 { return "If-Modified-Since: ${e.last_modified}" }
+    ""
+}
+
+/// What one Cache-Control header says: how long it may stay, and whether it may
+/// stay at all or must be asked about every time.
+pub fn cache_control(h: str) -> (u64, bool, bool) {
+    let mut_age = 0u64
+    let no_store = false
+    let no_cache = false
+    let n = h.len()
+    let at = 0u64
+    while at < n {
+        let nxt = find_comma(h, at)
+        let piece = if nxt is .Some(k) { h[at..k].clone() } else { h[at..n].clone() }
+        at = if nxt is .Some(k) { k + 1 } else { n }
+        let p = piece.trim()
+        let low = down(p)
+        if low == "no-store" { return (0, true, no_cache) }
+        if low == "no-cache" { return (mut_age, no_store, true) }
+        if starts_with_word(low, "max-age=") {
+            let v = p[8..p.len()].clone()
+            let d = digits(v)
+            if d > mut_age { mut_age = d }
+        }
+    }
+    (mut_age, no_store, no_cache)
+}
+
+/// The first comma from `at`, or none.
+priv fn find_comma(s: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < s.len() {
+        if s.byte(i) == ',' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// One ASCII letter, lowercased.
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// The text lowercased.
+priv fn down(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        b.push_byte(lower(s.byte(i)))
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+/// True when `s` starts with `prefix`.
+priv fn starts_with_word(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The whole number in `s`, or 0.
+priv fn digits(s: str) -> u64 {
+    let t = s.trim()
+    let v = 0u64
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return v }
+        if v > 1000000000 { return v }
+        v = v * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    v
+}
+
+/// Keeps one answer, when it may be kept at all: no-store never is, and the
+/// oldest go first when the room is full.
+pub fn put(mut cache: Cache, e: Entry, cap: u64) -> () {
+    if e.body.len() > cap { return }
+    // the same address again replaces what was there
+    let n = cache.entries.len()
+    let i = 0u64
+    while i < n {
+        if cache.entries[i].url == e.url {
+            cache.bytes = cache.bytes - cache.entries[i].body.len()
+            let kept: Vec<Entry> = Vec.new()
+            let k = 0u64
+            while k < n {
+                if k != i { kept.push(cache.entries[k].clone()) }
+                k += 1
+            }
+            cache.entries = kept
+            break
+        }
+        i += 1
+    }
+    // make room: the oldest first
+    while cache.bytes + e.body.len() > cap && cache.entries.len() > 0 {
+        let oldest = 0u64
+        let at = 0u64
+        let when = cache.entries[0].stored_at
+        let j = 1u64
+        while j < cache.entries.len() {
+            if cache.entries[j].stored_at < when { when = cache.entries[j].stored_at; at = j }
+            j += 1
+        }
+        cache.bytes = cache.bytes - cache.entries[at].body.len()
+        let kept: Vec<Entry> = Vec.new()
+        let k = 0u64
+        while k < cache.entries.len() {
+            if k != at { kept.push(cache.entries[k].clone()) }
+            k += 1
+        }
+        cache.entries = kept
+    }
+    cache.bytes = cache.bytes + e.body.len()
+    cache.entries.push(e.clone())
+}
+
+/// The bytes the cache holds.
+pub fn held(cache: Cache) -> u64 { cache.bytes }
+
+/// The number of entries.
+pub fn len(cache: Cache) -> u64 { cache.entries.len() }
+
+/// Everything goes.
+pub fn clear(mut cache: Cache) -> () {
+    cache.entries = Vec.new()
+    cache.bytes = 0
+}
+/// True when an answer may be kept in memory: a 200 the Cache-Control allows,
+/// never an answer to a POST and never an answer that asked for cookies.
+pub fn keepable(status: u16, post: u64, cookie_lines: u64, max_age: u64, no_store: bool, has_etag: bool, has_lm: bool) -> bool {
+    if no_store { return false }
+    if status != 200 { return false }
+    if post > 0 { return false }
+    if cookie_lines > 0 { return false }
+    max_age > 0 || has_etag || has_lm
+}

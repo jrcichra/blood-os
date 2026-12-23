@@ -1,0 +1,108 @@
+/// Tests for the cache in memory: what may be answered again, when the machine
+/// must ask, and how much of it may stay. Nothing here touches hardware.
+namespace bloodos.cache
+
+/// An entry with the fields the test cares about and the rest at their defaults.
+priv fn mk(url: str, body: str, at: u64, age: u64, etag: str, lm: str, nc: bool) -> Entry {
+    Entry {
+        url: url.clone(), ctype: "", body: std.bytes.of_str(body), etag: etag.clone(),
+        last_modified: lm.clone(), stored_at: at, max_age: age, no_cache: nc, certified: false,
+    }
+}
+
+test "a fresh answer is answered from memory, a stale one is asked about" {
+    let c = Cache {}
+    put(mut c, mk("http://x/a", "hello", 1000, 500, "", "", false), CAP)
+    let (l, at) = look(c, "http://x/a", 1200)
+    assert l is .Fresh
+    assert at == 0
+    // past its life it is a miss unless it can be asked about
+    let (l2, _) = look(c, "http://x/a", 2000)
+    assert l2 is .Miss
+    put(mut c, mk("http://x/b", "hi", 1000, 0, "W1", "", false), CAP)
+    let (l3, _) = look(c, "http://x/b", 5000)
+    assert l3 is .Stale
+    assert revalidate_header(c.entries[1]) == "If-None-Match: W1"
+    put(mut c, mk("http://x/c", "hi", 1000, 0, "", "Wed, 09 Jun 2021 10:18:14 GMT", false), CAP)
+    assert revalidate_header(c.entries[2]) == "If-Modified-Since: Wed, 09 Jun 2021 10:18:14 GMT"
+    // an unknown address is a miss
+    let (l4, _) = look(c, "http://x/never", 1000)
+    assert l4 is .Miss
+}
+
+test "no-cache asks every time and no-store never stays" {
+    let c = Cache {}
+    put(mut c, mk("http://x/a", "hello", 1000, 0, "E", "", true), CAP)
+    let (l, _) = look(c, "http://x/a", 1001)
+    assert l is .Stale
+    let (m, ns, nc) = cache_control("no-store")
+    assert ns
+    assert !nc
+    assert m == 0
+    let (m2, ns2, nc2) = cache_control("public, max-age=120, no-cache")
+    assert m2 == 120
+    assert !ns2
+    assert nc2
+    let (m3, _, _) = cache_control("MAX-AGE=30")
+    assert m3 == 30
+}
+
+test "the room is kept and the oldest go first" {
+    let c = Cache {}
+    let i = 0u64
+    while i < 4 {
+        put(mut c, mk("http://x/${i}", "0123456789", 1000 + i, 0, "", "", false), 40)
+        i += 1
+    }
+    assert held(c) == 40
+    assert len(c) == 4
+    // one more: the oldest goes
+    put(mut c, mk("http://x/4", "0123456789", 2000, 0, "", "", false), 40)
+    assert held(c) == 40
+    assert len(c) == 4
+    let (l, _) = look(c, "http://x/0", 3000)
+    assert l is .Miss
+    // and a bigger cap keeps more
+    let c2 = Cache {}
+    let j = 0u64
+    while j < 4 {
+        put(mut c2, mk("http://y/${j}", "0123456789", 1000, 0, "", "", false), 100)
+        j += 1
+    }
+    assert len(c2) == 4
+}
+
+test "the pressed machine keeps less" {
+    assert cap_for(100 * 1024 * 1024) == CAP
+    assert cap_for(1024 * 1024) == CAP_PRESSED
+    assert CAP == 4 * 1024 * 1024
+    assert CAP_PRESSED == 1024 * 1024
+}
+
+test "the same address again replaces what was there" {
+    let c = Cache {}
+    put(mut c, mk("http://x/a", "old", 1000, 0, "E1", "", false), CAP)
+    put(mut c, mk("http://x/a", "newer", 2000, 0, "E2", "", false), CAP)
+    assert len(c) == 1
+    assert held(c) == 5
+    assert c.entries[0].body.len() == 5
+}
+
+test "the scheme is part of the key, and a POST or a Set-Cookie is never kept" {
+    let c = Cache {}
+    put(mut c, mk("https://x/a", "hello", 1000, 5000, "", "", false), CAP)
+    // the same address over http is a different answer, and a miss
+    let (l, _) = look(c, "http://x/a", 1200)
+    assert l is .Miss
+    let (l2, _) = look(c, "https://x/a", 1200)
+    assert l2 is .Fresh
+    // an answer to a POST is never kept, nor an answer that asked for cookies
+    assert keepable(200, 12, 0, 5000, false, false, false) == false
+    assert keepable(200, 0, 1, 5000, false, false, false) == false
+    assert keepable(200, 0, 0, 0, false, false, false) == false
+    assert keepable(200, 0, 0, 500, false, false, false) == true
+    assert keepable(200, 0, 0, 0, false, true, false) == true
+    assert keepable(200, 0, 0, 0, false, false, true) == true
+    assert keepable(200, 0, 0, 5000, true, false, false) == false
+    assert keepable(404, 0, 0, 5000, false, false, false) == false
+}

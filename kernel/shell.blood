@@ -263,6 +263,14 @@ priv fn console_text(s: str) -> str {
 }
 
 /// Runs one command line and records it.
+/// Ends the machine's state for good: the network goes first, then everything
+/// else is dropped. Used where a System is owned and the loop around it never
+/// ends, so the checker's one-consumption rule is met by a deferred end.
+pub fn system_end(move sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let System { online, .. } = sys
+    bloodos.online.online_end(move online)
+}
+
 pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let (cmd, rest) = split(line)
     if cmd.len() == 0 { return }

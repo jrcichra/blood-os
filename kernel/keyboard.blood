@@ -130,18 +130,20 @@ pub fn Keyboard.alt_held(k: Keyboard) -> bool { k.alt }
 /// belong to the next line, not to it. The queue is capped so a long operation
 /// cannot grow it without bound.
 pub fn Keyboard.hold(mut k: Keyboard, key: Key) {
-    if k.held.len() >= 64 { k.held = k.held.slice(1, k.held.len()) }
-    k.held.push(key)
+    if k.held.len() < 64 { k.held.push(key) }
+}
+
+/// The key held back the longest, if any: they come out as they were typed.
+pub fn Keyboard.take_held(mut k: Keyboard) -> Option<Key> {
+    if k.held.len() == 0 { return .None }
+    let key = k.held[0]
+    k.held = k.held.slice(1, k.held.len())
+    .Some(key)
 }
 
 /// The next key press, if there is one. Keys held back by `hold` come first.
 pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
-    if k.held.len() > 0 {
-        let n = k.held.len()
-        let key = k.held[n - 1]
-        k.held = k.held.slice(0, n - 1)
-        return .Some(key)
-    }
+    if k.take_held() is .Some(key) { return .Some(key) }
     loop {
         let code = bloodos.hw.Hw.key()
         if code < 0 { break }

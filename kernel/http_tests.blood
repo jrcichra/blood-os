@@ -100,15 +100,15 @@ test "parse_url refuses malformed URLs" {
 }
 
 test "the GET request matches the wire format" {
-    let req = get_request("example.com", 80, "/index.html")
+    let req = get_request("example.com", 80, "/index.html", "", "")
     let b = std.bytes.Bytes.new()
-    for l in ["GET /index.html HTTP/1.1", "Host: example.com", "User-Agent: BloodOS", "Connection: close", "Accept-Encoding: gzip", ""] {
+    for l in ["GET /index.html HTTP/1.1", "Host: example.com", "User-Agent: BloodOS", "Connection: keep-alive", "Accept-Encoding: gzip", ""] {
         b.push_str(l)
         t_crlf(mut b)
     }
     assert t_eq_bytes(req, b.into_vec())
     // the port joins the Host header when it is not the default
-    let req2 = get_request("10.0.2.2", 8080, "/")
+    let req2 = get_request("10.0.2.2", 8080, "/", "", "")
     let text = std.text.from_utf8_slice(req2.view_of()) ?? ""
     assert text.starts_with("GET / HTTP/1.1")
     assert text.contains("Host: 10.0.2.2:8080")
@@ -450,7 +450,7 @@ test "random URLs never trap parsing or resolution" {
             // the pieces it parsed out are usable by the resolver too
             let loc = resolve_location((p.0, p.1.clone(), p.2, p.3.clone()), url)
             if loc is .Some(l) { let _ = parse_url(l) }
-            let _ = get_request(p.1.clone(), p.2, p.3.clone())
+            let _ = get_request(p.1.clone(), p.2, p.3.clone(), "", "")
         }
         // and as a Location header of a page at a random place
         let (h, s4) = fz_next(s, parts.len() - 1)
@@ -500,7 +500,7 @@ test "a query joins a URL that may already carry one" {
 }
 
 test "a POST request carries the body and its length" {
-    let r = post_request("a.example", 80, "/s", "q=blood+os")
+    let r = post_request("a.example", 80, "/s", "q=blood+os", "", "")
     let text = std.text.from_utf8_slice(r.view_of()) ?? ""
     assert text.starts_with("POST /s HTTP/1.1\r\n")
     assert text.contains("Host: a.example\r\n")
@@ -508,11 +508,146 @@ test "a POST request carries the body and its length" {
     assert text.contains("Content-Length: 10\r\n")
     assert text.ends_with("q=blood+os")
     // a port other than 80 is named, and https keeps its own
-    let r2 = post_request("a.example", 443, "/s", "")
+    let r2 = post_request("a.example", 443, "/s", "", "", "")
     let t2 = std.text.from_utf8_slice(r2.view_of()) ?? ""
     assert t2.contains("Host: a.example:443\r\n")
     assert t2.contains("Content-Length: 0\r\n")
     // and a GET request never carries one
-    let g = std.text.from_utf8_slice(get_request("a.example", 80, "/s").view_of()) ?? ""
+    let g = std.text.from_utf8_slice(get_request("a.example", 80, "/s", "", "").view_of()) ?? ""
     assert !g.contains("Content-Length")
+}
+
+test "a response keeps its connection when the framing and the headers allow it" {
+    let p = Parser.new()
+    let _ = p.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert reusable(p)
+    assert p.version_minor() == 1
+
+    // a close header ends it
+    let q = Parser.new()
+    let _ = q.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+    assert !reusable(q)
+
+    // HTTP/1.0 keeps only when told to
+    let r = Parser.new()
+    let _ = r.feed("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert !reusable(r)
+    let k = Parser.new()
+    let _ = k.feed("HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+    assert reusable(k)
+
+    // chunked is fine; a body that runs to the end of the connection is not
+    let t = Parser.new()
+    let _ = t.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert reusable(t)
+    let u = Parser.new()
+    let _ = u.feed("HTTP/1.1 200 OK\r\n\r\nbody until close")
+    assert !reusable(u)
+
+    // a refused answer never keeps its connection
+    let v = Parser.new()
+    let _ = v.feed("nonsense")
+    assert !reusable(v)
+}
+
+test "the parser counts the bytes it consumed" {
+    let p = Parser.new()
+    let _ = p.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert p.fed() == "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".len()
+    // a pipelined connection: the second response starts where the first ended
+    let q = Parser.new()
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+    let joined = "${head}abXYZ"
+    let _ = q.feed(joined)
+    assert q.fed() == head.len() + 2
+    assert q.body_len() == 2
+    // a fresh parser fed the tail starts at its own head and counts its own bytes
+    let r = Parser.new()
+    let tail = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nZ"
+    let _ = r.feed(tail)
+    assert r.body_len() == 1
+    assert r.fed() == tail.len()
+}
+
+test "three thousand damaged answers are judged, never obeyed, and never halt" {
+    let s = 2463534242u64
+    let bad = 0u64
+    let too = 0u64
+    let done = 0u64
+    let more = 0u64
+    let i = 0u64
+    while i < 3000 {
+        s = (s * 1103515245 + 12345) % 4294967296
+        let p = Parser.new()
+        // most of them carry a head, so the body rules get their turn
+        let head = if (s % 10) < 7 { "HTTP/1.1 200 OK\r\n" } else { "" }
+        let full = std.bytes.Bytes.new()
+        full.push_str(head)
+        let n = 1 + (s % 60)
+        let j = 0u64
+        while j < n {
+            s = (s * 1103515245 + 12345) % 4294967296
+            let b = if (s % 4) == 0 { 'A' + (s % 26).to_u8() } else { (s % 256).to_u8() }
+            full.push_byte(b)
+            j += 1
+        }
+        // fed in pieces, the way a slow or split connection delivers them
+        let v = full.view_of()
+        let pieces = 1 + (s % 3)
+        let cut = s % 50
+        if pieces > 1 && cut < v.len() {
+            let _ = p.feed(v[0..cut])
+            let _ = p.feed(v[cut..v.len()])
+        } else {
+            let _ = p.feed(v)
+        }
+        let ev = p.event()
+        if ev is .Bad { bad += 1 }
+        else if ev is .TooBig { too += 1 }
+        else if ev is .Done { done += 1 }
+        else if ev is .More | .Headers { more += 1 }
+        assert p.body_len() <= LIMIT
+        i += 1
+    }
+    assert bad + too + done + more == 3000
+}
+
+test "the hostile answers the task lists are refused with a word" {
+    // endless headers: the cap on them ends the answer
+    let p = Parser.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK\r\n")
+    let i = 0u64
+    while i < 200 {
+        b.push_str("X-Endless: aaaaaaaaaaaaaaaaaaaa\r\n")
+        i += 1
+    }
+    let _ = p.feed(b.view_of())
+    assert p.event() is .Bad
+    // a chunk size near 2^64 is too big, not a trap
+    let q = Parser.new()
+    let _ = q.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\n")
+    assert q.event() is .TooBig
+    // a Content-Length that lies small: the counted body ends where it said
+    let r = Parser.new()
+    let _ = r.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nxxxxxyyyyyy")
+    assert r.event() is .Done
+    assert r.body_len() == 5
+    // one that lies big: the close before the bytes are there is malformed
+    let t = Parser.new()
+    let _ = t.feed("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n0123456789")
+    let _ = t.peer_closed()
+    assert t.event() is .Bad
+    // five thousand cookies: the cap on headers ends it
+    let u = Parser.new()
+    let w = std.bytes.Bytes.new()
+    w.push_str("HTTP/1.1 200 OK\r\n")
+    let k = 0u64
+    while k < 5000 {
+        w.push_str("Set-Cookie: c=1; Path=/\r\n")
+        k += 1
+    }
+    w.push_str("Content-Length: 2\r\n\r\nok")
+    let _ = u.feed(w.view_of())
+    assert u.event() is .Bad
 }

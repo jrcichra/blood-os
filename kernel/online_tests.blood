@@ -91,3 +91,34 @@ test "a POST is followed as a GET, or repeated, as the code says" {
     assert !redirect_is_get(200)
     assert !redirect_is_get(404)
 }
+
+test "a dead pooled connection is replaced once, silently, and only for a GET" {
+    // the connection came from the pool, has not been replaced, and no answer
+    // has begun: replace it quietly
+    assert retry_silent(true, false, false, false)
+    // not from the pool: nothing to replace
+    assert !retry_silent(false, false, false, false)
+    // already replaced once: the failure stands
+    assert !retry_silent(true, true, false, false)
+    // a POST is never repeated on its own
+    assert !retry_silent(true, false, true, false)
+    // an answer has begun: a redo could double side effects
+    assert !retry_silent(true, false, false, true)
+}
+
+test "the 1.2 fallback fires only when the server says it does not speak 1.3" {
+    // a server hello for 1.2, a protocol_version or a handshake_failure alert, or
+    // a close at once: those say the server does not speak 1.3
+    assert Online.kind13("the peer broke the protocol (VersionDowngrade) during ServerHello") == 0
+    assert Online.kind13("the peer sent fatal alert 70 during ServerHello") == 1
+    assert Online.kind13("the peer sent fatal alert 40 during ClientHello") == 2
+    assert Online.kind13("the server closed during the handshake") == 3
+    assert Online.kind13("the transport ended during the handshake") == 3
+    // a broken record or a wrong Finished says nothing about versions
+    assert Online.kind13("the AEAD refused the record") == 4
+    assert Online.kind13("the peer broke the protocol (BadRecordMac) during Finished") == 4
+    assert Online.kind13("the key exchange signature is not valid") == 4
+    assert Online.kind13("certificate refused at depth 0: CertError.Expired") == 4
+    // and only a handshake_failure lets a DOWNGRD\1 marker stand
+    assert Online.kind13("the peer sent fatal alert 40 during ClientHello") == 2
+}

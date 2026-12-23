@@ -1,0 +1,924 @@
+/// Known-answer tests for the TLS 1.2 primitives. Every vector was produced on the host
+/// with Python's `hmac` and `cryptography` packages straight from RFC 5246 §5 (PRF),
+/// §6.3 (key block), §8.1 (master secret), RFC 7627 §4 (extended master secret) and
+/// RFC 5288 §3-§4 (GCM nonce, AAD and record layout), so drift from the reference fails
+/// here first. The remaining tests hammer the record layer with mutated and truncated
+/// records: a stranger's bytes must be refused, never trap.
+namespace bloodos.tls12
+
+/// `s` as bytes.
+priv fn t_bytes(s: str) -> Vec<u8> {
+    let r: Vec<u8> = Vec.new()
+    for i in 0..s.len() { r.push(s.byte(i)) }
+    r
+}
+
+/// A hex digit as a number; anything else is a test bug and traps on the assert.
+priv fn t_nib(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    assert false
+    0
+}
+
+/// A hex string as bytes.
+priv fn t_hex(s: str) -> Vec<u8> {
+    let r: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        r.push((t_nib(s.byte(i)) * 16 + t_nib(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+    r
+}
+
+/// Fills `out` with the byte `v`.
+priv fn t_fill(v: u8, mut out: [u8]) {
+    for i in 0..out.len() { out[i] = v }
+}
+
+/// True when the two byte strings are equal.
+priv fn t_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// A fixed array as a Vec, for comparison against a hex vector.
+priv fn t_vec(a: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = Vec.new()
+    for i in 0..a.len() { r.push(a[i]) }
+    r
+}
+
+/// The test key material: sixteen bytes 0..16 and the salt 00 01 02 03.
+priv fn t_key() -> [u8; 16] {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16u64 { key[i] = i.to_u8() }
+    key
+}
+
+/// Opens `rec` under the test key at sequence `seq` and reports what happened:
+/// 0 opened as application data, 1 bad tag, 2 malformed, 3 wrong content type.
+priv fn t_open_code(key: [u8], seq: u64, rec: Vec<u8>) -> u8 {
+    let salt: [u8; 4] = [0, 1, 2, 3]
+    let plain = std.bytes.Bytes.new()
+    let d = RecDir.new(key[0..16], salt, 0x0303, seq)
+    let code: u8 = 2
+    try {
+        let k: u8 = d.open(rec, mut plain)?
+        code = if k == 23 { 0 } else { 3 }
+    } catch {
+        RecFail.Malformed => { code = 2 },
+        RecFail.BadTag => { code = 1 }
+    }
+    code
+}
+
+/// Seals `plain` at sequence 7 under the test key and returns the record bytes.
+priv fn t_seal7(plain: Vec<u8>) -> Vec<u8> {
+    let key = t_key()
+    let salt: [u8; 4] = [0, 1, 2, 3]
+    let wire = std.bytes.Bytes.new()
+    let d = RecDir.new(key[0..16], salt, 0x0303, 7)
+    try { d.seal(23, plain.view_of(), mut wire)? } catch { RecFail.Malformed => {}, RecFail.BadTag => {} }
+    wire.into_vec()
+}
+
+test "prf: the TLS 1.2 PRF matches the reference vectors" {
+    // SHA-256 PRF, one block.
+    let out: [u8; 32] = [0; 32]
+    prf(tls.HashAlg.Sha256, t_bytes("key"), "LABEL", t_bytes("SEED"), mut out)
+    assert t_eq(t_vec(out), t_hex("208634e608b15a83f77e5609372f19aa2188cdfebeb423b9c8e1404dafb7fe52"))
+    // SHA-384 PRF, 80 bytes: two full blocks and a cut third.
+    let seed: [u8; 64] = [0; 64]
+    t_fill(120, mut seed)
+    let out80: [u8; 80] = [0; 80]
+    prf(tls.HashAlg.Sha384, t_bytes("s384"), "key block", seed[0..64], mut out80)
+    assert t_eq(t_vec(out80), t_hex("5665810b6bb77bfb330a1ad485d76f84d2eed6b5ace36920969f0b1e7cb9fe381741d58990b24e3bf0e20d0c9be2dc144f9a72b17bbc1996e7573ae464cb0e04f18a6f76234a21bc36dcbb6951f89689"))
+}
+
+test "master secret: classic and extended match the reference vectors" {
+    let pm: [u8; 48] = [0; 48]
+    t_fill(0xBB, mut pm)
+    let cr: [u8; 32] = [0; 32]
+    t_fill(67, mut cr)
+    let sr: [u8; 32] = [0; 32]
+    t_fill(83, mut sr)
+    let ms: [u8; 48] = [0; 48]
+    master_secret(tls.HashAlg.Sha256, pm[0..48], cr, sr, mut ms)
+    assert t_eq(t_vec(ms), t_hex("506a35cdab79cd320daefd3bd6f39978334df1ff99d13ecd6fc54ee76f5e8d8f10b7027f3706ec421f8e4e34791d0cc7"))
+    // The extended master secret replaces the random pair with the session hash.
+    let pm2: [u8; 48] = [0; 48]
+    t_fill(0xAA, mut pm2)
+    let sh: [u8; 32] = [0; 32]
+    for i in 0..32u64 { sh[i] = i.to_u8() }
+    let ems: [u8; 48] = [0; 48]
+    extended_master_secret(tls.HashAlg.Sha256, pm2[0..48], sh[0..32], mut ems)
+    assert t_eq(t_vec(ems), t_hex("369b573ac31b4316d66bc9ec9f26508ff348d0e29bda526ab3d466dd2aee00b8668e49b3cc8fd42413b632b3eaf03c66"))
+}
+
+test "key block: the AES-128-GCM key block matches the reference" {
+    let master: [u8; 48] = [0; 48]
+    for i in 0..48u64 { master[i] = i.to_u8() }
+    let cr: [u8; 32] = [0; 32]
+    t_fill(67, mut cr)
+    let sr: [u8; 32] = [0; 32]
+    t_fill(83, mut sr)
+    // 16 + 16 key bytes and the two 4-byte salts, in that order.
+    let kb: [u8; 40] = [0; 40]
+    key_block(tls.HashAlg.Sha256, master[0..48], cr, sr, 16, mut kb)
+    assert t_eq(t_vec(kb), t_hex("59ffecea377561c3fc1b43ea209e383ac5e4ebc3343aedce2dd33fd8a48ce3bc64b89d7c61f6b0c7"))
+    // The SHA-384 shape fills 72 bytes without tripping.
+    let kb2: [u8; 72] = [0; 72]
+    key_block(tls.HashAlg.Sha384, master[0..48], cr, sr, 32, mut kb2)
+    assert kb2.len() == 72
+}
+
+test "suites: the offered codes map to suites and certificate kinds" {
+    let a = suite_from_code(0xC02B)
+    assert a.is_some()
+    if a is .Some(v) {
+        assert v.0 == Suite.Aes128GcmSha256
+        assert v.1 == CertKind.Ecdsa
+    }
+    let b = suite_from_code(0xC030)
+    if b is .Some(v) {
+        assert v.0 == Suite.Aes256GcmSha384
+        assert v.1 == CertKind.Rsa
+    }
+    // Everything else is refused, including the TLS 1.3 codes.
+    assert suite_from_code(0x00FF).is_none()
+    assert suite_from_code(0x1301).is_none()
+    assert suite_from_code(0xC030 - 4).is_some()
+    assert suite_hash(Suite.Aes128GcmSha256).len() == 32
+    assert suite_hash(Suite.Aes256GcmSha384).len() == 48
+    assert suite_key_len(Suite.Aes128GcmSha256) == 16
+    assert suite_key_len(Suite.Aes256GcmSha384) == 32
+}
+
+test "records: seal matches the reference AES-128-GCM record and open round-trips" {
+    let key = t_key()
+    let rec = t_seal7(t_bytes("hello tls12"))
+    // 17 03 03 00 23 | explicit nonce = sequence 7 | ciphertext and tag; the AAD binds
+    // seq 7, type, version and the plaintext's length (11), not the wire's.
+    assert t_eq(rec, t_hex("17030300230000000000000007d9c773dd3edf3455b501e6030bff8a82061b78f01f41c99a473be5"))
+    // A fresh reader at the same sequence number recovers plaintext and content type.
+    assert t_open_code(key[0..16], 7, rec) == 0
+    // A reader one sequence number ahead cannot: the AAD binds the sequence number.
+    assert t_open_code(key[0..16], 8, rec) == 1
+    // A wiped direction refuses to seal anything at all.
+    let salt: [u8; 4] = [0, 1, 2, 3]
+    let spent = RecDir.new(key[0..16], salt, 0x0303, 7)
+    spent.wipe()
+    let junk = std.bytes.Bytes.new()
+    try { spent.seal(23, t_bytes("x").view_of(), mut junk)? } catch { RecFail.Malformed => {}, RecFail.BadTag => {} }
+    assert junk.len() == 0
+    assert spent.seq() == std.u64.MAX
+}
+
+test "records: hostile record bytes are refused, never trap" {
+    let key = t_key()
+    let rec = t_seal7(t_bytes("hello tls12"))
+    // A flipped tag byte fails authentication.
+    let bad: Vec<u8> = rec.clone()
+    let last: u64 = bad.len() - 1
+    bad[last] = bad[last] ^ 1
+    assert t_open_code(key[0..16], 7, bad) == 1
+    // A flipped content-type byte breaks the AAD binding too.
+    let bad2: Vec<u8> = rec.clone()
+    bad2[0] = 22
+    assert t_open_code(key[0..16], 7, bad2) == 1
+    // A length field that disagrees with the buffer is malformed.
+    let bad3: Vec<u8> = rec.clone()
+    bad3[4] = 0x22
+    assert t_open_code(key[0..16], 7, bad3) == 2
+    // An empty buffer and a truncated one are malformed, not traps.
+    assert t_open_code(key[0..16], 7, Vec.new()) == 2
+    assert t_open_code(key[0..16], 7, rec.slice(0, 20)) == 2
+    // Mutating every single byte of a sealed record must never trap: each result is
+    // either malformed or a bad tag, and no plaintext ever escapes.
+    let i: u64 = 0
+    while i < rec.len() {
+        let m: Vec<u8> = rec.clone()
+        m[i] = m[i] ^ 0xFF
+        let code = t_open_code(key[0..16], 7, m)
+        assert code == 1 || code == 2
+        i += 1
+    }
+    // A plaintext over the fragment cap is refused before anything goes on the wire.
+    let big = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while j <= MAX_PLAIN {
+        big.push_byte(65)
+        j += 1
+    }
+    let salt: [u8; 4] = [0, 1, 2, 3]
+    let d = RecDir.new(key[0..16], salt, 0x0303, 0)
+    let wire = std.bytes.Bytes.new()
+    try { d.seal(23, big.view_of(), mut wire)? } catch { RecFail.Malformed => {}, RecFail.BadTag => {} }
+    assert wire.len() == 0
+    // A content type outside 20..=23 is refused on the way out as well.
+    let wire2 = std.bytes.Bytes.new()
+    try { d.seal(99, t_bytes("x").view_of(), mut wire2)? } catch { RecFail.Malformed => {}, RecFail.BadTag => {} }
+    assert wire2.len() == 0
+}
+// ---- the client state machine, against recorded servers --------------------------
+
+/// The clock every scenario judges certificate dates by: 2026-12-23, inside the test
+/// PKI's validity, the same instant `secure_tests` uses.
+priv const NOW_S: i64 = 1797984000
+
+/// The fixed seed of the vectors, as a 32-byte array.
+priv fn t_seed() -> [u8; 32] { tls.array32(t_hex(V_SEED).view_of()) }
+
+/// The verification clock.
+priv fn t_now() -> std.time.Timestamp { std.time.Timestamp { ns: NOW_S * 1000000000 } }
+
+/// Feeds bytes to a client.
+priv fn t_feed(move c: Client, bytes: Vec<u8>) -> Client {
+    feed(c, bytes.view_of())
+}
+
+/// Takes everything waiting for the wire.
+priv fn t_wire(move c: Client) -> (Vec<u8>, Client) {
+    let out = std.bytes.Bytes.new()
+    let c2 = wire_into(c, mut out)
+    (out.into_vec(), c2)
+}
+
+/// Takes everything decrypted.
+priv fn t_plain(move c: Client) -> (Vec<u8>, Client) {
+    let out = std.bytes.Bytes.new()
+    let c2 = plain_into(c, mut out)
+    (out.into_vec(), c2)
+}
+
+/// Frames a handshake message body into a plaintext record.
+priv fn t_msg_rec(typ: u8, body: [u8]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(typ)
+    let n: u64 = body.len()
+    msg.push_byte((n >> 16).to_u8())
+    msg.push_byte((n >> 8).to_u8())
+    msg.push_byte(n.to_u8())
+    msg.push_bytes(body)
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22)
+    rec.push_byte(3)
+    rec.push_byte(3)
+    rec.push_u16_be(msg.len().to_u16())
+    rec.push_bytes(msg.view_of())
+    rec.into_vec()
+}
+
+/// Builds a ServerHello record: version, random, empty session id, suite, null
+/// compression and the given extension bytes.
+priv fn t_sh_rec(version: u16, sr: Vec<u8>, suite: u16, exts: Vec<u8>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(version)
+    body.push_bytes(sr.view_of())
+    body.push_byte(0)
+    body.push_u16_be(suite)
+    body.push_byte(0)
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+    t_msg_rec(2, body.view_of())
+}
+
+/// Builds a Certificate record around one DER certificate.
+priv fn t_cert_rec(der: Vec<u8>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let total: u64 = 3 + der.len()
+    body.push_byte((total >> 16).to_u8())
+    body.push_byte((total >> 8).to_u8())
+    body.push_byte(total.to_u8())
+    body.push_byte((der.len() >> 16).to_u8())
+    body.push_byte((der.len() >> 8).to_u8())
+    body.push_byte(der.len().to_u8())
+    body.push_bytes(der.view_of())
+    t_msg_rec(11, body.view_of())
+}
+
+/// A fresh client for the vector host with the vector CA as its only root.
+priv fn t_client() -> Client fails { tls.Error } {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    start("test.example", t_seed(), t_now(), roots)
+}
+
+/// Drives a scenario's server flight and checks the client's flight comes back byte
+/// for byte as recorded. Returns the client, now waiting on the server's Finished.
+priv fn t_scenario_flight(move c: Client, sh: str, cert: str, ske: str, flight: str) -> Client {
+    let c2 = t_feed(c, t_hex(sh))
+    match state(c2) { .Handshaking => (), _ => assert false }
+    c2 = t_feed(c2, t_hex(cert))
+    c2 = t_feed(c2, t_hex(ske))
+    c2 = t_feed(c2, t_hex(V_SHD))
+    let (got, c3) = t_wire(c2)
+    assert t_eq(got, t_hex(flight))
+    match state(c3) { .Handshaking => (), _ => assert false }
+    c3
+}
+
+/// Feeds the server's change_cipher_spec and Finished and checks the client opened.
+priv fn t_scenario_open(move c: Client, sfin: str) -> Client {
+    let c2 = t_feed(c, t_hex(sfin))
+    match state(c2) { .Open => (), _ => assert false }
+    c2
+}
+
+test "clienthello: the message matches the reference bytes" {
+    let rnd: [u8; 32] = [0; 32]
+    for i in 0..32u64 { rnd[i] = i.to_u8() }
+    let wire = std.bytes.Bytes.new()
+    try { client_hello("example.com", rnd, mut wire)? } catch { HelloFail.HostTooLong => assert false }
+    // The SNI, the curves, the point formats, the schemes, the master secret extension,
+    // the ticket and the renegotiation marker, in that order, framed as a handshake
+    // message.
+    assert t_eq(wire.into_vec(), t_hex("010000780303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000008c02bc02fc02cc0300100004700000010000e00000b6578616d706c652e636f6d000a000600040017001d000b00020100000d00120010040305030804080508060401050106010017000000230000ff01000100"))
+    // An IPv4 literal takes no server_name extension (RFC 6066 §3).
+    let wire2 = std.bytes.Bytes.new()
+    try { client_hello("10.0.2.2", rnd, mut wire2)? } catch { HelloFail.HostTooLong => assert false }
+    assert t_eq(wire2.into_vec(), t_hex("010000640303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000008c02bc02fc02cc03001000033000a000600040017001d000b00020100000d00120010040305030804080508060401050106010017000000230000ff01000100"))
+    // A host past the SNI limit is refused, not truncated.
+    let long = std.bytes.Bytes.new()
+    for i in 0..300u64 { long.push_str("a") }
+    let wire3 = std.bytes.Bytes.new()
+    let refused = false
+    try { client_hello(long.to_str() ?? "", rnd, mut wire3)? } catch { HelloFail.HostTooLong => { refused = true } }
+    assert refused
+    assert wire3.len() == 0
+}
+
+test "seeds: the stretching matches the reference and the scalars are valid" {
+    // The vectors' client random is what the generator's HKDF-Expand produced.
+    let cr: [u8; 32] = [0; 32]
+    seed_expand(t_seed(), "tls12 client random", mut cr)
+    assert t_eq(t_vec(cr), t_hex(V_CR))
+    // The P-256 scalar is the first accepted draw, and the X25519 one the plain stretch.
+    let dc = p256_scalar_of(t_seed())
+    assert t_eq(t_vec(dc), t_hex(V_DC))
+    assert tls.p256_scalar_valid(dc)
+    let kc = x25519_scalar_of(t_seed())
+    assert t_eq(t_vec(kc), t_hex(V_KC))
+    // And the public points follow from them.
+    let qc: [u8; 65] = [0; 65]
+    tls.p256_public_into(dc, mut qc)
+    assert t_eq(t_vec(qc), t_hex(V_QC))
+}
+
+test "handshake: scenario A runs an RSA certificate over P-256 to open" {
+    let c = t_client()?
+    // The ClientHello is already waiting for the wire.
+    let (hello, c1) = t_wire(c)
+    assert hello.len() > 5 && hello[0] == 22
+    c = t_scenario_flight(c1, V_SH_A, V_CERT_A, V_SKE_A, V_FLIGHT_A)
+    c = t_scenario_open(c, V_SFIN_A)
+    // Application data in both directions, then the polite close.
+    let get = t_bytes("GET / HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+    c = send(c, get.view_of())
+    let (out_rec, c2) = t_wire(c)
+    assert t_eq(out_rec, t_hex(V_APP_OUT_A))
+    c = t_feed(c2, t_hex(V_APP_IN_A))
+    let (plain, c3) = t_plain(c)
+    assert t_eq(plain, t_hex(V_APP_IN_PLAIN_A))
+    let c4 = close(c3)
+    let (close_rec, c5) = t_wire(c4)
+    assert t_eq(close_rec, t_hex(V_CLOSE_A))
+    match state(c5) { .Closed => (), _ => assert false }
+}
+
+test "handshake: scenario B runs an ECDSA certificate with the classic master secret" {
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    c = t_scenario_flight(c1, V_SH_B, V_CERT_B, V_SKE_B, V_FLIGHT_B)
+    c = t_scenario_open(c, V_SFIN_B)
+    let get = t_bytes("GET / HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+    c = send(c, get.view_of())
+    let (out_rec, c2) = t_wire(c)
+    assert t_eq(out_rec, t_hex(V_APP_OUT_B))
+    c = t_feed(c2, t_hex(V_APP_IN_B))
+    let (plain, _) = t_plain(c)
+    assert t_eq(plain, t_hex(V_APP_IN_PLAIN_B))
+}
+
+test "handshake: scenario C runs X25519 on a SHA-384 suite" {
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    c = t_scenario_flight(c1, V_SH_C, V_CERT_C, V_SKE_C, V_FLIGHT_C)
+    c = t_scenario_open(c, V_SFIN_C)
+    let get = t_bytes("GET / HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+    c = send(c, get.view_of())
+    let (out_rec, c2) = t_wire(c)
+    assert t_eq(out_rec, t_hex(V_APP_OUT_C))
+    c = t_feed(c2, t_hex(V_APP_IN_C))
+    let (plain, _) = t_plain(c)
+    assert t_eq(plain, t_hex(V_APP_IN_PLAIN_C))
+}
+
+test "handshake: a tampered key exchange signature is refused" {
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    c1 = t_feed(c1, t_hex(V_SH_A))
+    c1 = t_feed(c1, t_hex(V_CERT_A))
+    // One byte of the signature flipped: the SKE check must refuse it, clearly.
+    let ske = t_hex(V_SKE_A)
+    let last: u64 = ske.len() - 1
+    ske[last] = ske[last] ^ 0xFF
+    c1 = feed(c1, ske.view_of())
+    if state(c1) is .Failed { reason } {
+        assert reason.starts_with("the key exchange signature")
+    } else { assert false }
+}
+
+test "handshake: certificate refusals carry their reason" {
+    // Expired: the dates are judged before anything else about the leaf.
+    let roots_exp = bloodos.secure.store_of(V_CA_PEM)?
+    let c = start("test.example", t_seed(), t_now(), roots_exp)
+    let (_, c1) = t_wire(c)
+    c1 = t_feed(c1, t_hex(V_SH_A))
+    c1 = feed(c1, t_cert_rec(t_hex(V_LEAF_EXPIRED_DER)).view_of())
+    if state(c1) is .Failed { reason } {
+        assert reason.starts_with("certificate refused at depth 0")
+    } else { assert false }
+    // Wrong name: the leaf covers wronghost.example, the client wants test.example.
+    let roots_wh = bloodos.secure.store_of(V_CA_PEM)?
+    let c2 = start("test.example", t_seed(), t_now(), roots_wh)
+    let (_, c3) = t_wire(c2)
+    c3 = t_feed(c3, t_hex(V_SH_A))
+    c3 = feed(c3, t_cert_rec(t_hex(V_LEAF_WRONGHOST_DER)).view_of())
+    if state(c3) is .Failed { reason } {
+        assert reason.starts_with("certificate refused at depth 0")
+    } else { assert false }
+    // Unknown issuer: the vector leaf is signed by the vector CA, which these roots
+    // do not hold.
+    let roots_un = bloodos.secure.store_of(bloodos.secure.TEST_ROOT_PEM)?
+    let c4 = start("test.example", t_seed(), t_now(), roots_un)
+    let (_, c5) = t_wire(c4)
+    c5 = t_feed(c5, t_hex(V_SH_A))
+    c5 = feed(c5, t_cert_rec(t_hex(V_LEAF_RSA_DER)).view_of())
+    if state(c5) is .Failed { reason } {
+        assert reason.starts_with("certificate refused at depth 0")
+    } else { assert false }
+    // An empty chain is refused too.
+    let c6 = t_client()?
+    let (_, c7) = t_wire(c6)
+    c7 = t_feed(c7, t_hex(V_SH_A))
+    // a Certificate message whose 24-bit list total is zero
+    let empty = std.bytes.Bytes.new()
+    empty.push_byte(11)
+    empty.push_byte(0)
+    empty.push_byte(0)
+    empty.push_byte(3)
+    empty.push_byte(0)
+    empty.push_byte(0)
+    empty.push_byte(0)
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22)
+    rec.push_byte(3)
+    rec.push_byte(3)
+    rec.push_u16_be(7)
+    rec.push_bytes(empty.view_of())
+    c7 = feed(c7, rec.view_of())
+    if state(c7) is .Failed { reason } {
+        assert reason.starts_with("the peer sent an empty certificate chain")
+    } else { assert false }
+}
+
+test "handshake: bad server hellos are refused with their reason" {
+    // A version below 1.2: this client does not speak anything older.
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    c1 = t_feed(c1, t_sh_rec(0x0301, t_hex(V_SR_A), 0xC02F, t_hex("00170000")))
+    if state(c1) is .Failed { reason } {
+        assert reason.starts_with("the peer chose TLS 1.0")
+    } else { assert false }
+    // A suite that was not offered.
+    let c2 = t_client()?
+    let (_, c3) = t_wire(c2)
+    c3 = t_feed(c3, t_sh_rec(0x0303, t_hex(V_SR_A), 0x00FF, t_hex("00170000")))
+    if state(c3) is .Failed { reason } {
+        assert reason.starts_with("the peer picked cipher suite")
+    } else { assert false }
+    // The DOWNGRD\0 marker (RFC 8446 Appendix E.1): illegal_parameter.
+    let sr = t_hex(V_SR_A)
+    let dg: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00]
+    for i in 0..8u64 { sr[24 + i] = dg[i] }
+    let c4 = t_client()?
+    let (_, c5) = t_wire(c4)
+    c5 = t_feed(c5, t_sh_rec(0x0303, sr, 0xC02F, t_hex("00170000")))
+    if state(c5) is .Failed { reason } {
+        assert reason.starts_with("the peer signalled a downgrade")
+    } else { assert false }
+    // A TLS 1.3 negotiation the hello did not offer.
+    let c6 = t_client()?
+    let (_, c7) = t_wire(c6)
+    c7 = t_feed(c7, t_sh_rec(0x0303, t_hex(V_SR_A), 0xC02F, t_hex("002b000104")))
+    if state(c7) is .Failed { reason } {
+        assert reason.starts_with("the peer negotiated TLS 1.3")
+    } else { assert false }
+    // A session id this client never offered: the RFC says a server must echo the
+    // empty one, and some stacks do not; a short one is transcript-only and stands.
+    let c8 = t_client()?
+    let (_, c9) = t_wire(c8)
+    let sid_body = std.bytes.Bytes.new()
+    sid_body.push_u16_be(0x0303)
+    sid_body.push_bytes(t_hex(V_SR_A).view_of())
+    sid_body.push_byte(32)
+    for i in 0..32u64 { sid_body.push_byte(i.to_u8()) }
+    sid_body.push_u16_be(0xC02F)
+    sid_body.push_byte(0)
+    sid_body.push_u16_be(0)
+    c9 = t_feed(c9, t_msg_rec(2, sid_body.view_of()))
+    match state(c9) { .Handshaking => (), _ => assert false }
+    // one byte longer than the protocol allows is a refusal
+    let c10 = t_client()?
+    let (_, c11) = t_wire(c10)
+    let sid2 = std.bytes.Bytes.new()
+    sid2.push_u16_be(0x0303)
+    sid2.push_bytes(t_hex(V_SR_A).view_of())
+    sid2.push_byte(33)
+    for i in 0..33u64 { sid2.push_byte(i.to_u8()) }
+    sid2.push_u16_be(0xC02F)
+    sid2.push_byte(0)
+    sid2.push_u16_be(0)
+    c11 = t_feed(c11, t_msg_rec(2, sid2.view_of()))
+    if state(c11) is .Failed { reason } {
+        assert reason.starts_with("the peer answered with a session id")
+    } else { assert false }
+}
+
+test "handshake: renegotiation, alerts, close_notify and EOF are reported" {
+    // HelloRequest: this client does not renegotiate, at any point.
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    c1 = t_feed(c1, t_hex(V_SH_A))
+    let hello_req: Vec<u8> = Vec.new()
+    let hr = std.bytes.Bytes.new()
+    c1 = feed(c1, t_msg_rec(0, hr.view_of()).view_of())
+    if state(c1) is .Failed { reason } {
+        assert reason.starts_with("the peer asked to renegotiate")
+    } else { assert false }
+    // A fatal alert ends the client with the alert named.
+    let c2 = t_client()?
+    let (_, c3) = t_wire(c2)
+    let alert = std.bytes.Bytes.new()
+    alert.push_byte(21)
+    alert.push_byte(3)
+    alert.push_byte(3)
+    alert.push_u16_be(2)
+    alert.push_byte(2)
+    alert.push_byte(40)
+    c3 = feed(c3, alert.view_of())
+    if state(c3) is .Failed { reason } {
+        assert reason.starts_with("the peer sent fatal alert 40 (handshake_failure)")
+    } else { assert false }
+    // A warning close_notify mid-handshake ends the client Closed.
+    let c4 = t_client()?
+    let (_, c5) = t_wire(c4)
+    let cn = std.bytes.Bytes.new()
+    cn.push_byte(21)
+    cn.push_byte(3)
+    cn.push_byte(3)
+    cn.push_u16_be(2)
+    cn.push_byte(1)
+    cn.push_byte(0)
+    let c6 = feed(c5, cn.view_of())
+    match state(c6) { .Closed => (), _ => assert false }
+    // The transport ending mid-handshake is a failure, not a hang.
+    let c7 = t_client()?
+    let (_, c8) = t_wire(c7)
+    let c9 = eof(c8)
+    if state(c9) is .Failed { reason } {
+        assert reason.starts_with("the transport ended during the handshake")
+    } else { assert false }
+    // Application data during the handshake is not allowed.
+    let c10 = t_client()?
+    let (_, c11) = t_wire(c10)
+    let app = std.bytes.Bytes.new()
+    app.push_byte(23)
+    app.push_byte(3)
+    app.push_byte(3)
+    app.push_u16_be(5)
+    for i in 0..5u64 { app.push_byte(i.to_u8()) }
+    let c12 = feed(c11, app.view_of())
+    if state(c12) is .Failed { reason } {
+        assert reason.starts_with("application data arrived during the handshake")
+    } else { assert false }
+}
+
+test "handshake: hostile lengths and truncation are refused, never trapped" {
+    // A record claiming more than the cap: refused from the header alone.
+    let c = t_client()?
+    let (_, c1) = t_wire(c)
+    let big = std.bytes.Bytes.new()
+    big.push_byte(22)
+    big.push_byte(3)
+    big.push_byte(3)
+    big.push_u16_be(0xFFFF)
+    let c2 = feed(c1, big.view_of())
+    if state(c2) is .Failed { reason } {
+        assert reason.starts_with("a record of")
+    } else { assert false }
+    // A handshake message claiming more than the cap, header visible right away.
+    let c3 = t_client()?
+    let (_, c4) = t_wire(c3)
+    let huge = std.bytes.Bytes.new()
+    huge.push_byte(22)
+    huge.push_byte(3)
+    huge.push_byte(3)
+    huge.push_u16_be(4)
+    huge.push_byte(2)
+    huge.push_byte(0xFF)
+    huge.push_byte(0xFF)
+    huge.push_byte(0xFF)
+    let c5 = feed(c4, huge.view_of())
+    if state(c5) is .Failed { reason } {
+        assert reason.starts_with("a handshake message")
+    } else { assert false }
+    // A truncated ServerHello makes no progress and ends cleanly at EOF.
+    let c6 = t_client()?
+    let (_, c7) = t_wire(c6)
+    let sh = t_hex(V_SH_A)
+    let c8 = feed(c7, sh.slice(0, 12).view_of())
+    match state(c8) { .Handshaking => (), _ => assert false }
+    let c9 = eof(c8)
+    if state(c9) is .Failed { reason } {
+        assert reason.starts_with("the transport ended")
+    } else { assert false }
+    // A record type outside 20..=23 is not a record.
+    let c10 = t_client()?
+    let (_, c11) = t_wire(c10)
+    let weird = std.bytes.Bytes.new()
+    weird.push_byte(7)
+    weird.push_byte(3)
+    weird.push_byte(3)
+    weird.push_u16_be(1)
+    weird.push_byte(0)
+    let c12 = feed(c11, weird.view_of())
+    if state(c12) is .Failed { reason } {
+        assert reason.starts_with("record type")
+    } else { assert false }
+}
+
+test "handshake: garbage never traps and never opens" {
+    let x: u64 = 12345
+    let round: u64 = 0
+    while round < 400 {
+        let c = t_client()?
+        let (_, c0) = t_wire(c)
+        // Sometimes a well-formed envelope around random bytes, sometimes raw junk.
+        let structured: bool = round % 3 == 0
+        let blob = std.bytes.Bytes.new()
+        if structured {
+            let kind: u64 = 20 + x % 4
+            let bodylen: u64 = (x % 300) + 1
+            blob.push_byte(kind.to_u8())
+            blob.push_byte(3)
+            blob.push_byte(3)
+            blob.push_u16_be(bodylen.to_u16())
+            let i: u64 = 0
+            while i < bodylen {
+                x = (x * 1103515245 + 12345) % 2147483648
+                blob.push_byte((x % 256).to_u8())
+                i += 1
+            }
+        } else {
+            let n: u64 = (x % 40) + 1
+            let i: u64 = 0
+            while i < n {
+                x = (x * 1103515245 + 12345) % 2147483648
+                blob.push_byte((x % 256).to_u8())
+                i += 1
+            }
+        }
+        let c1 = feed(c0, blob.view_of())
+        // Garbage can never open a connection, whatever it does.
+        match state(c1) { .Open => assert false, _ => () }
+        // And the transport ending leaves a reason behind.
+        let c2 = eof(c1)
+        match state(c2) { .Failed { .. } => (), .Closed => (), _ => assert false }
+        round += 1
+    }
+}
+
+test "three thousand random records leave the 1.2 client in a state, never halted" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    let s = 31415926535u64 % 4294967296
+    // a bank of garbage records, built once: the fuzz feeds them in random
+    // order, with random prefixes and now and then cut short, so the stream
+    // never repeats byte for byte while each turn costs a clone, not a build
+    let bank: Vec<Vec<u8>> = Vec.new()
+    let bi = 0u64
+    while bi < 64 {
+        let rec = std.bytes.Bytes.new()
+        let kind = bi % 8
+        let ty = if kind == 0 { bi % 20 }
+            else if kind == 1 { 20u64 }
+            else if kind == 2 { 21u64 }
+            else if kind == 3 { 22u64 }
+            else if kind == 4 { 23u64 }
+            else { 24 + bi % 20 }
+        let len = 2 + (bi % 30)
+        rec.push_byte(ty.to_u8())
+        rec.push_byte(3)
+        rec.push_byte(3)
+        let l = std.bytes.Bytes.new()
+        l.push_u16_be(len.to_u16())
+        rec.push_bytes(l.view_of())
+        let q = 0u64
+        while q < len {
+            rec.push_byte(((bi * 7 + q * 13) % 251).to_u8())
+            q += 1
+        }
+        bank.push(rec.into_vec())
+        bi += 1
+    }
+    let hs = 0u64
+    let op = 0u64
+    let cl = 0u64
+    let fa = 0u64
+    let i = 0u64
+    while i < 3000 {
+        s = (s * 1103515245 + 12345) % 4294967296
+        let c = start("test.example", t_seed(), t_now(), roots.clone())
+        let pick = s % 64
+        let fed = bank[pick].clone()
+        let extra = 1 + (s % 3)
+        let e = 0u64
+        while e < extra {
+            s = (s * 1103515245 + 12345) % 4294967296
+            fed.push((s % 251).to_u8())
+            e += 1
+        }
+        // now and then the record never arrives whole
+        s = (s * 1103515245 + 12345) % 4294967296
+        if (s % 4) == 0 && fed.len() > 7 {
+            fed = fed.slice(0, 3 + (s % 4))
+        }
+        c = t_feed(c, fed)
+        match state(c) {
+            .Handshaking => hs += 1,
+            .Open => op += 1,
+            .Closed => cl += 1,
+            .Failed { reason } => { fa += 1 }
+        }
+        i += 1
+    }
+    assert hs + op + cl + fa == 3000
+}
+
+
+test "the empty client certificate is a three-byte list of nothing" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    let c = start("test.example", t_seed(), t_now(), roots)
+    let wire = std.bytes.Bytes.new()
+    if c.phase is .Handshaking { hs } {
+        hs.cert_req = true
+        hs.curve = 29
+        let q = 0u64
+        while q < 32 { hs.peer_point.push(9u8); q += 1 }
+        hs_emit_flight(mut hs, mut wire)?
+    } else { assert false }
+    // 0B 00 00 03 00 00 00: the message, its length of three, and a list of nothing
+    let wv: [u8] = wire.view_of()
+    let found = false
+    let i = 0u64
+    while i + 7 <= wv.len() {
+        if wv[i] == 11 && wv[i + 1] == 0 && wv[i + 2] == 0 && wv[i + 3] == 3 &&
+            wv[i + 4] == 0 && wv[i + 5] == 0 && wv[i + 6] == 0 { found = true }
+        i += 1
+    }
+    assert found
+}
+
+test "a change_cipher_spec before our flight is refused" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    let c = start("test.example", t_seed(), t_now(), roots)
+    c = t_feed(c, t_hex("140303000101"))
+    match state(c) {
+        .Failed { reason } => assert reason.contains("before this client sent its flight")
+        _ => assert false
+    }
+}
+
+test "a server hello done without a certificate and a signed key exchange is refused" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    let c = start("test.example", t_seed(), t_now(), roots)
+    c = t_feed(c, t_hex(V_SH_A))
+    c = t_feed(c, t_hex(V_SHD))
+    match state(c) {
+        .Failed { reason } => assert reason.contains("without a certificate and a signed key exchange")
+        _ => assert false
+    }
+}
+
+test "the server's flight is judged in order" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    // a signed key exchange before the certificate
+    let c = start("test.example", t_seed(), t_now(), roots.clone())
+    c = t_feed(c, t_hex(V_SH_A))
+    c = t_feed(c, t_hex(V_SKE_A))
+    match state(c) {
+        .Failed { reason } => assert reason.contains("before the certificate")
+        _ => assert false
+    }
+    // a certificate after the hello done
+    let c2 = start("test.example", t_seed(), t_now(), roots.clone())
+    c2 = t_feed(c2, t_hex(V_SH_A))
+    c2 = t_feed(c2, t_hex(V_CERT_A))
+    c2 = t_feed(c2, t_hex(V_SKE_A))
+    c2 = t_feed(c2, t_hex(V_SHD))
+    c2 = t_feed(c2, t_hex(V_CERT_A))
+    match state(c2) {
+        .Failed { reason } => assert reason.contains("after the server hello done")
+        _ => assert false
+    }
+}
+
+test "the suite's kind must fit the certificate's key" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    // an ECDSA suite against an RSA leaf: the signature could not have come from it
+    let c = start("test.example", t_seed(), t_now(), roots)
+    c = t_feed(c, t_hex(V_SH_B))
+    c = t_feed(c, t_hex(V_CERT_A))
+    match state(c) {
+        .Failed { reason } => assert reason.contains("the suite is for")
+        _ => assert false
+    }
+}
+
+test "the legacy prefix-less signature form is refused" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    let c = start("test.example", t_seed(), t_now(), roots)
+    c = t_feed(c, t_hex(V_SH_A))
+    c = t_feed(c, t_hex(V_CERT_A))
+    // the same key exchange as scenario A, but in the old prefix-less form:
+    // a bare length and the signature, no scheme named
+    let rec = t_hex(V_SKE_A)
+    let body = rec.slice(9, rec.len())
+    let plen = body[3].to_u64()
+    let sig = body.slice(4 + plen + 4, body.len())
+    let b2 = std.bytes.Bytes.new()
+    b2.push_bytes(body[0..4 + plen])
+    b2.push_byte(1)
+    b2.push_byte(0)
+    b2.push_bytes(sig.view_of())
+    let b2v = b2.into_vec()
+    let l = b2v.len()
+    let hs2 = std.bytes.Bytes.new()
+    hs2.push_byte(12)
+    hs2.push_byte((l >> 16).to_u8())
+    hs2.push_byte((l >> 8).to_u8())
+    hs2.push_byte(l.to_u8())
+    hs2.push_bytes(b2v.view_of())
+    let rl = hs2.len()
+    let rec2 = std.bytes.Bytes.new()
+    rec2.push_byte(22)
+    rec2.push_byte(3)
+    rec2.push_byte(3)
+    rec2.push_byte((rl >> 8).to_u8())
+    rec2.push_byte(rl.to_u8())
+    rec2.push_bytes(hs2.view_of())
+    c = t_feed(c, rec2.into_vec())
+    match state(c) {
+        .Failed { reason } => assert reason.contains("does not accept")
+        _ => assert false
+    }
+}
+
+test "a DOWNGRD\\1 marker in the 1.2 hello is refused unless the 1.3 try said handshake_failure" {
+    let roots = bloodos.secure.store_of(V_CA_PEM)?
+    // the scenario A hello with the marker in its random
+    let sh = t_hex(V_SH_A)
+    let m = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < sh.len() {
+        if i >= 35 && i < 43 {
+            m.push_byte(if i == 35 { 0x44 } else if i == 36 { 0x4f } else if i == 37 { 0x57 }
+                else if i == 38 { 0x4e } else if i == 39 { 0x47 } else if i == 40 { 0x52 }
+                else if i == 41 { 0x44 } else { 0x01 })
+        } else {
+            m.push_byte(sh[i])
+        }
+        i += 1
+    }
+    let c = start("test.example", t_seed(), t_now(), roots.clone())
+    c = t_feed(c, m.clone().into_vec())
+    match state(c) {
+        .Failed { reason } => assert reason.contains("says it speaks TLS 1.3")
+        _ => assert false
+    }
+    // the same hello stands when the driver said the 1.3 try failed with
+    // handshake_failure and 1.2 is the only way through
+    let c2 = start("test.example", t_seed(), t_now(), roots.clone(), true)
+    c2 = t_feed(c2, m.into_vec())
+    match state(c2) {
+        .Failed { reason } => assert false
+        _ => assert true
+    }
+}

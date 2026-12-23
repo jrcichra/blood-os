@@ -249,7 +249,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The window whose page is on its way in (0 when none), and the sealed side
     // of that page, which the load hands back and forth.
     let loading: u64 = 0
-    let tls: Option<bloodos.secure.Client> = .None
+    // The window whose pictures are on the wire as a batch, and when the batch
+    // started, so its cost is measured like a picture's.
+    let pics_slot: u64 = 0
+    let pics_mark: u64 = 0
 
     draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
     let _ = flush(mut canvas, mut prev, at)
@@ -479,26 +482,73 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         }
         // One page at a time: the window under way is stepped once, and the
         // first window waiting gets its turn. The clock, the mouse and the other
-        // windows keep moving while a page is on its way in.
-        let tls2 = tls
+        // windows keep moving while a page is on its way in. The sealed side of
+        // an https load lives in the machine itself now, so a kept connection
+        // stays warm after the load that opened it is over.
         if loading != 0 && !still_loading(slots, loading, sys.online.wanted()) {
             // the window was closed, stopped, or given another address
-            tls2 = sys.online.cancel(move tls2)
+            sys.online.cancel()
             loading = 0
             event = true
         }
-        if loading == 0 {
+        // The cookies page keeps its list fresh while it is on screen, and its
+        // button sends every cookie away, file and all.
+        for s in mut slots {
+            if s.kind != .Browser { continue }
+            if s.browser.cookie_delete {
+                s.browser.cookie_delete = false
+                sys.online.clear_cookies(mut sys.files)
+                s.browser.cookie_sites = sys.online.cookie_sites()
+                event = true
+            }
+            if bloodos.browser.page_url(s.browser).starts_with("about:cookies") {
+                s.browser.cookie_sites = sys.online.cookie_sites()
+            }
+        }
+        // A batch of pictures is over when the machine says so: its answers go
+        // in as pictures, and the batch's cost is noted like a picture's.
+        if pics_slot != 0 && !sys.online.pics_active() {
+            let ans = sys.online.take_pics()
+            if ans.len() > 0 {
+                let us = sys.online.paused(pics_mark, "")
+                let first = ans[0].url.clone()
+                for a in ans { put_pic_answer(mut slots, wm, pics_slot, a) }
+                note_picture(mut slots, pics_slot, first, us)
+                sys.online.save_cookies(mut sys.files)
+            }
+            pics_slot = 0
+            event = true
+        }
+        if loading == 0 && pics_slot == 0 {
             let id = first_waiting(slots)
             if id != 0 {
-                let (url, body) = next_request(mut slots, wm, id)
+                    let (url, body, force, from, top) = next_request(mut slots, id)
                 if url.len() > 0 {
-                    sys.online.begin_with(url, body)
+                    sys.online.page_host = from
+                    sys.online.begin_with_force(url, body, force, top)
                     loading = id
                     event = true
+                } else {
+                    // no page of its own: the pictures of the page on screen, up
+                    // to four at a time over one connection
+                    let urls = next_pics(mut slots, wm, id)
+                    if urls.len() > 0 {
+                        // the pictures belong to the page on screen: a Lax
+                        // cookie of another site does not ride them
+                        sys.online.page_host = pics_page_host(mut slots, id)
+                        pics_mark = sys.online.mark()
+                        let rest = sys.online.begin_pics(move urls)
+                        if rest.len() > 0 { give_back_pics(mut slots, id, rest) }
+                        pics_slot = id
+                        event = true
+                    }
                 }
             }
-        } else {
-            tls2 = sys.online.step(move tls2)
+        }
+        if loading != 0 || pics_slot != 0 {
+            sys.online.step()
+        }
+        if loading != 0 {
             let st = sys.online.stage()
             if st is .Done | .Failed {
                 let id = loading
@@ -510,6 +560,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         // A picture is decoded and the page laid out again with
                         // its real size; the pause is measured, not guessed.
                         put_answer(mut slots, wm, id, answer, was_pic)
+                        sys.online.save_cookies(mut sys.files)
                         if was_pic {
                             let us = sys.online.paused(mark, src.clone())
                             note_picture(mut slots, id, src.clone(), us)
@@ -525,8 +576,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 event = true
             }
         }
-        tls = tls2
-        if loading == 0 && picture_report(mut slots) { event = true }
+        if loading == 0 && pics_slot == 0 && picture_report(mut slots) { event = true }
         // The Pictures windows step their decode jobs a bite at a time, so a
         // large picture never freezes the desktop for longer than one bite.
         // The room each window may spend is the heap as it stands this pass.
@@ -589,10 +639,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             draw(mut canvas, font, mut tf, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
             let _ = flush(mut canvas, mut prev, at)
         }
-        if !event && loading == 0 { bloodos.hw.Hw.wait() }
+        if !event && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
     }
-    // The loop above never ends; this is here so a session cannot be left over.
-    bloodos.online.wipe_session(move tls)
+    // The loop above never ends; the machine holds any session, and cancel()
+    // wipes it, so nothing is left over here.
 }
 
 /// True while the window `id` still wants the address that is on its way in:
@@ -615,20 +665,70 @@ priv fn first_waiting(slots: Vec<Slot>) -> u64 {
     0
 }
 
-/// What window `id` wants sent next: the address, and the body of a form when
-/// the page is sent with a POST rather than asked for; the next picture of the
-/// page on screen, which is always a GET.
-priv fn next_request(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> (str, str) {
+/// What window `id` wants sent next: the address of a page of its own, the
+/// body of a form when the page is sent with a POST rather than asked for, the
+/// host of the page a link, a form or a sheet comes from ("" for the address
+/// bar, Back and Reload), and whether the request is a top-level GET of its own.
+/// Its pictures are a batch, taken by `next_pics`.
+priv fn next_request(mut slots: Vec<Slot>, id: u64) -> (str, str, bool, str, bool) {
     for s in mut slots {
         if s.id == id && s.kind == .Browser {
             if bloodos.browser.want_url(s.browser).len() > 0 {
-                return (bloodos.browser.want_url(s.browser), bloodos.browser.post_body(s.browser))
+                let force = bloodos.browser.take_force(mut s.browser)
+                let from = bloodos.browser.want_from_of(s.browser)
+                let top = bloodos.browser.want_top_level(s.browser)
+                return (bloodos.browser.want_url(s.browser), bloodos.browser.post_body(s.browser), force, from, top)
             }
-            if bloodos.wm.WM.window(wm, s.id) is .Some(win) { return (bloodos.browser.take_picture(mut s.browser, win.rect), "") }
-            return ("", "")
+            return ("", "", false, "", true)
         }
     }
-    ("", "")
+    ("", "", false, "", true)
+}
+
+/// The host of the page window `id` shows: the pictures of a page are judged as
+/// coming from that page.
+priv fn pics_page_host(mut slots: Vec<Slot>, id: u64) -> str {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            return bloodos.online.host_of_url(bloodos.browser.page_url(s.browser))
+        }
+    }
+    ""
+}
+
+/// What window `id` wants for its pictures: up to four addresses of one host,
+/// which go side by side over one connection.
+priv fn next_pics(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> Vec<str> {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                return bloodos.browser.take_pics(mut s.browser, win.rect, bloodos.online.PICS_IN_FLIGHT)
+            }
+            return Vec.new()
+        }
+    }
+    Vec.new()
+}
+
+/// Puts a picture answer in the window it was fetched for.
+priv fn put_pic_answer(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                bloodos.browser.pic_answer(mut s.browser, a, win.rect)
+            }
+        }
+    }
+}
+
+/// Gives addresses a batch could not use back to the window's picture list.
+priv fn give_back_pics(mut slots: Vec<Slot>, id: u64, urls: Vec<str>) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            bloodos.browser.requeue_pics(mut s.browser, urls)
+            return
+        }
+    }
 }
 
 /// Tells the window how long its picture took.

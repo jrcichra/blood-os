@@ -1,0 +1,319 @@
+/// Tests for the cookie jar: the rules of RFC 6265 this machine keeps by, above
+/// all that a cookie of one site never reaches another. Nothing here touches
+/// hardware: text in, answers out.
+namespace bloodos.cookies
+
+test "a plain Set-Cookie keeps a host-only cookie" {
+    let jar = Jar {}
+    let r = store(mut jar, "example.com", "/a/b", true, 1000, "sid=abc123")
+    assert r is .Stored
+    let h = header(jar, "example.com", "/a/b", true, 1000, "example.com")
+    assert h == "sid=abc123"
+    // host-only: a subdomain does not get it
+    assert header(jar, "www.example.com", "/a/b", true, 1000, "example.com") == ""
+    // nor does another site
+    assert header(jar, "example.org", "/a/b", true, 1000, "example.org") == ""
+}
+
+test "a Domain is kept only when the host owns it" {
+    let jar = Jar {}
+    assert store(mut jar, "www.example.com", "/", true, 1000, "a=1; Domain=example.com") is .Stored
+    // the host and its brothers get it
+    assert header(jar, "www.example.com", "/", true, 1000, "www.example.com") == "a=1"
+    assert header(jar, "api.example.com", "/", true, 1000, "api.example.com") == "a=1"
+    // a stranger never does
+    assert header(jar, "notexample.com", "/", true, 1000, "notexample.com") == ""
+    assert header(jar, "example.org", "/", true, 1000, "example.org") == ""
+    // a domain that is not a parent is refused
+    let jar2 = Jar {}
+    assert store(mut jar2, "www.example.com", "/", true, 1000, "a=1; Domain=other.com") is .Refused { reason: "the domain is not the host or a parent of it" }
+    assert store(mut jar2, "www.example.com", "/", true, 1000, "a=1; Domain=com") is .Refused { reason: "the domain is not the host or a parent of it" }
+    assert store(mut jar2, "www.example.com", "/", true, 1000, "a=1; Domain=example.co.uk") is .Refused { reason: "the domain is not the host or a parent of it" }
+}
+
+test "a public suffix is never kept under" {
+    assert !domain_ok("www.example.co.uk", "co.uk")
+    assert !domain_ok("example.co.uk", "co.uk")
+    assert !domain_ok("anything.com", "com")
+    assert !domain_ok("anything.github.io", "github.io")
+    assert domain_ok("www.example.co.uk", "example.co.uk")
+    assert domain_ok("example.co.uk", "example.co.uk")
+    assert domain_ok("www.example.com", "example.com")
+    assert public_suffix("com")
+    assert public_suffix("co.uk")
+    assert public_suffix("github.io")
+    assert !public_suffix("example.com")
+}
+
+test "a cookie never crosses from one site to another" {
+    // the hard one: everything example.com stores stays with example.com
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "secret=hunter2") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "other=1; Domain=example.com") is .Stored
+    assert store(mut jar, "sub.example.com", "/", true, 1000, "deep=1; Domain=example.com") is .Stored
+    // the host-only secret stays home; the domain cookies ride the brothers
+    assert header(jar, "sub.example.com", "/", true, 1000, "sub.example.com") == "other=1; deep=1"
+    // every neighbour of example.com gets nothing
+    assert header(jar, "example.org", "/", true, 1000, "example.org") == ""
+    assert header(jar, "example.com.evil.net", "/", true, 1000, "example.com.evil.net") == ""
+    assert header(jar, "notexample.com", "/", true, 1000, "notexample.com") == ""
+    assert header(jar, "evil.net", "/", true, 1000, "evil.net") == ""
+    // and the same names stored elsewhere stay there
+    let jar2 = Jar {}
+    assert store(mut jar2, "other.org", "/", true, 1000, "secret=theirs") is .Stored
+    assert header(jar, "other.org", "/", true, 1000, "other.org") == ""
+    assert header(jar2, "example.com", "/", true, 1000, "example.com") == ""
+}
+
+test "secure cookies ride only over https" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "s=1; Secure") is .Stored
+    assert header(jar, "example.com", "/", true, 1000, "example.com") == "s=1"
+    assert header(jar, "example.com", "/", false, 1000, "example.com") == ""
+    // and a secure cookie asked for over a plain connection is refused
+    let jar2 = Jar {}
+    assert store(mut jar2, "example.com", "/", false, 1000, "s=1; Secure") is .Refused { reason: "a secure cookie over a plain connection" }
+}
+
+test "paths match by prefix on a slash" {
+    assert path_match("/a/b/c", "/a/b")
+    assert path_match("/a/b", "/a/b")
+    assert path_match("/x/y", "/")
+    assert !path_match("/ab", "/a")
+    assert !path_match("/a", "/a/b")
+    assert default_path("/a/b/c") == "/a/b/"
+    assert default_path("/a") == "/"
+    assert default_path("/") == "/"
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/a/b/c", true, 1000, "p=1") is .Stored
+    assert header(jar, "example.com", "/a/b/other", true, 1000, "example.com") == "p=1"
+    assert header(jar, "example.com", "/z", true, 1000, "example.com") == ""
+}
+
+test "max-age and expires decide when a cookie dies" {
+    // now is 2023-11-14 in unix seconds, so the 2021 date below is in the past
+    let now = 1700000000u64
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, now, "m=1; Max-Age=100") is .Stored
+    assert header(jar, "example.com", "/", true, now + 50, "example.com") == "m=1"
+    assert header(jar, "example.com", "/", true, now + 101, "example.com") == ""
+    // a session cookie lives while the jar lives
+    assert store(mut jar, "example.com", "/", true, now, "sess=1") is .Stored
+    assert header(jar, "example.com", "/", true, now + 999999, "example.com") == "sess=1"
+    // max-age zero kills what was there
+    assert store(mut jar, "example.com", "/", true, now, "m=2; Max-Age=0") is .Stored
+    assert header(jar, "example.com", "/", true, now, "example.com") == "sess=1"
+    // a date already past kills too
+    assert store(mut jar, "example.com", "/", true, now, "old=1; Expires=Wed, 09 Jun 2021 10:18:14 GMT") is .Stored
+    assert header(jar, "example.com", "/", true, now, "example.com") == "sess=1"
+}
+
+test "the same name under the same domain and path replaces" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "a=1; Domain=example.com") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "a=2; Domain=example.com") is .Replaced
+    assert header(jar, "example.com", "/", true, 1000, "example.com") == "a=2"
+}
+
+test "the limits are kept" {
+    let jar = Jar {}
+    let i = 0u64
+    while i < 50 {
+        let line = "k${i}=v"
+        assert store(mut jar, "example.com", "/", true, 1000, line) is .Stored
+        i += 1
+    }
+    assert store(mut jar, "example.com", "/", true, 1000, "k50=v") is .Refused { reason: "more than 50 cookies for one host" }
+    // another host still has room
+    assert store(mut jar, "other.org", "/", true, 1000, "x=1") is .Stored
+    // a pair over 4 KB is refused
+    let big = std.bytes.Bytes.new()
+    let j = 0u64
+    while j < 4200 { big.push_byte('a'); j += 1 }
+    let line2 = "n=${big.to_str() ?? ""}"
+    assert store(mut jar, "free.org", "/", true, 1000, line2) is .Refused { reason: "a cookie over 4 KB" }
+    // and the whole jar stops at 500
+    let jar2 = Jar {}
+    let k = 0u64
+    while k < 500 {
+        let site = "h${k}.net"
+        let line3 = "c=1; Domain=${site}"
+        let r = store(mut jar2, site, "/", true, 1000, line3)
+        assert r is .Stored
+        k += 1
+    }
+    assert store(mut jar2, "h500.net", "/", true, 1000, "c=1; Domain=h500.net") is .Refused { reason: "the jar is full" }
+}
+
+test "samesite keeps strict and lax cookies home" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "st=1; SameSite=Strict") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "la=1; SameSite=Lax") is .Stored
+    // None without Secure is not kept at all
+    assert store(mut jar, "example.com", "/", true, 1000, "no=1; SameSite=None") is .Refused { reason: "a SameSite=None cookie without Secure" }
+    assert store(mut jar, "example.com", "/", true, 1000, "nsec=1; SameSite=None; Secure") is .Stored
+    // same site: all of them ride
+    let h = header(jar, "example.com", "/", true, 1000, "example.com")
+    assert h.contains("st=1")
+    assert h.contains("la=1")
+    assert h.contains("nsec=1")
+    // a top-level GET from another site's page: Lax and None ride, Strict stays
+    let h2 = header(jar, "example.com", "/", true, 1000, "other.org", true, false)
+    assert !h2.contains("st=1")
+    assert h2.contains("la=1")
+    assert h2.contains("nsec=1")
+    // a picture or a sheet of that page: Lax stays home too
+    let h3 = header(jar, "example.com", "/", true, 1000, "other.org", false, false)
+    assert !h3.contains("st=1")
+    assert !h3.contains("la=1")
+    assert h3.contains("nsec=1")
+    // a POST from that page: Lax stays home
+    let h4 = header(jar, "example.com", "/", true, 1000, "other.org", true, true)
+    assert !h4.contains("st=1")
+    assert !h4.contains("la=1")
+    assert h4.contains("nsec=1")
+    // the address bar, Back and Reload have no page of their own: Lax rides the
+    // top-level GET, and so does Strict: no other site asked
+    let h5 = header(jar, "example.com", "/", true, 1000, "", true, false)
+    assert h5.contains("st=1")
+    assert h5.contains("la=1")
+    // but the site rule holds for brothers of one registrable domain
+    assert store(mut jar, "sub.example.com", "/", true, 1000, "bst=1; Domain=example.com; SameSite=Strict") is .Stored
+    let h6 = header(jar, "sub.example.com", "/", true, 1000, "shop.example.com", true, false)
+    assert h6.contains("bst=1")
+    let h7 = header(jar, "sub.example.com", "/", true, 1000, "other.org", true, false)
+    assert !h7.contains("bst=1")
+}
+
+test "httponly and the flags are kept" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "ho=1; HttpOnly; Path=/x") is .Stored
+    let h = header(jar, "example.com", "/x/y", true, 1000, "example.com")
+    assert h == "ho=1"
+    assert header(jar, "example.com", "/other", true, 1000, "example.com") == ""
+}
+
+test "the saved file keeps what is worth keeping and forgives damage" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "keep=1; Max-Age=100") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "gone=1") is .Stored
+    let text = text(jar, 1000)
+    assert text.contains("\tkeep\t1\t")
+    assert !text.contains("gone\t")
+    // a damaged file costs cookies, not the machine
+    let jar2 = Jar {}
+    from_text(mut jar2, "example.com\t/\tkeep\t1\tsecure\thttponly\t2\t\t99999\nbroken line\n\t\ta\tb\t\t\nexample.com\t/\told\t1\tsecure\t\t99999\nexample.com\t/\tlate\t1\t\thttponly\t0\thostonly\t99999\n", 1000)
+    assert jar2.cookies.len() == 2
+    assert header(jar2, "example.com", "/", true, 1000, "example.com") == "keep=1; late=1"
+}
+
+test "the http date is read the way servers write it" {
+    // 2021-06-09T10:18:14Z
+    assert parse_http_date("Wed, 09 Jun 2021 10:18:14 GMT") == 1623233894
+    assert parse_http_date("Wednesday, 09-Jun-21 10:18:14 GMT") == 1623233894
+    assert parse_http_date("not a date") == 0
+    assert parse_http_date("") == 0
+}
+
+test "the sites list names every jar holds" {
+    let jar = Jar {}
+    assert store(mut jar, "example.com", "/", true, 1000, "a=1") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "b=2; Domain=example.com") is .Stored
+    assert store(mut jar, "other.org", "/", true, 1000, "c=3") is .Stored
+    let sites = sites(jar, 1000)
+    assert sites.len() == 2
+    assert sites[0].0 == "example.com"
+    assert sites[0].1 == "a, b"
+    assert sites[1].0 == "other.org"
+    assert sites[1].1 == "c"
+}
+test "the cookies page lists the sites and offers the button" {
+    let fs = bloodos.fs.Fs.new()
+    let sites: Vec<(str, str)> = [("example.com", "sid, sess"), ("other.org", "c")]
+    let page = bloodos.browser.fetch("about:cookies", fs, sites)
+    let html = page.unwrap_or("")
+    assert html.contains("example.com")
+    assert html.contains("sid, sess")
+    assert html.contains("other.org")
+    assert html.contains("about:cookies-delete")
+    assert html.contains("delete all cookies")
+    // and an empty jar says so
+    let empty = bloodos.browser.fetch("about:cookies", fs)
+    assert (empty.unwrap_or("")).contains("keeps no cookies")
+}
+
+test "an address host owns its own name alone" {
+    // 10.0.0.1 must not take 0.0.1 as a parent, and 0.0.1 is no parent at all
+    assert domain_ok("10.0.0.1", "0.0.1") == false
+    assert domain_ok("10.0.0.1", "10.0.0.1") == true
+    assert domain_ok("10.0.0.1", "0.1") == false
+    let jar = Jar {}
+    assert store(mut jar, "10.0.0.1", "/", true, 1000, "c=2; Domain=0.0.1") is .Refused { reason: "the domain is not the host or a parent of it" }
+    assert store(mut jar, "10.0.0.1", "/", true, 1000, "c=1; Domain=10.0.0.1") is .Stored
+    // host-only whatever the attribute says: it rides the address alone
+    assert header(jar, "10.0.0.1", "/", true, 1000, "10.0.0.1") == "c=1"
+    assert header(jar, "10.0.0.2", "/", true, 1000, "10.0.0.2") == ""
+    // an address is a site of its own
+    assert site_of_host("10.0.0.1") == "10.0.0.1"
+    assert site_of_host("10.0.0.2") != site_of_host("10.0.0.1")
+    assert same_site_ok(1, "10.0.0.1", "10.0.0.1", true, false) == true
+    assert same_site_ok(1, "10.0.0.1", "10.0.0.2", true, false) == false
+}
+
+test "the public suffix list reaches the common hosts" {
+    assert public_suffix("co.uk") == true
+    assert public_suffix("ne.jp") == true
+    assert public_suffix("com.au") == true
+    assert public_suffix("go.ir") == true
+    assert public_suffix("example.co.uk") == false
+    assert public_suffix("blogspot.com") == true
+    assert public_suffix("herokuapp.com") == true
+    assert public_suffix("fly.dev") == true
+    assert public_suffix("onrender.com") == true
+    assert public_suffix("s3.amazonaws.com") == true
+    assert public_suffix("example.blogspot.com") == false
+    assert public_suffix("x") == true
+    let jar = Jar {}
+    assert store(mut jar, "x.blogspot.com", "/", true, 1000, "a=1; Domain=blogspot.com") is .Refused
+    assert store(mut jar, "x.fly.dev", "/", true, 1000, "b=1; Domain=fly.dev") is .Refused
+    // the registrable domain, brothers of one site and nothing across
+    assert site_of_host("shop.example.com") == "example.com"
+    assert site_of_host("example.com") == "example.com"
+    assert site_of_host("a.b.co.uk") == "b.co.uk"
+    assert site_of_host("x.example.blogspot.com") == "example.blogspot.com"
+    assert site_of_host("shop.example.com") != site_of_host("shop.example.org")
+}
+
+test "attribute names match whole and the prefixes are kept" {
+    let jar = Jar {}
+    // Pathological=x is no Path: the whole name is compared
+    assert store(mut jar, "example.com", "/a/b", true, 1000, "a=1; Pathological=/evil; Path=/ok") is .Stored
+    assert header(jar, "example.com", "/ok/x", true, 1000, "example.com") == "a=1"
+    assert header(jar, "example.com", "/evil/x", true, 1000, "example.com") == ""
+    // a negative Max-Age deletes now
+    assert store(mut jar, "example.com", "/", true, 1000, "m=1; Max-Age=100") is .Stored
+    assert header(jar, "example.com", "/", true, 1000, "example.com") == "m=1"
+    assert store(mut jar, "example.com", "/", true, 1000, "m=1; Max-Age=-5") is .Stored
+    assert header(jar, "example.com", "/", true, 1000, "example.com") == ""
+    // control characters, the tab included, in a name or a value
+    assert store(mut jar, "example.com", "/", true, 1000, "a\tb=1") is .Refused { reason: "a name or a value with a control character" }
+    assert store(mut jar, "example.com", "/", true, 1000, "c=1\n2") is .Refused
+    // the prefixes
+    assert store(mut jar, "example.com", "/", true, 1000, "__Secure-x=1") is .Refused { reason: "a __Secure- cookie without Secure" }
+    assert store(mut jar, "example.com", "/", true, 1000, "__Secure-x=1; Secure") is .Stored
+    assert store(mut jar, "example.com", "/", true, 1000, "__Host-x=1") is .Refused { reason: "a __Host- cookie without Secure, a Domain or a path of /" }
+    assert store(mut jar, "example.com", "/", true, 1000, "__Host-x=1; Secure; Domain=example.com") is .Refused
+    assert store(mut jar, "example.com", "/a", true, 1000, "__Host-x=1; Secure; Path=/a") is .Refused
+    assert store(mut jar, "example.com", "/", true, 1000, "__Host-x=1; Secure") is .Stored
+    // a plain cookie from http must not replace or shadow a secure one
+    let jar2 = Jar {}
+    assert store(mut jar2, "example.com", "/", true, 1000, "s=1; Secure; Max-Age=100") is .Stored
+    assert store(mut jar2, "example.com", "/", false, 1000, "s=2; Max-Age=100") is .Refused { reason: "a plain cookie may not shadow a secure one" }
+    assert header(jar2, "example.com", "/", true, 1000, "example.com") == "s=1"
+    // the header lists the longer paths first
+    let jar3 = Jar {}
+    assert store(mut jar3, "example.com", "/x/y", true, 1000, "b=2") is .Stored
+    assert store(mut jar3, "example.com", "/", true, 1000, "a=1") is .Stored
+    assert header(jar3, "example.com", "/x/y/z", true, 1000, "example.com") == "b=2; a=1"
+    assert header(jar3, "example.com", "/other", true, 1000, "example.com") == "a=1"
+}
