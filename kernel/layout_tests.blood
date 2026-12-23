@@ -1,0 +1,188 @@
+namespace bloodos.html
+
+// The layout engine's own rules, measured: the geometry the engine gives at
+// width 320 with the pixel font, where the body stands on its 8px margin and
+// a line of 16px text is 16px high unless the page says otherwise. The review
+// tests compare against Chromium's rects; these pin the engine's own numbers.
+
+priv fn lb(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "line-height multiplies the font size" {
+    let p = render_with(lb("<p style=\"font-size:16px;line-height:1.6\">aa<br>bb<br>cc</p>"), 320, Vec.new())
+    // 16px times 1.6 is 25.6: the rows stand 25 and 26px apart.
+    assert p.items.len() == 3
+    assert p.items[0].y == 16
+    assert p.items[1].y == 41
+    assert p.items[2].y == 67
+}
+
+test "text-indent indents the first line of a block" {
+    let p = render_with(lb("<p style=\"text-indent:32px\">hello world</p><p>plain</p>"), 320, Vec.new())
+    assert p.items[0].x == 40
+    // The next paragraph keeps the body margin.
+    let plain = false
+    for it in p.items { if it.text == "plain" && it.x == 8 { plain = true } }
+    assert plain
+}
+
+test "box-sizing:border-box counts the padding inside the width" {
+    let p1 = render_with(lb("<div style=\"width:100px;padding:10px;box-sizing:border-box;background:#eeeeee\">x</div>"), 320, Vec.new())
+    let p2 = render_with(lb("<div style=\"width:100px;padding:10px;background:#eeeeee\">x</div>"), 320, Vec.new())
+    assert p1.boxes.len() == 1
+    assert p2.boxes.len() == 1
+    // The border-box width holds the padding; the content-box adds it.
+    assert p1.boxes[0].w == 100
+    assert p2.boxes[0].w == 120
+    // The text sits inside the padding either way.
+    assert p1.items[0].x == 18
+    assert p1.items[0].y == 18
+}
+
+test "min-width and max-width bound the width" {
+    let p = render_with(lb("<div style=\"max-width:100px;width:500px;height:20px;background:#eeeeee\">x</div><div style=\"min-width:200px;width:50px;height:20px;background:#eeeeee\">y</div>"), 320, Vec.new())
+    assert p.boxes.len() == 2
+    assert p.boxes[0].w == 100
+    assert p.boxes[1].w == 200
+}
+
+test "a negative margin pulls the block left" {
+    let p = render_with(lb("<p style=\"margin-left:-20px\">neg</p>"), 320, Vec.new())
+    assert p.items[0].x == -12
+}
+
+test "sub and sup shift their runs off the baseline" {
+    let p = render_with(lb("<p style=\"font-size:16px\">ab<sup>2</sup>cd<sub>1</sub>ef</p>"), 320, Vec.new())
+    // The base runs sit on the line; the sup rises, the sub sinks.
+    assert p.items[0].text == "ab"
+    assert p.items[0].y == 16
+    assert p.items[1].text == "2"
+    assert p.items[1].y == 12
+    assert p.items[3].text == "1"
+    assert p.items[3].y == 20
+}
+
+test "float left with clear:left goes below the float" {
+    let p = render_with(lb("<div style=\"float:left;width:100px;height:40px;background:#eeeeee\">f</div><div style=\"clear:left\">after</div>"), 320, Vec.new())
+    assert p.boxes.len() == 1
+    assert p.boxes[0].x == 8
+    assert p.boxes[0].y == 8
+    assert p.boxes[0].w == 100
+    // The clearing block stands below the float, at the body margin.
+    let after = false
+    for it in p.items { if it.text == "after" && it.x == 8 && it.y == 48 { after = true } }
+    assert after
+}
+
+test "flex wraps its items onto new rows" {
+    let p = render_with(lb("<div style=\"display:flex;flex-wrap:wrap;width:200px\"><div style=\"width:100px;height:20px;background:#eeeeee\">a</div><div style=\"width:100px;height:20px;background:#eeeeee\">b</div><div style=\"width:100px;height:20px;background:#eeeeee\">c</div></div>"), 320, Vec.new())
+    assert p.boxes.len() == 3
+    assert p.boxes[0].x == 8
+    assert p.boxes[0].y == 8
+    assert p.boxes[1].x == 108
+    assert p.boxes[1].y == 8
+    // The third does not fit the 200px row: it wraps below.
+    assert p.boxes[2].x == 8
+    assert p.boxes[2].y == 28
+}
+
+test "flex-grow shares the room in proportion" {
+    let p = render_with(lb("<div style=\"display:flex;width:300px\"><div style=\"flex-grow:2;height:20px;background:#eeeeee\">a</div><div style=\"flex-grow:1;height:20px;background:#eeeeee\">b</div></div>"), 320, Vec.new())
+    assert p.boxes.len() == 2
+    // 300px in two parts 2:1, with the pixel font's rounding.
+    assert p.boxes[0].w == 197
+    assert p.boxes[1].w == 102
+    assert p.boxes[1].x == 205
+}
+
+test "grid repeat lays out equal columns" {
+    let p = render_with(lb("<div style=\"display:grid;grid-template-columns:repeat(4,1fr);width:320px\"><div style=\"height:20px;background:#eeeeee\">1</div><div style=\"height:20px;background:#eeeeee\">2</div><div style=\"height:20px;background:#eeeeee\">3</div><div style=\"height:20px;background:#eeeeee\">4</div></div>"), 320, Vec.new())
+    assert p.boxes.len() == 4
+    let i = 0u64
+    while i < 4 {
+        assert p.boxes[i].w == 80
+        assert p.boxes[i].x == 8 + i.to_i64() * 80
+        assert p.boxes[i].y == 8
+        i += 1
+    }
+}
+
+test "a table caption sits above its rows" {
+    let p = render_with(lb("<table><caption>Cap here</caption><tr><td>cell</td></tr></table>"), 320, Vec.new())
+    let cap = false
+    let cell_below = false
+    for it in p.items {
+        if it.text == "Cap" { cap = true }
+        if it.text == "cell" { cell_below = it.y > 28 }
+    }
+    assert cap
+    assert cell_below
+}
+
+test "inline-block sits in the line and takes its size" {
+    let p = render_with(lb("<span style=\"display:inline-block;width:60px;height:20px;background:#eeeeee\">ib</span> tail"), 320, Vec.new())
+    assert p.boxes.len() == 1
+    assert p.boxes[0].w == 60
+    assert p.boxes[0].h == 20
+    // The text after it follows on the same line, past its width.
+    let tail = false
+    for it in p.items { if it.text == "tail" && it.x == 76 && it.y == 8 { tail = true } }
+    assert tail
+}
+
+test "pre-wrap keeps runs of spaces and breaks at newlines" {
+    let p = render_with(lb("<p style=\"white-space:pre-wrap\">aa  bb\ncc</p>"), 320, Vec.new())
+    assert p.items.len() == 2
+    assert p.items[0].text == "aa  bb"
+    assert p.items[0].x == 8
+    assert p.items[0].y == 16
+    assert p.items[1].text == "cc"
+    assert p.items[1].y == 36
+}
+
+test "position relative shifts the box and its content; absolute leaves the flow" {
+    let p = render_with(lb("<div style=\"position:relative;left:20px;top:10px;width:40px;height:20px;background:#eeeeee\">r</div><div style=\"position:absolute;left:200px;top:100px;background:#eeeeee\">a</div>"), 320, Vec.new())
+    assert p.boxes.len() == 2
+    // The relative box paints 20px right and 10px down, and its text with it.
+    assert p.boxes[0].x == 28
+    assert p.boxes[0].y == 18
+    assert p.items[0].x == 28
+    assert p.items[0].y == 18
+    // The absolute box stands out of the flow, at its offset from the page.
+    assert p.items[1].x == 200
+    assert p.items[1].y == 100
+}
+
+test "overflow hidden clips the lines past its height" {
+    let p = render_with(lb("<div style=\"height:20px;overflow:hidden\">first line here<br>second line gone</div>"), 320, Vec.new())
+    // The first row is inside; the second is blanked out.
+    assert p.items[0].text == "first"
+    assert p.items[0].y == 8
+    let blank = 0u64
+    for it in p.items { if it.text == "" { blank += 1 } }
+    assert blank == 3
+}
+
+test "the DOM interface lays a change out again" {
+    let doc = bloodos.html.parse_html(lb("<html><body><p>one</p></body></html>"), 0)
+    let o = bloodos.layout.Opts { width: 320, vp_h: 0, fonts: bloodos.html.Fonts { sans: .None, mono: .None }, sizes: Vec.new(), sheets: Vec.new(), drop_first: false }
+    let body = doc.find_tags("body")
+    assert body.len() == 1
+    // A second paragraph, appended through the DOM interface.
+    let p2 = doc.create_element("p")
+    let t2 = doc.create_text("two")
+    doc.append(p2, t2)
+    doc.append(body[0], p2)
+    let pg = bloodos.layout.render(doc, o).0
+    assert pg.items.len() == 2
+    assert pg.items[0].text == "one"
+    assert pg.items[1].text == "two"
+    assert pg.items[1].y > pg.items[0].y
+    // Set the text of a node and lay out again: the page follows.
+    let doc2 = bloodos.html.parse_html(lb("<html><body><p>one</p></body></html>"), 0)
+    let ps = doc2.find_tags("p")
+    assert ps.len() == 1
+    doc2.set_text(ps[0], "three")
+    let pg2 = bloodos.layout.render(doc2, o).0
+    assert pg2.items.len() == 1
+    assert pg2.items[0].text == "three"
+}

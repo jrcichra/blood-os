@@ -42,6 +42,8 @@ pub struct Item {
     /// colour and background, the measured width and height, the ascent,
     /// and the baseline within its line.
     size: u64 = 0,
+    /// The same size in 64ths of a pixel, which it is drawn at.
+    q: u64 = 0,
     mono: bool = false,
     bold: bool = false,
     italic: bool = false,
@@ -77,6 +79,10 @@ pub struct Page {
     forms: Vec<Form>,
     /// Block backgrounds and borders, under the text.
     boxes: Vec<BoxDeco> = Vec.new(),
+    /// The hrefs of the page's external stylesheets, in the order the page
+    /// asks for them: `<link rel=stylesheet>` and every `@import`, so the
+    /// window can fetch them and lay the page out again with them.
+    sheets: Vec<str> = Vec.new(),
     /// The background the html or body element asked for: it fills the whole
     /// page area, not just the column. NO_COLOR when the page asks for none.
     page_bg: u32 = bloodos.css.NO_COLOR,
@@ -238,6 +244,40 @@ priv fn named_entity(name: str) -> str {
         "harr" => "<->"
         "dagger" => "*"
         "permil" => "%"
+        // The marks the code page 437 font has glyph for glyph: a dot, the
+        // degrees, the fractions, the currency, the punctuation of the 0xB0
+        // line, and the spaces the sheet names.
+        "middot" => "\u{00B7}"
+        "deg" => "\u{00B0}"
+        "sup1" => "\u{00B9}"
+        "sup2" => "\u{00B2}"
+        "sup3" => "\u{00B3}"
+        "frac12" => "\u{00BD}"
+        "frac14" => "\u{00BC}"
+        "frac34" => "\u{00BE}"
+        "micro" => "\u{00B5}"
+        "para" => "\u{00B6}"
+        "sect" => "\u{00A7}"
+        "cent" => "\u{00A2}"
+        "pound" => "\u{00A3}"
+        "yen" => "\u{00A5}"
+        "currency" => "\u{00A4}"
+        "iexcl" => "\u{00A1}"
+        "iquest" => "\u{00BF}"
+        "not" => "\u{00AC}"
+        "macr" => "\u{00AF}"
+        "acute" => "\u{00B4}"
+        "cedil" => "\u{00B8}"
+        "ordf" => "\u{00AA}"
+        "ordm" => "\u{00BA}"
+        "frasl" => "/"
+        "prime" => "'"
+        "ne" => "!="
+        "le" => "<="
+        "ge" => ">="
+        "ensp" => " "
+        "emsp" => " "
+        "thinsp" => " "
         _ => ""
     }
 }
@@ -595,216 +635,289 @@ priv fn push_qrun(mut out: std.bytes.Bytes, n: u64) {
     if n >= 3 { out.push_str("?") } else { for _ in 0..n { out.push_byte('?') } }
 }
 
-// ---------------------------------------------------------------- parser state
 
-/// Sentinel for "this element owns no buffered table" in `Ctx.tbl_tag`.
-const NO_TBL: u64 = 0xFFFFFFFFFFFFFFFF
-/// A table nested deeper than this many levels falls back to one cell after
-/// another instead of lining its columns up.
-const MAX_TABLE_DEPTH: u64 = 3
-/// The gap between two table columns, in characters.
-const TABLE_GAP: u64 = 2
+// ---------------------------------------------------------------- DOM parser
 
-/// One styled run of text inside a table cell.
-priv struct Seg {
-    text: str,
-    style: Style,
-    link: i64,
+/// Parser state: the document being built, the stack of open elements (the
+/// innermost last), and the character set the page declares.
+priv struct P {
+    doc: bloodos.dom.Doc,
+    stack: Vec<u64>,
+    /// 0 for UTF-8, 1 for ISO-8859-1 / windows-1252, from `<meta charset>`.
+    cs: u64,
+    /// True while a `<head>` stands open: a visible element ends it.
+    head_open: bool = false,
 }
 
-/// One line of a table cell: styled runs in order.
-priv struct CellLine {
-    segs: Vec<Seg>,
+/// The node new content goes under: the innermost open element, or the root.
+priv fn p_cur(p: P) -> u64 {
+    if p.stack.len() > 0 { p.stack[p.stack.len() - 1] } else { 0 }
 }
 
-/// One cell of a buffered table: its lines and its colspan.
-priv struct TCell {
-    span: u64,
-    lines: Vec<CellLine>,
+/// Files text under the node `at`, in chunks of at most one node's worth; a
+/// run longer than a node is cut at character boundaries.
+priv fn p_text_at(mut p: P, at: u64, text: str) {
+    if text.len() == 0 { return }
+    let k = 0u64
+    while k < text.len() {
+        let take = std.num.min(bloodos.dom.MAX_TEXT, text.len() - k)
+        let cut = text.floor_char_boundary(k + take)
+        if cut <= k { break }
+        let chunk = text[k..cut].clone()
+        let tn = bloodos.dom.Doc.create_text(mut p.doc, chunk)
+        if tn == 0 { break }
+        bloodos.dom.Doc.append(mut p.doc, at, tn)
+        k = cut
+    }
 }
 
-/// A buffered table: rows of cells waiting to be laid out once the whole table
-/// is known. A cell being filled is the last cell of the current row.
-priv struct TBuf {
-    base_x: i64,
-    base_y: i64,
-    rows: Vec<Vec<TCell>>,
-    row: Vec<TCell>,
+/// Files text under the node content goes under now.
+priv fn p_text(mut p: P, text: str) {
+    // The line end right after <pre> is not part of it.
+    if text.len() > 0 && text.byte(0) == 10 && p.stack.len() > 0 {
+        let at = p.stack[p.stack.len() - 1]
+        let tag = p.doc.tag_of(at)
+        if (tag == "pre" || tag == "textarea" || tag == "listing") && p.doc.child_count(at) == 0 {
+            if text.len() > 1 { p_text_in(mut p, text[1..text.len()].clone()) }
+            return
+        }
+    }
+    p_text_in(mut p, text)
 }
 
-/// One word to place inside a table cell, with the space it carries.
-priv struct Tok {
-    text: str,
-    style: Style,
-    link: i64,
-    sb: bool,
+priv fn p_text_in(mut p: P, text: str) {
+    let cur = p_cur(p)
+    p_text_at(mut p, cur, text)
 }
 
-/// One open element on the stack.
-priv struct Ctx {
-    name: str,
-    cls: str,
-    id: str,
-    is_block: bool,
-    line_break: bool,
-    is_skip: bool,
-    is_pre: bool,
-    heading: u64,          // 0 = none, else 1..6
-    prev_heading: u64,
-    bold: bool,
-    italic: bool,
-    code: bool,
-    link: i64,             // index into links, -1 when not a link
-    prev_link: i64,
-    indent: u64,           // indent in effect inside this element
-    bottom_margin: u64,
-    fresh: bool,           // no content emitted since this element opened
-    list_count: u64,       // ol item counter
-    prev_cells: u64,       // table row cell count before this element
-    compact: bool,         // li inside nav/header/footer: one short link, one line
-    cl_link: bool,         // a link counted by the open compact li
-    tbl_tag: u64,          // index into St.tbls when this is a buffered table
-    is_button: bool,
-    /// The style this element computes, for its content to inherit.
-    comp: bloodos.css.Computed,
-    /// Where the element's box began, for its background and border; the
-    /// content right edge it leaves behind when it closes.
-    open_x: i64,
-    open_y: i64,
-    own_right: i64,
+/// Parses one attribute at `html[from]` and files its name and decoded value
+/// on `out`; returns the position after it.
+priv fn parse_attr2(html: [u8], from: u64, end: u64, mut out: Vec<(str, str)>, cs: u64) -> u64 {
+    let i = from
+    // Attribute name.
+    let start = i
+    while i < end {
+        let c = html[i]
+        if is_ws(c) || c == '=' || c == '>' || c == '/' { break }
+        i += 1
+    }
+    if i == start {
+        // Not a name (stray '=' or '/'): step over one byte so the loop moves.
+        return start + 1
+    }
+    let aname = lower_slice(html, start, i)
+    // Skip white space before '='.
+    let j = i
+    while j < end && is_ws(html[j]) { j += 1 }
+    let value: str = ""
+    if j < end && html[j] == '=' {
+        j += 1
+        while j < end && is_ws(html[j]) { j += 1 }
+        if j < end && (html[j] == 34 || html[j] == 39) {
+            let quote = html[j]
+            j += 1
+            let vstart = j
+            while j < end && html[j] != quote { j += 1 }
+            value = decode_run(html, vstart, j, cs)
+            if j < end { j += 1 }
+        } else {
+            let vstart = j
+            while j < end && !is_ws(html[j]) && html[j] != '>' { j += 1 }
+            value = decode_run(html, vstart, j, cs)
+        }
+    }
+    // A style attribute is cut to a sane length; every other value goes as is.
+    let v = if aname == "style" {
+        let cut = value.floor_char_boundary(std.num.min(value.len(), 1000))
+        value[0..cut].clone()
+    } else { value }
+    // The first occurrence of a repeated attribute wins; the rest are ignored.
+    let dup = false
+    for kv in out {
+        if kv.0 == aname { dup = true; break }
+    }
+    if !dup { out.push((aname, v)) }
+    j
 }
 
-/// Parser and layout state. One struct so the parse loop and the flow stay in step.
-priv struct St {
-    width: i64,
-    /// The page's centred column: where its content starts and ends, and the
-    /// boxes of its blocks.
-    base_indent: u64,
-    right0: i64,
-    boxes: Vec<BoxDeco>,
-    stack: Vec<Ctx>,
-    // layout
-    items: Vec<Item>,
-    rules: Vec<Rule>,
-    links: Vec<str>,
-    y: i64,
-    x: i64,
-    line_h: u64,
-    indent: u64,
-    heading: u64,
-    bold_depth: u64,
-    italic_depth: u64,
-    code_depth: u64,
-    link_idx: i64,
-    pre_depth: u64,
-    skip_depth: u64,
-    cells_in_row: u64,
-    ever_content: bool,
-    line_has_text: bool,
-    /// The item index and x where the line being laid out began, for the
-    /// alignment of a whole line at once.
-    line_i0: u64,
-    line_x0: i64,
-    /// The height of the tallest picture on the line being laid out: a line is
-    /// as high as its highest picture, so the text of the next line cannot be
-    /// drawn over one.
-    line_pic_h: u64,
-    /// The height the field boxes on the line ask for, gap included: the line is
-    /// as high as them too.
-    line_field_h: u64,
-    /// The link of the last run placed on the line, -1 when it was not a link.
-    /// Two links that follow each other with no white space between are two
-    /// words, not one: a page's bold name and its first link meet that way.
-    last_link: i64,
-    fresh: bool,
-    last_bottom: u64,
-    pending_space: bool,
-    // title capture
-    in_title: bool,
-    title_done: bool,
-    title_buf: str,
-    // head auto-close and pre line state
-    in_head: bool,
-    pre_fresh: bool,
-    // Pre-scanned `<li>` count per `<ol>`, and how many `<ol>` have opened.
-    ol_counts: Vec<u64>,
-    ol_next: u64,
-    // 0 for UTF-8, 1 for ISO-8859-1 / windows-1252, from `<meta charset>`.
-    charset: u64,
-    // The page's style sheet and the faces its text is laid out with.
-    sheet: bloodos.css.Sheet,
-    fonts: Fonts,
-    /// ASCII advance widths per font size: one walk of the cmap per character
-    /// and size, then a read out of the table, so measuring a long article
-    /// does not pay for a binary search per character.
-    advc: std.Map<u64, Vec<u64>>,
-    /// The viewport in pixels, for vw and vh: the width is the layout width,
-    /// the height what the window asked for.
-    vp_w: u64,
-    vp_h: u64,
-    /// The top margin waiting for content: an empty block's margins collapse
-    /// with its neighbours' into one gap, so -1 stands for none waiting.
-    pending_top: i64 = -1,
-    /// The background of html or body, for the whole page area.
-    body_bg: u32 = bloodos.css.NO_COLOR,
-    /// The bottom padding of the body: the page ends below it.
-    body_pb: i64 = 0,
-    /// Match work left for the whole page, so a hostile sheet is bounded.
-    budget: i64,
-    /// The style in effect, and the content right edge of the innermost block.
-    comp: bloodos.css.Computed,
-    /// The background an inline run carries: a block's background belongs to
-    /// its box, painted once under the text, not band by band over it.
-    inline_bg: u32 = bloodos.css.NO_COLOR,
-    right: i64,
-    // Pictures and anchors collected while parsing.
-    images: Vec<Picture>,
-    anchors: Vec<(str, i64)>,
-    // The "skip to content" link, first in the page, is dropped.
-    saw_anchor: bool,
-    drop_first: bool,
-    // The picture sizes the window loaded.
-    sizes: Vec<(str, u64, u64)>,
-    // The ids of the check boxes the page uses to open a menu.
-    menu_boxes: Vec<str>,
-    // Buffered tables, innermost last; empty outside any table.
-    tbls: Vec<TBuf>,
-    // The page's forms and fields, and the form a field element is in right now,
-    // -1 when it is in none.
-    forms: Vec<Form>,
-    fields: Vec<Field>,
-    in_form: i64,
-    /// The field an open <button> is, so its label can fill it in; -1 when the
-    /// button is not one of the page's fields.
-    btn_field: i64,
-    // Compact-li state: an <li> in nav/header/footer holding one short link
-    // goes on one line with its neighbours, separated by " | ".
-    cl_active: bool,
-    cl_text: std.bytes.Bytes,
-    cl_links: u64,
-    cl_link_idx: i64,
-    cl_in_link: u64,       // links open inside the compact li
-    cl_in_text: u64,       // non-white-space characters inside a link
-    cl_out_text: u64,      // non-white-space characters outside any link
-    cl_items: u64,         // compact items already placed on the line
-    // Button buffering: <button> shows its text as [ Text ].
-    btn_depth: u64,
-    btn_buf: std.bytes.Bytes,
+/// True when the stack, scanned from the top, holds `want` before any
+/// boundary element.
+priv fn stack_has(p: P, want: str) -> bool {
+    let j = p.stack.len()
+    while j > 0 {
+        j -= 1
+        let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
+        if t == want { return true }
+        if is_boundary(t) { return false }
+    }
+    false
 }
 
-/// The style a run gets from the current heading level.
-priv fn heading_style(level: u64) -> Style {
-    if level == 1 { return .H1 }
-    if level == 2 { return .H2 }
-    if level == 3 { return .H3 }
-    .Bold
+/// The sibling tag an implied close would shut for a new `name`: "p" for a
+/// block, the open sibling for li, dt/dd, tr and td/th; "" for none. Missing
+/// end tags are normal HTML, and the search never crosses a boundary.
+priv fn implied_of(p: P, name: str) -> str {
+    if is_block_name(name) && name != "td" && name != "th" && name != "li"
+        && name != "dt" && name != "dd" && name != "tr" {
+        if stack_has(p, "p") { return "p" }
+        return ""
+    }
+    if name == "li" && stack_has(p, "li") { return "li" }
+    if name == "dt" || name == "dd" {
+        let j = p.stack.len()
+        while j > 0 {
+            j -= 1
+            let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
+            if t == "dt" || t == "dd" { return t }
+            if is_boundary(t) { return "" }
+        }
+        return ""
+    }
+    if name == "tr" && stack_has(p, "tr") { return "tr" }
+    if name == "td" || name == "th" {
+        let j = p.stack.len()
+        while j > 0 {
+            j -= 1
+            let t = bloodos.dom.Doc.tag_of(p.doc, p.stack[j])
+            if t == "td" || t == "th" { return t }
+            if is_boundary(t) { return "" }
+        }
+        return ""
+    }
+    ""
 }
 
-/// The pixel scale a run gets from the current heading level.
-priv fn heading_scale(level: u64) -> u64 {
-    if level == 1 { return 3 }
-    if level == 2 { return 2 }
-    1
+/// Closes elements up to and including the innermost open one with this name;
+/// a stray end tag is ignored.
+priv fn p_close(mut p: P, name: str) {
+    let j = p.stack.len()
+    while j > 0 {
+        j -= 1
+        if bloodos.dom.Doc.tag_of(p.doc, p.stack[j]) == name {
+            p.stack.truncate(j)
+            return
+        }
+    }
+}
+
+/// Handles an open tag: the implied closes, the raw and void elements, and
+/// files the element on the document and the stack. Returns where parsing goes
+/// on: past the tag's `>`.
+priv fn p_open(mut p: P, html: [u8], from: u64, end: u64, name: str) -> u64 {
+    let i = from
+    // The attributes of the tag.
+    let attrs: Vec<(str, str)> = Vec.new()
+    while i < end {
+        while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
+        if i >= end || html[i] == '>' { i += 1; break }
+        let before = i
+        i = parse_attr2(html, i, end, mut attrs, p.cs)
+        if i == before { i = before + 1 }
+    }
+    // The implied closes first: an open sibling is shut before this one opens.
+    let shut = implied_of(p, name)
+    if shut.len() > 0 { p_close(mut p, shut) }
+    // A visible element ends an unclosed head: what follows it is the page.
+    // The head's own friends -- its metadata and its raw text -- do not.
+    if p.head_open && name != "head" && name != "meta" && name != "link"
+        && name != "base" && name != "title" && name != "style" && name != "script"
+        && name != "noscript" {
+        let j = p.stack.len()
+        while j > 0 {
+            j -= 1
+            if bloodos.dom.Doc.tag_of(p.doc, p.stack[j]) == "head" { p.stack.truncate(j); break }
+        }
+        p.head_open = false
+    }
+    // A row of a table without a section gets an implicit one, as browsers do.
+    if name == "tr" {
+        let cur = p_cur(p)
+        if cur > 0 && cur < p.doc.count() && bloodos.dom.Doc.tag_of(p.doc, cur) == "table" {
+            let tb = bloodos.dom.Doc.create_element(mut p.doc, "tbody")
+            if tb > 0 {
+                bloodos.dom.Doc.append(mut p.doc, cur, tb)
+                p.stack.push(tb)
+            }
+        }
+    }
+    // The nesting cap: tags past the limit are ignored, their content flows.
+    if p.stack.len() >= MAX_DEPTH { return i }
+    if p.doc.count() >= bloodos.dom.MAX_NODES { return i }
+    let node = bloodos.dom.Doc.create_element(mut p.doc, name)
+    if node == 0 { return i }
+    for kv in attrs {
+        bloodos.dom.Doc.set_attribute(mut p.doc, node, kv.0.clone(), kv.1.clone())
+    }
+    let cur = p_cur(p)
+    bloodos.dom.Doc.append(mut p.doc, cur, node)
+    // Void elements never open: the content that follows belongs to their
+    // parent, not to them.
+    if is_void_name(name) { return i }
+    // Raw text: script, style and textarea swallow everything up to their end
+    // tag; the style's text is what the sheet is built from. The element never
+    // opens: its content is one run of text and it closes right away.
+    if name == "script" || name == "style" || name == "textarea" {
+        let raw_end = find_raw_end(html, i, end, name)
+        let t = decode_run(html, i, raw_end, p.cs)
+        p_text_at(mut p, node, t)
+        return if raw_end < end { skip_to_gt(html, raw_end, end) } else { end }
+    }
+    // Everything else opens: content goes under it until it closes.
+    if name == "head" { p.head_open = true }
+    p.stack.push(node)
+    i
+}
+
+/// Parses one `<`-led construct at `html[i]` into the document and returns the
+/// position after it; a `<` with nothing after it is text and returns `i`.
+priv fn parse_tag(mut p: P, html: [u8], i: u64, end: u64) -> u64 {
+    if i + 1 >= end { return i }
+    let c1 = html[i + 1]
+    if c1 == '!' {
+        // Comment, doctype or bogus markup.
+        if i + 4 <= end && html[i + 2] == '-' && html[i + 3] == '-' {
+            // Comment: scan to "-->", tolerating a missing close.
+            let j = i + 4
+            while j + 3 <= end {
+                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { return j + 3 }
+                j += 1
+            }
+            return end
+        }
+        return skip_to_gt(html, i, end)
+    }
+    if c1 == '/' {
+        // End tag.
+        let j = i + 2
+        let start = j
+        while j < end {
+            let c = html[j]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            j += 1
+        }
+        let name = lower_slice(html, start, j)
+        let next = skip_to_gt(html, j, end)
+        if name.len() > 0 { p_close(mut p, name) }
+        return next
+    }
+    if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') {
+        // Start tag.
+        let j = i + 1
+        let start = j
+        while j < end {
+            let c = html[j]
+            if is_ws(c) || c == '>' || c == '/' { break }
+            j += 1
+        }
+        let name = lower_slice(html, start, j)
+        return p_open(mut p, html, j, end, name)
+    }
+    if c1 == '?' {
+        // Processing instruction: skip to '>'.
+        return skip_to_gt(html, i, end)
+    }
+    // A lone '<' is text.
+    i
 }
 
 /// True when `name` is one of the block elements from the task list.
@@ -812,20 +925,11 @@ priv fn is_block_name(name: str) -> bool {
     match name {
         "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
         | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
-        | "pre" | "table" | "tr" | "td" | "th" | "br" | "hr" | "dl" | "dt" | "dd" | "form" => true
+        | "pre" | "table" | "tr" | "td" | "th" | "hr" | "dl" | "dt" | "dd" | "form" => true
         _ => false
     }
 }
 
-/// True when the element's content is skipped (head and friends).
-priv fn is_skip_name(name: str) -> bool {
-    match name { "script" | "style" | "svg" | "noscript" | "template" | "head" => true, _ => false }
-}
-
-/// True for elements that belong inside head and do not end it.
-priv fn is_head_element(name: str) -> bool {
-    match name { "title" | "meta" | "link" | "base" | "style" | "script" | "noscript" => true, _ => false }
-}
 
 /// True when `name` is an implied-closing boundary: a search for the element to
 /// close never crosses an enclosing ul, ol, table, div, tr or dl.
@@ -847,13 +951,6 @@ priv fn is_void_name(name: str) -> bool {
     }
 }
 
-/// The number of decimal digits of `n`; 0 counts as one.
-priv fn digits(n: u64) -> u64 {
-    let d: u64 = 1
-    let v = n / 10
-    while v > 0 { d += 1; v /= 10 }
-    d
-}
 
 /// True when the tag name at `from` is `name`, case insensitive, ended by a
 /// boundary byte (white space, '>' or '/').
@@ -871,1380 +968,6 @@ priv fn tag_name_is(html: [u8], from: u64, n: u64, name: str) -> bool {
     is_ws(c) || c == '>' || c == '/'
 }
 
-/// Counts the `<li>` inside each `<ol>`, in source order, so the layout can
-/// reserve room for the widest number. Comments and script/style content are
-/// skipped; a miscount only changes an indent, and never traps.
-priv fn ol_counts(html: [u8], end: u64) -> Vec<u64> {
-    let counts: Vec<u64> = Vec.new()
-    let open: Vec<u64> = Vec.new()
-    let n = if end < html.len() { end } else { html.len() }
-    let i: u64 = 0
-    while i < n {
-        if html[i] != '<' { i += 1; continue }
-        if i + 4 <= n && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
-            let j = i + 4
-            let end = n
-            while j + 3 <= n {
-                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { end = j + 3; break }
-                j += 1
-            }
-            i = end
-            continue
-        }
-        if i + 1 < n && (tag_name_is(html, i + 1, n, "script") || tag_name_is(html, i + 1, n, "style")) {
-            i = skip_to_gt(html, i, n)
-            continue
-        }
-        if i + 1 < n && html[i + 1] != '/' && tag_name_is(html, i + 1, n, "ol") {
-            counts.push(0)
-            open.push(counts.len() - 1)
-            i = skip_to_gt(html, i, n)
-            continue
-        }
-        if i + 1 < n && html[i + 1] == '/' && tag_name_is(html, i + 2, n, "ol") {
-            if open.len() > 0 { let _ = open.pop() ?? 0 }
-            i = skip_to_gt(html, i, n)
-            continue
-        }
-        if i + 1 < n && html[i + 1] != '/' && tag_name_is(html, i + 1, n, "li") {
-            if open.len() > 0 { let idx = open[open.len() - 1]; counts[idx] = counts[idx] + 1 }
-            i = skip_to_gt(html, i, n)
-            continue
-        }
-        i += 1
-    }
-    counts
-}
-
-/// Top, bottom margin and left indent delta of a block element.
-priv fn block_metrics(name: str) -> (u64, u64, u64) {
-    if name == "p" || name == "blockquote" { return (16, 16, if name == "blockquote" { 40 } else { 0 }) }
-    if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" { return (16, 16, 0) }
-    if name == "hr" { return (8, 8, 0) }
-    if name == "ul" || name == "ol" { return (0, 0, 24) }
-    if name == "dd" { return (0, 0, 40) }
-    (0, 0, 0)
-}
-
-// ---------------------------------------------------------------- layout
-
-/// Records that content was emitted: the page is no longer empty, the current
-/// line is taken, and the innermost block is no longer fresh.
-/// Moves the y the waiting top margin asked for, and the line being laid out
-/// with it: the items of this line sit where the margin left them.
-priv fn take_pending(mut s: St) {
-    if s.pending_top < 0 { return }
-    let g = s.pending_top
-    s.pending_top = -1
-    s.y += g
-    let n = s.items.len()
-    let i = s.line_i0
-    while i < n { s.items[i].y += g; i += 1 }
-}
-
-priv fn note_content(mut s: St, takes_line: bool) {
-    take_pending(mut s)
-    let was_fresh = s.fresh
-    s.ever_content = true
-    if takes_line { s.line_has_text = true }
-    s.fresh = false
-    if was_fresh {
-        // Content anywhere inside makes every open block non-fresh, so margins
-        // collapse through nested blocks correctly.
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            if s.stack[j].is_block { s.stack[j].fresh = false }
-        }
-    }
-}
-
-/// The font size a run is laid out at: the computed one, or 16.
-priv fn run_size(s: St) -> u64 {
-    if s.comp.font_px > 0 { std.num.min(s.comp.font_px, 96) } else { 16 }
-}
-
-/// The width of `text` in the face a run of `style` in `mono` uses: the real
-/// TrueType width when the page has faces, eight pixels a character when it
-/// does not.
-priv fn run_w(mut s: St, text: str, style: Style, size: u64) -> i64 {
-    if !s.fonts.on() { return bloodos.html.char_count(text).to_i64() * 8 }
-    let mono = style == .Code || s.pre_depth > 0 || s.comp.mono
-    match Fonts.face(s.fonts, mono) {
-        .Some(f) => {
-            let kind = style_kind(style, s.comp.bold, style == .Italic || s.comp.italic)
-            let mf = bloodos.type.style_face(f, if kind == 1 { bloodos.type.Style.Bold } else { if kind == 2 { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } })
-            text_w(mut s, mf, kind, text, size).to_i64()
-        }
-        .None => bloodos.html.char_count(text).to_i64() * 8,
-    }
-}
-
-/// The width of `text` in `face` at `size`, with the layout's own table of
-/// ASCII advances: a plain byte read per character instead of a walk of the
-/// cmap, which is what makes measuring a long article cheap. The rest of the
-/// text -- beyond the first non-ASCII byte -- goes the slow way, once.
-priv fn text_w(mut s: St, face: bloodos.type.Face, kind: u64, text: str, size: u64) -> u64 {
-    // The table is per face style and size: the bold and oblique siblings
-    // advance differently from the regular face at the same size.
-    let key = size * 4 + kind
-    let tab: Vec<u64> = try { s.advc.get(key)? } catch { _ => Vec.new() }
-    if tab.len() != 128 {
-        let t: Vec<u64> = Vec.with_capacity(128)
-        let k = 0u64
-        while k < 128u64 { t.push(0); k += 1 }
-        tab = t
-    }
-    let n = text.len()
-    let total = 0u64
-    let i = 0u64
-    let dirty = false
-    while i < n {
-        let c = text.byte(i)
-        if c >= 0x80 {
-            // Beyond ASCII: the full walk for what is left, and done.
-            if dirty { s.advc.insert(key, tab.clone()) }
-            return total + bloodos.type.width(face, text[i..n].clone(), size)
-        }
-        let a = tab[c]
-        if a != 0 { total += a } else {
-            let w = bloodos.type.advance_cp(face, c.to_u64(), size)
-            tab[c] = w
-            total += w
-            dirty = true
-        }
-        i += 1
-    }
-    if dirty { s.advc.insert(key, tab.clone()) }
-    total
-}
-
-/// The style kind a run of `style` in bold and italic depth draws with: 0
-/// regular, 1 bold, 2 oblique -- the key its advances are cached under.
-priv fn style_kind(style: Style, bold: bool, italic: bool) -> u64 {
-    if bold || style == .Bold || style == .H1 || style == .H2 || style == .H3 { 1 }
-    else if italic || style == .Italic { 2 }
-    else { 0 }
-}
-
-/// Pushes one item if under the cap, and updates the flow state.
-priv fn push_item(mut s: St, x: i64, y: i64, move text: str, style: Style, scale: u64, link: i64) {
-    if s.items.len() >= MAX_ITEMS { return }
-    let blank = text.len() == 0
-    if s.fonts.on() && !blank {
-        // The TrueType path: the real size, face, weight, slant, colour and
-        // measured width of the run.
-        let size = run_size(s)
-        let mono = style == .Code || s.pre_depth > 0 || s.comp.mono
-        match Fonts.face(s.fonts, mono) {
-            .Some(face) => {
-                let m = bloodos.type.metrics(face, size)
-                let pct = if s.comp.line_pct > 0 { s.comp.line_pct } else { 100 }
-                let lh = ((m.ascent + m.descent) * pct.to_i64()) / 100
-                let bolded = style == .Bold || style == .H1 || style == .H2 || style == .H3 || s.comp.bold
-                let kind = style_kind(style, s.comp.bold, style == .Italic || s.comp.italic)
-                let mface = bloodos.type.style_face(face, if kind == 1 { bloodos.type.Style.Bold } else { if kind == 2 { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } })
-                let w = text_w(mut s, mface, kind, text, size).to_i64()
-                s.items.push(Item {
-                    x, y, text, style, scale, link,
-                    size: size,
-                    mono: mono,
-                    bold: bolded,
-                    italic: style == .Italic || s.comp.italic,
-                    color: s.comp.color,
-                    bg: s.inline_bg,
-                    underline: s.comp.underline || style == .Link,
-                    w: w,
-                    h: lh,
-                    asc: m.ascent,
-                    base: y + m.ascent,
-                })
-                if lh.to_u64() > s.line_h { s.line_h = lh.to_u64() }
-                if !blank { s.last_link = link }
-                note_content(mut s, true)
-                return
-            }
-            .None => {}
-        }
-    }
-    s.items.push(Item {
-        x, y, text, style, scale, link,
-        color: s.comp.color,
-        bg: s.inline_bg,
-        underline: s.comp.underline || style == .Link,
-        w: bloodos.html.char_count(text).to_i64() * 8 * scale.to_i64(),
-        h: 16 * scale.to_i64(),
-        asc: 16 * scale.to_i64(),
-        base: y + 16 * scale.to_i64(),
-    })
-    if !blank { s.last_link = link }
-    note_content(mut s, true)
-    s.line_h = 16 * scale + 4
-}
-
-/// The style of the run being laid out right now.
-priv fn current_style(s: St) -> Style {
-    if s.code_depth > 0 { return .Code }
-    if s.heading > 0 { return heading_style(s.heading) }
-    if s.bold_depth > 0 || s.comp.bold { return .Bold }
-    if s.italic_depth > 0 || s.comp.italic { return .Italic }
-    if s.link_idx >= 0 { return .Link }
-    .Normal
-}
-
-/// True when `c` is a place a long word may break after: / . - _ ? &.
-priv fn break_char(c: u8) -> bool {
-    c == '/' || c == '.' || c == '-' || c == '_' || c == '?' || c == '&'
-}
-
-/// True when a line must not begin with this character: a closing bracket or
-/// a comma, and their friends, and the separator of a collapsed nav list.
-priv fn no_line_start(c: u8) -> bool {
-    c == ')' || c == ']' || c == '}' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?'
-        || c == '|'
-}
-
-/// The byte end of a chunk of `word` starting at `b`: `want` characters, broken
-/// after / . - _ ? & where the room allows, and with the next chunk never
-/// starting on a closing bracket or comma.
-priv fn chunk_end(word: str, b: u64, want: i64, split: bool) -> u64 {
-    let wn = word.len()
-    let e = b
-    for _ in 0..want.to_u64() {
-        e += 1
-        while e < wn && !word.is_char_boundary(e) { e += 1 }
-    }
-    if !split { return e }
-    let pk: i64 = -1
-    let q = b
-    while q < e {
-        if break_char(word.byte(q)) { pk = q.to_i64() }
-        q += 1
-    }
-    let e2 = e
-    if pk >= 0 { e2 = (pk + 1).to_u64() }
-    // A closing bracket or comma ends the line with this chunk instead of
-    // starting the next one.
-    let e3 = e2
-    while e3 < wn && no_line_start(word.byte(e3)) {
-        e3 += 1
-        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
-    }
-    if e3 <= b {
-        e3 = b + 1
-        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
-    }
-    e3
-}
-
-/// The height the line being laid out takes: the text's, the tallest picture on
-/// it or the tallest field box on it, whichever is the most.
-priv fn line_height(s: St) -> i64 {
-    let h = s.line_h.to_i64()
-    let p = s.line_pic_h.to_i64()
-    let f = s.line_field_h.to_i64()
-    std.num.max(h, std.num.max(p, f))
-}
-
-/// Ends the line being laid out when it holds anything at all: text, a picture
-/// or a field box.
-priv fn flush_line(mut s: St) {
-    if s.line_has_text || s.line_pic_h > 0 || s.line_field_h > 0 { end_line(mut s) }
-}
-
-/// Ends the line being laid out: the next one starts below the tallest thing on
-/// this one, and the pictures and fields of it are forgotten with the line.
-priv fn end_line(mut s: St) {
-    align_line(mut s)
-    s.y += line_height(s)
-    s.line_has_text = false
-    s.line_pic_h = 0
-    s.line_field_h = 0
-    // The next line is as high as its own tallest run, not the last tall one.
-    s.line_h = 20
-    s.line_i0 = s.items.len()
-    s.line_x0 = s.x
-}
-
-/// Shifts the items of the line being laid out so that its text sits where
-/// `text-align` says: nothing for the left, half the free space for the
-/// centre, all of it for the right.
-priv fn align_line(mut s: St) {
-    let align = s.comp.align
-    if align == 0 { return }
-    let n = s.items.len()
-    if s.line_i0 >= n { return }
-    let first_x = s.items[s.line_i0].x
-    let used = s.x - first_x
-    if used <= 0 { return }
-    let room = s.right - first_x
-    if room <= used { return }
-    let delta = if align == 1 { (room - used) / 2 } else { room - used }
-    if delta <= 0 { return }
-    for k in s.line_i0..n { s.items[k].x += delta }
-    s.x += delta
-}
-
-/// What a field of `type_name` is, from its `type` attribute.
-priv fn field_kind(t: str) -> FieldKind {
-    if t == "search" { return .Search }
-    if t == "password" { return .Password }
-    if t == "hidden" { return .Hidden }
-    if t == "checkbox" { return .Checkbox }
-    if t == "radio" { return .Radio }
-    if t == "submit" || t == "image" { return .Submit }
-    if t == "button" || t == "reset" { return .Button }
-    .Text
-}
-
-/// The text between the tag that just ended and the end tag of `name`: the
-/// default value of a `<textarea>`, cut at the end of the input.
-priv fn raw_between(html: [u8], from: u64, end: u64, name: str) -> u64 {
-    let i = from
-    while i + 1 < end {
-        if html[i] == '<' && html[i + 1] == '/' && tag_name_is(html, i + 2, end, name) { return i }
-        i += 1
-    }
-    end
-}
-
-/// True when `</name>` starts at `i`.
-priv fn close_tag_is(html: [u8], i: u64, end: u64, name: str) -> bool {
-    if i + 2 >= end { return false }
-    if html[i] != '<' || html[i + 1] != '/' { return false }
-    tag_name_is(html, i + 2, end, name)
-}
-
-/// One `<option>` whose name starts at `from`: its text, its value and whether
-/// it is chosen to start with, and where its text ends. The text stops at the
-/// next '<', so an option that was never closed ends at the next tag.
-priv fn scan_option(html: [u8], from: u64, end: u64, cs: u64) -> (str, str, bool, u64) {
-    let gt = skip_to_gt(html, from, end)
-    let a = Attrs { href: "", has_href: false, alt: "", has_alt: false, src: "", has_src: false, hidden: false, style_attr: "", colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false, value: "", has_value: false, checked: false, action: "", method: "", rows: 0, cols: 0 }
-    let i = from
-    while i < gt {
-        let before = i
-        i = parse_attr(html, i, gt, mut a, cs)
-        if i == before { i = before + 1 }
-    }
-    let stop = gt
-    while stop < end && html[stop] != '<' { stop += 1 }
-    (decode_run(html, gt, stop, cs).trim(), a.value.clone(), a.checked, stop)
-}
-
-/// The options of a `<select>`: what each one sends and the one that is chosen
-/// to start with. An option ends at the next `<option>`, `<optgroup>` or
-/// `</select>`, closed or not, and the text before the first one is not an
-/// option at all.
-priv fn select_options(html: [u8], from: u64, end: u64, cs: u64) -> (Vec<(str, str)>, i64, u64) {
-    let out: Vec<(str, str)> = Vec.new()
-    let chosen: i64 = -1
-    let i = from
-    let stop = end
-    while i + 1 < end && out.len() < MAX_OPTIONS {
-        if html[i] != '<' { i += 1; continue }
-        if close_tag_is(html, i, end, "select") { stop = i; break }
-        if tag_name_is(html, i + 1, end, "option") {
-            let (text, value, sel, after) = scan_option(html, i + 1 + 6, end, cs)
-            // What the box shows is the text; what the form sends is the value,
-            // or the text when the page wrote no value.
-            if text.len() > 0 || value.len() > 0 {
-                let sends = if value.len() > 0 { value } else { text.clone() }
-                out.push((text, sends))
-                if sel && chosen < 0 { chosen = out.len().to_i64() - 1 }
-            }
-            i = after
-            continue
-        }
-        // An `<optgroup>` opens a group whose options follow, and any other tag
-        // is stepped over.
-        i = if tag_name_is(html, i + 1, end, "optgroup") { i + 1 } else { skip_to_gt(html, i, end) }
-    }
-    (out, chosen, stop)
-}
-
-/// Places one form field in the page: its box where the text is, and the line
-/// moved on past it. `chars` is how wide the box is in characters of the font,
-/// `bh` how tall, and `opts` the options of a `<select>`.
-///
-/// A box that does not fit the room left starts a line of its own, so none ever
-/// runs past the page or over its neighbours, and the line is as high as the
-/// tallest box on it plus a gap, so the lines below never cover one. A field of
-/// a page with no form goes nowhere; a field past the limit is placed but not
-/// usable.
-priv fn push_field(mut s: St, kind: FieldKind, name: str, value: str, on: bool, chars: i64, bh: i64, move opts: Vec<(str, str)>, chosen: u64) {
-    if s.in_form < 0 { return }
-    // Only a field a form can name is worth drawing, and a button is one.
-    if name.len() == 0 && kind != .Submit && kind != .Button { return }
-    let right = s.right
-    // A page may hold twice the limit: the fields past MAX_FIELDS are drawn in
-    // their place, greyed and refused, so nothing of the page goes missing.
-    if s.fields.len() >= MAX_FIELDS * 2 { return }
-    let usable = s.fields.len() < MAX_FIELDS
-    if kind == .Hidden && usable {
-        s.fields.push(Field { form: s.in_form.to_u64(), name: name.clone(), kind: kind, x: s.x, y: s.y, w: 0, h: 0, value: value.clone(), on: on, options: Vec.new(), chosen: 0, usable: true })
-        return
-    }
-    // The width the kind wants, in pixels: a character of the face the field
-    // is drawn with, or eight pixels with the pixel font.
-    let cw: i64 = field_cw(s)
-    let bw: i64 = if kind == .Checkbox || kind == .Radio { 14 }
-        else if kind == .Submit || kind == .Button { std.num.max(chars * cw + 16, 48) }
-        else if kind == .Select { std.num.max(chars * cw + 24, 64) }
-        else { std.num.max(chars, 1) * cw + 10 }
-    take_pending(mut s)
-    // A space between the text of the line and the box, so "Name [Zoë]" reads
-    // as two things and not one word.
-    if s.x > s.indent.to_i64() { s.x += 8 }
-    if s.x + bw > right {
-        // It does not fit here: a line of its own, and no wider than the page.
-        if s.x > s.indent.to_i64() { end_line(mut s) }
-        s.x = s.indent.to_i64()
-    }
-    let x = s.x
-    let w = std.num.min(bw, std.num.max(right - x, 40))
-    let y = s.y
-    s.fields.push(Field { form: s.in_form.to_u64(), name: name.clone(), kind: kind, x: x, y: y, w: w, h: bh, value: value.clone(), on: on, options: opts, chosen: if chosen < opts.len() { chosen } else { 0 }, usable: usable })
-    // The line is now as high as this box, plus the gap under it.
-    let tall: u64 = (bh + FIELD_GAP).to_u64()
-    if tall > s.line_field_h { s.line_field_h = tall }
-    s.x += w + 8
-    s.line_has_text = true
-    s.pending_space = false
-}
-
-/// The width of one character of the face form fields are drawn with: the
-/// mono face at its size, or eight pixels with the pixel font.
-priv fn field_cw(s: St) -> i64 {
-    if !s.fonts.on() { return 8 }
-    match s.fonts.mono {
-        .Some(f) => bloodos.type.width(f, "0", 15).to_i64(),
-        .None => match s.fonts.sans { .Some(f) => bloodos.type.width(f, "0", 15).to_i64(), .None => 8 },
-    }
-}
-
-/// The height of one line of a field's text with the faces, or the pixel
-/// font's own.
-priv fn field_lh(s: St) -> i64 {
-    if !s.fonts.on() { return FIELD_LINE }
-    match s.fonts.mono {
-        .Some(f) => { let m = bloodos.type.metrics(f, 15); m.ascent + m.descent + 2 }
-        .None => match s.fonts.sans { .Some(f) => { let m = bloodos.type.metrics(f, 15); m.ascent + m.descent + 2 }, .None => FIELD_LINE },
-    }
-}
-
-/// The height of a field of `kind`, in pixels: one line, or `rows` of them for
-/// a text area.
-priv fn field_h(s: St, kind: FieldKind, rows: u64) -> i64 {
-    if kind == .Checkbox || kind == .Radio { return 14 }
-    if kind != .TextArea { return field_lh(s) }
-    let n = if rows == 0 { 2u64 } else { if rows > MAX_ROWS { MAX_ROWS } else { rows } }
-    n.to_i64() * field_lh(s) + 4
-}
-
-/// Ends the current line. Inside a link the window draws underlines per row of
-/// link items, so a marker closes the row above and keeps every row underlined.
-priv fn wrap_line(mut s: St, scale: u64) {
-    align_line(mut s)
-    s.y += line_height(s)
-    s.x = s.indent.to_i64()
-    s.line_has_text = false
-    s.line_h = 20
-    s.line_i0 = s.items.len()
-    s.line_x0 = s.x
-    if current_style(s) == .Link && s.items.len() < MAX_ITEMS {
-        s.items.push(Item { x: s.x, y: s.y, text: "", style: .Normal, scale: scale, link: -1 })
-    }
-}
-
-/// Lays out one word: adds the separating space when the source had one, wraps
-/// when the word does not fit, and splits words wider than the whole line.
-/// With faces the word is measured in real pixels; without them, eight pixels
-/// a character.
-priv fn emit_word(mut s: St, word: str, space_before: bool) {
-    if word.len() == 0 { return }
-    if s.fonts.on() { emit_word_px(mut s, word, space_before); return }
-    let scale = heading_scale(s.heading)
-    let char_w: i64 = (8 * scale).to_i64()
-    let right: i64 = s.right
-    let wlen: i64 = char_count(word).to_i64()
-    // A word that begins with a closing bracket or comma stays on its line.
-    let bad_start = no_line_start(word.byte(0))
-    // Separate from the previous word, wrapping first when even the space does not fit.
-    if s.line_has_text && space_before && !bad_start {
-        if !s.comp.nowrap && s.x + char_w > right {
-            wrap_line(mut s, scale)
-        } else {
-            s.x += char_w
-        }
-    }
-    // Wrap when the word does not fit in the rest of the line: the word moves
-    // whole to the next line, whatever came before it. Only a word wider than a
-    // whole line is ever split, in the placing loop below.
-    if !s.comp.nowrap && s.line_has_text && !bad_start && s.x + wlen * char_w > right {
-        wrap_line(mut s, scale)
-    }
-    // Place the word, splitting it when it is wider than the whole line.
-    let pos: i64 = 0
-    let b: u64 = 0
-    while pos < wlen {
-        let room = (right - s.x) / char_w
-        let want: i64 = if room < 1 { 1 } else if room >= wlen - pos { wlen - pos } else { room }
-        let e = chunk_end(word, b, want, pos + want < wlen)
-        let chunk = word[b..e].clone()
-        let nch = char_count(chunk)
-        push_item(mut s, s.x, s.y, chunk, current_style(s), scale, s.link_idx)
-        s.x += nch.to_i64() * char_w
-        b = e
-        pos += nch.to_i64()
-        if pos < wlen && s.x + char_w > right && !no_line_start(word.byte(b)) {
-            wrap_line(mut s, scale)
-        }
-    }
-}
-
-/// The byte end of a chunk of `word` starting at `b` that fits in `room`
-/// pixels, broken after / . - _ ? & where the room allows, and with the next
-/// chunk never starting on a closing bracket or comma. Walks the code points
-/// once, so a word of any length costs linear time.
-@overflow(wrap)
-priv fn px_chunk_end(face: bloodos.type.Face, word: str, b: u64, room: i64, size: u64, split: bool) -> u64 {
-    let wn = word.len()
-    let used: i64 = 0
-    let e = b
-    let pk: i64 = -1
-    let pk_used: i64 = 0
-    while e < wn {
-        let (cp, nb) = bloodos.type.decode(word, e)
-        let adv = bloodos.type.advance_cp(face, cp, size).to_i64()
-        if used + adv > room && used > 0 { break }
-        used += adv
-        if break_char(word.byte(e)) { pk = e.to_i64(); pk_used = used }
-        e += if nb == 0 { 1 } else { nb }
-        while e < wn && !word.is_char_boundary(e) { e += 1 }
-    }
-    if !split || e >= wn { return e }
-    // Break after the last place a long word may break, when it fits.
-    let e2 = e
-    if pk >= 0 && pk_used <= room { e2 = (pk + 1).to_u64() }
-    // A closing bracket or comma ends the line with this chunk instead.
-    let e3 = e2
-    while e3 < wn && no_line_start(word.byte(e3)) {
-        e3 += 1
-        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
-    }
-    if e3 <= b {
-        e3 = b + 1
-        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
-    }
-    e3
-}
-
-/// Lays out one word with the TrueType faces: the space and the word are
-/// measured in real pixels, the word wraps whole when it does not fit, and a
-/// word wider than the whole line is split at a break it offers.
-priv fn emit_word_px(mut s: St, word: str, space_before: bool) {
-    let size = run_size(s)
-    let style = current_style(s)
-    let mono = style == .Code || s.pre_depth > 0 || s.comp.mono
-    let base_face = match Fonts.face(s.fonts, mono) { .Some(f) => f, .None => return }
-    let scale = heading_scale(s.heading)
-    let kind = style_kind(style, s.comp.bold, style == .Italic || s.comp.italic)
-    let face = bloodos.type.style_face(base_face, if kind == 1 { bloodos.type.Style.Bold } else { if kind == 2 { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } })
-    let right: i64 = s.right
-    let bad_start = no_line_start(word.byte(0))
-    let space_w = text_w(mut s, face, kind, " ", size).to_i64()
-    let word_w = text_w(mut s, face, kind, word, size).to_i64()
-    if s.line_has_text && space_before && !bad_start {
-        if !s.comp.nowrap && s.x + space_w > right {
-            wrap_line(mut s, scale)
-        } else {
-            s.x += space_w
-        }
-    }
-    if !s.comp.nowrap && s.line_has_text && !bad_start && s.x + word_w > right {
-        wrap_line(mut s, scale)
-    }
-    // Place the word, splitting it when it is wider than the whole line.
-    let b: u64 = 0
-    while b < word.len() {
-        let room = right - s.x
-        let e = px_chunk_end(face, word, b, if room > 0 { room } else { 1 }, size, b + 1 < word.len())
-        let chunk = word[b..e].clone()
-        let w = bloodos.type.width(face, chunk, size).to_i64()
-        push_item(mut s, s.x, s.y, chunk, style, scale, s.link_idx)
-        s.x += w
-        b = e
-        if b < word.len() && !s.comp.nowrap && !no_line_start(word.byte(b)) {
-            wrap_line(mut s, scale)
-        }
-    }
-}
-
-/// Tokenizes decoded text into words and lays them out with collapsing white space.
-priv fn flush_text(mut s: St, text: str) {
-    if text.len() == 0 { return }
-    let n = text.len()
-    let i: u64 = 0
-    let space_run = false
-    let first_word = true
-    // Two different links that follow each other with no white space between
-    // keep one space: <b><a>Hacker News</a></b><a>new</a> must not read as one
-    // word. Running text still runs together, as its source says.
-    let link_break = s.line_has_text && s.last_link >= 0 && s.link_idx >= 0 && s.last_link != s.link_idx
-    while i < n {
-        if is_ws(text.byte(i)) {
-            space_run = true
-            i += 1
-        } else {
-            let start = i
-            while i < n && !is_ws(text.byte(i)) { i += 1 }
-            let word = text[start..i].clone()
-            let sb = if first_word { space_run || s.pending_space || link_break } else { true }
-            emit_word(mut s, word, sb)
-            first_word = false
-        }
-    }
-    // Inside running text only the white space of the source counts.
-    s.pending_space = is_ws(text.byte(n - 1))
-}
-
-/// Lays out one `pre` segment: white space kept, no wrapping; the pen moves
-/// right only, so runs separated by inline markup stay on the same line.
-priv fn emit_pre_text(mut s: St, move text: str) {
-    if text.len() == 0 { return }
-    let style = current_style(s)
-    let scale = heading_scale(s.heading)
-    let w = if s.fonts.on() { run_w(mut s, text, style, run_size(s)) }
-        else { char_count(text).to_i64() * (8 * scale).to_i64() }
-    push_item(mut s, s.x, s.y, text, style, scale, s.link_idx)
-    s.x += w
-}
-
-/// Lays out a decoded text run: title capture, skipped content, `pre` lines or wrapped words.
-priv fn flush_run(mut s: St, text: str) {
-    if text.len() == 0 { return }
-    if s.in_title {
-        let n = text.len()
-        let i: u64 = 0
-        while i < n {
-            if is_ws(text.byte(i)) {
-                i += 1
-            } else {
-                let start = i
-                while i < n && !is_ws(text.byte(i)) { i += 1 }
-                if s.title_buf.len() > 0 { s.title_buf.push(" ") }
-                s.title_buf.push(text[start..i].clone())
-            }
-        }
-        return
-    }
-    if s.skip_depth > 0 { return }
-    // Inside a buffered table the text joins the cell being filled; markup
-    // between cells is dropped, as in a browser.
-    if s.tbls.len() > 0 {
-        if s.tbls[s.tbls.len() - 1].row.len() > 0 { cell_append(mut s, text) }
-        return
-    }
-    // A <button> shows its text as [ Text ], so its content is buffered.
-    if s.btn_depth > 0 {
-        s.btn_buf.push_str(text)
-        return
-    }
-    // A compact <li> buffers its text until it is known to be one short link.
-    if s.cl_active {
-        let n = text.len()
-        let i: u64 = 0
-        let in_link = s.cl_in_link > 0
-        while i < n {
-            if !is_ws(text.byte(i)) {
-                if in_link { s.cl_in_text += 1 } else { s.cl_out_text += 1 }
-            }
-            i += 1
-        }
-        s.cl_text.push_str(text)
-        return
-    }
-    if s.pre_depth > 0 {
-        // Break lines only at newlines; the one directly after <pre> is dropped.
-        let n = text.len()
-        let start: u64 = 0
-        let i: u64 = 0
-        while i <= n {
-            if i == n || text.byte(i) == 10 {
-                let seg = text[start..i].clone()
-                emit_pre_text(mut s, seg)
-                if i < n {
-                    if !(s.pre_fresh && start == 0 && i == 0) {
-                        align_line(mut s)
-                        s.y += s.line_h.to_i64()
-                        s.x = s.indent.to_i64()
-                        s.line_h = 20
-                        s.line_i0 = s.items.len()
-                        s.line_x0 = s.x
-                    }
-                    s.pre_fresh = false
-                    start = i + 1
-                } else {
-                    s.pre_fresh = false
-                }
-            }
-            i += 1
-        }
-        return
-    }
-    flush_text(mut s, text)
-}
-
-/// Finishes the current line and applies the margins of a new block, collapsing
-/// them with the previous block's bottom margin.
-priv fn open_block(mut s: St, top: u64, bottom: u64, indent_delta: u64) {
-    flush_line(mut s)
-    // The top margin waits for the first content, and a gap already waiting
-    // merges with it: the margins of a chain of blocks, empty ones among
-    // them, collapse into the one largest instead of adding up.
-    if s.ever_content {
-        let gap = std.num.max(s.last_bottom.to_i64(), top.to_i64())
-        if s.pending_top < gap { s.pending_top = gap }
-    }
-    s.last_bottom = bottom
-    s.indent += indent_delta
-    s.x = s.indent.to_i64()
-    s.line_i0 = s.items.len()
-    s.line_x0 = s.x
-    s.fresh = true
-    s.pending_space = false
-    s.cl_items = 0
-}
-
-/// Ends the current block: finishes its line and remembers its bottom margin.
-priv fn close_block(mut s: St) {
-    flush_line(mut s)
-}
-
-// ---------------------------------------------------------------- table layout
-
-/// Starts a new cell in the current row of the top buffered table.
-priv fn cell_start(mut s: St, span: u64) {
-    if s.tbls.len() == 0 { return }
-    let ti = s.tbls.len() - 1
-    let sp = std.num.min(std.num.max(span, 1), 8)
-    s.tbls[ti].row.push(TCell { span: sp, lines: Vec.new() })
-}
-
-/// True when the cell being filled already holds text.
-priv fn cell_has_content(s: St) -> bool {
-    if s.tbls.len() == 0 { return false }
-    let ti = s.tbls.len() - 1
-    if s.tbls[ti].row.len() == 0 { return false }
-    let ri = s.tbls[ti].row.len() - 1
-    for line in s.tbls[ti].row[ri].lines {
-        for seg in line.segs { if seg.text.len() > 0 { return true } }
-    }
-    false
-}
-
-/// Appends decoded text to the cell being filled: the last cell of the current
-/// row. Text outside a cell is dropped, as markup between rows is.
-priv fn cell_append(mut s: St, text: str) {
-    if text.len() == 0 { return }
-    if s.tbls.len() == 0 { return }
-    let ti = s.tbls.len() - 1
-    if s.tbls[ti].row.len() == 0 { return }
-    let ri = s.tbls[ti].row.len() - 1
-    if s.tbls[ti].row[ri].lines.len() == 0 {
-        s.tbls[ti].row[ri].lines.push(CellLine { segs: Vec.new() })
-    }
-    let li = s.tbls[ti].row[ri].lines.len() - 1
-    s.tbls[ti].row[ri].lines[li].segs.push(Seg { text: text.clone(), style: current_style(s), link: s.link_idx })
-}
-
-/// Files the current row of the top buffered table, unless it is empty.
-priv fn push_row(mut s: St) {
-    if s.tbls.len() == 0 { return }
-    let ti = s.tbls.len() - 1
-    if s.tbls[ti].row.len() == 0 { return }
-    s.tbls[ti].rows.push(s.tbls[ti].row.clone())
-    s.tbls[ti].row.clear()
-}
-
-/// Tokenizes one cell line into words with their spaces and styles.
-priv fn line_toks(line: CellLine) -> Vec<Tok> {
-    let toks: Vec<Tok> = Vec.new()
-    let pending = false
-    // As outside a table: two different links with no white space between them
-    // keep one space.
-    let placed = false
-    let last_link: i64 = -1
-    for seg in line.segs {
-        if seg.text.len() == 0 { continue }
-        let n = seg.text.len()
-        let i: u64 = 0
-        let space_run = pending
-        let first = true
-        let link_break = placed && last_link >= 0 && seg.link >= 0 && last_link != seg.link
-        while i < n {
-            if is_ws(seg.text.byte(i)) {
-                space_run = true
-                i += 1
-            } else {
-                let start = i
-                while i < n && !is_ws(seg.text.byte(i)) { i += 1 }
-                let sb = if first { space_run || link_break } else { true }
-                toks.push(Tok { text: seg.text[start..i].clone(), style: seg.style, link: seg.link, sb })
-                first = false
-                placed = true
-                last_link = seg.link
-            }
-        }
-        pending = is_ws(seg.text.byte(n - 1))
-    }
-    toks
-}
-
-/// The width of one cell line in characters, white space collapsed.
-priv fn line_chars(line: CellLine) -> u64 {
-    let toks = line_toks(line)
-    let w: u64 = 0
-    for tk in toks {
-        if tk.sb { w += 1 }
-        w += char_count(tk.text)
-    }
-    w
-}
-
-/// Places table tokens from (x0, y0), wrapping at `right` and splitting words
-/// wider than the column. Returns the y and x after the last token.
-priv fn put_toks(mut s: St, toks: Vec<Tok>, x0: i64, y0: i64, right: i64) -> (i64, i64) {
-    let line_h: i64 = 20
-    let cw: i64 = 8
-    let x = x0
-    let y = y0
-    let ntok = toks.len()
-    let ti: u64 = 0
-    while ti < ntok {
-        if s.items.len() >= MAX_ITEMS { return (y, x) }
-        let tk = toks[ti]
-        ti += 1
-        let wchars = char_count(tk.text).to_i64()
-        // The space between words, wrapped first when even it does not fit; a
-        // word that begins with a closing bracket or comma stays on its line.
-        let bad_start = no_line_start(tk.text.byte(0))
-        if tk.sb && x > x0 && !bad_start {
-            if x + cw > right {
-                y += line_h
-                x = x0
-                if tk.style == .Link && s.items.len() < MAX_ITEMS {
-                    s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-                }
-            } else {
-                x += cw
-            }
-        }
-        // The word moves whole to the next line when it does not fit, as outside
-        // a table; only a word wider than the whole column is split.
-        if x > x0 && !bad_start && x + wchars * cw > right {
-            y += line_h
-            x = x0
-            if tk.style == .Link && s.items.len() < MAX_ITEMS {
-                s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-            }
-        }
-        // Place the word, splitting it when it is wider than the column.
-        let pos: i64 = 0
-        let b: u64 = 0
-        while pos < wchars {
-            let room = (right - x) / cw
-            let want: i64 = if room < 1 { 1 } else if room >= wchars - pos { wchars - pos } else { room }
-            let e = chunk_end(tk.text, b, want, pos + want < wchars)
-            let nch = char_count(tk.text[b..e].clone()).to_i64()
-            s.items.push(Item { x, y, text: tk.text[b..e].clone(), style: tk.style, scale: 1, link: tk.link })
-            note_content(mut s, true)
-            x += nch * cw
-            b = e
-            pos += nch
-            if pos < wchars && !no_line_start(tk.text.byte(b)) {
-                y += line_h
-                x = x0
-                if tk.style == .Link && s.items.len() < MAX_ITEMS {
-                    s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-                }
-            }
-        }
-    }
-    (y, x)
-}
-
-/// One token of a table cell laid out with the TrueType faces: the space and
-/// the word measured in real pixels, wrapped and split like the words outside
-/// a table. `x0` is the left edge of the cell. Returns the y and x after it.
-priv fn place_tok(mut s: St, fc: bloodos.type.Face, tk: Tok, x0: i64, mut x: i64, mut y: i64, right: i64, line_h: i64) -> (i64, i64) {
-    let size: u64 = 16
-    let bad_start = no_line_start(tk.text.byte(0))
-    let tw = bloodos.type.width(fc, tk.text, size).to_i64()
-    let spw = bloodos.type.width(fc, " ", size).to_i64()
-    if tk.sb && x > x0 && !bad_start {
-        if x + spw > right {
-            y += line_h
-            x = x0
-            if tk.style == .Link && s.items.len() < MAX_ITEMS {
-                s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-            }
-        } else {
-            x += spw
-        }
-    }
-    if x > x0 && !bad_start && x + tw > right {
-        y += line_h
-        x = x0
-        if tk.style == .Link && s.items.len() < MAX_ITEMS {
-            s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-        }
-    }
-    // Place the word, splitting it when it is wider than the column.
-    let b: u64 = 0
-    while b < tk.text.len() {
-        let room = right - x
-        let e = px_chunk_end(fc, tk.text, b, if room > 0 { room } else { 1 }, size, b + 1 < tk.text.len())
-        let chunk = tk.text[b..e].clone()
-        let cw2 = bloodos.type.width(fc, chunk, size).to_i64()
-        push_item(mut s, x, y, chunk, tk.style, 1, tk.link)
-        x += cw2
-        b = e
-        if b < tk.text.len() && !no_line_start(tk.text.byte(b)) {
-            y += line_h
-            x = x0
-            if tk.style == .Link && s.items.len() < MAX_ITEMS {
-                s.items.push(Item { x, y, text: "", style: .Normal, scale: 1, link: -1 })
-            }
-        }
-    }
-    (y, x)
-}
-
-/// Places the tokens of one cell line with the faces.
-priv fn put_toks_px(mut s: St, toks: Vec<Tok>, x0: i64, y0: i64, right: i64, face: bloodos.type.Face, mface: bloodos.type.Face, line_h: i64) -> (i64, i64) {
-    let x = x0
-    let y = y0
-    let ntok = toks.len()
-    let ti: u64 = 0
-    while ti < ntok {
-        if s.items.len() >= MAX_ITEMS { return (y, x) }
-        let tk = toks[ti]
-        ti += 1
-        let tf = if tk.style == .Code { mface }
-            else if tk.style == .Bold { bloodos.type.style_face(face, bloodos.type.Style.Bold) }
-            else { face }
-        let r = place_tok(mut s, tf, tk, x0, mut x, mut y, right, line_h)
-        y = r.0
-        x = r.1
-    }
-    (y, x)
-}
-
-/// The width of one cell line in pixels, white space collapsed.
-priv fn line_px(line: CellLine, face: bloodos.type.Face, mface: bloodos.type.Face) -> i64 {
-    let toks = line_toks(line)
-    let size: u64 = 16
-    let w: i64 = 0
-    for tk in toks {
-        let tf = if tk.style == .Code { mface }
-            else if tk.style == .Bold { bloodos.type.style_face(face, bloodos.type.Style.Bold) }
-            else { face }
-        if tk.sb { w += bloodos.type.width(tf, " ", size).to_i64() }
-        w += bloodos.type.width(tf, tk.text, size).to_i64()
-    }
-    w
-}
-
-/// Lays out a buffered table with the TrueType faces: columns of measured
-/// widths, lines as high as the face's own, and the same fallback of one cell
-/// after another when the table is too wide.
-priv fn table_px(mut s: St, move t: TBuf, ncols: u64, face: bloodos.type.Face, mface: bloodos.type.Face) {
-    let line_h = match s.fonts.sans {
-        .Some(f) => { let m = bloodos.type.metrics(f, 16); m.ascent + m.descent }
-        .None => 20,
-    }
-    // The widest single-column cell of each column decides its width.
-    let nat: Vec<i64> = Vec.new()
-    for _ in 0..ncols { nat.push(0) }
-    for row in t.rows {
-        let c: u64 = 0
-        for cell in row {
-            if c < ncols {
-                if cell.span == 1 {
-                    let w: i64 = 0
-                    for line in cell.lines {
-                        let lw = line_px(line, face, mface)
-                        if lw > w { w = lw }
-                    }
-                    if w > nat[c] { nat[c] = w }
-                }
-                c += cell.span
-            }
-        }
-    }
-    let total: i64 = 16 * (ncols - 1).to_i64()
-    for i in 0..ncols { total += nat[i] }
-    let avail: i64 = s.right - t.base_x
-    if total <= avail {
-        // Column positions in pixels from the table's left edge.
-        let col_x: Vec<i64> = Vec.new()
-        let x: i64 = 0
-        for i in 0..ncols {
-            col_x.push(x)
-            x += nat[i] + 16
-        }
-        let right_all = s.right
-        let y = t.base_y
-        for row in t.rows {
-            if row.len() == 0 { continue }
-            let row_lines: u64 = 0
-            let c: u64 = 0
-            for cell in row {
-                if c >= ncols { break }
-                let span = std.num.min(cell.span, ncols - c)
-                let x0 = t.base_x + col_x[c]
-                let x_end = if c + span >= ncols { right_all } else { t.base_x + col_x[c + span] }
-                let cy = y
-                let cell_lines: u64 = 0
-                for line in cell.lines {
-                    let toks = line_toks(line)
-                    if toks.len() == 0 {
-                        // A blank line inside the cell still takes a row.
-                        cy += line_h
-                        cell_lines += 1
-                        continue
-                    }
-                    let y_before = cy
-                    cy = put_toks_px(mut s, toks, x0, cy, x_end, face, mface, line_h).0
-                    cell_lines += ((cy - y_before) / line_h).to_u64() + 1
-                    cy += line_h
-                }
-                if cell_lines > row_lines { row_lines = cell_lines }
-                c += span
-            }
-            if row_lines > 0 { y += row_lines.to_i64() * line_h }
-        }
-        s.y = y
-        s.x = t.base_x
-        s.line_has_text = false
-        s.pending_space = false
-        return
-    }
-    // Too wide: one cell after another, the table gap between them.
-    let right = s.right
-    let x = t.base_x
-    let y = t.base_y
-    for row in t.rows {
-        if row.len() == 0 { continue }
-        // Every row starts at the table's left edge.
-        x = t.base_x
-        let placed = false
-        let first = true
-        for cell in row {
-            if !first {
-                if x + 16 > right { y += line_h; x = t.base_x }
-                x += 16
-            }
-            first = false
-            let row_idx: u64 = 0
-            for line in cell.lines {
-                // Each line of a cell starts below the one before it.
-                if row_idx > 0 {
-                    y += line_h
-                    x = t.base_x
-                }
-                row_idx += 1
-                let toks = line_toks(line)
-                if toks.len() == 0 { continue }
-                let r = put_toks_px(mut s, toks, x, y, right, face, mface, line_h)
-                y = r.0
-                x = r.1
-                placed = true
-            }
-        }
-        // A row that placed something is followed by a break; an empty one is not.
-        if placed { y += line_h }
-    }
-    s.y = y
-    s.x = t.base_x
-    s.line_has_text = false
-    s.pending_space = false
-}
-
-/// Lays out the top buffered table: its columns line up when the table fits the
-/// width, and one cell after another when it does not. A table nested inside
-/// another table's cell becomes lines of that cell instead.
-priv fn finish_table(mut s: St) {
-    let empty = TBuf { base_x: 0, base_y: 0, rows: Vec.new(), row: Vec.new() }
-    let t = s.tbls.pop() ?? empty
-    // The row still open at the end tag, or at the end of the page, is the last.
-    if t.row.len() > 0 {
-        t.rows.push(t.row.clone())
-        t.row.clear()
-    }
-    // A nested table joins the enclosing cell as lines of its own.
-    if s.tbls.len() > 0 {
-        let ti = s.tbls.len() - 1
-        if s.tbls[ti].row.len() > 0 {
-            let ri = s.tbls[ti].row.len() - 1
-            for row in t.rows {
-                if row.len() == 0 { continue }
-                // One line per row: the cells, separated by the table gap.
-                let segs: Vec<Seg> = Vec.new()
-                let first = true
-                for cell in row {
-                    if !first { segs.push(Seg { text: "  ", style: .Normal, link: -1 }) }
-                    first = false
-                    for line in cell.lines {
-                        for seg in line.segs {
-                            segs.push(Seg { text: seg.text.clone(), style: seg.style, link: seg.link })
-                        }
-                    }
-                }
-                if segs.len() > 0 { s.tbls[ti].row[ri].lines.push(CellLine { segs }) }
-            }
-            return
-        }
-        // No cell open: the nested cells join the current row.
-        for row in t.rows {
-            for cell in row {
-                s.tbls[ti].row.push(TCell { span: cell.span, lines: cell.lines.clone() })
-            }
-        }
-        return
-    }
-    // The widest single-column cell of each column decides its width.
-    let ncols: u64 = 0
-    for row in t.rows {
-        let cols: u64 = 0
-        for cell in row { cols += cell.span }
-        if cols > ncols { ncols = cols }
-    }
-    if ncols == 0 { return }
-    // The last cell of a short row reaches the right edge, as a colspan would.
-    let nr = t.rows.len()
-    let ridx: u64 = 0
-    while ridx < nr {
-        let ncells = t.rows[ridx].len()
-        if ncells > 0 {
-            let cols: u64 = 0
-            for cell in t.rows[ridx] { cols += cell.span }
-            if cols < ncols { t.rows[ridx][ncells - 1].span += ncols - cols }
-        }
-        ridx += 1
-    }
-    // With faces the table is measured and placed in pixels; without them,
-    // in the old characters of eight pixels.
-    if s.fonts.on() {
-        match s.fonts.sans.clone() {
-            .Some(sf) => {
-                let mf = match s.fonts.mono.clone() { .Some(m) => m, .None => sf.clone() }
-                table_px(mut s, t, ncols, sf, mf)
-                return
-            }
-            .None => {}
-        }
-    }
-    let nat: Vec<u64> = Vec.new()
-    for _ in 0..ncols { nat.push(0) }
-    for row in t.rows {
-        let c: u64 = 0
-        for cell in row {
-            if c < ncols {
-                if cell.span == 1 {
-                    let w: u64 = 0
-                    for line in cell.lines {
-                        let lw = line_chars(line)
-                        if lw > w { w = lw }
-                    }
-                    if w > nat[c] { nat[c] = w }
-                }
-                c += cell.span
-            }
-        }
-    }
-    let total: u64 = 2 * (ncols - 1)
-    for i in 0..ncols { total += nat[i] }
-
-    let avail: i64 = (s.width - t.base_x - RIGHT_MARGIN) / 8
-    if total.to_i64() <= avail {
-        // Column positions in pixels from the table's left edge.
-        let col_x: Vec<i64> = Vec.new()
-        let x: i64 = 0
-        for i in 0..ncols {
-            col_x.push(x)
-            x += nat[i].to_i64() * 8 + 16
-        }
-        let right_all = s.width - RIGHT_MARGIN
-        let y = t.base_y
-        for row in t.rows {
-            if row.len() == 0 { continue }
-            let row_lines: u64 = 0
-            let c: u64 = 0
-            for cell in row {
-                if c >= ncols { break }
-                let span = std.num.min(cell.span, ncols - c)
-                let x0 = t.base_x + col_x[c]
-                let x_end = if c + span >= ncols { right_all } else { t.base_x + col_x[c + span] }
-                let cy = y
-                let cell_lines: u64 = 0
-                for line in cell.lines {
-                    let toks = line_toks(line)
-                    if toks.len() == 0 {
-                        // A blank line inside the cell still takes a row.
-                        cy += 20
-                        cell_lines += 1
-                        continue
-                    }
-                    let y_before = cy
-                    cy = put_toks(mut s, toks, x0, cy, x_end).0
-                    cell_lines += ((cy - y_before) / 20).to_u64() + 1
-                    cy += 20
-                }
-                if cell_lines > row_lines { row_lines = cell_lines }
-                c += span
-            }
-            if row_lines > 0 { y += row_lines.to_i64() * 20 }
-        }
-        s.y = y
-        s.x = t.base_x
-        s.line_has_text = false
-        s.pending_space = false
-        return
-    }
-    // Too wide: one cell after another, two spaces between them.
-    let right = s.width - RIGHT_MARGIN
-    let x = t.base_x
-    let y = t.base_y
-    for row in t.rows {
-        if row.len() == 0 { continue }
-        // Every row starts at the table's left edge.
-        x = t.base_x
-        let placed = false
-        let first = true
-        for cell in row {
-            if !first {
-                if x + 16 > right { y += 20; x = t.base_x }
-                x += 16
-            }
-            first = false
-            let row_idx: u64 = 0
-            for line in cell.lines {
-                // Each line of a cell starts below the one before it.
-                if row_idx > 0 {
-                    y += 20
-                    x = t.base_x
-                }
-                row_idx += 1
-                let toks = line_toks(line)
-                if toks.len() == 0 { continue }
-                let r = put_toks(mut s, toks, x, y, right)
-                y = r.0
-                x = r.1
-                placed = true
-            }
-        }
-        // A row that placed something is followed by a break; an empty one is not.
-        if placed { y += 20 }
-    }
-    s.y = y
-    s.x = t.base_x
-    s.line_has_text = false
-    s.pending_space = false
-}
-
-// ---------------------------------------------------------------- compact lists
-
-/// The bullet or number for a new <li>, and where it goes; the list's counter
-/// advances. Returns the bullet and its x.
-priv fn next_bullet(mut s: St) -> (str, i64) {
-    // A round bullet with the faces; the pixel font has none, so a star.
-    let bullet = if !s.fonts.on() { "*" }
-        else if s.comp.bullet == 1 { "\u{25CB}" }
-        else if s.comp.bullet == 2 { "\u{25AA}" }
-        else { "\u{2022}" }
-    let list_found = false
-    for k in 0..s.stack.len() {
-        let j = s.stack.len() - 1 - k
-        let c = s.stack[j]
-        if c.name == "ul" || c.name == "ol" {
-            list_found = true
-            if c.name == "ol" {
-                let nb = std.bytes.Bytes.new()
-                nb.push_u64(c.list_count + 1)
-                nb.push_str(".")
-                bullet = nb.to_str() ?? "?"
-                s.stack[j].list_count += 1
-            }
-            break
-        }
-    }
-    if !list_found && s.indent < 24 { s.indent += 24 }
-    // The number's own width: measured with the faces, eight pixels a
-    // character with the pixel font.
-    let bwid: i64 = if s.fonts.on() {
-        match s.fonts.sans { .Some(f) => bloodos.type.width(f, bullet, 16).to_i64(), .None => char_count(bullet).to_i64() * 8 }
-    } else { char_count(bullet).to_i64() * 8 }
-    let bx: i64 = if list_found && bwid > 8 {
-        // A number: right-aligned, eight pixels before the text.
-        let left = s.indent.to_i64() - 8 - bwid
-        if left < 0 { 0 } else { left }
-    } else if s.indent >= 24 { (s.indent - 24).to_i64() } else { 0 }
-    (bullet, bx)
-}
-
-/// Puts the bullet of an ordinary list item at the current position; a list
-/// whose style is none gets no bullet at all.
-priv fn push_bullet(mut s: St, style: Style) {
-    if s.comp.bullet == 3 { s.x = s.indent.to_i64(); return }
-    let (bullet, bx) = next_bullet(mut s)
-    s.x = s.indent.to_i64()
-    push_item(mut s, bx, s.y, bullet, style, 1, -1)
-}
-
-/// Ends the open compact-li candidacy: the bullet and the buffered text go out
-/// as an ordinary list item.
-priv fn cancel_compact(mut s: St) {
-    let t = s.cl_text.to_str() ?? ""
-    s.cl_active = false
-    s.cl_text.clear()
-    s.cl_items = 0
-    flush_line(mut s)
-    push_bullet(mut s, .Normal)
-    flush_text(mut s, t)
-}
-
-/// Decides the open compact <li>: one short link and nothing else goes on one
-/// line with its neighbours; anything else is an ordinary bulleted item.
-priv fn evaluate_compact(mut s: St) {
-    let ok = s.cl_links == 1 && s.cl_in_link == 0 && s.cl_out_text == 0
-        && s.cl_in_text > 0 && s.cl_in_text <= 32
-    let t = s.cl_text.to_str() ?? ""
-    let t = t.trim()
-    s.cl_active = false
-    s.cl_text.clear()
-    if ok {
-        // A line that already holds other content starts fresh.
-        if s.line_has_text && s.cl_items == 0 {
-            end_line(mut s)
-            s.x = s.indent.to_i64()
-        }
-        // The separator is plain text; only the link keeps its style.
-        if s.cl_items > 0 { emit_word(mut s, "|", true) }
-        let saved = s.link_idx
-        s.link_idx = s.cl_link_idx
-        emit_word(mut s, t.clone(), s.line_has_text)
-        s.link_idx = saved
-        s.cl_items += 1
-        return
-    }
-    // Not one short link: an ordinary item on a line of its own.
-    flush_line(mut s)
-    s.cl_items = 0
-    push_bullet(mut s, .Normal)
-    flush_text(mut s, t)
-}
 
 // ---------------------------------------------------------------- parser
 
@@ -2289,918 +1012,62 @@ priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
     end
 }
 
-/// What the parser keeps from a tag's attributes.
-priv struct Attrs {
-    href: str,
-    has_href: bool,
-    alt: str,
-    has_alt: bool,
-    src: str,
-    has_src: bool,
-    hidden: bool,
-    /// The raw `style` attribute, cut to a sane length.
-    style_attr: str,
-    colspan: u64,
-    size: u64,
-    type_name: str,
-    id: str,
-    name: str,
-    class: str,
-    width: u64,
-    height: u64,
-    for_attr: str,
-    has_popup: bool,
-    value: str,
-    has_value: bool,
-    checked: bool,
-    action: str,
-    method: str,
-    rows: u64,
-    cols: u64,
-    start: i64 = 1,
-}
 
-/// A decimal attribute value clamped to lo..hi; 0 when it is not one.
-priv fn attr_num(value: str, lo: u64, hi: u64) -> u64 {
-    let n = try { std.num.parse_u64(value)? } catch { _ => 0 }
-    if n < lo { lo } else { if n > hi { hi } else { n } }
-}
+// ---------------------------------------------------------------- render
 
-/// Lowercases `s`.
-priv fn lower_of(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
-    }
-    b.to_str() ?? ""
-}
-
-/// The page's style sheet: every `<style>` block, parsed for a viewport of
-/// `width`, with the browser's own default heading sizes in front, so the
-/// page's rules always win over them.
-priv fn sheet_scan(html: [u8], start: u64, end: u64, width: i64) -> bloodos.css.Sheet {
-    let body = std.bytes.Bytes.new()
-    body.push_str("h1{font-size:2em}h2{font-size:1.5em}h3{font-size:1.17em}h4{font-size:1em}h5{font-size:0.83em}h6{font-size:0.67em}")
-    let n = if end < html.len() { end } else { html.len() }
-    let i = start
-    while i + 6 <= n {
-        if html[i] == '<' && tag_name_is(html, i + 1, n, "style") {
-            let gt = skip_to_gt(html, i + 1, n)
-            let close = find_raw_end(html, gt, n, "style")
-            for k in gt..close { body.push_byte(html[k]) }
-            i = skip_to_gt(html, close, n)
-            continue
-        }
-        i += 1
-    }
-    bloodos.css.parse(body.to_str() ?? "", width)
-}
-
-/// The style one element computes: the declarations the sheet matches it for
-/// and its own style attribute, over the style of the element it sits in.
-priv fn compute_comp(mut s: St, name: str, a: Attrs) -> bloodos.css.Computed {
-    let anc: Vec<(str, str, str)> = Vec.new()
-    if bloodos.css.Sheet.needs_anc(s.sheet) {
-        for c in s.stack { anc.push((c.name.clone(), c.cls.clone(), c.id.clone())) }
-    }
-    let (sheet_decls, left) = bloodos.css.decls_for(s.sheet, name, a.class, a.id, anc.view_of(), s.budget)
-    s.budget = left
-    let all_decls: Vec<bloodos.css.Decl> = sheet_decls
-    if a.style_attr.len() > 0 {
-        for d in bloodos.css.parse_decls(a.style_attr) { all_decls.push(d.clone()) }
-    }
-    let ppx = if s.comp.font_px > 0 { s.comp.font_px } else { 16 }
-    bloodos.css.apply(all_decls, s.comp, ppx, std.num.max((s.right - s.x).to_u64(), 1), s.vp_w, s.vp_h)
-}
-
-/// Parses one attribute of an open tag into `a` and returns the position after
-/// it. The first occurrence of each attribute wins.
-priv fn parse_attr(html: [u8], from: u64, end: u64, mut a: Attrs, cs: u64) -> u64 {
-    let i = from
-    // Attribute name.
-    let start = i
-    while i < end {
-        let c = html[i]
-        if is_ws(c) || c == '=' || c == '>' || c == '/' { break }
-        i += 1
-    }
-    if i == start {
-        // Not a name (stray '=' or '/'): step over one byte so the loop always moves.
-        return start + 1
-    }
-    let aname = lower_slice(html, start, i)
-    // Skip white space before '='.
-    let j = i
-    while j < end && is_ws(html[j]) { j += 1 }
-    let value: str = ""
-    if j < end && html[j] == '=' {
-        j += 1
-        while j < end && is_ws(html[j]) { j += 1 }
-        if j < end && (html[j] == 34 || html[j] == 39) {
-            let quote = html[j]
-            j += 1
-            let vstart = j
-            while j < end && html[j] != quote { j += 1 }
-            value = decode_run(html, vstart, j, cs)
-            if j < end { j += 1 }
-        } else {
-            let vstart = j
-            while j < end && !is_ws(html[j]) && html[j] != '>' { j += 1 }
-            value = decode_run(html, vstart, j, cs)
-        }
-    }
-    if aname == "href" && !a.has_href { a.href = value.clone(); a.has_href = true }
-    if aname == "src" && !a.has_src { a.src = value.clone(); a.has_src = true }
-    if aname == "alt" && !a.has_alt { a.alt = value.clone(); a.has_alt = true }
-    if aname == "hidden" { a.hidden = true }
-    if aname == "style" && a.style_attr.len() == 0 {
-        let cut = value.floor_char_boundary(std.num.min(value.len(), 1000))
-        a.style_attr = value[0..cut].clone()
-    }
-    if aname == "colspan" { a.colspan = attr_num(value, 1, 8) }
-    if aname == "size" { a.size = attr_num(value, 0, 40) }
-    if aname == "id" && a.id.len() == 0 { a.id = value.clone() }
-    if aname == "name" && a.name.len() == 0 { a.name = value.clone() }
-    if aname == "class" && a.class.len() == 0 { a.class = value.clone() }
-    if aname == "width" { a.width = attr_num(value, 0, MAX_DIM) }
-    if aname == "height" { a.height = attr_num(value, 0, MAX_DIM) }
-    if aname == "for" && a.for_attr.len() == 0 { a.for_attr = value.clone() }
-    if aname == "value" && !a.has_value { a.value = value.clone(); a.has_value = true }
-    if aname == "checked" || aname == "selected" { a.checked = true }
-    if aname == "action" && a.action.len() == 0 { a.action = value.clone() }
-    if aname == "method" && a.method.len() == 0 { a.method = value.clone() }
-    if aname == "rows" && a.rows == 0 { a.rows = attr_num(value, 0, MAX_ROWS) }
-    if aname == "start" {
-        let n = try { std.num.parse_i64(value)? } catch { _ => 1 }
-        a.start = if n < -1000 { -1000 } else { if n > 100000 { 100000 } else { n } }
-    }
-    if aname == "cols" && a.cols == 0 { a.cols = attr_num(value, 0, MAX_COLS) }
-    if aname == "aria-haspopup" { a.has_popup = true }
-    if aname == "type" {
-        // Lowercased, for comparing with "hidden" and friends.
-        let nb = std.bytes.Bytes.new()
-        for k in 0..std.num.min(value.len(), 12) {
-            let c = value.byte(k)
-            nb.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
-        }
-        a.type_name = nb.to_str() ?? ""
-    }
-    i = j
-    i
-}
-
-/// Handles an end tag `</name>`: pops the stack up to and including the matching
-/// open element. Stray end tags are ignored.
-priv fn close_element(mut s: St, name: str) {
-    // Scan from the top: the innermost match is the one that closes.
-    let found = false
-    let idx: u64 = 0
-    for k in 0..s.stack.len() {
-        let j = s.stack.len() - 1 - k
-        if s.stack[j].name == name { found = true; idx = j; break }
-    }
-    if !found { return }
-    // Walk the popped elements from the top down, undoing their state.
-    let popped_bottom: u64 = 0
-    let popped_line_break = false
-    let n_pop = s.stack.len() - idx
-    let table_seen = false
-    let table_tag: u64 = NO_TBL
-    // The backgrounds and borders of the popped blocks, outermost first when
-    // they are filed with the page.
-    let decos: Vec<BoxDeco> = Vec.new()
-    for k in 0..n_pop {
-        let j = s.stack.len() - 1 - k
-        if s.stack[j].line_break { close_block(mut s); popped_line_break = true }
-        // The bottom padding ends the content above the margin below.
-        if s.stack[j].comp.pb > 0 { s.y += std.num.min(s.stack[j].comp.pb, 100000) }
-        if s.stack[j].bottom_margin > popped_bottom { popped_bottom = s.stack[j].bottom_margin }
-        if s.stack[j].is_pre { s.pre_depth -= 1 }
-        if s.stack[j].is_skip { s.skip_depth -= 1 }
-        if s.stack[j].bold { s.bold_depth -= 1 }
-        if s.stack[j].italic { s.italic_depth -= 1 }
-        if s.stack[j].code { s.code_depth -= 1 }
-        // A block with a background or a border leaves its box behind.
-        let pc = s.stack[j]
-        if pc.is_block && (pc.comp.bg != bloodos.css.NO_COLOR || pc.comp.border_w > 0) && decos.len() < MAX_BOXES {
-            let pl = std.num.max(pc.comp.pl, 0)
-            let pr = std.num.max(pc.comp.pr, 0)
-            let pt = std.num.max(pc.comp.pt_, 0)
-            let pb = std.num.max(pc.comp.pb, 0)
-            let bw = pc.comp.border_w.to_i64()
-            let w = (pc.own_right - pc.open_x) + pl + pr + 2 * bw
-            let h = (s.y - pc.open_y) + pt + pb + 2 * bw
-            if w > 0 && h > 0 {
-                decos.push(BoxDeco { x: pc.open_x - pl - bw, y: pc.open_y - pt - bw, w: w, h: h, bg: pc.comp.bg, border_col: pc.comp.border_col, border_w: pc.comp.border_w })
-            }
-        }
-        if s.stack[j].heading > 0 { s.heading = s.stack[j].prev_heading }
-        if s.stack[j].link >= 0 { s.link_idx = s.stack[j].prev_link }
-        if s.stack[j].name == "title" {
-            // Only a title that was actually capturing marks the page title done.
-            if s.in_title { s.title_done = true }
-            s.in_title = false
-        }
-        if s.stack[j].name == "head" { s.in_head = false }
-        if s.stack[j].name == "tr" { s.cells_in_row = s.stack[j].prev_cells }
-        // Compact-li bookkeeping: a counted link stops being counted.
-        if s.stack[j].cl_link && s.cl_in_link > 0 { s.cl_in_link -= 1 }
-        // A closed <button> shows its buffered text as [ Text ], or fills in the
-        // box the form gave it.
-        if s.stack[j].is_button {
-            s.btn_depth -= 1
-            if s.btn_depth == 0 {
-                let bt = s.btn_buf.to_str() ?? ""
-                s.btn_buf.clear()
-                let label = bt.trim()
-                let at = s.btn_field
-                if at >= 0 && at.to_u64() < s.fields.len() {
-                    let w = std.num.max(label.len().to_i64() * 8 + 16, 48)
-                    s.fields[at.to_u64()].value = label
-                    s.fields[at.to_u64()].w = w
-                    s.btn_field = -1
-                } else {
-                    flush_run(mut s, "[ ${label} ]")
-                }
-            }
-        }
-        // Buffered tables: a row is filed when it ends, and the innermost table
-        // that closes is laid out once everything above it is undone.
-        if s.stack[j].name == "tr" && s.tbls.len() > 0 { push_row(mut s) }
-        if s.stack[j].name == "table" {
-            if !table_seen { table_seen = true; table_tag = s.stack[j].tbl_tag }
-            if s.tbls.len() > 0 { push_row(mut s) }
-        }
-        // The compact <li> decides its fate when it closes.
-        if s.stack[j].compact && s.cl_active { evaluate_compact(mut s) }
-        // A closed <form> takes its fields out of the page's flow.
-        if s.stack[j].name == "form" && s.in_form >= 0 { s.in_form = -1 }
-    }
-    s.stack.truncate(idx)
-    // The boxes of the popped blocks go to the page, outermost first.
-    for k in 0..decos.len() {
-        s.boxes.push(decos[decos.len() - 1 - k])
-    }
-    // The table that closed is laid out, unless it was never buffered.
-    if table_seen && table_tag != NO_TBL {
-        while s.tbls.len() > 0 && s.tbls.len() - 1 >= table_tag { finish_table(mut s) }
-    }
-    // Collapsed margins: keep the larger of the new and the still-pending bottom.
-    s.last_bottom = std.num.max(popped_bottom, s.last_bottom)
-    if s.stack.len() > 0 {
-        let tc = s.stack[s.stack.len() - 1]
-        s.indent = tc.indent
-        s.comp = tc.comp
-        s.inline_bg = if tc.is_block { bloodos.css.NO_COLOR } else { tc.comp.bg }
-        s.right = tc.own_right
-    } else {
-        s.indent = s.base_indent
-        s.comp = bloodos.css.Computed.base()
-        s.inline_bg = bloodos.css.NO_COLOR
-        s.right = s.right0
-    }
-    // fresh reflects the innermost remaining block; with none left, content decides.
-    let found_block = false
-    s.fresh = true
-    for k in 0..s.stack.len() {
-        let j = s.stack.len() - 1 - k
-        if s.stack[j].is_block { s.fresh = s.stack[j].fresh; found_block = true; break }
-    }
-    if !found_block && s.ever_content { s.fresh = false }
-    if popped_line_break { s.x = s.indent.to_i64(); s.line_i0 = s.items.len(); s.line_x0 = s.x }
-}
-
-/// Handles an open tag: void elements, raw text, skipped elements, blocks and inline formatting.
-priv fn open_element(mut s: St, html: [u8], from: u64, end: u64, move name: str) -> u64 {
-    let i = from
-    // Attributes.
-    let a = Attrs { href: "", has_href: false, src: "", has_src: false, alt: "", has_alt: false, hidden: false, style_attr: "", colspan: 1, size: 0, type_name: "", id: "", name: "", class: "", width: 0, height: 0, for_attr: "", has_popup: false, value: "", has_value: false, checked: false, action: "", method: "", rows: 0, cols: 0 }
-    while i < end {
-        // Skip white space and '/'.
-        while i < end && (is_ws(html[i]) || html[i] == '/') { i += 1 }
-        if i >= end || html[i] == '>' { i += 1; break }
-        let before = i
-        i = parse_attr(html, i, end, mut a, s.charset)
-        if i == before { i = before + 1 }
-    }
-    // The style this element computes: the declarations that match it, over
-    // the style of the element it sits in. Its own style attribute comes
-    // last, so it wins over the sheet.
-    let comp = compute_comp(mut s, name, a)
-    // The hidden attribute, display:none, and hidden inputs show nothing.
-    let hidden = a.hidden || (name == "input" && a.type_name == "hidden") || comp.display == 1
-    // A <form> opens: everything until its end tag is a field of it. A page with
-    // more forms than MAX_FORMS keeps the fields of the ones it did keep.
-    if name == "form" {
-        if s.forms.len() < MAX_FORMS {
-            let m = lower_of(a.method)
-            let method = if m == "post" { "POST" } else { "GET" }
-            s.forms.push(Form { action: a.action.clone(), method: method })
-            s.in_form = (s.forms.len() - 1).to_i64()
-        } else { s.in_form = -1 }
-    }
-    // An id or a name is an anchor: where it sits now is where #part scrolls to.
-    if s.anchors.len() < MAX_ANCHORS {
-        if a.id.len() > 0 { s.anchors.push((a.id.clone(), s.y)) }
-        else if a.name.len() > 0 { s.anchors.push((a.name.clone(), s.y)) }
-    }
-    // A "skip to content" link, the first one in the page, is dropped; so is a
-    // label whose only field is a check box the page uses to open a menu.
-    let drop = false
-    if name == "a" && !s.saw_anchor {
-        s.saw_anchor = true
-        if s.drop_first && a.href.starts_with("#") { drop = true }
-    }
-    if name == "label" && a.for_attr.len() > 0 && s.menu_boxes.contains(a.for_attr.clone()) { drop = true }
-    // A hidden field of a form is part of the form even though nothing is drawn
-    // for it, so it is recorded before the hidden elements are skipped.
-    if name == "input" && a.type_name == "hidden" {
-        push_field(mut s, .Hidden, a.name.clone(), a.value.clone(), false, 0, 0, Vec.new(), 0)
-    }
-    // Void elements never open.
-    if is_void_name(name) {
-        if !hidden {
-            if name == "br" {
-                if s.tbls.len() > 0 && s.tbls[s.tbls.len() - 1].row.len() > 0 {
-                    // A break inside a buffered table starts a new line in the cell.
-                    let ti = s.tbls.len() - 1
-                    let ri = s.tbls[ti].row.len() - 1
-                    s.tbls[ti].row[ri].lines.push(CellLine { segs: Vec.new() })
-                } else {
-                    // Every br ends a line, so two br's leave a blank one.
-                    end_line(mut s)
-                    s.x = s.indent.to_i64()
-                    s.line_i0 = s.items.len()
-                    s.line_x0 = s.x
-                }
-                s.cl_items = 0
-                s.pending_space = false
-            } else if name == "hr" {
-                open_block(mut s, 8, 8, 0)
-                take_pending(mut s)
-                if s.rules.len() < MAX_RULES && s.tbls.len() == 0 {
-                    let w = s.right - s.indent.to_i64()
-                    if w < 0 { w = 0 }
-                    s.rules.push(Rule { x: s.indent.to_i64(), y: s.y + 8, w })
-                    note_content(mut s, false)
-                }
-                s.y += 20
-                s.x = s.indent.to_i64()
-                s.cl_items = 0
-                s.pending_space = false
-            } else if name == "img" {
-                take_pending(mut s)
-                let label = a.alt
-                // The size the window loaded, else the width and height
-                // attributes, else the alt text between brackets.
-                let sw: u64 = 0
-                let sh: u64 = 0
-                for sz in s.sizes {
-                    if src_match(sz.0, a.src) { sw = sz.1; sh = sz.2; break }
-                }
-                if sw == 0 && sh == 0 { sw = a.width; sh = a.height }
-                if sw > MAX_DIM { sw = MAX_DIM }
-                if sh > MAX_DIM { sh = MAX_DIM }
-                if sw == 1 && sh == 1 {
-                    // A tracking pixel: nothing at all.
-                } else if a.src.len() > 0 && sw == 0 && s.images.len() < MAX_PICS {
-                    // No size yet: the alt text stands where the picture would
-                    // be, and the picture is recorded with no room, so the
-                    // window knows to fetch it and lay the page out again.
-                    if label.len() > 0 {
-                        let nb = std.bytes.Bytes.new()
-                        nb.push_str("[")
-                        nb.push_str(label)
-                        nb.push_str("]")
-                        flush_run(mut s, nb.to_str() ?? "")
-                    }
-                    s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.x, y: s.y, w: 0, h: 0, link: s.link_idx })
-                } else if sw > 0 && sh > 0 && s.images.len() < MAX_PICS {
-                    // Scaled down to the page width, proportions kept.
-                    let avail = s.right - s.x
-                    let pw: i64 = if sw.to_i64() > avail { avail } else { sw.to_i64() }
-                    let ph: i64 = if sw.to_i64() > avail { (sh.to_i64() * avail) / sw.to_i64() } else { sh.to_i64() }
-                    let (pw, ph) = if ph > MAX_PIC_H { ((pw * MAX_PIC_H) / ph, MAX_PIC_H) } else { (pw, ph) }
-                    if pw > avail / 2 || ph > 4 * 20 {
-                        // Wider than half the page, or taller than a few lines:
-                        // the text continues below it, not over it.
-                        flush_line(mut s)
-                        s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.indent.to_i64(), y: s.y, w: pw, h: ph, link: s.link_idx })
-                        s.y += ph + 8
-                        s.x = s.indent.to_i64()
-                    } else {
-                        // Small: it sits in the line, and the line is as high
-                        // as the tallest picture on it.
-                        s.images.push(Picture { src: a.src.clone(), alt: label.clone(), x: s.x, y: s.y, w: pw, h: ph, link: s.link_idx })
-                        s.x += pw + 8
-                        if ph.to_u64() > s.line_pic_h { s.line_pic_h = ph.to_u64() }
-                        s.line_has_text = true
-                    }
-                    s.pending_space = false
-                } else if label.len() > 0 {
-                    let nb = std.bytes.Bytes.new()
-                    nb.push_str("[")
-                    nb.push_str(label)
-                    nb.push_str("]")
-                    flush_run(mut s, nb.to_str() ?? "")
-                }
-                        } else if name == "input" {
-                // A field is a box the window draws and the reader types in. A
-                // hidden one is sent with the form and drawn nowhere, and a
-                // check box a menu uses to open shows nothing either.
-                let kind = field_kind(a.type_name)
-                if kind == .Checkbox || kind == .Radio {
-                    if a.has_popup || a.class.contains("dropdown") || a.class.contains("menu") {
-                        if a.id.len() > 0 { s.menu_boxes.push(a.id.clone()) }
-                    } else {
-                        let val = if a.has_value { a.value.clone() } else { "on" }
-                        push_field(mut s, kind, a.name.clone(), val, a.checked, 0, field_h(s, kind, 0), Vec.new(), 0)
-                    }
-                } else if kind == .Submit || kind == .Button {
-                    let val = if a.has_value { a.value.clone() } else { if kind == .Submit { "Submit" } else { "Button" } }
-                    push_field(mut s, kind, a.name.clone(), val, false, val.len().to_i64(), field_h(s, kind, 0), Vec.new(), 0)
-                } else {
-                    let n = if a.size > 0 { if a.size > 30 { 30 } else { a.size } } else { 20 }
-                    push_field(mut s, kind, a.name.clone(), a.value.clone(), false, n.to_i64(), field_h(s, kind, 0), Vec.new(), 0)
-                }
-            }
-        }
-        return i
-    }
-    // A <textarea> holds the text between its tags, as many lines as it asks
-    // for, and a <select> shows the option that is chosen; neither shows what it
-    // holds as the text of the page.
-    if name == "textarea" || name == "select" {
-        let gt = skip_to_gt(html, i - 1, end)
-        if name == "textarea" {
-            let stop = raw_between(html, gt, end, name)
-            let val = decode_run(html, gt, stop, s.charset).trim()
-            let cols = if a.cols > 0 { a.cols } else { 20 }
-            push_field(mut s, .TextArea, a.name.clone(), val, false, cols.to_i64(), field_h(s, .TextArea, a.rows), Vec.new(), 0)
-            i = if stop < end { skip_to_gt(html, stop, end) } else { end }
-            return i
-        }
-        // A <select> ends at its </select>, wherever its options do.
-        let (opts, chosen, stop) = select_options(html, gt, end, s.charset)
-        let at = if chosen >= 0 { chosen.to_u64() } else { 0 }
-        let wide = 0i64
-        for o in opts { if o.0.len().to_i64() > wide { wide = o.0.len().to_i64() } }
-        push_field(mut s, .Select, a.name.clone(), "", false, wide, field_h(s, .Select, 0), opts, at)
-        i = if stop < end { skip_to_gt(html, stop, end) } else { end }
-        return i
-    }
-    // Raw text: script and style swallow everything up to their end tag.
-    if is_raw_name(name) {
-        let raw_end = find_raw_end(html, i, end, name)
-        // Skip past the end tag itself.
-        i = skip_to_gt(html, raw_end, end)
-        return i
-    }
-    // An unclosed head ends when body or any visible element starts.
-    // A close in any of these places restores the style of the element below,
-    // so the style computed above -- over the style of the element this one
-    // came to replace -- is computed again after them.
-    let style_closed = false
-    if s.in_head && name != "head" && !is_head_element(name) { close_element(mut s, "head"); style_closed = true }
-    // A block inside a compact-li candidate ends the candidacy: the buffered
-    // text becomes an ordinary list item's content.
-    if s.cl_active && is_block_name(name) { cancel_compact(mut s) }
-    // Implied closing: missing end tags are normal HTML. A new block closes an
-    // open p; li, dt/dd, tr and td/th close their siblings. The search scans
-    // from the top and never crosses an enclosing boundary.
-    if is_block_name(name) && name != "td" && name != "th" && name != "li" {
-        let hit = false
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bname = s.stack[j].name
-            if bname == "p" { hit = true; break }
-            if is_boundary(bname) { break }
-        }
-        if hit { close_element(mut s, "p") ; style_closed = true }
-    }
-    if name == "li" {
-        let hit_name: str = ""
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bname = s.stack[j].name
-            if bname == "li" { hit_name = bname.clone(); break }
-            if is_boundary(bname) { break }
-        }
-        if hit_name.len() > 0 { close_element(mut s, hit_name); style_closed = true }
-    }
-    if name == "dt" || name == "dd" {
-        let hit_name: str = ""
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bname = s.stack[j].name
-            if bname == "dt" || bname == "dd" { hit_name = bname.clone(); break }
-            if is_boundary(bname) { break }
-        }
-        if hit_name.len() > 0 { close_element(mut s, hit_name); style_closed = true }
-    }
-    if name == "tr" {
-        let hit = false
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bname = s.stack[j].name
-            if bname == "tr" { hit = true; break }
-            if is_boundary(bname) { break }
-        }
-        if hit { close_element(mut s, "tr") ; style_closed = true }
-    }
-    if name == "td" || name == "th" {
-        let hit_name: str = ""
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bname = s.stack[j].name
-            if bname == "td" || bname == "th" { hit_name = bname.clone(); break }
-            if is_boundary(bname) { break }
-        }
-        if hit_name.len() > 0 { close_element(mut s, hit_name); style_closed = true }
-    }
-    if style_closed { comp = compute_comp(mut s, name, a) }
-    // Nesting cap: tags past the limit are ignored, their content still flows.
-    if s.stack.len() >= MAX_DEPTH { return i }
-    // Content skipping for head, svg, noscript, template (title is still kept).
-    let skip = is_skip_name(name) || hidden || drop
-    // display:block and display:inline override what the tag says, except for
-    // the elements the table and list flow is built on.
-    let block0 = is_block_name(name)
-    let structural = name == "table" || name == "tr" || name == "td" || name == "th"
-        || name == "ul" || name == "ol" || name == "li" || name == "dl" || name == "dt" || name == "dd"
-    let block0 = block0 && name != "body" && name != "html"
-    let block = if comp.display == 2 { true }
-        else if comp.display == 3 && block0 && !structural { false }
-        else { block0 }
-    let inline_cell = name == "td" || name == "th"
-    let pre = name == "pre" || comp.pre
-    let title = name == "title"
-    let heading: u64 = if name == "h1" { 1 } else if name == "h2" { 2 } else if name == "h3" { 3 }
-        else if name == "h4" { 4 } else if name == "h5" { 5 } else if name == "h6" { 6 } else { 0 }
-    let (ua_top, ua_bottom, indent0) = block_metrics(name)
-    // The page's own margins stand in for the element's defaults.
-    let top = if comp.mt >= 0 { std.num.max(comp.mt, 0).to_u64() } else { ua_top }
-    let bottom = if comp.mb >= 0 { std.num.max(comp.mb, 0).to_u64() } else { ua_bottom }
-    // An `<ol>` reserves room for its widest number: eight pixels before the
-    // text plus the number itself, right-aligned.
-    let indent_delta = if name == "ol" {
-        let cnt = if s.ol_next < s.ol_counts.len() { s.ol_counts[s.ol_next] } else { 1 }
-        s.ol_next += 1
-        8 * (digits(cnt) + 1) + 8
-    } else { indent0 }
-    let indent0 = if comp.ml >= 0 { std.num.min(comp.ml.to_u64(), 100000) } else { indent0 }
-    let indent_delta = indent_delta + std.num.max(comp.pl, 0).to_u64()
-    // A compact-li candidate must not break the line its neighbours share.
-    let li_nav = false
-    if name == "li" && s.tbls.len() == 0 && s.skip_depth == 0 && !hidden {
-        for k in 0..s.stack.len() {
-            let j = s.stack.len() - 1 - k
-            let bn = s.stack[j].name
-            if bn == "nav" || bn == "header" || bn == "footer" { li_nav = true; break }
-        }
-    }
-    // Two blocks sharing a line inside a cell keep a space between them.
-    if block && !li_nav && cell_has_content(s) { cell_append(mut s, " ") }
-    if block && !inline_cell && !li_nav {
-        open_block(mut s, top, bottom, indent_delta)
-        // The margins shape where the content sits: auto on both sides
-        // centres the block in what is left of the column.
-        if comp.ml_auto && comp.mr_auto {
-            let avail = s.right - s.x
-            let w = if comp.width > 0 { std.num.min(comp.width.to_i64(), 100000) }
-                else if comp.max_width > 0 { std.num.min(comp.max_width.to_i64(), 100000) }
-                else { avail }
-            let w2 = if w < avail { w } else { avail }
-            if w2 > 0 { s.x += (avail - w2) / 2 }
-            s.right = s.x + w2
-        } else {
-            if comp.ml > 0 { let m = std.num.min(comp.ml, 100000); s.x += m; if s.x > s.right { s.x = s.right } }
-            if comp.mr > 0 { let m = std.num.min(comp.mr, 100000); s.right -= m; if s.right < s.x { s.right = s.x } }
-        }
-        // Padding, width and max-width shape the content edge of the block.
-        if comp.pr > 0 { s.right -= std.num.min(comp.pr, 100000) }
-        if comp.max_width > 0 && comp.max_width.to_i64() < s.right - s.x { s.right = s.x + comp.max_width.to_i64() }
-        if comp.width > 0 { s.right = s.x + std.num.min(comp.width.to_i64(), 100000) }
-        // The top padding moves the content down; the box leaves room for it.
-        if comp.pt_ > 0 { s.y += std.num.min(comp.pt_, 100000) }
-    }
-    // A table at most MAX_TABLE_DEPTH levels deep buffers its rows.
-    let pushed_tbl = name == "table" && s.tbls.len() < MAX_TABLE_DEPTH
-    if pushed_tbl {
-        s.tbls.push(TBuf { base_x: s.indent.to_i64(), base_y: s.y, rows: Vec.new(), row: Vec.new() })
-    }
-    if name == "li" {
-        if s.tbls.len() > 0 {
-            // A list inside a table cell: the bullet joins the cell's text.
-            if s.tbls[s.tbls.len() - 1].row.len() > 0 { cell_append(mut s, "* ") }
-        } else if li_nav {
-            // Candidacy: an li in nav, header or footer holding one short link
-            // goes on one line with its neighbours.
-            s.cl_active = true
-            s.cl_text.clear()
-            s.cl_links = 0
-            s.cl_link_idx = -1
-            s.cl_in_link = 0
-            s.cl_in_text = 0
-            s.cl_out_text = 0
-        } else {
-            push_bullet(mut s, current_style(s))
-            s.cl_items = 0
-            s.x = s.indent.to_i64()
-        }
-        s.pending_space = false
-    }
-    if name == "td" || name == "th" {
-        if s.tbls.len() > 0 {
-            cell_start(mut s, a.colspan)
-        } else if s.cells_in_row > 0 && s.items.len() < MAX_ITEMS {
-            s.items.push(Item { x: s.x, y: s.y, text: "  ", style: .Normal, scale: 1, link: -1 })
-            note_content(mut s, true)
-            s.x += 16
-        }
-        s.cells_in_row += 1
-        s.pending_space = false
-    }
-    // Push the context.
-    let link_idx: i64 = -1
-    if name == "a" {
-        let h = a.href
-        if h.len() > 0 && s.links.len() < MAX_LINKS {
-            s.links.push(h)
-            link_idx = s.links.len().to_i64() - 1
-        }
-        if link_idx >= 0 && s.cl_active {
-            // The one link a compact li may hold.
-            s.cl_links += 1
-            s.cl_link_idx = link_idx
-            s.cl_in_link += 1
-        }
-    }
-    let bold = name == "b" || name == "strong" || name == "th"
-    let italic = name == "i" || name == "em"
-    let code = name == "code" || name == "kbd" || name == "tt"
-    let is_button = name == "button"
-    if is_button {
-        if s.btn_depth == 0 { s.btn_buf.clear() }
-        s.btn_depth += 1
-        // A button of a form is a box of its own, and its label fills it in when
-        // the button closes; a button of no form is [ Text ].
-        if s.in_form >= 0 && s.fields.len() < MAX_FIELDS * 2 {
-            s.btn_field = s.fields.len().to_i64()
-            push_field(mut s, .Button, a.name.clone(), "", false, 4, field_h(s, .Button, 0), Vec.new(), 0)
-        }
-    }
-    let prev_cells = if name == "tr" { s.cells_in_row } else { 0 }
-    let opens_head = name == "head"
-    if name == "tr" { s.cells_in_row = 0 }
-    let tbl_tag = if pushed_tbl { s.tbls.len() - 1 } else { NO_TBL }
-    let compact = name == "li" && s.cl_active
-    // A compact-li candidate shares its line with its neighbours.
-    let line_break = block && !inline_cell && !(name == "li" && li_nav)
-    // Where the element's box began, for its background and border.
-    if (name == "html" || name == "body") && comp.bg != bloodos.css.NO_COLOR && s.body_bg == bloodos.css.NO_COLOR {
-        s.body_bg = comp.bg
-    }
-    let box_x = s.x
-    let box_y = s.y
-    s.comp = comp
-    s.inline_bg = if block || structural { bloodos.css.NO_COLOR } else { comp.bg }
-    // An ordered list starts at its own start attribute.
-    let ol_start_n = if name == "ol" && a.start > 1 { (a.start - 1).to_u64() } else { 0 }
-    s.stack.push(Ctx {
-        name,
-        cls: a.class.clone(),
-        id: a.id.clone(),
-        is_block: block,
-        line_break,
-        is_skip: skip,
-        is_pre: pre,
-        heading,
-        prev_heading: s.heading,
-        bold,
-        italic,
-        code,
-        link: link_idx,
-        prev_link: s.link_idx,
-        indent: s.indent,
-        bottom_margin: bottom,
-        fresh: true,
-        list_count: ol_start_n,
-        prev_cells,
-        compact,
-        cl_link: link_idx >= 0 && s.cl_active,
-        tbl_tag,
-        is_button,
-        comp,
-        open_x: box_x,
-        open_y: box_y,
-        own_right: s.right,
-    })
-    if opens_head { s.in_head = true }
-    if title {
-        // Only the first title outside svg counts.
-        let in_svg = false
-        for k in 0..s.stack.len() {
-            if s.stack[k].name == "svg" { in_svg = true; break }
-        }
-        if !s.title_done && !in_svg { s.in_title = true }
-    }
-    if heading > 0 { s.heading = heading }
-    if link_idx >= 0 { s.link_idx = link_idx }
-    if bold { s.bold_depth += 1 }
-    if italic { s.italic_depth += 1 }
-    if code { s.code_depth += 1 }
-    if pre { s.pre_depth += 1; s.pre_fresh = true }
-    if skip { s.skip_depth += 1 }
-    i
-}
-
-/// Parses one `<`-led construct at `html[i]` and returns the position after it.
-priv fn parse_tag(mut s: St, html: [u8], i: u64, end: u64) -> u64 {
-    // A "<" with nothing after it is text; the caller keeps it in the run.
-    if i + 1 >= end { return i }
-    let c1 = html[i + 1]
-    if c1 == '!' {
-        // Comment, doctype or bogus markup.
-        if i + 4 <= end && html[i + 2] == '-' && html[i + 3] == '-' {
-            // Comment: scan to "-->", tolerating a missing close.
-            let j = i + 4
-            while j + 3 <= end {
-                if html[j] == '-' && html[j + 1] == '-' && html[j + 2] == '>' { return j + 3 }
-                j += 1
-            }
-            return end
-        }
-        return skip_to_gt(html, i, end)
-    }
-    if c1 == '/' {
-        // End tag.
-        let j = i + 2
-        let start = j
-        while j < end {
-            let c = html[j]
-            if is_ws(c) || c == '>' || c == '/' { break }
-            j += 1
-        }
-        let name = lower_slice(html, start, j)
-        let next = skip_to_gt(html, j, end)
-        if name.len() > 0 { close_element(mut s, name) }
-        return next
-    }
-    if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') {
-        // Start tag.
-        let j = i + 1
-        let start = j
-        while j < end {
-            let c = html[j]
-            if is_ws(c) || c == '>' || c == '/' { break }
-            j += 1
-        }
-        let name = lower_slice(html, start, j)
-        return open_element(mut s, html, j, end, name)
-    }
-    if c1 == '?' {
-        // Processing instruction: skip to '>'.
-        return skip_to_gt(html, i, end)
-    }
-    // A lone '<' is text.
-    i
-}
-
-/// Parses and lays out `html` for a page `width` pixels wide.
 /// Parses and lays out `html` for a page `width` pixels wide: one pass over a
 /// piece of the document, with the picture sizes the window loaded and whether
 /// this pass holds the page's first anchor.
-priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)], drop_first: bool, move sheet: bloodos.css.Sheet, move fonts: Fonts) -> Page {
+/// True when the page begins with a doctype, white space and comments apart.
+priv fn has_doctype(html: [u8]) -> bool {
+    let want = "<!doctype"
+    let end = std.num.min(html.len(), 4000)
+    let i = 0u64
+    while i + want.len() <= end {
+        let k = 0u64
+        while k < want.len() && (html[i + k] | 32) == (want.byte(k) | 32) { k += 1 }
+        if k == want.len() { return true }
+        // Nothing but a comment may stand before it.
+        if html[i] == '<' && html[i + 1] != '!' && html[i + 1] != '?' { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)], drop_first: bool, move fonts: Fonts, sheets: Vec<str>) -> (Page, Vec<bloodos.layout.ERec>) {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     let cs = charset_scan(html, end)
-    // The content column: as wide as the page up to a maximum, and centred
-    // in it when the page is wider than that.
-    let col_w = std.num.min(w, COL_MAX)
-    let x_base = (w - col_w) / 2
-    let right0 = x_base + col_w - RIGHT_MARGIN
-    let s = St {
+    let doc = parse_html(html, cs)
+    let sz: Vec<(str, u64, u64)> = Vec.new()
+    for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
+    let o = bloodos.layout.Opts {
         width: w,
-        base_indent: x_base.to_u64(),
-        right0: right0,
-        advc: std.Map.new(),
-        vp_w: w.to_u64(),
-        vp_h: if vp_h > 0 { vp_h.to_u64() } else { 0 },
-        pending_top: -1,
-        body_bg: bloodos.css.NO_COLOR,
-        body_pb: 0,
-        boxes: Vec.new(),
-        stack: Vec.new(),
-        items: Vec.new(),
-        rules: Vec.new(),
-        links: Vec.new(),
-        y: 0,
-        x: x_base,
-        line_h: 20,
-        indent: x_base.to_u64(),
-        heading: 0,
-        bold_depth: 0,
-        italic_depth: 0,
-        code_depth: 0,
-        link_idx: -1,
-        pre_depth: 0,
-        skip_depth: 0,
-        cells_in_row: 0,
-        ever_content: false,
-        line_has_text: false,
-        line_i0: 0,
-        line_x0: x_base,
-        line_pic_h: 0,
-        line_field_h: 0,
-        fresh: true,
-        last_bottom: 0,
-        pending_space: false,
-        last_link: -1,
-        in_title: false,
-        title_done: false,
-        title_buf: "",
-        in_head: false,
-        pre_fresh: false,
-        ol_counts: ol_counts(html, end),
-        ol_next: 0,
-        charset: cs,
-        sheet: sheet,
-        fonts: fonts,
-        budget: bloodos.css.DEFAULT_BUDGET,
-        comp: bloodos.css.Computed.base(),
-        right: right0,
-        images: Vec.new(),
-        anchors: Vec.new(),
-        saw_anchor: false,
-        drop_first,
-        menu_boxes: Vec.new(),
-        sizes: {
-            let v: Vec<(str, u64, u64)> = Vec.new()
-            for sz in sizes { v.push((sz.0.clone(), sz.1, sz.2)) }
-            v
-        },
-        tbls: Vec.new(),
-        cl_active: false,
-        cl_text: std.bytes.Bytes.new(),
-        cl_links: 0,
-        cl_link_idx: -1,
-        cl_in_link: 0,
-        cl_in_text: 0,
-        cl_out_text: 0,
-        cl_items: 0,
-        forms: Vec.new(),
-        fields: Vec.new(),
-        in_form: -1,
-        btn_field: -1,
-        btn_depth: 0,
-        btn_buf: std.bytes.Bytes.new(),
+        vp_h: if vp_h > 0 { vp_h } else { 0 },
+        fonts: fonts.clone(),
+        sizes: sz,
+        sheets: sheets.clone(),
+        drop_first: drop_first,
+        quirks: !has_doctype(html),
     }
-    // The html and body elements stand behind the page even when the page
-    // never names them: their declarations set the style everything else
-    // inherits from, and their background fills the whole page area.
-    let no_anc: Vec<(str, str, str)> = Vec.new()
-    let containing0 = std.num.max((s.right - s.x).to_u64(), 1)
-    let (html_decls, left0) = bloodos.css.decls_for(s.sheet, "html", "", "", no_anc.view_of(), s.budget)
-    let html_comp = bloodos.css.apply(html_decls, bloodos.css.Computed.base(), 16, containing0, s.vp_w, s.vp_h)
-    let (body_decls, left1) = bloodos.css.decls_for(s.sheet, "body", "", "", no_anc.view_of(), left0)
-    let hpx = if html_comp.font_px > 0 { html_comp.font_px } else { 16 }
-    let body_comp = bloodos.css.apply(body_decls, html_comp, hpx, containing0, s.vp_w, s.vp_h)
-    s.budget = left1
-    if html_comp.bg != bloodos.css.NO_COLOR { s.body_bg = html_comp.bg }
-    if body_comp.bg != bloodos.css.NO_COLOR { s.body_bg = body_comp.bg }
-    s.comp = body_comp
-    // The body's own box shapes the column even though no tag opens it: its
-    // margins, width and padding move where the content sits.
-    let bc = body_comp
-    let avail0 = s.right0 - x_base
-    let pl0 = std.num.min(bc.pl, 100000)
-    let pr0 = std.num.min(bc.pr, 100000)
-    let outer = if bc.max_width > 0 { std.num.min(bc.max_width.to_i64() + pl0 + pr0, avail0) }
-        else if bc.width > 0 { std.num.min(bc.width.to_i64() + pl0 + pr0, avail0) }
-        else { avail0 }
-    let start = if bc.ml_auto && bc.mr_auto { x_base + (avail0 - outer) / 2 }
-        else { x_base + std.num.min(std.num.max(bc.ml, 0), 100000) }
-    s.base_indent = (start + pl0).to_u64()
-    s.indent = s.base_indent
-    s.x = s.base_indent.to_i64()
-    let right_lim = start + outer - pr0
-    s.right = if right_lim > s.x { right_lim } else { s.x }
-    s.right0 = s.right
-    if bc.pt_ > 0 { s.y += std.num.min(bc.pt_, 100000) }
-    s.body_pb = std.num.min(bc.pb, 100000)
-    s.line_x0 = s.x
+    bloodos.layout.render(doc, o)
+}
+
+/// Parses `html` into a document tree: the whole of the parsing half of the
+/// pipeline, for the window and for the tests.
+pub fn parse_html(html: [u8], cs: u64) -> bloodos.dom.Doc {
+    let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let p = P { doc: bloodos.dom.Doc.new(), stack: Vec.new(), cs: cs }
     let i: u64 = 0
     let text_start: u64 = 0
     let in_text = false
     while i < end {
         if html[i] == '<' {
             if in_text {
-                flush_run(mut s, decode_run(html, text_start, i, cs))
+                p_text(mut p, decode_run(html, text_start, i, cs))
                 in_text = false
             }
-            let next = parse_tag(mut s, html, i, end)
+            let next = parse_tag(mut p, html, i, end)
             if next == i {
                 // A lone '<' is text; keep it in the run and move on.
                 in_text = true
@@ -3215,71 +1082,8 @@ priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)],
             i += 1
         }
     }
-    if in_text { flush_run(mut s, decode_run(html, text_start, end, cs)) }
-    // End tags nobody wrote: an open button, compact li and table still close.
-    if s.btn_depth > 0 {
-        let bt = s.btn_buf.to_str() ?? ""
-        s.btn_depth = 0
-        s.btn_buf.clear()
-        flush_run(mut s, "[ ${bt.trim()} ]")
-    }
-    if s.cl_active {
-        let t = s.cl_text.to_str() ?? ""
-        s.cl_active = false
-        s.cl_text.clear()
-        flush_text(mut s, t)
-    }
-    while s.tbls.len() > 0 { finish_table(mut s) }
-    // Finish the last line, as high as the tallest picture or field on it.
-    flush_line(mut s)
-    // Blocks still open at the end of the page leave their boxes too, outer
-    // blocks first so an inner one paints over its own.
-    for k in 0..s.stack.len() {
-        let c = s.stack[k]
-        if c.is_block && (c.comp.bg != bloodos.css.NO_COLOR || c.comp.border_w > 0) && s.boxes.len() < MAX_BOXES {
-            let pl = std.num.max(c.comp.pl, 0)
-            let pr = std.num.max(c.comp.pr, 0)
-            let pt = std.num.max(c.comp.pt_, 0)
-            let pb = std.num.max(c.comp.pb, 0)
-            let bw = c.comp.border_w.to_i64()
-            let w = (c.own_right - c.open_x) + pl + pr + 2 * bw
-            let h = (s.y - c.open_y) + pt + pb + 2 * bw
-            if w > 0 && h > 0 {
-                s.boxes.push(BoxDeco { x: c.open_x - pl - bw, y: c.open_y - pt - bw, w: w, h: h, bg: c.comp.bg, border_col: c.comp.border_col, border_w: c.comp.border_w })
-            }
-        }
-    }
-    // The baseline of every line: the deepest ascent of the runs on it, so
-    // sizes mixed on one line still sit on the same baseline.
-    let bi: u64 = 0
-    while bi < s.items.len() {
-        let ly = s.items[bi].y
-        let bj = bi
-        let deep: i64 = 0
-        while bj < s.items.len() && s.items[bj].y == ly {
-            if s.items[bj].asc > deep { deep = s.items[bj].asc }
-            bj += 1
-        }
-        for k in bi..bj { s.items[k].base = ly + deep }
-        bi = bj
-    }
-    // A top margin still waiting at the end of the page stands for its gap,
-    // and the body's bottom padding ends the page below its content.
-    if s.pending_top >= 0 { s.y += s.pending_top }
-    if s.body_pb > 0 { s.y += s.body_pb }
-    Page {
-        title: s.title_buf.trim(),
-        items: s.items,
-        rules: s.rules,
-        links: s.links,
-        images: s.images,
-        anchors: s.anchors,
-        fields: s.fields,
-        forms: s.forms,
-        boxes: s.boxes,
-        page_bg: s.body_bg,
-        height: s.y,
-    }
+    if in_text { p_text(mut p, decode_run(html, text_start, end, cs)) }
+    p.doc
 }
 
 /// True when `name` is a menu context: nav, header, footer or menu.
@@ -3767,7 +1571,7 @@ priv fn main_range(html: [u8], end: u64) -> (i64, i64) {
 priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     let title = if p2.title.len() > 0 { p2.title.clone() } else { p1.title.clone() }
     if p2.items.len() == 0 && p2.rules.len() == 0 && p2.images.len() == 0 {
-        return Page { title, items: p1.items, rules: p1.rules, links: p1.links, images: p1.images, anchors: p1.anchors, fields: p1.fields, forms: p1.forms, boxes: p1.boxes, page_bg: p1.page_bg, height: p1.height }
+        return Page { title, items: p1.items, rules: p1.rules, links: p1.links, images: p1.images, anchors: p1.anchors, fields: p1.fields, forms: p1.forms, boxes: p1.boxes, page_bg: p1.page_bg, sheets: sheet_hrefs(p1.sheets, p2.sheets), height: p1.height }
     }
     let nl = p1.links.len().to_i64()
     let rule_y = p1.height + 16
@@ -3776,7 +1580,7 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     let items: Vec<Item> = Vec.new()
     for it in p1.items {
         items.push(Item { x: it.x, y: it.y, text: it.text.clone(), style: it.style, scale: it.scale, link: it.link,
-            size: it.size, mono: it.mono, bold: it.bold, italic: it.italic, color: it.color, bg: it.bg,
+            size: it.size, q: it.q, mono: it.mono, bold: it.bold, italic: it.italic, color: it.color, bg: it.bg,
             underline: it.underline, w: it.w, h: it.h, asc: it.asc, base: it.base })
     }
     items.push(Item { x: 0, y: menus_y, text: "Menus", style: .Bold, scale: 1, link: -1,
@@ -3784,7 +1588,7 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     for it in p2.items {
         let lk = if it.link >= 0 { it.link + nl } else { -1 }
         items.push(Item { x: it.x, y: it.y + off, text: it.text.clone(), style: it.style, scale: it.scale, link: lk,
-            size: it.size, mono: it.mono, bold: it.bold, italic: it.italic, color: it.color, bg: it.bg,
+            size: it.size, q: it.q, mono: it.mono, bold: it.bold, italic: it.italic, color: it.color, bg: it.bg,
             underline: it.underline, w: it.w, h: it.h, asc: it.asc, base: it.base + off })
     }
     let rules: Vec<Rule> = Vec.new()
@@ -3827,8 +1631,17 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
         forms,
         boxes,
         page_bg: if p1.page_bg != bloodos.css.NO_COLOR { p1.page_bg } else { p2.page_bg },
+        sheets: sheet_hrefs(p1.sheets, p2.sheets),
         height: if h2 > p1.height + 32 { h2 } else { p1.height + 32 },
     }
+}
+
+/// The stylesheet hrefs of both passes, in the order the page asks for them.
+priv fn sheet_hrefs(p1: Vec<str>, p2: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for sh in p1 { if out.len() < 64 { out.push(sh.clone()) } }
+    for sh in p2 { if out.len() < 64 { out.push(sh.clone()) } }
+    out
 }
 
 /// Parses and lays out `html` for a page `width` pixels wide. `sizes` lists the
@@ -3837,14 +1650,23 @@ pub fn render_with(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>) -> Page 
     render_fonts(html, width, sizes, Fonts { sans: .None, mono: .None }, 0)
 }
 
+
 /// Parses and lays out `html` for a page `width` pixels wide with the TrueType
 /// faces `fonts`; with no faces the page falls back to the pixel font.
 pub fn render_fonts(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64) -> Page {
+    render_sheets(html, width, sizes, fonts, vp_h, Vec.new())
+}
+
+/// As `render_fonts`, with the text of the external style sheets the window
+/// already loaded, in the order it fetched them.
+pub fn render_sheets(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>) -> Page {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
-    let sheet = sheet_scan(html, 0, end, w)
     let (ra, rb) = main_range(html, end)
-    if ra >= 0 && rb > ra {
+    // The main-text-first rearrangement is for pages that bring no sheet of
+    // their own: with a sheet the page's own structure says what stands
+    // where, and moving things about would only break it.
+    if ra >= 0 && rb > ra && !has_usable_sheet(html, end, sheets) {
         // The pass that holds the page's first anchor drops a skip link.
         let fa = find_tag_start(html, 0, end, "a")
         let in_main = fa >= ra && fa < rb
@@ -3864,15 +1686,40 @@ pub fn render_fonts(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fo
         p1b.push_bytes(html[cur..rb64])
         let p2b = std.bytes.Bytes.new()
         p2b.push_bytes(html[0..ra64])
-        p2b.push_bytes(html[rb64..end])
+        // The menus go inside the body, before the closing tags: what stands
+        // after </html> is not part of the page.
         for r in menus {
             if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(html[r.0..r.1]) }
         }
-        let p1 = render_pass(p1b.view_of(), w, vp_h, sizes, in_main, sheet.clone(), fonts.clone())
-        let p2 = render_pass(p2b.view_of(), w, vp_h, sizes, !in_main, sheet, fonts)
-        return combine(p1, p2, w)
+        p2b.push_bytes(html[rb64..end])
+        let p1 = render_pass(p1b.view_of(), w, vp_h, sizes, in_main, fonts.clone(), sheets.clone())
+        let p2 = render_pass(p2b.view_of(), w, vp_h, sizes, !in_main, fonts, sheets)
+        return combine(p1.0, p2.0, w)
     }
-    render_pass(html[0..end], w, vp_h, sizes, true, sheet, fonts)
+    render_pass(html[0..end], w, vp_h, sizes, true, fonts, sheets).0
+}
+
+/// True when the page brings a style sheet of its own: an inline <style>, or
+/// a sheet the window already loaded.
+priv fn has_usable_sheet(html: [u8], end: u64, sheets: Vec<str>) -> bool {
+    if sheets.len() > 0 { return true }
+    let i: u64 = 0
+    while i + 6 <= end {
+        if html[i] == '<' && html[i + 1] == 's' && html[i + 2] == 't'
+            && html[i + 3] == 'y' && html[i + 4] == 'l' && html[i + 5] == 'e' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses and lays out `html`, giving the page and the rect of every element
+/// it placed: what the window's measurements and the review compare.
+pub fn render_rects(html: [u8], width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64) -> (Page, Vec<bloodos.layout.ERec>) {
+    let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
+    render_pass(html[0..end], w, vp_h, sizes, true, fonts, Vec.new())
 }
 
 /// Parses and lays out `html` for a page `width` pixels wide.
@@ -4018,3 +1865,4 @@ pub fn join_url(base: str, href: str) -> str {
     let fsuffix = full[fpath.len()..full.len()].clone()
     "${origin}${normalize_path(fpath)}${fsuffix}"
 }
+

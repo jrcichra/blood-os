@@ -1,0 +1,137 @@
+namespace bloodos.dom
+
+test "a new document holds its root and nothing else" {
+    let d = Doc.new()
+    assert d.count() == 1
+    assert d.parent_of(0) == -1
+    assert d.child_count(0) == 0
+    assert d.tag_of(0) == ""
+}
+
+test "elements and text are created, appended and found" {
+    let d = Doc.new()
+    let body = d.create_element("body")
+    let p = d.create_element("p")
+    let t = d.create_text("hello")
+    d.append(0, body)
+    d.append(body, p)
+    d.append(p, t)
+    assert d.parent_of(p) == body.to_i64()
+    assert d.child_count(body) == 1
+    assert d.child(body, 0) == p
+    assert d.text_of(body) == "hello"
+    assert d.tag_of(p) == "p"
+    assert d.is_text(t)
+    let found = d.find_tags("p")
+    assert found.len() == 1 && found[0] == p
+}
+
+test "attributes are set, replaced and read" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "x")
+    d.set_attribute(div, "class", "a b")
+    assert d.attr(div, "id") == "x"
+    assert d.find_id("x") == div
+    assert d.find_class("b") == vec_one(div)
+    d.set_attribute(div, "id", "y")
+    assert d.attr(div, "id") == "y"
+    assert d.find_id("x") == 0
+    assert d.find_id("y") == div
+}
+
+priv fn vec_one(x: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    v.push(x)
+    v
+}
+
+test "insert places at a position and remove detaches" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let b = d.create_element("b")
+    let c = d.create_element("c")
+    d.append(0, a)
+    d.append(0, c)
+    d.insert_at(0, 1, b)
+    assert d.child(0, 0) == a
+    assert d.child(0, 1) == b
+    assert d.child(0, 2) == c
+    d.remove(b)
+    assert d.parent_of(b) == -1
+    assert d.child_count(0) == 2
+    assert d.child(0, 1) == c
+}
+
+test "a node never becomes its own ancestor" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let b = d.create_element("b")
+    d.append(0, a)
+    d.append(a, b)
+    d.append(b, a) // a is an ancestor of b: nothing happens
+    assert d.parent_of(b) == a.to_i64()
+    d.append(b, b) // itself: nothing happens
+    assert d.parent_of(b) == a.to_i64()
+}
+
+test "set_text replaces the children with one text node" {
+    let d = Doc.new()
+    let p = d.create_element("p")
+    d.append(0, p)
+    let t = d.create_text("old")
+    d.append(p, t)
+    d.set_text(p, "new")
+    assert d.text_of(p) == "new"
+    assert d.child_count(p) == 1
+    assert d.parent_of(t) == -1
+}
+
+test "bad indices find nothing and never trap" {
+    let d = Doc.new()
+    assert d.tag_of(99) == ""
+    assert d.own_text(99) == ""
+    assert d.attr(99, "x") == ""
+    assert d.parent_of(99) == -1
+    assert d.child_count(99) == 0
+    assert d.child(99, 3) == 0
+    assert d.find_id("x") == 0
+    d.append(99, 98)
+    d.remove(99)
+    d.set_attribute(99, "a", "b")
+    d.set_text(99, "t")
+    d.insert_at(99, 99, 98)
+    assert d.count() == 1
+}
+
+test "query matches tags, classes, ids and descendant steps" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "main")
+    let p = d.create_element("p")
+    let s = d.create_element("span")
+    d.set_attribute(s, "class", "hi")
+    d.append(0, div)
+    d.append(div, p)
+    d.append(p, s)
+    assert d.query("p").len() == 1
+    assert d.query(".hi")[0] == s
+    assert d.query("div p")[0] == p
+    assert d.query("div > p")[0] == p
+    assert d.query("div > span").len() == 0
+    assert d.query("p, .hi").len() == 2
+}
+
+test "depth counts from the root and text_of walks in order" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let b = d.create_element("b")
+    d.append(0, a)
+    d.append(a, b)
+    assert d.depth_of(b) == 2
+    let t1 = d.create_text("x")
+    let t2 = d.create_text("y")
+    d.append(b, t1)
+    d.append(b, t2)
+    assert d.text_of(a) == "xy"
+}

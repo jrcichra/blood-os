@@ -1,0 +1,4273 @@
+/// The page layout engine: it takes the DOM the parser built, computes the
+/// style of every element, builds a box tree, gives every box its size and
+/// place by the CSS rules, and files the page items `browser.blood` draws.
+///
+/// Four steps, each with one job:
+///   build    the DOM becomes a tree of boxes; a parent always has a lower
+///            index than its children, and the index order is the page's order;
+///   intr     how narrow and how wide a box's content can be;
+///   size     given its width, a box places its children inside itself and
+///            finds its height. Every position is relative to the box that
+///            holds it, so a box can move without touching what is inside;
+///   emit     one pass over the boxes turns those positions into page
+///            coordinates and writes the items, rules, pictures and fields.
+///
+/// Pure logic, no hardware and no services. Pages come from strangers: every
+/// number is clamped, every index checked, and the recursion has a hard limit.
+namespace bloodos.layout
+
+// ---------------------------------------------------------------- kinds
+
+/// What a box is. A LINES box is anonymous: it holds a run of inline content
+/// and nothing else, so a BLOCK only ever holds block-level boxes.
+const K_BLOCK: u64 = 1
+const K_INLINE: u64 = 2
+const K_TEXT: u64 = 3
+const K_LINES: u64 = 4
+const K_TABLE: u64 = 5
+const K_ROW: u64 = 6
+const K_CELL: u64 = 7
+const K_CAPTION: u64 = 8
+const K_FLEX: u64 = 9
+const K_GRID: u64 = 10
+const K_GROUP: u64 = 11
+/// A picture, a form field or another thing with a size of its own.
+const K_REPL: u64 = 12
+const K_BR: u64 = 13
+
+/// What a K_REPL box shows.
+const R_IMG: u64 = 1
+const R_FIELD: u64 = 2
+const R_OTHER: u64 = 3
+
+const P_RELATIVE: u64 = 1
+const P_ABSOLUTE: u64 = 2
+const P_FIXED: u64 = 3
+
+/// The browser's own default sheet, in front of the page's rules so the page
+/// always wins over it. What an attribute may override (the padding of a
+/// cell, the look of a link) is in `hints`, not here.
+const UA_SHEET: str = "body{margin:8px}h1{font-size:2em;font-weight:bold;margin:0.67em 0}h2{font-size:1.5em;font-weight:bold;margin:0.83em 0}h3{font-size:1.17em;font-weight:bold;margin:1em 0}h4{font-weight:bold;margin:1.33em 0}h5{font-size:0.83em;font-weight:bold;margin:1.67em 0}h6{font-size:0.67em;font-weight:bold;margin:2.33em 0}p{margin:1em 0}ul,ol{margin:1em 0;padding-left:40px}ul ul,ol ul,ul ol,ol ol{margin:0}dl{margin:1em 0}dd{margin-left:40px}blockquote,figure{margin:1em 40px}hr{margin:0.5em 0}sub,sup,small{font-size:smaller}big{font-size:larger}sub{vertical-align:sub}sup{vertical-align:super}pre{font-family:monospace;white-space:pre;margin:1em 0}code,kbd,samp,tt{font-family:monospace}textarea{white-space:pre-wrap}b,strong{font-weight:bold}i,em,cite,var,dfn,address{font-style:italic}u,ins{text-decoration:underline}center{display:block;text-align:-webkit-center}caption{text-align:center}"
+
+const MAX_ITEMS: u64 = 50000
+const MAX_RULES: u64 = 50000
+const MAX_LINKS: u64 = 50000
+const MAX_BOXES: u64 = 65536
+const MAX_DECOS: u64 = 50000
+const MAX_PICS: u64 = 200
+const MAX_ANCHORS: u64 = 5000
+const MAX_FIELDS: u64 = 200
+const MAX_FORMS: u64 = 64
+const MAX_OPTIONS: u64 = 100
+const MAX_PIC_H: i64 = 2000
+const MAX_DIM: u64 = 1000000
+const MAX_ROWS: u64 = 20
+const MAX_COLS: u64 = 200
+const FIELD_LINE: i64 = 16
+const MIN_WIDTH: i64 = 160
+/// The longest link text a compact menu entry holds.
+const MENU_RUN_MAX: u64 = 32
+/// How deep boxes may nest: what lies deeper takes no room and shows nothing.
+const MAX_NEST: u64 = 240
+/// No length on a page is larger than this.
+const BIG: i64 = 1000000
+/// Two widths a style is computed at, to tell a share of the parent's width
+/// from a plain length: see `lin`.
+const PROBE: u64 = 10000
+
+const NO_NODE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// One box of the layout tree. `x` and `y` are the corner of its border box,
+/// relative to the border box of `cbx`, the box that placed it.
+priv struct Box {
+    parent: i64,
+    children: Vec<u64>,
+    /// The DOM node; NO_NODE for an anonymous box.
+    node: u64,
+    kind: u64,
+    /// Its style, in `Ctx.comps`; 0 is the plain one of an anonymous box.
+    cx: u64 = 0,
+    /// Where its second style is, when it has a percentage; -1 when not.
+    pct: i64 = -1,
+    /// The nearest element box: whose font and colour its text has.
+    sty: u64 = 0,
+    text: str = "",
+    /// True for one taken out of the flow that was a block in it.
+    blk: bool = false,
+    /// Facts it has from its element or from those above it.
+    link: i64 = -1,
+    heading: u64 = 0,
+    code: bool = false,
+    is_li: bool = false,
+    li_num: u64 = 0,
+    li_level: u64 = 0,
+    colspan: u64 = 1,
+    rowspan: u64 = 1,
+    repl: u64 = 0,
+    /// The natural size of a K_REPL box.
+    nw: i64 = 0,
+    nh: i64 = 0,
+    /// True when a K_BLOCK, table, flex or grid stands in a line.
+    inl: bool = false,
+    /// True when nothing inside takes room: its margins fall together.
+    empty: bool = false,
+    // The used edges, for the width `rcw` they were resolved in.
+    rcw: i64 = -1,
+    mt: i64 = 0,
+    mr: i64 = 0,
+    mb: i64 = 0,
+    ml: i64 = 0,
+    pt: i64 = 0,
+    pr: i64 = 0,
+    pb: i64 = 0,
+    pl: i64 = 0,
+    bt: i64 = 0,
+    br: i64 = 0,
+    bb: i64 = 0,
+    bl: i64 = 0,
+    /// The set width and height of the border box, -1 for auto, and limits.
+    sw: i64 = -1,
+    sh: i64 = -1,
+    min_w: i64 = 0,
+    max_w: i64 = BIG,
+    min_h: i64 = 0,
+    max_h: i64 = BIG,
+    // Narrowest and widest border box, -1 until asked for.
+    imin: i64 = -1,
+    imax: i64 = -1,
+    // The outcome.
+    laid: bool = false,
+    cbx: i64 = -1,
+    x: i64 = 0,
+    y: i64 = 0,
+    w: i64 = 0,
+    h: i64 = 0,
+    /// The first and the last baseline inside, from the top; -1 for none.
+    base: i64 = -1,
+    lbase: i64 = -1,
+    /// The bottom margin after its last child's joined it: the positive and
+    /// the negative part.
+    bmp: i64 = 0,
+    bmn: i64 = 0,
+    /// The first and last run of a text box, or fragment of an inline box.
+    r0: i64 = -1,
+    r1: i64 = -1,
+}
+
+/// A word on a line, relative to the LINES box `lb`: `y` is the top of the
+/// line, `base` its baseline.
+priv struct Run { lb: u64, s: u64, e: u64, x: i64, y: i64, w: i64, h: i64, base: i64, sh: i64, up: i64, next: i64 }
+
+/// The piece of an inline box that stands on one line.
+priv struct Frag { lb: u64, x: i64, y: i64, w: i64, h: i64, deco: bool, next: i64 }
+
+/// A placed float: its margin box, in the coordinates of the formatting
+/// context it belongs to.
+priv struct Fl { right: bool, x0: i64, y0: i64, x1: i64, y1: i64 }
+
+/// What the layout was asked for: the document, the page width and viewport
+/// height, the faces, the picture sizes the window loaded, the style sheets
+/// of the page in document order (the browser's defaults stand in front), and
+/// whether the first skip-to-content link drops.
+pub struct Opts {
+    width: i64,
+    vp_h: i64,
+    fonts: bloodos.html.Fonts,
+    sizes: Vec<(str, u64, u64)>,
+    sheets: Vec<str>,
+    drop_first: bool,
+    /// True for a page that has no doctype.
+    quirks: bool = false,
+}
+
+/// The element rect of a laid out element, for the window's measurements and
+/// the tests that compare box positions with a real browser.
+pub struct ERec {
+    tag: str,
+    /// The class or the id of the element, whichever it carries.
+    key: str,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+/// The place of an element among all its siblings and among those of its own
+/// tag, and the element before it, or -1.
+@derive(Copy)
+priv struct Sib { pos: u64, sibs: u64, tpos: u64, tsibs: u64, before: i64 }
+
+/// The layout state. One struct so every pass shares it.
+priv struct Ctx {
+    doc: bloodos.dom.Doc,
+    width: i64,
+    vp_h: i64,
+    fonts: bloodos.html.Fonts,
+    sizes: Vec<(str, u64, u64)>,
+    sheets: Vec<str>,
+    sheet: bloodos.css.Sheet,
+    budget: i64,
+    /// The place of every element among its siblings; empty when nobody asks.
+    sib: Vec<Sib> = Vec.new(),
+    /// True for a page without a doctype, which browsers lay out as the oldest
+    /// ones did.
+    quirks: bool = false,
+    drop_first: bool,
+    saw_anchor: bool = false,
+    /// True when the page brings a style of its own. A page with none gets a
+    /// few courtesies: its menus on one line, and room between its links.
+    styled: bool = false,
+    /// The style per DOM node.
+    styles: Vec<u64> = Vec.new(),
+    /// The custom properties: which set each node has, and the sets.
+    var_of: Vec<u64> = Vec.new(),
+    vars: Vec<Vec<(str, str)>> = Vec.new(),
+    boxes: Vec<Box> = Vec.new(),
+    /// The styles of the boxes and nodes, equal neighbours stored once.
+    comps: Vec<bloodos.css.Computed> = [bloodos.css.Computed.base()],
+    advc: std.Map<u64, Vec<u64>> = std.Map.new(),
+    menu_boxes: Vec<str> = Vec.new(),
+    bstack: Vec<BStep> = Vec.new(),
+    bancs: Vec<bloodos.css.ElInfo> = Vec.new(),
+    /// The number the next item of each list has, by the list's node.
+    li_next: std.Map<u64, u64> = std.Map.new(),
+    // Sizing.
+    runs: Vec<Run> = Vec.new(),
+    frags: Vec<Frag> = Vec.new(),
+    /// The floats, and where those of the current formatting context start.
+    fl: Vec<Fl> = Vec.new(),
+    fl0: u64 = 0,
+    /// How many more boxes may be sized: a tree that asks for the same box
+    /// again and again stops here.
+    work: u64 = 0,
+    // The page being filed.
+    title: str = "",
+    items: Vec<bloodos.html.Item> = Vec.new(),
+    rules: Vec<bloodos.html.Rule> = Vec.new(),
+    links: Vec<str> = Vec.new(),
+    images: Vec<bloodos.html.Picture> = Vec.new(),
+    anchors: Vec<(str, i64)> = Vec.new(),
+    fields: Vec<bloodos.html.Field> = Vec.new(),
+    forms: Vec<bloodos.html.Form> = Vec.new(),
+    form_nodes: Vec<u64> = Vec.new(),
+    decos: Vec<bloodos.html.BoxDeco> = Vec.new(),
+    page_bg: u32 = bloodos.css.NO_COLOR,
+    height: i64 = 0,
+    erecs: Vec<ERec> = Vec.new(),
+}
+
+// ---------------------------------------------------------------- the entry
+
+/// Lays out `doc` and files the page.
+pub fn layout(doc: bloodos.dom.Doc, o: Opts) -> bloodos.html.Page {
+    render(doc, o).0
+}
+
+/// Lays out `doc` and gives the page and the rect of every element.
+pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
+    let ctx = Ctx {
+        doc: doc.clone(),
+        width: std.num.min(std.num.max(o.width, MIN_WIDTH), 100000),
+        vp_h: std.num.min(std.num.max(o.vp_h, 0), 100000),
+        fonts: o.fonts.clone(),
+        sizes: o.sizes.clone(),
+        sheets: o.sheets.clone(),
+        sheet: bloodos.css.Sheet.new(),
+        budget: bloodos.css.DEFAULT_BUDGET,
+        drop_first: o.drop_first,
+        quirks: o.quirks,
+    }
+    let hrefs: Vec<str> = Vec.new()
+    let css = sheet_text(ctx, mut hrefs)
+    ctx.styled = css.len() > UA_SHEET.len() || hrefs.len() > 0
+    ctx.sheet = bloodos.css.parse(css, ctx.width)
+    ctx.vars.push(Vec.new())
+    for _ in 0..ctx.doc.count() {
+        ctx.styles.push(0)
+        ctx.var_of.push(0)
+    }
+    build(mut ctx)
+    find_empty(mut ctx)
+    ctx.work = ctx.boxes.len() * 12 + 1000
+    let w = ctx.width
+    resolve(mut ctx, 0, w)
+    size(mut ctx, 0, w, w, -1, 0, 0, 0)
+    out_of_flow(mut ctx)
+    emit(mut ctx)
+    let page = bloodos.html.Page {
+        title: ctx.title,
+        items: ctx.items,
+        rules: ctx.rules,
+        links: ctx.links,
+        images: ctx.images,
+        anchors: ctx.anchors,
+        fields: ctx.fields,
+        forms: ctx.forms,
+        boxes: ctx.decos,
+        page_bg: ctx.page_bg,
+        sheets: hrefs,
+        height: ctx.height,
+    }
+    (page, ctx.erecs)
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// True when `c` is ASCII white space.
+priv fn is_ws(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+/// True when the tag opens a block by default.
+priv fn tag_block(name: str) -> bool {
+    match name {
+        "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside"
+        | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre"
+        | "dl" | "dt" | "dd" | "form" | "fieldset" | "address" | "hr" | "figure" | "figcaption"
+        | "details" | "summary" | "article" => true
+        _ => false
+    }
+}
+
+/// True when the element's content is skipped: head and its friends.
+priv fn tag_skip(name: str) -> bool {
+    match name { "script" | "svg" | "noscript" | "template" | "head" | "title" | "meta" | "link" | "base" | "style" => true, _ => false }
+}
+
+/// True when the tag is a heading, and which level it is.
+priv fn heading_of(name: str) -> u64 {
+    if name == "h1" { return 1 }
+    if name == "h2" { return 2 }
+    if name == "h3" { return 3 }
+    if name == "h4" { return 4 }
+    if name == "h5" { return 5 }
+    if name == "h6" { return 6 }
+    0
+}
+
+priv fn tag_code(name: str) -> bool { name == "code" || name == "kbd" || name == "tt" }
+
+/// True when `name` is a menu context: nav, header, footer or menu.
+priv fn is_menu_ctx(name: str) -> bool {
+    name == "nav" || name == "header" || name == "footer" || name == "menu"
+}
+
+/// The attribute value of DOM node `n`, empty when it has none.
+priv fn attr(ctx: Ctx, n: u64, name: str) -> str {
+    bloodos.dom.Doc.attr(ctx.doc, n, name)
+}
+
+/// The class list of DOM node `n`.
+priv fn class_of(ctx: Ctx, n: u64) -> str {
+    attr(ctx, n, "class")
+}
+
+/// The style sheet text of the page: every `<style>` block, in document
+/// order, with the browser's defaults in front so the page always wins.
+/// The sheet text the page is styled by: the browser's own rules, then the
+/// sheets the window loaded, then the page's own `<style>` elements. Every
+/// `<link rel=stylesheet>` href and every `@import` url goes into `hrefs`,
+/// for the window to fetch.
+priv fn sheet_text(ctx: Ctx, mut hrefs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(UA_SHEET)
+    for t in ctx.sheets {
+        out.push_str(t)
+        out.push_byte(10)
+        scan_imports(t, mut hrefs)
+    }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    let seen = 0u64
+    while stack.len() > 0 && seen < bloodos.dom.MAX_NODES {
+        seen += 1
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= ctx.doc.count() { continue }
+        let tag = bloodos.dom.Doc.tag_of(ctx.doc, cur)
+        if tag == "style" {
+            let t = bloodos.dom.Doc.text_of(ctx.doc, cur)
+            out.push_str(t)
+            out.push_byte(10)
+            scan_imports(t, mut hrefs)
+            continue
+        }
+        if tag == "link" {
+            let rel = lower_of(attr(ctx, cur, "rel"))
+            if rel.contains("stylesheet") {
+                let h = attr(ctx, cur, "href")
+                if h.len() > 0 && hrefs.len() < 64 { hrefs.push(h) }
+            }
+            continue
+        }
+        // head and title are skipped for layout, but the sheets and links
+        // inside them are exactly what this walk is after.
+        if tag_skip(tag) && tag != "title" && tag != "head" { continue }
+        // The stack is last in, first out: push the children back to front so
+        // the walk visits them in document order, which is the sheet's order.
+        let nc = bloodos.dom.Doc.child_count(ctx.doc, cur)
+        let k = nc
+        while k > 0 {
+            k = k - 1
+            stack.push(bloodos.dom.Doc.child(ctx.doc, cur, k))
+        }
+    }
+    out.to_str() ?? UA_SHEET
+}
+
+/// The first place `sub` occurs in `text` at or after `from`, or -1. The
+/// bytes are compared one by one: slicing the text at every position would
+/// land inside characters, and a bad slice halts the machine.
+priv fn find_from(text: str, sub: str, from: u64) -> i64 {
+    if sub.len() == 0 || from >= text.len() { return -1 }
+    let i = from
+    while i + sub.len() <= text.len() {
+        let k = 0u64
+        let hit = true
+        while k < sub.len() {
+            if text.byte(i + k) != sub.byte(k) { hit = false }
+            k += 1
+        }
+        if hit { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// The `@import` urls of a sheet's text, in order: `url(x)` or a bare quoted
+/// string, up to sixty of them, and never past the text's end.
+priv fn scan_imports(text: str, mut out: Vec<str>) {
+    let i = 0u64
+    let guard = 0u64
+    while guard < 64 && out.len() < 64 {
+        guard += 1
+        let j64 = find_from(text, "@import", i)
+        if j64 < 0 { return }
+        let j = j64.to_u64()
+        let k = j + 7
+        while k < text.len() && is_ws(text.byte(k)) { k += 1 }
+        let paren = k + 4 <= text.len() && text[k..k + 4].clone() == "url("
+        let s2 = k
+        let e2 = k
+        if paren {
+            s2 = k + 4
+            e2 = s2
+            while e2 < text.len() && text.byte(e2) != ')' { e2 += 1 }
+        } else {
+            while e2 < text.len() && text.byte(e2) != ';' && !is_ws(text.byte(e2)) { e2 += 1 }
+        }
+        let raw = text[s2..e2].clone().trim()
+        let u = if raw.len() >= 2 && (raw.starts_with("\"") || raw.starts_with("'")) && raw.len() > 1 { raw[1..raw.len() - 1].clone() } else { raw }
+        if u.len() > 0 { out.push(u) }
+        i = if e2 + 1 < text.len() { e2 + 1 } else { text.len() }
+    }
+}
+
+/// Substitutes `var(--x)` and `var(--x, fallback)` in `v` from `vars`, up to
+/// eight rounds so a chain of custom properties resolves and a cycle stops.
+priv fn subst_vars(v: str, vars: Vec<(str, str)>) -> str {
+    let cur: str = v.clone()
+    for _ in 0..32u64 {
+        let open = find_var(cur)
+        if open < 0 { return cur }
+        let o = open.to_u64()
+        let close = find_close(cur, o)
+        if close < 0 { return cur }
+        let c = close.to_u64()
+        let inner = cur[o + 4..c].clone()
+        let name: str = inner.clone()
+        let fallback: str = ""
+        let comma = inner.find(",") ?? 0
+        if comma > 0 {
+            name = inner[0..comma].clone().trim()
+            fallback = inner[comma + 1..inner.len()].clone().trim()
+        }
+        name = name.trim()
+        let val: str = ""
+        // The last word counts: an element's own come after those above it.
+        let k = vars.len()
+        while k > 0 {
+            k -= 1
+            if vars[k].0 == name { val = vars[k].1.clone(); break }
+        }
+        if val.len() == 0 { val = fallback }
+        let nb = std.bytes.Bytes.new()
+        nb.push_str(cur[0..o].clone())
+        nb.push_str(val)
+        nb.push_str(cur[c + 1..cur.len()].clone())
+        cur = nb.to_str() ?? v
+        if cur.len() > 4000 { return "" }
+    }
+    cur
+}
+
+/// The index of the first `var(` in `s`, or -1.
+priv fn find_var(s: str) -> i64 {
+    let n = s.len()
+    if n < 4 { return -1 }
+    for i in 0..n - 3 {
+        if s.byte(i) == 'v' && s.byte(i + 1) == 'a' && s.byte(i + 2) == 'r' && s.byte(i + 3) == '(' {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// The index of the `)` closing the `var(` at `s[o]`, or -1.
+priv fn find_close(s: str, o: u64) -> i64 {
+    let n = s.len()
+    let depth = 0u64
+    let i = o
+    while i < n {
+        if s.byte(i) == '(' { depth += 1 }
+        if s.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return i.to_i64() }
+        }
+        i += 1
+    }
+    -1
+}
+
+/// True when every byte of `t` is white space.
+priv fn is_blank(t: str) -> bool {
+    for i in 0..t.len() {
+        if !is_ws(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// The words of `t` joined with single spaces, as the title is kept.
+priv fn join_words(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ws(t.byte(i)) { i += 1; continue }
+        let start = i
+        while i < n && !is_ws(t.byte(i)) { i += 1 }
+        if out.len() > 0 { out.push_byte(32) }
+        out.push_str(t[start..i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+/// The first element under `n` with tag `tag`, in document order; 0 for none.
+priv fn find_tag_under(ctx: Ctx, n: u64, tag: str) -> u64 {
+    let stack: Vec<u64> = Vec.new()
+    if n < ctx.doc.count() { stack.push(n) }
+    let seen = 0u64
+    while stack.len() > 0 && seen < bloodos.dom.MAX_NODES {
+        seen += 1
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= ctx.doc.count() { continue }
+        if cur != n && bloodos.dom.Doc.tag_of(ctx.doc, cur) == tag { return cur }
+        // The children go on back to front, so the stack visits them in
+        // document order and the first match in the page wins.
+        let cc = bloodos.dom.Doc.child_count(ctx.doc, cur)
+        let k = cc
+        while k > 0 {
+            k -= 1
+            stack.push(bloodos.dom.Doc.child(ctx.doc, cur, k))
+        }
+    }
+    0
+}
+
+/// The first `title` that stands outside any svg: a title inside svg is
+/// metadata of the picture, not the page's title. Walks in document order.
+priv fn find_title(ctx: Ctx) -> u64 {
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    let seen = 0u64
+    while stack.len() > 0 && seen < bloodos.dom.MAX_NODES {
+        seen += 1
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= ctx.doc.count() { continue }
+        let tag = bloodos.dom.Doc.tag_of(ctx.doc, cur)
+        if tag == "svg" { continue }
+        if tag == "title" { return cur }
+        let cc = bloodos.dom.Doc.child_count(ctx.doc, cur)
+        let k = cc
+        while k > 0 {
+            k -= 1
+            stack.push(bloodos.dom.Doc.child(ctx.doc, cur, k))
+        }
+    }
+    0
+}
+
+/// The ids of the check boxes and radios a menu uses to open: their labels
+/// drop, as the old renderer dropped them.
+priv fn menu_scan(mut ctx: Ctx) {
+    for i in 0..ctx.doc.count() {
+        if !bloodos.dom.Doc.is_element(ctx.doc, i) { continue }
+        if bloodos.dom.Doc.tag_of(ctx.doc, i) != "input" { continue }
+        let t = lower_of(attr(ctx, i, "type"))
+        if t != "checkbox" && t != "radio" { continue }
+        let class = attr(ctx, i, "class")
+        let pop = bloodos.dom.Doc.has_attr(ctx.doc, i, "aria-haspopup")
+            || bloodos.css.class_has(class, "dropdown")
+            || bloodos.css.class_has(class, "menu")
+        if !pop { continue }
+        let id = attr(ctx, i, "id")
+        if id.len() > 0 && ctx.menu_boxes.len() < 64 { ctx.menu_boxes.push(id) }
+    }
+}
+
+/// Lowercases `s`.
+priv fn lower_of(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+/// Resolves the margins, padding, border and horizontal geometry of the block
+/// box `b` inside the box `p` that holds it, and sets its content edges.
+priv fn li_facts(ctx: Ctx, li: u64) -> (bool, str, i64) {
+    let stack: Vec<u64> = Vec.new()
+    stack.push(li)
+    let links = 0u64
+    let link_idx: i64 = -1
+    let in_text = 0u64
+    let out_text = 0u64
+    let in_link = 0u64
+    let seen = 0u64
+    while stack.len() > 0 && seen < 400 {
+        seen += 1
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= ctx.doc.count() { continue }
+        if bloodos.dom.Doc.is_text(ctx.doc, cur) {
+            let t = bloodos.dom.Doc.own_text(ctx.doc, cur)
+            for i in 0..t.len() {
+                if is_ws(t.byte(i)) { continue }
+                if in_link > 0 { in_text += 1 } else { out_text += 1 }
+            }
+            continue
+        }
+        let tag = bloodos.dom.Doc.tag_of(ctx.doc, cur)
+        if tag == "a" {
+            let href = attr(ctx, cur, "href")
+            if href.len() > 0 {
+                links += 1
+                in_link += 1
+                link_idx = ctx.links.len().to_i64()
+            }
+        }
+        // The walk goes into the link too: its text is what the menu shows.
+        for k in 0..bloodos.dom.Doc.child_count(ctx.doc, cur) {
+            stack.push(bloodos.dom.Doc.child(ctx.doc, cur, k))
+        }
+    }
+    if links != 1 || out_text > 0 || in_text == 0 || in_text > MENU_RUN_MAX { return (false, "", -1) }
+    // The link's own text, trimmed.
+    (true, "", link_idx)
+}
+
+/// The face a run of `mono`, `bold` and `italic` is measured with; none when
+/// the page has no faces and the pixel font lays it out.
+priv fn face_for(ctx: Ctx, mono: bool, kind: u64) -> Option<bloodos.type.Face> {
+    match ctx.fonts.face(mono) {
+        .Some(f) => .Some(bloodos.type.style_face(f, if kind == 1 { bloodos.type.Style.Bold } else { if kind == 2 { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } })),
+        .None => .None,
+    }
+}
+
+/// The style kind a run draws with: 0 regular, 1 bold, 2 oblique.
+priv fn run_kind(bold: bool, italic: bool) -> u64 {
+    if bold { 1 } else { if italic { 2 } else { 0 } }
+}
+
+/// The width of `text` in `face` at `size`, both in 64ths of a pixel, with the layout's own table of
+/// ASCII advances: a plain byte read per character, so measuring a long
+/// article stays cheap.
+priv fn text_w(mut ctx: Ctx, face: bloodos.type.Face, kind: u64, text: str, size: u64) -> u64 {
+    let key = size * 8 + kind
+    let tab: Vec<u64> = try { ctx.advc.get(key)? } catch { _ => Vec.new() }
+    if tab.len() != 128 {
+        let t: Vec<u64> = Vec.with_capacity(128)
+        let k = 0u64
+        while k < 128u64 { t.push(0); k += 1 }
+        tab = t
+    }
+    let n = text.len()
+    let total = 0u64
+    let i: u64 = 0
+    let dirty = false
+    while i < n {
+        let c = text.byte(i)
+        if c >= 0x80 {
+            // Beyond ASCII: the full walk for what is left, and done.
+            if dirty { ctx.advc.insert(key, tab.clone()) }
+            return total + bloodos.type.width_q(face, text[i..n].clone(), size)
+        }
+        let a = tab[c]
+        if a != 0 { total += a } else {
+            let w = bloodos.type.advance_q(face, c.to_u64(), size)
+            tab[c] = w
+            total += w
+            dirty = true
+        }
+        i += 1
+    }
+    if dirty { ctx.advc.insert(key, tab.clone()) }
+    total
+}
+
+/// The font size clamped to what a face is laid out at.
+priv fn no_line_start(c: u8) -> bool {
+    c == ')' || c == ']' || c == '}' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?'
+        || c == '|'
+}
+
+/// True when `c` is a place a long word may break after: / . - _ ? &.
+priv fn break_char(c: u8) -> bool {
+    c == '/' || c == '.' || c == '-' || c == '_' || c == '?' || c == '&'
+}
+
+/// The byte end of a chunk of `word` starting at `b`: `want` characters,
+/// broken after / . - _ ? & where the room allows, and with the next chunk
+/// never starting on a closing bracket or comma.
+priv fn chunk_end(word: str, b: u64, want: i64, split: bool) -> u64 {
+    let wn = word.len()
+    let e = b
+    for _ in 0..want.to_u64() {
+        if e >= wn { break }
+        e += 1
+        while e < wn && !word.is_char_boundary(e) { e += 1 }
+    }
+    // A word that fits whole stays whole: only the piece cut off by the room
+    // breaks at a break character.
+    if !split || e >= wn { return e }
+    let pk: i64 = -1
+    let q = b
+    while q < e {
+        if break_char(word.byte(q)) { pk = q.to_i64() }
+        q += 1
+    }
+    let e2 = e
+    if pk >= 0 { e2 = (pk + 1).to_u64() }
+    // A closing bracket or comma ends the line with this chunk instead of
+    // starting the next one.
+    let e3 = e2
+    while e3 < wn && no_line_start(word.byte(e3)) {
+        e3 += 1
+        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
+    }
+    if e3 <= b {
+        e3 = b + 1
+        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
+    }
+    e3
+}
+
+/// The byte end of a chunk of `word` starting at `b` that fits in `room`
+/// pixels, broken after / . - _ ? & where the room allows, and with the next
+/// chunk never starting on a closing bracket or comma. Walks the code points
+/// once, so a word of any length costs linear time.
+@overflow(wrap)
+priv fn px_chunk_end(face: bloodos.type.Face, word: str, b: u64, room: i64, size: u64, split: bool) -> u64 {
+    let wn = word.len()
+    let used: i64 = 0
+    let e = b
+    let pk: i64 = -1
+    let pk_used: i64 = 0
+    while e < wn {
+        let (cp, nb) = bloodos.type.decode(word, e)
+        let adv = bloodos.type.advance_q(face, cp, size).to_i64()
+        if used + adv > room && used > 0 { break }
+        used += adv
+        if break_char(word.byte(e)) { pk = e.to_i64(); pk_used = used }
+        e += if nb == 0 { 1 } else { nb }
+        while e < wn && !word.is_char_boundary(e) { e += 1 }
+    }
+    if !split || e >= wn { return e }
+    // Break after the last place a long word may break, when it fits.
+    let e2 = e
+    if pk >= 0 && pk_used <= room { e2 = (pk + 1).to_u64() }
+    // A closing bracket or comma ends the line with this chunk instead.
+    let e3 = e2
+    while e3 < wn && no_line_start(word.byte(e3)) {
+        e3 += 1
+        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
+    }
+    if e3 <= b {
+        e3 = b + 1
+        while e3 < wn && !word.is_char_boundary(e3) { e3 += 1 }
+    }
+    e3
+}
+
+/// True when the picture the window loaded as `loaded` is the one `src` asks
+/// for: the same, or a path that ends at it.
+priv fn src_match(loaded: str, src: str) -> bool {
+    if loaded == src { return true }
+    if src.len() == 0 || loaded.len() < src.len() { return false }
+    let k = loaded.len() - src.len()
+    let tail = loaded[k..loaded.len()].clone() == src
+    if !tail { return false }
+    loaded.byte(k) == '/' || (k > 0 && loaded.byte(k - 1) == '/')
+}
+
+/// The width the kind wants, in pixels, of a field of `chars` characters.
+priv fn field_w(ctx: Ctx, kind: bloodos.html.FieldKind, chars: i64) -> i64 {
+    let cw = field_cw(ctx)
+    if kind == bloodos.html.FieldKind.Checkbox || kind == bloodos.html.FieldKind.Radio { return 14 }
+    if kind == bloodos.html.FieldKind.Submit || kind == bloodos.html.FieldKind.Button { return std.num.max(chars * cw + 16, 48) }
+    if kind == bloodos.html.FieldKind.Select { return std.num.max(chars * cw + 24, 64) }
+    return std.num.max(chars, 1) * cw + 10
+}
+
+/// The width of one character of the face form fields are drawn with.
+priv fn field_cw(ctx: Ctx) -> i64 {
+    if !ctx.fonts.on() { return 8 }
+    match ctx.fonts.mono.clone() {
+        .Some(f) => bloodos.type.width(f, "0", 15).to_i64(),
+        .None => match ctx.fonts.sans.clone() {
+            .Some(f) => bloodos.type.width(f, "0", 15).to_i64(),
+            .None => 8,
+        },
+    }
+}
+
+/// The height of one line of a field's text.
+priv fn field_lh(ctx: Ctx) -> i64 {
+    if !ctx.fonts.on() { return FIELD_LINE }
+    match ctx.fonts.mono.clone() {
+        .Some(f) => { let m = bloodos.type.metrics(f, 15); m.ascent + m.descent + 2 }
+        .None => match ctx.fonts.sans.clone() {
+            .Some(f) => { let m = bloodos.type.metrics(f, 15); m.ascent + m.descent + 2 }
+            .None => FIELD_LINE,
+        },
+    }
+}
+
+/// The height of a field of `kind`, in pixels.
+priv fn field_h(ctx: Ctx, kind: bloodos.html.FieldKind, rows: u64) -> i64 {
+    if kind == bloodos.html.FieldKind.Checkbox || kind == bloodos.html.FieldKind.Radio { return 14 }
+    if kind != bloodos.html.FieldKind.TextArea { return field_lh(ctx) }
+    let n = if rows == 0 { 2u64 } else { if rows > MAX_ROWS { MAX_ROWS } else { rows } }
+    n.to_i64() * field_lh(ctx) + 4
+}
+
+/// What a field of `type_name` is, from its `type` attribute.
+priv fn field_kind(t: str) -> bloodos.html.FieldKind {
+    let tl = lower_of(t)
+    if tl == "search" { return bloodos.html.FieldKind.Search }
+    if tl == "password" { return bloodos.html.FieldKind.Password }
+    if tl == "hidden" { return bloodos.html.FieldKind.Hidden }
+    if tl == "checkbox" { return bloodos.html.FieldKind.Checkbox }
+    if tl == "radio" { return bloodos.html.FieldKind.Radio }
+    if tl == "submit" || tl == "image" { return bloodos.html.FieldKind.Submit }
+    if tl == "button" || tl == "reset" { return bloodos.html.FieldKind.Button }
+    bloodos.html.FieldKind.Text
+}
+
+/// The options of the `<select>` at `n`: what the box shows and what the form
+/// sends, and which one stands chosen.
+priv fn select_options(ctx: Ctx, n: u64) -> (Vec<(str, str)>, u64) {
+    let opts: Vec<(str, str)> = Vec.new()
+    let chosen: u64 = 0
+    let stack: Vec<u64> = Vec.new()
+    stack.push(n)
+    let seen = 0u64
+    while stack.len() > 0 && seen < 600 && opts.len() < MAX_OPTIONS {
+        seen += 1
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= ctx.doc.count() { continue }
+        if bloodos.dom.Doc.is_text(ctx.doc, cur) {
+            let t = bloodos.dom.Doc.own_text(ctx.doc, cur).trim()
+            if t.len() > 0 && opts.len() > 0 {
+                // The text of an option is what its box shows: it joins the
+                // option's first part, the value stays the second.
+                let last = opts.len() - 1
+                let nv = std.bytes.Bytes.new()
+                nv.push_str(opts[last].0.clone())
+                nv.push_str(t)
+                opts[last] = (nv.to_str() ?? "", opts[last].1.clone())
+            }
+            continue
+        }
+        let tag = bloodos.dom.Doc.tag_of(ctx.doc, cur)
+        if tag == "option" {
+            // What the box shows is the text, what the form sends is the
+            // value: the text grows in, the value waits for its attribute.
+            let v = attr(ctx, cur, "value")
+            opts.push(("", v))
+            if bloodos.dom.Doc.has_attr(ctx.doc, cur, "selected") { chosen = opts.len() - 1 }
+        }
+        // The children go on back to front, so the walk visits them in
+        // document order: an option's text joins the option it sits in.
+        let nch = bloodos.dom.Doc.child_count(ctx.doc, cur)
+        let k = nch
+        while k > 0 {
+            k -= 1
+            stack.push(bloodos.dom.Doc.child(ctx.doc, cur, k))
+        }
+    }
+    // An option with no value of its own sends its text.
+    let out: Vec<(str, str)> = Vec.new()
+    for o in opts {
+        let tx = o.0.trim()
+        if o.1.len() == 0 { out.push((tx.clone(), tx)) } else { out.push((tx, o.1.clone())) }
+    }
+    (out, chosen)
+}
+
+/// A non-negative attribute number, 0 when it is not one, clamped so the
+/// layout maths cannot overflow.
+priv fn attr_num(value: str) -> u64 {
+    let p = try { std.num.parse_u64(value.trim())? } catch { _ => 0 }
+    std.num.min(p, MAX_DIM)
+}
+
+/// The sum of the numbers in `v`.
+priv fn sum_of(v: Vec<i64>) -> i64 {
+    let s = 0i64
+    for x in v { s += x }
+    s
+}
+
+// ---------------------------------------------------------------- building
+
+/// One step of the building walk: the node, the box that holds it, and the
+/// depth of the ancestor chain. `leave` steps shrink the chain back; `pse` 1
+/// stands for the `::before` of the node, 2 for its `::after`.
+priv struct BStep { node: u64, pbox: u64, depth: u64, leave: bool, pse: u64 }
+
+/// A declaration the browser itself makes.
+priv fn hint(mut out: Vec<bloodos.css.Decl>, prop: str, value: str) {
+    out.push(bloodos.css.Decl { prop: prop.clone(), value: value.clone() })
+}
+
+/// A width or height attribute as a CSS length: digits, or digits and `%`.
+/// Empty when it is neither.
+priv fn attr_len(v: str) -> str {
+    let t = v.trim()
+    let i = 0u64
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if i == 0 || i > 6 { return "" }
+    let unit = if i < t.len() && t.byte(i) == '%' { "%" } else { "px" }
+    "${t[0..i]}${unit}"
+}
+
+/// A colour attribute as a CSS colour: `ff6600` may stand without its `#`.
+priv fn attr_color(v: str) -> str {
+    let t = v.trim()
+    if bloodos.css.color_of(t) is .Some(_) { return t.clone() }
+    "#${t}"
+}
+
+/// The table element around the cell or row `n`, 0 for none.
+priv fn table_of(ctx: Ctx, n: u64) -> u64 {
+    let cur = bloodos.dom.Doc.parent_of(ctx.doc, n)
+    let k = 0u64
+    while cur > 0 && k < 4 {
+        if bloodos.dom.Doc.tag_of(ctx.doc, cur.to_u64()) == "table" { return cur.to_u64() }
+        cur = bloodos.dom.Doc.parent_of(ctx.doc, cur.to_u64())
+        k += 1
+    }
+    0
+}
+
+/// What the attributes of an element say about its look, as declarations
+/// weaker than any style sheet of the page.
+priv fn hints(ctx: Ctx, n: u64, tag: str) -> Vec<bloodos.css.Decl> {
+    let out: Vec<bloodos.css.Decl> = Vec.new()
+    let cell = tag == "td" || tag == "th"
+    if tag == "a" {
+        if attr(ctx, n, "href").len() > 0 {
+            hint(mut out, "color", "#0000cc")
+            hint(mut out, "text-decoration", "underline")
+        }
+        return out
+    }
+    if tag == "button" && ctx.styled {
+        hint(mut out, "display", "inline-block")
+        hint(mut out, "box-sizing", "border-box")
+        hint(mut out, "padding", "1px 6px")
+        hint(mut out, "border", "2px solid #767676")
+        hint(mut out, "background-color", "#efefef")
+        hint(mut out, "color", "#000001")
+        hint(mut out, "font", "13.33px sans-serif")
+        hint(mut out, "text-align", "center")
+        return out
+    }
+    if tag == "font" {
+        let c = attr(ctx, n, "color")
+        if c.len() > 0 { hint(mut out, "color", attr_color(c)) }
+        let s = attr(ctx, n, "size").trim()
+        let px = if s == "1" { "10px" } else if s == "2" || s == "-1" { "13px" } else if s == "3" { "16px" }
+            else if s == "4" || s == "+1" { "18px" } else if s == "5" || s == "+2" { "24px" }
+            else if s == "6" { "32px" } else if s == "7" { "48px" } else { "" }
+        if px.len() > 0 { hint(mut out, "font-size", px) }
+        return out
+    }
+    if tag == "table" {
+        hint(mut out, "text-align", "left")
+        if ctx.quirks {
+            // An old page's tables start afresh.
+            hint(mut out, "line-height", "normal")
+            hint(mut out, "font-size", "medium")
+            hint(mut out, "font-weight", "normal")
+            hint(mut out, "font-style", "normal")
+            hint(mut out, "white-space", "normal")
+        }
+        let sp = attr(ctx, n, "cellspacing").trim()
+        hint(mut out, "border-spacing", if sp.len() > 0 { attr_len(sp) } else { "2px" })
+        let b = attr_num(attr(ctx, n, "border"))
+        if b > 0 { hint(mut out, "border", "${std.num.min(b, 24)}px solid #808080") }
+    }
+    if cell {
+        if tag == "th" { hint(mut out, "text-align", "center"); hint(mut out, "font-weight", "bold") }
+        let t = table_of(ctx, n)
+        let cp = if t > 0 { attr_len(attr(ctx, t, "cellpadding")) } else { "" }
+        hint(mut out, "padding", if cp.len() > 0 { cp } else { "1px" })
+        if t > 0 && attr_num(attr(ctx, t, "border")) > 0 { hint(mut out, "border", "1px solid #808080") }
+        if bloodos.dom.Doc.has_attr(ctx.doc, n, "nowrap") { hint(mut out, "white-space", "nowrap") }
+    }
+    let row = tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot"
+    if cell || row {
+        let va = attr(ctx, n, "valign")
+        if va.len() > 0 { hint(mut out, "vertical-align", va) }
+    }
+    if cell || tag == "table" || tag == "img" || tag == "hr" || tag == "tr" || tag == "video" || tag == "canvas" || tag == "iframe" {
+        let w = attr_len(attr(ctx, n, "width"))
+        if w.len() > 0 { hint(mut out, "width", w) }
+        let h = attr_len(attr(ctx, n, "height"))
+        if h.len() > 0 { hint(mut out, "height", h) }
+    }
+    if cell || row || tag == "table" || tag == "body" {
+        let bg = attr(ctx, n, "bgcolor")
+        if bg.len() > 0 { hint(mut out, "background-color", attr_color(bg)) }
+    }
+    if tag == "body" {
+        let c = attr(ctx, n, "text")
+        if c.len() > 0 { hint(mut out, "color", attr_color(c)) }
+    }
+    let al = lower_of(attr(ctx, n, "align").trim())
+    if al.len() > 0 {
+        if tag == "table" {
+            if al == "center" { hint(mut out, "margin-left", "auto"); hint(mut out, "margin-right", "auto") }
+            else if al == "left" || al == "right" { hint(mut out, "float", al) }
+        } else if tag == "img" {
+            if al == "left" || al == "right" { hint(mut out, "float", al) }
+        } else if tag != "input" {
+            hint(mut out, "text-align", if al == "center" || al == "middle" { "-webkit-center" } else { al })
+        }
+    }
+    out
+}
+
+/// The declarations for DOM node `n`, weakest first: its attributes, the
+/// sheets, its style attribute; every `var()` replaced.
+priv fn decls_of(mut ctx: Ctx, n: u64, tag: str) -> Vec<bloodos.css.Decl> {
+    let real = n < ctx.doc.count() && bloodos.dom.Doc.is_element(ctx.doc, n)
+    let decls: Vec<bloodos.css.Decl> = if real { hints(ctx, n, tag) } else { Vec.new() }
+    let el = if real { elinfo_of(ctx, n, tag) }
+        else { bloodos.css.ElInfo { tag: tag.clone(), class: "", id: "", attrs: Vec.new(), pos: 1, sibs: 1, root: true } }
+    let (d, left) = bloodos.css.decls_for_el(ctx.sheet, el, ctx.bancs.view_of(), ctx.budget)
+    ctx.budget = left
+    for x in move d { decls.push(x) }
+    let set = 0u64
+    if real {
+        let sa = attr(ctx, n, "style")
+        if sa.len() > 0 {
+            // A declaration the sheet marked important stays on top.
+            let cut = sa.floor_char_boundary(std.num.min(sa.len(), 4000))
+            let own = bloodos.css.parse_decls(sa[0..cut].clone())
+            let imp: Vec<bloodos.css.Decl> = Vec.new()
+            for x in decls { if x.imp { imp.push(x.clone()) } }
+            for x in move own { decls.push(x) }
+            for x in move imp { decls.push(x) }
+        }
+        let par = bloodos.dom.Doc.parent_of(ctx.doc, n)
+        if par >= 0 && par.to_u64() < ctx.var_of.len() { set = ctx.var_of[par.to_u64()] }
+    }
+    let own_vars = false
+    for x in decls { if x.prop.starts_with("--") { own_vars = true; break } }
+    if own_vars && ctx.vars.len() < 2000 {
+        let vs = ctx.vars[set].clone()
+        let from = vs.len()
+        for x in decls {
+            if !x.prop.starts_with("--") || vs.len() >= 4000 { continue }
+            // One that speaks of itself has no value.
+            let own = find_var(x.value) >= 0 && (x.value.contains("var(${x.prop})") || x.value.contains("var(${x.prop},"))
+            vs.push((x.prop.clone(), if own { "" } else { x.value.clone() }))
+        }
+        for k in from..vs.len() { if find_var(vs[k].1) >= 0 { let v = subst_vars(vs[k].1, vs); vs[k].1 = v } }
+        ctx.vars.push(vs)
+        set = ctx.vars.len() - 1
+    }
+    if real { ctx.var_of[n] = set }
+    let k = 0u64
+    while k < decls.len() {
+        if find_var(decls[k].value) >= 0 { decls[k].value = subst_vars(decls[k].value, ctx.vars[set]) }
+        k += 1
+    }
+    decls
+}
+
+/// The style of DOM node `n`, and a second one when it holds a percentage:
+/// the two were computed in widths of PROBE and twice PROBE.
+priv fn style_node(mut ctx: Ctx, n: u64, tag: str) -> (bloodos.css.Computed, Option<bloodos.css.Computed>) {
+    let decls = decls_of(mut ctx, n, tag)
+    let par = if n < ctx.doc.count() { bloodos.dom.Doc.parent_of(ctx.doc, n) } else { -1 }
+    let parent = if par >= 0 && par.to_u64() < ctx.styles.len() { ctx.comps[ctx.styles[par.to_u64()]].clone() } else { bloodos.css.Computed.base() }
+    let ppx = if parent.font_px > 0 { parent.font_px } else { 16 }
+    let share = false
+    for d in decls { if d.value.contains("%") { share = true; break } }
+    let c1 = bloodos.css.apply(decls, parent, ppx, PROBE, ctx.width.to_u64(), ctx.vp_h)
+    if !share { return (c1, .None) }
+    let c2 = bloodos.css.apply(decls, parent, ppx, 2 * PROBE, ctx.width.to_u64(), ctx.vp_h)
+    (c1, .Some(c2))
+}
+
+/// A fresh box under `parent`, filed among its children; the index back. An
+/// anonymous or text box has the style of the nearest element.
+priv fn new_box(mut ctx: Ctx, parent: i64, kind: u64, node: u64) -> u64 {
+    let i = ctx.boxes.len()
+    let b = Box { parent: parent, children: Vec.new(), node: node, kind: kind, sty: i, cbx: parent }
+    if parent >= 0 {
+        let p = parent.to_u64()
+        b.sty = ctx.boxes[p].sty
+        b.link = ctx.boxes[p].link
+        b.heading = ctx.boxes[p].heading
+        b.code = ctx.boxes[p].code
+        ctx.boxes[p].children.push(i)
+    }
+    ctx.boxes.push(b)
+    i
+}
+
+/// Files a style and gives its place back. Rows of a list or a table mostly
+/// look alike, so the last few are looked at first: a style is a big thing.
+priv fn file_style(mut ctx: Ctx, move c: bloodos.css.Computed) -> u64 {
+    let n = ctx.comps.len()
+    let i = n
+    while i > 1 && i + 24 > n {
+        i -= 1
+        if ctx.comps[i] == c { return i }
+    }
+    ctx.comps.push(c)
+    n
+}
+
+/// Gives box `b` the style of its element.
+priv fn set_style(mut ctx: Ctx, b: u64, move c1: bloodos.css.Computed, move c2: Option<bloodos.css.Computed>) {
+    ctx.boxes[b].sty = b
+    ctx.boxes[b].cx = file_style(mut ctx, c1)
+    if c2 is .Some(c) { ctx.boxes[b].pct = file_style(mut ctx, c.clone()).to_i64() }
+}
+
+/// Builds the box tree from the document. Iterative, so deep nesting is safe.
+priv fn build(mut ctx: Ctx) {
+    count_siblings(mut ctx)
+    menu_scan(mut ctx)
+    let html_node = find_tag_under(ctx, 0, "html")
+    let body_node = find_tag_under(ctx, html_node, "body")
+    let content = if body_node > 0 { body_node } else { html_node }
+    let title_node = find_title(ctx)
+    if title_node > 0 { ctx.title = join_words(bloodos.dom.Doc.text_of(ctx.doc, title_node)) }
+    let (h1, h2) = style_node(mut ctx, if html_node > 0 { html_node } else { NO_NODE }, "html")
+    if h1.bg != bloodos.css.NO_COLOR { ctx.page_bg = h1.bg }
+    // `rem` stands for the size the page gave its root.
+    h1.root_px = if h1.font_px > 0 { h1.font_px } else { 16 }
+    ctx.styles[html_node] = file_style(mut ctx, h1.clone())
+    let root = new_box(mut ctx, -1, K_BLOCK, NO_NODE)
+    set_style(mut ctx, root, h1, h2)
+    if html_node > 0 { ctx.bancs.push(elinfo_of(ctx, html_node, "html")) }
+    let (b1, b2) = if body_node > 0 { style_node(mut ctx, body_node, "body") } else {
+        // No body in the page: the browser's own margin still stands.
+        let d = decls_of(mut ctx, NO_NODE, "body")
+        (bloodos.css.apply(d, ctx.comps[ctx.styles[html_node]], 16, PROBE, ctx.width.to_u64(), ctx.vp_h), Option<bloodos.css.Computed>.None)
+    }
+    if b1.bg != bloodos.css.NO_COLOR && ctx.page_bg == bloodos.css.NO_COLOR { ctx.page_bg = b1.bg }
+    ctx.styles[content] = file_style(mut ctx, b1.clone())
+    // The page's background covers the page, not just the body box.
+    b1.bg = bloodos.css.NO_COLOR
+    let body = new_box(mut ctx, root.to_i64(), K_BLOCK, if body_node > 0 { body_node } else { NO_NODE })
+    set_style(mut ctx, body, b1, b2)
+    if body_node > 0 { ctx.bancs.push(elinfo_of(ctx, body_node, "body")) }
+    let d0 = ctx.bancs.len()
+    push_kids(mut ctx, content, body, d0)
+    while ctx.bstack.len() > 0 && ctx.boxes.len() < MAX_BOXES {
+        let st = ctx.bstack.pop() ?? BStep { node: 0, pbox: 0, depth: 0, leave: true, pse: 0 }
+        if st.leave { ctx.bancs.truncate(st.depth); continue }
+        if st.pse > 0 { build_pseudo(mut ctx, st.node, st.pbox, st.pse); continue }
+        build_one(mut ctx, st.node, st.pbox, st.depth)
+    }
+}
+
+/// Files the children of DOM node `n` under box `pb` on the build stack.
+priv fn push_kids(mut ctx: Ctx, n: u64, pb: u64, depth: u64) {
+    let k = bloodos.dom.Doc.child_count(ctx.doc, n)
+    let extra = ctx.sheet.has_pse && ctx.bancs.len() > 0
+    if extra { ctx.bstack.push(BStep { node: n, pbox: pb, depth: depth, leave: false, pse: 2 }) }
+    // Back to front, so they come off in the page's order.
+    while k > 0 {
+        k -= 1
+        let c = bloodos.dom.Doc.child(ctx.doc, n, k)
+        if c < ctx.doc.count() { ctx.bstack.push(BStep { node: c, pbox: pb, depth: depth, leave: false, pse: 0 }) }
+    }
+    if extra { ctx.bstack.push(BStep { node: n, pbox: pb, depth: depth, leave: false, pse: 1 }) }
+}
+
+/// The last child of `p` when it is an anonymous box of `kind`, else a new one.
+priv fn anon(mut ctx: Ctx, p: u64, kind: u64) -> u64 {
+    let n = ctx.boxes[p].children.len()
+    if n > 0 {
+        let l = ctx.boxes[p].children[n - 1]
+        if ctx.boxes[l].node == NO_NODE && ctx.boxes[l].kind == kind { return l }
+    }
+    new_box(mut ctx, p.to_i64(), kind, NO_NODE)
+}
+
+/// The box a child of `kind` goes into when its parent element's box is `p`:
+/// inline content of a block needs a LINES box, a cell needs a row, and
+/// anything in a table that is no part of a table needs a cell.
+priv fn home_of(mut ctx: Ctx, p0: u64, kind: u64, line_level: bool, floats: bool) -> u64 {
+    let p = p0
+    let part = kind == K_ROW || kind == K_CELL || kind == K_GROUP || kind == K_CAPTION
+    let pk = ctx.boxes[p].kind
+    if pk == K_TABLE || pk == K_GROUP {
+        if kind == K_ROW || (pk == K_TABLE && part && kind != K_CELL) { return p }
+        p = anon(mut ctx, p, K_ROW)
+        pk = K_ROW
+    }
+    if pk == K_ROW {
+        if kind == K_CELL { return p }
+        p = anon(mut ctx, p, K_CELL)
+        pk = K_CELL
+    }
+    if pk == K_INLINE || pk == K_LINES { return p }
+    if pk == K_FLEX || pk == K_GRID { return if kind == K_TEXT { anon(mut ctx, p, K_LINES) } else { p } }
+    if line_level { return anon(mut ctx, p, K_LINES) }
+    if floats {
+        // A float or a placed box inside a run of text belongs to that run.
+        let n = ctx.boxes[p].children.len()
+        if n > 0 {
+            let l = ctx.boxes[p].children[n - 1]
+            if ctx.boxes[l].kind == K_LINES { return l }
+        }
+    }
+    p
+}
+
+/// Files a run of text under the box `p`.
+priv fn add_text(mut ctx: Ctx, p: u64, move t: str) {
+    let pk = ctx.boxes[p].kind
+    if is_blank(t) {
+        // White space between blocks, and in tables, stands for nothing.
+        if pk == K_TABLE || pk == K_GROUP || pk == K_ROW || pk == K_FLEX || pk == K_GRID { return }
+        if pk != K_INLINE && !ctx.comps[ctx.boxes[ctx.boxes[p].sty].cx].pre {
+            let n = ctx.boxes[p].children.len()
+            if n == 0 || ctx.boxes[ctx.boxes[p].children[n - 1]].kind != K_LINES { return }
+        }
+    }
+    let h = home_of(mut ctx, p, K_TEXT, true, false)
+    let tb = new_box(mut ctx, h.to_i64(), K_TEXT, NO_NODE)
+    let tr = ctx.comps[ctx.boxes[ctx.boxes[tb].sty].cx].transform
+    ctx.boxes[tb].text = if tr == 0 { t } else { recase(t, tr) }
+}
+
+/// `s` in upper case, in lower case, or with every word capitalized. ASCII
+/// letters only: the other letters keep their case.
+priv fn recase(s: str, how: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let up = how == 1 || (how == 3 && start)
+        out.push_byte(if up && c >= 'a' && c <= 'z' { c - 32 } else if how == 2 && c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        start = is_ws(c)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Builds the box of one node, and puts its children on the stack.
+priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
+    if bloodos.dom.Doc.is_text(ctx.doc, node) {
+        add_text(mut ctx, p, bloodos.dom.Doc.own_text(ctx.doc, node))
+        return
+    }
+    let tag = bloodos.dom.Doc.tag_of(ctx.doc, node)
+    if tag_skip(tag) || tag == "col" || tag == "colgroup" { return }
+    let itype = if tag == "input" { lower_of(attr(ctx, node, "type")) } else { "" }
+    let (c1, c2) = style_node(mut ctx, node, tag)
+    ctx.styles[node] = file_style(mut ctx, c1.clone())
+    if tag == "input" && itype == "hidden" {
+        // It shows nothing, but its form sends it.
+        let b = new_box(mut ctx, p.to_i64(), K_REPL, node)
+        ctx.boxes[b].repl = R_FIELD
+        let hid = bloodos.css.Computed.base()
+        hid.pos = P_ABSOLUTE
+        ctx.boxes[b].cx = file_style(mut ctx, hid)
+        return
+    }
+    if bloodos.dom.Doc.has_attr(ctx.doc, node, "hidden") || c1.display == 1 { return }
+    if tag == "a" && !ctx.saw_anchor {
+        ctx.saw_anchor = true
+        if ctx.drop_first && !ctx.styled && attr(ctx, node, "href").starts_with("#") { return }
+    }
+    if tag == "label" {
+        let fo = attr(ctx, node, "for")
+        if fo.len() > 0 && !ctx.styled && ctx.menu_boxes.contains(fo) { return }
+    }
+    // A closed details shows only its summary.
+    let par = bloodos.dom.Doc.parent_of(ctx.doc, node)
+    if par > 0 && tag != "summary" && bloodos.dom.Doc.tag_of(ctx.doc, par.to_u64()) == "details"
+        && !bloodos.dom.Doc.has_attr(ctx.doc, par.to_u64(), "open") { return }
+
+    // What kind of box it is.
+    let pk = ctx.boxes[p].kind
+    // A button that is in no form is a box like any other, if the page styles
+    // its boxes at all.
+    let btn = tag == "button" && ctx.styled && !in_form(ctx, node)
+    let kind = kind_of(if btn { "div" } else { tag }, c1)
+    let inl = c1.inl || c1.display == 4
+    if (tag == "form" || c1.display == 11) && (c1.display == 11 || pk == K_TABLE || pk == K_GROUP || pk == K_ROW) {
+        // No box of its own: its children stand where it does.
+        ctx.bancs.push(elinfo_of(ctx, node, tag))
+        ctx.bstack.push(BStep { node: node, pbox: p, depth: depth, leave: true, pse: 0 })
+        push_kids(mut ctx, node, p, depth + 1)
+        return
+    }
+    let out = c1.flt != 0 || c1.pos >= P_ABSOLUTE
+    let blk = kind != K_INLINE && kind != K_REPL && !inl
+    // A picture or field may ask to be a block of its own.
+    let whole = kind == K_REPL && (c1.display == 2 || (c1.display >= 5 && c1.display <= 7 && !c1.inl))
+    if out || pk == K_FLEX || pk == K_GRID {
+        // What floats, is placed, or is an item of a flex box stands as a block.
+        if kind == K_INLINE { kind = K_BLOCK }
+        inl = false
+    }
+    let menu_li = tag == "li" && !ctx.styled && compact_li(ctx, node)
+    if menu_li { kind = K_INLINE }
+    let line_level = !out && (kind == K_INLINE || (kind == K_REPL && !whole) || kind == K_BR || inl)
+    let h = home_of(mut ctx, p, kind, line_level, out)
+    if !ctx.styled { courtesies(mut ctx, h, tag, menu_li) }
+    let b = new_box(mut ctx, h.to_i64(), kind, node)
+    set_style(mut ctx, b, c1, c2)
+    ctx.boxes[b].inl = inl
+    ctx.boxes[b].blk = blk
+    let hd = heading_of(tag)
+    if hd > 0 { ctx.boxes[b].heading = hd }
+    if tag_code(tag) { ctx.boxes[b].code = true }
+    if tag == "a" {
+        let to = attr(ctx, node, "href")
+        if to.len() > 0 && ctx.links.len() < MAX_LINKS {
+            ctx.links.push(to)
+            ctx.boxes[b].link = ctx.links.len().to_i64() - 1
+        }
+    }
+    if kind == K_CELL {
+        ctx.boxes[b].colspan = std.num.max(std.num.min(attr_num(attr(ctx, node, "colspan")), MAX_COLS), 1)
+        ctx.boxes[b].rowspan = std.num.max(std.num.min(attr_num(attr(ctx, node, "rowspan")), 1000), 1)
+    }
+    if tag == "li" && !menu_li { set_li(mut ctx, b, node) }
+    if kind == K_BR { return }
+    if kind == K_REPL {
+        set_repl(mut ctx, b, node, tag, itype)
+        return
+    }
+    ctx.bancs.push(elinfo_of(ctx, node, tag))
+    ctx.bstack.push(BStep { node: node, pbox: p, depth: depth, leave: true, pse: 0 })
+    push_kids(mut ctx, node, b, depth + 1)
+}
+
+/// The kind of box the element `tag` with style `c` makes.
+priv fn kind_of(tag: str, c: bloodos.css.Computed) -> u64 {
+    match tag {
+        "br" => { return K_BR }
+        "img" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "iframe" | "embed" => { return K_REPL }
+        _ => {}
+    }
+    match c.display {
+        2 | 4 => K_BLOCK,
+        3 => K_INLINE,
+        5 => K_FLEX,
+        6 => K_GRID,
+        7 => K_TABLE,
+        8 => K_ROW,
+        9 => K_CELL,
+        10 => K_GROUP,
+        12 => K_CAPTION,
+        _ => match tag {
+            "table" => K_TABLE,
+            "tr" => K_ROW,
+            "td" | "th" => K_CELL,
+            "thead" | "tbody" | "tfoot" => K_GROUP,
+            "caption" => K_CAPTION,
+            _ => if tag_block(tag) { K_BLOCK } else { K_INLINE },
+        },
+    }
+}
+
+/// True when the list item `n` is one short link in a menu.
+priv fn compact_li(ctx: Ctx, n: u64) -> bool {
+    for a in ctx.bancs {
+        if is_menu_ctx(a.tag) { return li_facts(ctx, n).0 }
+    }
+    false
+}
+
+/// What a page with no style of its own gets for readability: a bar between
+/// the entries of a menu, and a space between two links that touch.
+priv fn courtesies(mut ctx: Ctx, h: u64, tag: str, menu_li: bool) {
+    let n = ctx.boxes[h].children.len()
+    if n == 0 { return }
+    if menu_li {
+        let t = new_box(mut ctx, h.to_i64(), K_TEXT, NO_NODE)
+        ctx.boxes[t].text = " | "
+        return
+    }
+    if tag != "a" { return }
+    // The link may be the last thing inside a bold run.
+    let l = ctx.boxes[h].children[n - 1]
+    let k = 0u64
+    while k < 4 {
+        if ctx.boxes[l].kind != K_INLINE { return }
+        let ln = ctx.boxes[l].node
+        if ln != NO_NODE && bloodos.dom.Doc.tag_of(ctx.doc, ln) == "a" {
+            let t = new_box(mut ctx, h.to_i64(), K_TEXT, NO_NODE)
+            ctx.boxes[t].text = " "
+            return
+        }
+        let c = ctx.boxes[l].children.len()
+        if c == 0 { return }
+        l = ctx.boxes[l].children[c - 1]
+        k += 1
+    }
+}
+
+/// The marker facts of the list item box `b`.
+priv fn set_li(mut ctx: Ctx, b: u64, node: u64) {
+    ctx.boxes[b].is_li = true
+    let level = 0u64
+    let list = 0u64
+    let cur = bloodos.dom.Doc.parent_of(ctx.doc, node)
+    let k = 0u64
+    while cur > 0 && k < bloodos.dom.MAX_DEPTH {
+        k += 1
+        let t = bloodos.dom.Doc.tag_of(ctx.doc, cur.to_u64())
+        if t == "ul" || t == "ol" || t == "menu" { level += 1; if list == 0 { list = cur.to_u64() } }
+        cur = bloodos.dom.Doc.parent_of(ctx.doc, cur.to_u64())
+    }
+    ctx.boxes[b].li_level = if level > 0 { level - 1 } else { 0 }
+    if list == 0 {
+        // An item of no list still hangs its bullet in an indent.
+        if ctx.comps[ctx.boxes[b].cx].ml == bloodos.css.UNSET {
+            let c = ctx.comps[ctx.boxes[b].cx].clone()
+            c.ml = 16
+            ctx.boxes[b].cx = file_style(mut ctx, c)
+        }
+        return
+    }
+    if bloodos.dom.Doc.tag_of(ctx.doc, list) != "ol" { return }
+    let first = attr(ctx, list, "start")
+    let start = if first.len() > 0 { std.num.max(attr_num(first), 1) } else { 1 }
+    let num = ctx.li_next.get(list) ?? start
+    let v = attr(ctx, node, "value")
+    if v.len() > 0 { num = std.num.max(attr_num(v), 1) }
+    ctx.boxes[b].li_num = num
+    ctx.li_next.insert(list, num + 1)
+}
+
+/// Finds out what the replaced element shows and how large it would like to
+/// be. One that cannot show itself becomes a run of text.
+priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
+    if tag == "img" {
+        let src = attr(ctx, node, "src")
+        let label = attr(ctx, node, "alt")
+        let nw = 0u64
+        let nh = 0u64
+        if src.len() > 0 {
+            for z in ctx.sizes {
+                if src_match(z.0, src) { nw = std.num.min(z.1, MAX_DIM); nh = std.num.min(z.2, MAX_DIM); break }
+            }
+        }
+        if nw == 0 || nh == 0 {
+            nw = std.num.min(attr_num(attr(ctx, node, "width")), 100000)
+            nh = std.num.min(attr_num(attr(ctx, node, "height")), 100000)
+        }
+        if nw == 1 && nh == 1 {
+            // A tracking pixel: nothing at all.
+            ctx.boxes[b].kind = K_INLINE
+            return
+        }
+        ctx.boxes[b].repl = R_IMG
+        ctx.boxes[b].nw = nw.to_i64()
+        ctx.boxes[b].nh = nh.to_i64()
+        let set = ctx.comps[ctx.boxes[b].cx].width > 0 && ctx.comps[ctx.boxes[b].cx].height > 0
+        if (src.len() == 0 && !set && (nw == 0 || nh == 0)) || (nw == 0 && nh == 0 && !set) {
+            // Not loaded, and no size to keep free for it: its words stand in.
+            ctx.boxes[b].kind = K_INLINE
+            if src.len() == 0 { ctx.boxes[b].repl = 0 }
+            if label.trim().len() > 0 { add_text(mut ctx, b, "[${label}]") }
+        }
+        return
+    }
+    if tag == "canvas" || tag == "video" || tag == "iframe" || tag == "embed" {
+        ctx.boxes[b].repl = R_OTHER
+        ctx.boxes[b].nw = 300
+        ctx.boxes[b].nh = 150
+        return
+    }
+    let kind = field_of(tag, itype)
+    if kind == bloodos.html.FieldKind.Checkbox || kind == bloodos.html.FieldKind.Radio {
+        // A check box a menu uses to open shows nothing.
+        if !ctx.styled && ctx.menu_boxes.contains(attr(ctx, node, "id")) { ctx.boxes[b].kind = K_INLINE; return }
+    }
+    if tag == "button" && !in_form(ctx, node) {
+        // A button of no form shows its text as [ Text ].
+        ctx.boxes[b].kind = K_INLINE
+        add_text(mut ctx, b, "[ ${join_words(bloodos.dom.Doc.text_of(ctx.doc, node))} ]")
+        return
+    }
+    let (v, w, h) = field_face(ctx, node, kind)
+    ctx.boxes[b].text = v
+    ctx.boxes[b].repl = R_FIELD
+    ctx.boxes[b].nw = w
+    ctx.boxes[b].nh = h
+}
+
+/// What the form field `node` is.
+priv fn field_of(tag: str, itype: str) -> bloodos.html.FieldKind {
+    if tag == "textarea" { bloodos.html.FieldKind.TextArea }
+    else if tag == "select" { bloodos.html.FieldKind.Select }
+    else if tag == "button" { bloodos.html.FieldKind.Button }
+    else { field_kind(itype) }
+}
+
+/// What the field shows, and the width and height it would like.
+priv fn field_face(ctx: Ctx, node: u64, kind: bloodos.html.FieldKind) -> (str, i64, i64) {
+    let value = attr(ctx, node, "value")
+    match kind {
+        .TextArea => {
+            let cols = attr_num(attr(ctx, node, "cols"))
+            let c = if cols == 0 { 20 } else { std.num.min(cols, 40) }
+            let rows = std.num.min(attr_num(attr(ctx, node, "rows")), MAX_ROWS)
+            (bloodos.dom.Doc.text_of(ctx.doc, node).trim(), field_w(ctx, kind, c.to_i64()), field_h(ctx, kind, rows))
+        }
+        .Select => {
+            let (opts, _) = select_options(ctx, node)
+            let wide = 0u64
+            for o in opts { wide = std.num.max(wide, std.num.min(bloodos.html.char_count(o.0), 60)) }
+            (value, field_w(ctx, kind, wide.to_i64()), field_h(ctx, kind, 0))
+        }
+        .Checkbox | .Radio => (if value.len() > 0 { value } else { "on" }, 14, 14),
+        .Submit | .Button => {
+            let t = if value.len() > 0 { value } else if bloodos.dom.Doc.tag_of(ctx.doc, node) == "button" { join_words(bloodos.dom.Doc.text_of(ctx.doc, node)) }
+                else if kind == bloodos.html.FieldKind.Submit { "Submit" } else { "Button" }
+            let n = std.num.min(bloodos.html.char_count(t), 100)
+            (t, field_w(ctx, kind, n.to_i64()), field_h(ctx, kind, 0))
+        }
+        _ => {
+            let n = std.num.min(attr_num(attr(ctx, node, "size")), 30)
+            (value, field_w(ctx, kind, if n > 0 { n.to_i64() } else { 20 }), field_h(ctx, kind, 0))
+        }
+    }
+}
+
+/// True when a form encloses the element.
+priv fn in_form(ctx: Ctx, n: u64) -> bool { form_node(ctx, n) > 0 }
+
+/// The form element around `n`, 0 for none.
+priv fn form_node(ctx: Ctx, n: u64) -> u64 {
+    let cur = bloodos.dom.Doc.parent_of(ctx.doc, n)
+    let k = 0u64
+    while cur > 0 && k < bloodos.dom.MAX_DEPTH {
+        k += 1
+        if bloodos.dom.Doc.tag_of(ctx.doc, cur.to_u64()) == "form" { return cur.to_u64() }
+        cur = bloodos.dom.Doc.parent_of(ctx.doc, cur.to_u64())
+    }
+    0
+}
+
+/// Marks every box nothing inside of which takes room. Children come after
+/// their parent, so one pass from the end sees them first.
+priv fn find_empty(mut ctx: Ctx) {
+    let i = ctx.boxes.len()
+    while i > 0 {
+        i -= 1
+        let k = ctx.boxes[i].kind
+        let e = if k == K_TEXT { !ctx.comps[ctx.boxes[ctx.boxes[i].sty].cx].pre && is_blank(ctx.boxes[i].text) }
+            else if k == K_BLOCK || k == K_INLINE || k == K_LINES {
+                let c = ctx.comps[ctx.boxes[i].cx]
+                let bare = c.pt_ == 0 && c.pb == 0 && c.bt == 0 && c.bb == 0 && c.height == 0 && c.min_height == 0
+                bare && !(k == K_INLINE && (c.pl > 0 || c.pr > 0)) && !ctx.boxes[i].inl && !is_bfc(ctx, i) && !is_hr(ctx, i)
+            } else { false }
+        if e {
+            let n = ctx.boxes[i].children.len()
+            let q = 0u64
+            while q < n {
+                let c = ctx.boxes[i].children[q]
+                if !ctx.boxes[c].empty && !is_out(ctx, c) { e = false; break }
+                q += 1
+            }
+        }
+        ctx.boxes[i].empty = e
+    }
+}
+
+/// True for the box of an `hr`.
+priv fn is_hr(ctx: Ctx, b: u64) -> bool {
+    ctx.boxes[b].node != NO_NODE && ctx.boxes[b].kind == K_BLOCK && bloodos.dom.Doc.tag_of(ctx.doc, ctx.boxes[b].node) == "hr"
+}
+
+/// True when the box is out of the flow: a float, or placed absolutely.
+priv fn is_out(ctx: Ctx, b: u64) -> bool { ctx.comps[ctx.boxes[b].cx].flt != 0 || ctx.comps[ctx.boxes[b].cx].pos >= P_ABSOLUTE }
+
+/// True when the box starts a formatting context of its own: floats outside
+/// do not reach into it, and it encloses its own.
+priv fn is_bfc(ctx: Ctx, b: u64) -> bool {
+    if ctx.comps[ctx.boxes[b].cx].root_flow { return true }
+    let k = ctx.boxes[b].kind
+    if k == K_INLINE || k == K_TEXT { return false }
+    if k == K_LINES {
+        let p = ctx.boxes[b].parent
+        return p >= 0 && (ctx.boxes[p.to_u64()].kind == K_FLEX || ctx.boxes[p.to_u64()].kind == K_GRID)
+    }
+    if k != K_BLOCK || b == 0 || ctx.boxes[b].inl || is_out(ctx, b) || ctx.comps[ctx.boxes[b].cx].overflow != 0 { return true }
+    let p = ctx.boxes[b].parent
+    if p < 0 { return true }
+    let pk = ctx.boxes[p.to_u64()].kind
+    pk == K_FLEX || pk == K_GRID
+}
+
+/// What the selectors may ask about the element `n`.
+priv fn elinfo_of(ctx: Ctx, n: u64, tag: str) -> bloodos.css.ElInfo {
+    let par = bloodos.dom.Doc.parent_of(ctx.doc, n)
+    let e = bloodos.css.ElInfo { tag: tag.clone(), class: class_of(ctx, n), id: attr(ctx, n, "id"), attrs: bloodos.dom.Doc.attrs_of(ctx.doc, n),
+        pos: 0, sibs: 0, root: par <= 0, bare: bloodos.dom.Doc.child_count(ctx.doc, n) == 0 }
+    if par < 0 || n >= ctx.sib.len() { return e }
+    let me = ctx.sib[n]
+    e.pos = me.pos
+    e.tpos = me.tpos
+    e.sibs = me.sibs
+    e.tsibs = me.tsibs
+    if ctx.sheet.has_prev {
+        let c = me.before
+        while c >= 0 && e.prev.len() < 16 {
+            let u = c.to_u64()
+            let q = ctx.sib[u]
+            e.prev.push(bloodos.css.ElInfo { tag: bloodos.dom.Doc.tag_of(ctx.doc, u), class: class_of(ctx, u), id: attr(ctx, u, "id"),
+                attrs: bloodos.dom.Doc.attrs_of(ctx.doc, u), pos: q.pos, sibs: q.sibs, tpos: q.tpos, tsibs: q.tsibs })
+            c = q.before
+        }
+    }
+    e
+}
+
+/// The words a `content` value stands for: its strings joined, and the
+/// attributes it names. `.None` when it makes no box at all.
+priv fn content_of(ctx: Ctx, n: u64, v: str) -> Option<str> {
+    let t = v.trim()
+    if t.len() == 0 || t == "none" || t == "normal" || t == "initial" || t == "unset" { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '/' { break }
+        if c != 34 && c != 39 {
+            if t[i..t.len()].starts_with("attr(") {
+                let s = i + 5
+                while i < t.len() && t.byte(i) != ')' { i += 1 }
+                out.push_str(attr(ctx, n, lower_of(t[s..i].trim())))
+            }
+            i += 1
+            while i < t.len() && !t.is_char_boundary(i) { i += 1 }
+            continue
+        }
+        i += 1
+        while i < t.len() && t.byte(i) != c {
+            if t.byte(i) != 92 { out.push_byte(t.byte(i)); i += 1; continue }
+            // An escape: a character by its number, or the next one as it is.
+            i += 1
+            let cp = 0u64
+            let k = 0u64
+            while k < 6 && i < t.len() {
+                let h = t.byte(i) | 32
+                let x = if t.byte(i) >= '0' && t.byte(i) <= '9' { (t.byte(i) - 48).to_u64() } else if h >= 'a' && h <= 'f' { (h - 87).to_u64() } else { 16u64 }
+                if x == 16 { break }
+                cp = cp * 16 + x
+                k += 1
+                i += 1
+            }
+            if k == 0 { if i < t.len() { out.push_byte(t.byte(i)); i += 1 }; continue }
+            if i < t.len() && t.byte(i) == ' ' { i += 1 }
+            // The private characters are pictures of a font this page brings.
+            if (cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xD800 && cp < 0xE000) || cp > 0x10FFFF || cp < 32 { continue }
+            if cp < 0x80 { out.push_byte(cp.to_u8()) }
+            else if cp < 0x800 { out.push_byte((0xC0 | (cp >> 6)).to_u8()); out.push_byte((0x80 | (cp & 63)).to_u8()) }
+            else if cp < 0x10000 { out.push_byte((0xE0 | (cp >> 12)).to_u8()); out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8()); out.push_byte((0x80 | (cp & 63)).to_u8()) }
+            else { out.push_byte((0xF0 | (cp >> 18)).to_u8()); out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8()); out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8()); out.push_byte((0x80 | (cp & 63)).to_u8()) }
+        }
+        i += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Builds the box of `::before` (`pse` 1) or `::after` (2) of the node `n`,
+/// whose children go into the box `p`, when the sheet gives it any content.
+priv fn build_pseudo(mut ctx: Ctx, n: u64, p: u64, pse: u64) {
+    if n >= ctx.styles.len() || !bloodos.dom.Doc.is_element(ctx.doc, n) || ctx.bancs.len() == 0 { return }
+    let el = elinfo_of(ctx, n, bloodos.dom.Doc.tag_of(ctx.doc, n))
+    el.pse = pse
+    let (decls, left) = bloodos.css.decls_for_el(ctx.sheet, el, ctx.bancs[0..ctx.bancs.len() - 1], ctx.budget)
+    ctx.budget = left
+    let what = ""
+    let share = false
+    for k in 0..decls.len() {
+        if find_var(decls[k].value) >= 0 { decls[k].value = subst_vars(decls[k].value, ctx.vars[ctx.var_of[n]]) }
+        if decls[k].prop == "content" { what = decls[k].value.clone() }
+        if decls[k].value.contains("%") { share = true }
+    }
+    let text = content_of(ctx, n, what) ?? { return }
+    let parent = ctx.comps[ctx.styles[n]].clone()
+    let ppx = if parent.font_px > 0 { parent.font_px } else { 16 }
+    let c = bloodos.css.apply(decls, parent, ppx, PROBE, ctx.width.to_u64(), ctx.vp_h)
+    if c.display == 1 { return }
+    let c2 = Option<bloodos.css.Computed>.None
+    if share { c2 = .Some(bloodos.css.apply(decls, parent, ppx, 2 * PROBE, ctx.width.to_u64(), ctx.vp_h)) }
+    let kind = kind_of("span", c)
+    let inl = c.inl || c.display == 4
+    let out = c.flt != 0 || c.pos >= P_ABSOLUTE
+    let blk = kind != K_INLINE && !inl
+    let pk = ctx.boxes[p].kind
+    if out || pk == K_FLEX || pk == K_GRID {
+        if kind == K_INLINE { kind = K_BLOCK }
+        inl = false
+    }
+    let h = home_of(mut ctx, p, kind, !out && (kind == K_INLINE || inl), out)
+    let b = new_box(mut ctx, h.to_i64(), kind, NO_NODE)
+    set_style(mut ctx, b, c, c2)
+    ctx.boxes[b].inl = inl
+    ctx.boxes[b].blk = blk
+    if text.len() > 0 { add_text(mut ctx, b, text) }
+}
+
+/// Notes for every element its place among its siblings, when the sheet has a
+/// selector that asks.
+priv fn count_siblings(mut ctx: Ctx) {
+    if !(ctx.sheet.has_pos || ctx.sheet.has_prev) { return }
+    let n = ctx.doc.count()
+    for _ in 0..n { ctx.sib.push(Sib { pos: 0, sibs: 0, tpos: 0, tsibs: 0, before: -1 }) }
+    for p in 0..n {
+        let kids: Vec<(u64, str)> = Vec.new()
+        for k in 0..bloodos.dom.Doc.child_count(ctx.doc, p) {
+            let c = bloodos.dom.Doc.child(ctx.doc, p, k)
+            if c < n && bloodos.dom.Doc.is_element(ctx.doc, c) { kids.push((c, bloodos.dom.Doc.tag_of(ctx.doc, c))) }
+        }
+        let tags: std.Map<str, u64> = std.Map.new()
+        let before = -1i64
+        for i in 0..kids.len() {
+            let c = kids[i].0
+            let t = (tags.get(kids[i].1) ?? 0) + 1
+            tags.insert(kids[i].1.clone(), t)
+            ctx.sib[c] = Sib { pos: i + 1, sibs: kids.len(), tpos: t, tsibs: 0, before: before }
+            before = c.to_i64()
+        }
+        for c in kids { ctx.sib[c.0].tsibs = tags.get(c.1) ?? 0 }
+    }
+}
+
+// ---------------------------------------------------------------- edges
+
+/// A length in a parent `cw` wide, from its values in a parent PROBE wide and
+/// one twice as wide: a plain length is the same in both, a percentage grows.
+priv fn lin(a: i64, b: i64, cw: i64) -> i64 {
+    if a == bloodos.css.UNSET || b == bloodos.css.UNSET { return 0 }
+    let v = if a == b { a } else { 2 * a - b + (b - a) * std.num.min(cw, 100000) / PROBE.to_i64() }
+    std.num.max(std.num.min(v, 100000), -100000)
+}
+
+/// Works out the used margins, padding, borders and set sizes of box `b` in a
+/// parent `cw` wide.
+/// True for a scrolling box that names a height of less than half the window.
+priv fn small_pane(ctx: Ctx, c: bloodos.css.Computed) -> bool {
+    let h = if c.height > 0 { c.height.to_i64() } else { c.max_height.to_i64() }
+    c.scrolls && h > 0 && ctx.vp_h > 0 && h * 2 < ctx.vp_h
+}
+
+priv fn resolve(mut ctx: Ctx, b: u64, cw: i64) {
+    if ctx.boxes[b].rcw == cw { return }
+    ctx.boxes[b].rcw = cw
+    if ctx.boxes[b].sty != b { return }
+    let c = ctx.comps[ctx.boxes[b].cx].clone()
+    let d = if ctx.boxes[b].pct >= 0 { ctx.comps[ctx.boxes[b].pct.to_u64()].clone() } else { c.clone() }
+    let k = ctx.boxes[b].kind
+    let part = k == K_ROW || k == K_GROUP
+    let inside = k == K_CELL || part
+    let pt = std.num.max(lin(c.pt_, d.pt_, cw), 0)
+    let pr = std.num.max(lin(c.pr, d.pr, cw), 0)
+    let pb = std.num.max(lin(c.pb, d.pb, cw), 0)
+    let pl = std.num.max(lin(c.pl, d.pl, cw), 0)
+    let mt = lin(c.mt, d.mt, cw)
+    let mb = lin(c.mb, d.mb, cw)
+    let ml = lin(c.ml, d.ml, cw)
+    let mr = lin(c.mr, d.mr, cw)
+    let hx = pl + pr + c.bl + c.br
+    let vx = pt + pb + c.bt + c.bb
+    // A table's own width counts its borders; a cell's does not.
+    let bx = if c.box_sizing || k == K_TABLE { 0 } else { hx }
+    let by = if c.box_sizing || k == K_TABLE { 0 } else { vx }
+    let sw = if c.no_w { hx } else if c.width == 0 { -1 } else { std.num.max(lin(c.width.to_i64(), d.width.to_i64(), cw) + bx, hx) }
+    let sh = if c.no_h { vx } else if c.height == 0 { -1 } else { std.num.max(std.num.min(c.height.to_i64(), 100000) + by, vx) }
+    let min_w = if c.min_width == 0 { 0 } else { lin(c.min_width.to_i64(), d.min_width.to_i64(), cw) + bx }
+    let max_w = if c.max_width == 0 { BIG } else { std.num.max(lin(c.max_width.to_i64(), d.max_width.to_i64(), cw) + bx, 0) }
+    let min_h = if c.min_height == 0 { 0 } else { std.num.min(c.min_height.to_i64(), 100000) + by }
+    let max_h = if c.max_height == 0 { BIG } else { std.num.min(c.max_height.to_i64(), 100000) + by }
+    if part {
+        // Rows and groups have no edges of their own.
+        ctx.boxes[b].sh = sh
+        return
+    }
+    ctx.boxes[b].pt = pt
+    ctx.boxes[b].pr = pr
+    ctx.boxes[b].pb = pb
+    ctx.boxes[b].pl = pl
+    ctx.boxes[b].bt = c.bt
+    ctx.boxes[b].br = c.br
+    ctx.boxes[b].bb = c.bb
+    ctx.boxes[b].bl = c.bl
+    if !inside {
+        ctx.boxes[b].mt = mt
+        ctx.boxes[b].mr = mr
+        ctx.boxes[b].mb = mb
+        ctx.boxes[b].ml = ml
+    }
+    ctx.boxes[b].sw = sw
+    // Nothing here can scroll inside a box. One that would and is large holds
+    // the page itself, and grows; a small one is cut off, as it first shows.
+    let grows = c.overflow == 2 && !small_pane(ctx, c)
+    ctx.boxes[b].sh = if grows { -1 } else { sh }
+    ctx.boxes[b].min_w = min_w
+    ctx.boxes[b].max_w = max_w
+    ctx.boxes[b].min_h = min_h
+    ctx.boxes[b].max_h = if grows { BIG } else { max_h }
+    if k == K_REPL { size_repl(mut ctx, b, cw, hx, vx) }
+}
+
+/// The left, right, top and bottom room the padding and borders of `b` take.
+priv fn hedge(ctx: Ctx, b: u64) -> i64 { ctx.boxes[b].pl + ctx.boxes[b].pr + ctx.boxes[b].bl + ctx.boxes[b].br }
+priv fn vedge(ctx: Ctx, b: u64) -> i64 { ctx.boxes[b].pt + ctx.boxes[b].pb + ctx.boxes[b].bt + ctx.boxes[b].bb }
+
+/// `w` inside the box's own limits.
+priv fn clamp_w(ctx: Ctx, b: u64, w: i64) -> i64 {
+    std.num.max(std.num.max(std.num.min(w, ctx.boxes[b].max_w), ctx.boxes[b].min_w), 0)
+}
+priv fn clamp_h(ctx: Ctx, b: u64, h: i64) -> i64 {
+    std.num.max(std.num.max(std.num.min(h, ctx.boxes[b].max_h), ctx.boxes[b].min_h), 0)
+}
+
+/// Sets the size of a picture or field: what the style asks for, with the
+/// picture's proportions kept, and never wider than the room there is.
+priv fn size_repl(mut ctx: Ctx, b: u64, cw: i64, hx: i64, vx: i64) {
+    let nw = ctx.boxes[b].nw
+    let nh = ctx.boxes[b].nh
+    let sw = ctx.boxes[b].sw
+    let sh = ctx.boxes[b].sh
+    let img = ctx.boxes[b].repl == R_IMG
+    let w = if sw >= 0 { sw - hx } else { nw }
+    let h = if sh >= 0 { sh - vx } else { nh }
+    if img && nw > 0 && nh > 0 {
+        if sw >= 0 && sh < 0 { h = w * nh / nw }
+        if sh >= 0 && sw < 0 { w = h * nw / nh }
+    }
+    let cap = ctx.boxes[b].max_w - hx
+    // Never wider than the page: nothing here scrolls sideways.
+    if cw > 0 { cap = std.num.min(cap, std.num.max(std.num.max(cw, ctx.width - 16) - hx, 1)) }
+    if w > cap {
+        let to = std.num.max(cap, 1)
+        if img && w > 0 { h = std.num.min(h, BIG) * to / w }
+        w = to
+    }
+    if img && h > MAX_PIC_H { w = std.num.max(w * MAX_PIC_H / h, 1); h = MAX_PIC_H }
+    w = std.num.max(w + hx, ctx.boxes[b].min_w)
+    h = std.num.max(std.num.min(h, BIG) + vx, ctx.boxes[b].min_h)
+    ctx.boxes[b].sw = w
+    ctx.boxes[b].w = w
+    ctx.boxes[b].h = h
+    // The words of a field sit a little above its bottom.
+    let base = if ctx.boxes[b].repl == R_FIELD && h > 5 { h - 5 } else { h }
+    ctx.boxes[b].base = base
+    ctx.boxes[b].lbase = base
+}
+
+// ---------------------------------------------------------------- text
+
+/// How the text of a box is drawn and how high its lines are.
+priv struct Font {
+    size: u64,
+    /// The same in 64ths of a pixel.
+    q: u64,
+    mono: bool,
+    bold: bool,
+    italic: bool,
+    /// The ascent and descent of the letters themselves.
+    asc: i64,
+    desc: i64,
+    /// The same with the leading of the line height about them.
+    up: i64,
+    dn: i64,
+    /// The line height in 64ths of a pixel.
+    lh: i64,
+    /// Pixel font: how many times its eight by sixteen.
+    scale: i64,
+    /// The width of a space, in 64ths of a pixel.
+    space: i64,
+    nowrap: bool,
+    pre: bool,
+}
+
+/// The font of the text in box `b`.
+priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
+    let st = ctx.boxes[b].sty
+    let c = ctx.comps[ctx.boxes[st].cx]
+    let hd = ctx.boxes[b].heading
+    let size = std.num.max(std.num.min(if c.font_px > 0 { c.font_px } else { 16 }, 96), 1)
+    let q = std.num.max(std.num.min(if c.font_q > 0 { c.font_q } else { size * 64 }, 6144), 64)
+    let (mono, bold, italic, nowrap, pre) = (c.mono, c.bold, c.italic, c.nowrap, c.pre)
+    let lh = if c.line_abs > 0 { c.line_abs.to_i64() * 64 } else if c.line_pct > 0 { q.to_i64() * c.line_pct.to_i64() / 100 } else { 0 }
+    let f = Font { size: size, q: q, mono: mono, bold: bold, italic: italic, asc: 16, desc: 4, up: 16, dn: 4, lh: 0, scale: 1, space: 512, nowrap: nowrap, pre: pre }
+    match face_for(ctx, mono, run_kind(bold, italic)) {
+        .Some(face) => {
+            let (asc, desc) = bloodos.type.metrics_q(face, q)
+            f.asc = asc
+            f.desc = desc
+            let own = asc + desc
+            f.lh = if lh > 0 { lh } else { own * 64 }
+            f.up = asc + (f.lh / 64 - own) / 2
+            f.dn = f.lh / 64 - f.up
+            f.space = text_w(mut ctx, face, run_kind(bold, italic) + if mono { 4 } else { 0 }, " ", q).to_i64()
+        }
+        .None => {
+            f.scale = if hd == 1 { 3 } else if hd == 2 { 2 } else { 1 }
+            f.asc = 16 * f.scale
+            f.up = if lh > 0 { std.num.max(lh / 64 - 4, 4) } else { f.asc }
+            f.lh = std.num.max(lh, 0)
+            if f.lh == 0 { f.lh = (f.up + f.dn) * 64 }
+            f.space = 512 * f.scale
+        }
+    }
+    f
+}
+
+/// The width of `t` in the font `f`, in 64ths of a pixel.
+priv fn width_of(mut ctx: Ctx, f: Font, t: str) -> i64 {
+    match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
+        .Some(face) => text_w(mut ctx, face, run_kind(f.bold, f.italic) + if f.mono { 4 } else { 0 }, t, f.q).to_i64(),
+        .None => bloodos.html.char_count(t).to_i64() * 512 * f.scale,
+    }
+}
+
+/// A word: its bytes in the text, whether white space or a line end stands
+/// before it, and whether a line may break before it.
+priv struct Word { s: u64, e: u64, sp: bool, nl: bool, brk: bool }
+
+/// The words of `t`, and whether white space follows the last one.
+priv fn words_of(t: str, pre: bool, nowrap: bool) -> (Vec<Word>, bool) {
+    let out: Vec<Word> = Vec.new()
+    let n = t.len()
+    let i = 0u64
+    if pre {
+        // Every line is one piece; pre-wrap may break before a run of spaces.
+        let nl = false
+        while i <= n {
+            let s = i
+            while i < n && t.byte(i) != 10 {
+                if !nowrap && i > s && is_ws(t.byte(i)) && !is_ws(t.byte(i - 1)) {
+                    // Only a long line is cut into words.
+                    if i - s > 40 { out.push(Word { s: s, e: i, sp: false, nl: nl, brk: true }); nl = false; s = i }
+                }
+                i += 1
+            }
+            if i > s || nl { out.push(Word { s: s, e: i, sp: false, nl: nl, brk: true }) }
+            nl = true
+            i += 1
+        }
+        // The newline at the very end starts no line of its own.
+        if out.len() > 0 && nl && n > 0 && t.byte(n - 1) == 10 {
+            let l = out[out.len() - 1]
+            if l.s == l.e { out.truncate(out.len() - 1) }
+        }
+        return (out, false)
+    }
+    let sp = false
+    while i < n {
+        if is_ws(t.byte(i)) { sp = true; i += 1; continue }
+        let s = i
+        let first = true
+        while i < n && !is_ws(t.byte(i)) {
+            i += 1
+            // A hyphen between two letters is a place to break.
+            if t.byte(i - 1) == '-' && i - s > 2 && i < n && alnum(t.byte(i)) && alnum(t.byte(i - 2)) {
+                out.push(Word { s: s, e: i, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
+                s = i
+                first = false
+            }
+        }
+        out.push(Word { s: s, e: i, sp: sp && first, nl: false, brk: !nowrap && (sp || !first) })
+        sp = false
+    }
+    (out, sp)
+}
+
+priv fn alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+// ---------------------------------------------------------------- inline content, flat
+
+const I_OPEN: u64 = 0
+const I_CLOSE: u64 = 1
+const I_TEXT: u64 = 2
+const I_ATOM: u64 = 3
+const I_BREAK: u64 = 4
+const I_BLOCK: u64 = 5
+const I_FLOAT: u64 = 6
+const I_ABS: u64 = 7
+
+/// The inline content of box `b` as a flat list: inline boxes opening and
+/// closing, and what stands between.
+priv fn flat(ctx: Ctx, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let stack: Vec<(u64, u64)> = Vec.new()
+    let cur = b
+    loop {
+        let k = ctx.boxes[cur].children.len()
+        while k > 0 {
+            k -= 1
+            let c = ctx.boxes[cur].children[k]
+            let kind = ctx.boxes[c].kind
+            let what = if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE { I_ABS }
+                else if ctx.comps[ctx.boxes[c].cx].flt != 0 { I_FLOAT }
+                else if kind == K_TEXT { I_TEXT }
+                else if kind == K_INLINE { I_OPEN }
+                else if kind == K_BR { I_BREAK }
+                else if kind == K_REPL || ctx.boxes[c].inl { I_ATOM }
+                else { I_BLOCK }
+            stack.push((what, c))
+        }
+        let into = false
+        while stack.len() > 0 {
+            let (what, c) = stack.pop() ?? (I_CLOSE, 0)
+            out.push((what, c))
+            if what == I_OPEN { stack.push((I_CLOSE, c)); cur = c; into = true; break }
+        }
+        if !into { break }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- how narrow, how wide
+
+/// The narrowest and widest border box of `b`: its content broken wherever it
+/// may break, and not at all. Remembered, so each box is asked once.
+priv fn intr(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
+    if ctx.boxes[b].imax >= 0 { return (ctx.boxes[b].imin, ctx.boxes[b].imax) }
+    if d > MAX_NEST { return (0, 0) }
+    // A share of an unknown width counts for nothing here.
+    resolve(mut ctx, b, 0)
+    let kind = ctx.boxes[b].kind
+    let whole = ctx.boxes[b].pct >= 0 && ctx.comps[ctx.boxes[b].cx].width > 0 && ctx.comps[ctx.boxes[b].pct.to_u64()].width != ctx.comps[ctx.boxes[b].cx].width
+    let sw = if whole { -1 } else { ctx.boxes[b].sw }
+    let (mn, mx) = if kind == K_REPL {
+        // A picture that may shrink to its parent's width can be narrow.
+        let w = ctx.boxes[b].w
+        let caps = ctx.boxes[b].pct >= 0 && ctx.comps[ctx.boxes[b].pct.to_u64()].max_width != ctx.comps[ctx.boxes[b].cx].max_width
+        if caps { let nat = if ctx.comps[ctx.boxes[b].cx].width > 0 && !whole { ctx.comps[ctx.boxes[b].cx].width.to_i64() } else { ctx.boxes[b].nw }; (0i64, nat) } else { (w, w) }
+    } else if sw >= 0 && kind != K_CELL && kind != K_TABLE { (sw, sw) } else {
+        let (a, z) = match kind {
+            K_LINES => intr_lines(mut ctx, b, d),
+            K_TABLE => intr_table(mut ctx, b, d),
+            K_FLEX => intr_flex(mut ctx, b, d),
+            K_GRID => intr_grid(mut ctx, b, d),
+            _ => intr_block(mut ctx, b, d),
+        }
+        let e = hedge(ctx, b)
+        if kind == K_TABLE && sw >= 0 { let w = std.num.max(a + e, sw); (w, w) } else { (a + e, z + e) }
+    }
+    if kind != K_REPL {
+        if ctx.comps[ctx.boxes[b].cx].max_width > 0 && !(ctx.boxes[b].pct >= 0 && ctx.comps[ctx.boxes[b].pct.to_u64()].max_width != ctx.comps[ctx.boxes[b].cx].max_width) {
+            mn = std.num.min(mn, ctx.boxes[b].max_w)
+            mx = std.num.min(mx, ctx.boxes[b].max_w)
+        }
+        mn = std.num.max(mn, ctx.boxes[b].min_w)
+        mx = std.num.max(mx, ctx.boxes[b].min_w)
+    }
+    mx = std.num.max(mx, mn)
+    ctx.boxes[b].imin = mn
+    ctx.boxes[b].imax = mx
+    (mn, mx)
+}
+
+/// The same with the box's side margins.
+priv fn intr_m(mut ctx: Ctx, c: u64, d: u64) -> (i64, i64) {
+    let (a, z) = intr(mut ctx, c, d)
+    resolve(mut ctx, c, 0)
+    let m = ctx.boxes[c].ml + ctx.boxes[c].mr
+    (std.num.max(a + m, 0), std.num.max(z + m, 0))
+}
+
+priv fn intr_block(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
+    let mn = 0i64
+    let mx = 0i64
+    // Floats stand beside each other and beside the text that follows.
+    let row = 0i64
+    let n = ctx.boxes[b].children.len()
+    for k in 0..n {
+        let c = ctx.boxes[b].children[k]
+        if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE { continue }
+        let (a, z) = intr_m(mut ctx, c, d + 1)
+        mn = std.num.max(mn, a)
+        if ctx.comps[ctx.boxes[c].cx].flt != 0 {
+            if ctx.comps[ctx.boxes[c].cx].clr != 0 { row = 0 }
+            row += z
+            mx = std.num.max(mx, row)
+        } else {
+            if ctx.comps[ctx.boxes[c].cx].clr != 0 { row = 0 }
+            mx = std.num.max(mx, z + row)
+            if !ctx.boxes[c].empty { row = 0 }
+        }
+    }
+    (mn, std.num.min(mx, BIG))
+}
+
+priv fn intr_lines(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
+    let mn = 0i64
+    let mx = 0i64
+    // The piece that cannot break, and the line, so far, in 64ths.
+    let glue = 0i64
+    let line = 0i64
+    let floats = 0i64
+    let sp = false
+    let space = 0i64
+    for q in flat(ctx, b) {
+        let c = q.1
+        match q.0 {
+            I_OPEN => { resolve(mut ctx, c, 0); let e = (ctx.boxes[c].ml + ctx.boxes[c].bl + ctx.boxes[c].pl) * 64; glue += e; line += e }
+            I_CLOSE => { resolve(mut ctx, c, 0); let e = (ctx.boxes[c].mr + ctx.boxes[c].br + ctx.boxes[c].pr) * 64; glue += e; line += e }
+            I_TEXT => {
+                let f = font_of(mut ctx, c)
+                space = f.space
+                let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap)
+                for w in ws {
+                    let t = ctx.boxes[c].text[w.s..w.e].clone()
+                    let ww = width_of(mut ctx, f, t)
+                    if w.nl { mn = std.num.max(mn, glue); mx = std.num.max(mx, line); glue = 0; line = 0; sp = false }
+                    if (w.sp || sp) && line > 0 {
+                        line += f.space
+                        if f.nowrap { glue += f.space }
+                    }
+                    if w.brk || (sp && !f.nowrap) { mn = std.num.max(mn, glue); glue = 0 }
+                    glue += ww
+                    line += ww
+                    sp = false
+                }
+                if trail { sp = true }
+            }
+            I_ATOM => {
+                let (a, z) = intr_m(mut ctx, c, d + 1)
+                mn = std.num.max(mn, std.num.max(glue, a * 64))
+                glue = 0
+                if sp && line > 0 { line += space }
+                sp = false
+                line += z * 64
+            }
+            I_BLOCK => {
+                let (a, z) = intr_m(mut ctx, c, d + 1)
+                mn = std.num.max(mn, std.num.max(glue, a * 64))
+                mx = std.num.max(mx, std.num.max(line, z * 64))
+                glue = 0; line = 0; sp = false
+            }
+            I_FLOAT => {
+                let (a, z) = intr_m(mut ctx, c, d + 1)
+                mn = std.num.max(mn, a * 64)
+                floats += z
+            }
+            I_BREAK => { mn = std.num.max(mn, glue); mx = std.num.max(mx, line); glue = 0; line = 0; sp = false }
+            _ => {}
+        }
+        glue = std.num.min(glue, BIG * 64)
+        line = std.num.min(line, BIG * 64)
+    }
+    // Rounded up: a box that fits its words must hold them.
+    ((std.num.max(mn, glue) + 63) / 64, std.num.min((std.num.max(mx, line) + 63) / 64 + floats, BIG))
+}
+
+/// The children of a flex or grid box that are its items.
+priv fn items_of(ctx: Ctx, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let turn = false
+    for c in ctx.boxes[b].children {
+        if ctx.comps[ctx.boxes[c].cx].pos < P_ABSOLUTE { out.push(c); if ctx.comps[ctx.boxes[c].cx].order != 0 { turn = true } }
+    }
+    if turn {
+        // Boxes are numbered in the page's order, which settles a tie.
+        let boxes = ctx.boxes.view_of()
+        let comps = ctx.comps.view_of()
+        out.sort_by { a, b =>
+            let (x, y) = (comps[boxes[a].cx].order, comps[boxes[b].cx].order)
+            if x < y || (x == y && a < b) { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    out
+}
+
+priv fn intr_flex(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
+    let gap = ctx.comps[ctx.boxes[b].cx].gap
+    let row = ctx.comps[ctx.boxes[b].cx].flex_dir == 0
+    let wrap = ctx.comps[ctx.boxes[b].cx].flex_wrap != 0
+    let mn = 0i64
+    let mx = 0i64
+    let n = 0i64
+    for c in items_of(ctx, b) {
+        let (a, z) = intr_m(mut ctx, c, d + 1)
+        if row {
+            let g = if n > 0 { gap } else { 0 }
+            mx += z + g
+            mn = if wrap { std.num.max(mn, a) } else { mn + a + g }
+        } else { mn = std.num.max(mn, a); mx = std.num.max(mx, z) }
+        n += 1
+    }
+    (std.num.min(mn, BIG), std.num.min(mx, BIG))
+}
+
+// ---------------------------------------------------------------- floats
+
+/// The left and right edge of the room between the floats that overlap the
+/// band of height `h` at `y`, inside `l`..`r`. Coordinates of the context.
+priv fn edges(ctx: Ctx, y: i64, h: i64, l: i64, r: i64) -> (i64, i64) {
+    let a = l
+    let z = r
+    let n = ctx.fl.len()
+    // A page of thousands of floats: only the latest can still reach here.
+    let k = std.num.max(ctx.fl0, if n > 400 { n - 400 } else { 0 })
+    while k < n {
+        let f = ctx.fl[k]
+        if f.y0 < y + std.num.max(h, 1) && f.y1 > y {
+            if f.right { z = std.num.min(z, f.x0) } else { a = std.num.max(a, f.x1) }
+        }
+        k += 1
+    }
+    (a, z)
+}
+
+/// The next y below `y` where a float ends; -1 when none reaches below.
+priv fn next_end(ctx: Ctx, y: i64) -> i64 {
+    let best = -1i64
+    let k = ctx.fl0
+    while k < ctx.fl.len() {
+        let e = ctx.fl[k].y1
+        if e > y && (best < 0 || e < best) { best = e }
+        k += 1
+    }
+    best
+}
+
+/// The bottom of the floats `side` clears: 1 left, 2 right, 3 both.
+priv fn clear_to(ctx: Ctx, side: u64, y: i64) -> i64 {
+    let best = y
+    let k = ctx.fl0
+    while k < ctx.fl.len() {
+        let f = ctx.fl[k]
+        if (side == 3 || (side == 2) == f.right) && f.y1 > best { best = f.y1 }
+        k += 1
+    }
+    best
+}
+
+/// Sizes the float `c` and finds its place at or below `y`, between `l` and
+/// `r`. Everything in the coordinates of the context; the caller moves it
+/// into its own.
+priv fn place_float(mut ctx: Ctx, c: u64, l: i64, r: i64, y0: i64, d: u64) {
+    let cw = std.num.max(r - l, 0)
+    let w = used_w(mut ctx, c, cw, cw, true, d)
+    size(mut ctx, c, cw, w, -1, 0, 0, d + 1)
+    let mw = w + ctx.boxes[c].ml + ctx.boxes[c].mr
+    let mh = ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+    let y = y0
+    // A float never stands above one that came before it.
+    if ctx.fl.len() > ctx.fl0 { y = std.num.max(y, ctx.fl[ctx.fl.len() - 1].y0) }
+    if ctx.comps[ctx.boxes[c].cx].clr != 0 { y = clear_to(ctx, ctx.comps[ctx.boxes[c].cx].clr, y) }
+    let right = ctx.comps[ctx.boxes[c].cx].flt == 2
+    let (a, z) = edges(ctx, y, mh, l, r)
+    let k = 0u64
+    while z - a < mw && k < 1000 {
+        let e = next_end(ctx, y)
+        if e < 0 { break }
+        y = e
+        let (a2, z2) = edges(ctx, y, mh, l, r)
+        a = a2
+        z = z2
+        k += 1
+    }
+    let x = if right { std.num.max(z - mw, a) } else { a }
+    if ctx.fl.len() < 20000 { ctx.fl.push(Fl { right: right, x0: x, y0: y, x1: x + mw, y1: y + mh }) }
+    ctx.boxes[c].x = x + ctx.boxes[c].ml
+    ctx.boxes[c].y = y + ctx.boxes[c].mt
+}
+
+// ---------------------------------------------------------------- sizing
+
+/// The width of the border box of the block-level box `c` in a parent `cw`
+/// wide, `room` of which is free. `fit`: only as wide as its content.
+priv fn used_w(mut ctx: Ctx, c: u64, cw: i64, room: i64, fit: bool, d: u64) -> i64 {
+    let table = ctx.boxes[c].kind == K_TABLE
+    let kw = ctx.comps[ctx.boxes[c].cx].width_kw
+    let (mn, mx) = if fit || table || kw != 0 { intr(mut ctx, c, d) } else { (0i64, 0i64) }
+    resolve(mut ctx, c, cw)
+    if ctx.boxes[c].kind == K_REPL { return ctx.boxes[c].w }
+    let av = std.num.max(room - ctx.boxes[c].ml - ctx.boxes[c].mr, 0)
+    let w = if ctx.boxes[c].sw >= 0 { ctx.boxes[c].sw }
+        else if kw == 1 { mn } else if kw == 2 { mx }
+        else if fit || table || kw != 0 { std.num.min(std.num.max(mn, av), mx) }
+        else { av }
+    w = clamp_w(ctx, c, w)
+    // A table is as wide as its words ask, but never wider than the page.
+    if table { w = std.num.min(std.num.max(w, mn), std.num.max(std.num.max(av, ctx.width - 16), ctx.boxes[c].sw)) }
+    std.num.min(std.num.max(w, hedge(ctx, c)), BIG)
+}
+
+/// Lays out the box `b`, whose border box is `w` wide in a parent `cw` wide:
+/// places its children inside it and finds its height, or takes `fh` when that
+/// is not negative. `bx`, `by` is its corner in the coordinates of the
+/// formatting context, which its floats and lines need.
+priv fn size(mut ctx: Ctx, b: u64, cw: i64, w: i64, fh: i64, bx: i64, by: i64, d: u64) {
+    ctx.boxes[b].w = w
+    if d > MAX_NEST || ctx.work == 0 { ctx.boxes[b].h = std.num.max(fh, 0); return }
+    ctx.work -= 1
+    ctx.boxes[b].laid = true
+    resolve(mut ctx, b, cw)
+    let kind = ctx.boxes[b].kind
+    if kind == K_REPL { return }
+    ctx.boxes[b].base = -1
+    ctx.boxes[b].lbase = -1
+    let own = is_bfc(ctx, b)
+    let keep0 = ctx.fl0
+    let keepn = ctx.fl.len()
+    let (ox, oy) = if own { (0i64, 0i64) } else { (bx, by) }
+    if own { ctx.fl0 = keepn }
+    let vx = vedge(ctx, b)
+    let iw = std.num.max(w - hedge(ctx, b), 0)
+    let set = if fh >= 0 { fh } else if ctx.boxes[b].sh >= 0 { clamp_h(ctx, b, ctx.boxes[b].sh) } else { -1 }
+    let ih = if set >= 0 { std.num.max(set - vx, 0) } else { -1 }
+    let ch = match kind {
+        K_LINES => lay_lines(mut ctx, b, iw, ox, oy, d),
+        K_FLEX => lay_flex(mut ctx, b, iw, ih, d),
+        K_GRID => lay_grid(mut ctx, b, iw, ih, d),
+        K_TABLE => lay_table(mut ctx, b, iw, d),
+        _ => lay_block(mut ctx, b, iw, ox, oy, d),
+    }
+    if own {
+        // It encloses the floats that started in it.
+        let k = keepn
+        let top = ctx.boxes[b].bt + ctx.boxes[b].pt
+        while k < ctx.fl.len() {
+            if kind == K_BLOCK || kind == K_CELL || kind == K_CAPTION || kind == K_LINES { ch = std.num.max(ch, ctx.fl[k].y1 - top) }
+            k += 1
+        }
+        ctx.fl.truncate(keepn)
+        ctx.fl0 = keep0
+    }
+    if is_hr(ctx, b) && ctx.boxes[b].sh < 0 && vx == 0 { ch = 2 }
+    // The height of a cell is only its least.
+    let h = if set >= 0 { if kind == K_CELL { std.num.max(set, ch + vx) } else { set } } else { clamp_h(ctx, b, ch + vx) }
+    ctx.boxes[b].h = std.num.min(h, 100000000)
+}
+
+/// Two margins fall together: the largest of the positive parts and the
+/// smallest of the negative ones.
+priv fn join(a: (i64, i64), b: (i64, i64)) -> (i64, i64) { (std.num.max(a.0, b.0), std.num.min(a.1, b.1)) }
+priv fn parts(m: i64) -> (i64, i64) { (std.num.max(m, 0), std.num.min(m, 0)) }
+
+/// The margin above box `b`, with those of its first children that reach
+/// through its top edge.
+priv fn top_margin(mut ctx: Ctx, b: u64, cw: i64, d: u64) -> (i64, i64) {
+    resolve(mut ctx, b, cw)
+    let m = parts(ctx.boxes[b].mt)
+    if ctx.boxes[b].kind != K_BLOCK || d > MAX_NEST || ctx.boxes[b].bt + ctx.boxes[b].pt > 0 || is_bfc(ctx, b) || is_hr(ctx, b) { return m }
+    for k in 0..ctx.boxes[b].children.len() {
+        let c = ctx.boxes[b].children[k]
+        if is_out(ctx, c) { continue }
+        if ctx.boxes[c].kind == K_LINES && !ctx.boxes[c].empty { break }
+        m = join(m, top_margin(mut ctx, c, cw, d + 1))
+        if !ctx.boxes[c].empty { break }
+        m = join(m, parts(ctx.boxes[c].mb))
+    }
+    m
+}
+
+/// Places the block-level children of `b` under each other; the height of the
+/// content back.
+priv fn lay_block(mut ctx: Ctx, b: u64, iw: i64, bx: i64, by: i64, d: u64) -> i64 {
+    let x0 = ctx.boxes[b].bl + ctx.boxes[b].pl
+    let y0 = ctx.boxes[b].bt + ctx.boxes[b].pt
+    let block = ctx.boxes[b].kind == K_BLOCK
+    let own = is_bfc(ctx, b)
+    // While open, the margins of the first children belong to `b` itself, and
+    // whoever placed `b` has counted them.
+    let open = block && !own && y0 == 0
+    let y = y0
+    let m = (0i64, 0i64)
+    let mid = ctx.comps[ctx.boxes[ctx.boxes[b].sty].cx].align == 3
+    for k in 0..ctx.boxes[b].children.len() {
+        let c = ctx.boxes[b].children[k]
+        ctx.boxes[c].cbx = b.to_i64()
+        if ctx.comps[ctx.boxes[c].cx].pos >= P_ABSOLUTE {
+            ctx.boxes[c].x = x0
+            ctx.boxes[c].y = y + m.0 + m.1
+            continue
+        }
+        if ctx.comps[ctx.boxes[c].cx].flt != 0 {
+            place_float(mut ctx, c, bx + x0, bx + x0 + iw, by + y + m.0 + m.1, d)
+            ctx.boxes[c].x -= bx
+            ctx.boxes[c].y -= by
+            continue
+        }
+        let tm = top_margin(mut ctx, c, iw, d + 1)
+        let cy = y
+        if !open { let j = join(m, tm); cy = y + j.0 + j.1 }
+        let clr = ctx.comps[ctx.boxes[c].cx].clr
+        if clr != 0 { cy = clear_to(ctx, clr, by + cy) - by }
+        let a = 0i64
+        let room = iw
+        let apart = is_bfc(ctx, c)
+        if apart && ctx.fl.len() > ctx.fl0 {
+            // It stands beside the floats, or below when it does not fit.
+            let need = if ctx.boxes[c].kind == K_TABLE || ctx.boxes[c].kind == K_REPL { used_w(mut ctx, c, iw, 0, true, d + 1) } else {
+                resolve(mut ctx, c, iw)
+                if ctx.boxes[c].sw >= 0 { ctx.boxes[c].sw } else { std.num.max(ctx.boxes[c].min_w, 1) }
+            }
+            let tries = 0u64
+            loop {
+                let (l, r) = edges(ctx, by + cy, 1, bx + x0, bx + x0 + iw)
+                a = l - bx - x0
+                room = r - l
+                if room >= need || tries > 1000 || room >= iw { break }
+                let e = next_end(ctx, by + cy)
+                if e < 0 { break }
+                cy = e - by
+                tries += 1
+            }
+        }
+        let w = used_w(mut ctx, c, iw, if a > 0 || room < iw { std.num.min(room + ctx.boxes[c].ml + ctx.boxes[c].mr, iw) } else { iw }, ctx.boxes[c].kind == K_REPL, d + 1)
+        let ml = ctx.boxes[c].ml
+        let mr = ctx.boxes[c].mr
+        let la = ctx.comps[ctx.boxes[c].cx].ml_auto
+        let ra = ctx.comps[ctx.boxes[c].cx].mr_auto
+        let spare = std.num.max(room - w - ml - mr, 0)
+        let cx = x0 + a + ml
+        if la && ra { cx += spare / 2 } else if la { cx += spare }
+        else if mid && !ra && ctx.boxes[c].kind != K_LINES { cx += spare / 2 }
+        size(mut ctx, c, iw, w, -1, bx + cx, by + cy, d + 1)
+        ctx.boxes[c].x = cx
+        ctx.boxes[c].y = cy
+        if ctx.boxes[c].empty && ctx.boxes[c].h == 0 && clr == 0 {
+            if !open { m = join(join(m, tm), parts(ctx.boxes[c].mb)) }
+            continue
+        }
+        if ctx.boxes[c].base >= 0 {
+            if ctx.boxes[b].base < 0 { ctx.boxes[b].base = cy + ctx.boxes[c].base }
+            ctx.boxes[b].lbase = cy + std.num.max(ctx.boxes[c].lbase, 0)
+        }
+        y = cy + ctx.boxes[c].h
+        m = (ctx.boxes[c].bmp, ctx.boxes[c].bmn)
+        open = false
+        if ctx.boxes[c].kind == K_LINES { m = (0, 0) }
+        else if ctx.boxes[c].kind != K_BLOCK || is_bfc(ctx, c) { m = parts(ctx.boxes[c].mb) }
+    }
+    let mine = parts(ctx.boxes[b].mb)
+    let through = block && !own && ctx.boxes[b].bb + ctx.boxes[b].pb == 0 && ctx.boxes[b].sh < 0 && ctx.boxes[b].min_h == 0
+    if through {
+        // The last margin reaches through the bottom edge.
+        let j = join(mine, m)
+        ctx.boxes[b].bmp = j.0
+        ctx.boxes[b].bmn = j.1
+        return y - y0
+    }
+    ctx.boxes[b].bmp = mine.0
+    ctx.boxes[b].bmn = mine.1
+    // The root has no bottom edge to keep a margin in.
+    if b == 0 { return y - y0 }
+    std.num.max(y + m.0 + m.1 - y0, 0)
+}
+
+// ---------------------------------------------------------------- lines
+
+const Q_OPEN: u64 = 0
+const Q_CLOSE: u64 = 1
+const Q_TEXT: u64 = 2
+const Q_ATOM: u64 = 3
+
+/// One piece of a line: an inline box's edge, a word, or an atom. `sp` is the
+/// white space before it, `brk` whether a line may break there, `up` and `dn`
+/// how far it reaches from the baseline, `sh` how far it is moved down. `sp`
+/// and `w` are in 64ths of a pixel.
+@derive(Copy)
+priv struct Piece { k: u64, b: u64, s: u64, e: u64, sp: i64, w: i64, brk: bool, up: i64, dn: i64, sh: i64 }
+
+/// The state of a run of lines. Positions are relative to its LINES box.
+priv struct Ln {
+    b: u64,
+    iw: i64,
+    /// The box's corner in the coordinates of the formatting context.
+    bx: i64,
+    by: i64,
+    /// The top of the line, in 64ths of a pixel, so that line heights like
+    /// 25.6 do not drift apart down a long page.
+    y: i64,
+    pcs: Vec<Piece>,
+    /// The width of the pieces, in 64ths of a pixel.
+    sum: i64,
+    /// True when something on the line can be seen.
+    vis: bool,
+    left: i64,
+    right: i64,
+    indent: i64,
+    /// The inline boxes open where the line starts.
+    open: Vec<u64>,
+    /// White space waiting for the next word, and whether a line may break.
+    pend: i64,
+    loose: bool,
+    strut: Font,
+    align: u64,
+    /// The bottom margin of the block just above, inside the inline content.
+    bm: (i64, i64),
+    /// Floats that did not fit on the line they stand in.
+    wait: Vec<u64>,
+}
+
+/// A place in 64ths of a pixel, to the nearest pixel.
+priv fn px_of(x: i64) -> i64 { if x >= 0 { (x + 32) / 64 } else { -((32 - x) / 64) } }
+
+/// Finds the room of the line that starts at the current y.
+priv fn begin_line(ctx: Ctx, mut l: Ln) {
+    let (a, z) = edges(ctx, l.by + l.y / 64, l.strut.lh / 64, l.bx, l.bx + l.iw)
+    l.left = a - l.bx + l.indent
+    l.right = z - l.bx
+}
+
+/// True when the piece can be seen, or takes room.
+priv fn seen(p: Piece) -> bool { p.k == Q_TEXT || p.k == Q_ATOM || (p.k == Q_OPEN && p.w > 0) }
+
+/// Adds a piece to the line, and breaks the line when it is full.
+priv fn put(mut ctx: Ctx, mut l: Ln, p: Piece) {
+    if seen(p) && !l.vis && (l.bm.0 != 0 || l.bm.1 != 0) {
+        l.y += (l.bm.0 + l.bm.1) * 64
+        if l.y < 0 { l.y = 0 }
+        l.bm = (0, 0)
+        begin_line(ctx, mut l)
+    }
+    let q = p
+    if !l.vis { q.sp = 0 }
+    l.pcs.push(q)
+    l.sum += q.sp + q.w
+    if !seen(q) { return }
+    l.vis = true
+    let guard = 0u64
+    while l.sum > (l.right - l.left) * 64 && guard < 2000 {
+        guard += 1
+        // The last place to break that leaves something on this line.
+        let first = 0u64
+        while first < l.pcs.len() && !seen(l.pcs[first]) { first += 1 }
+        let k = l.pcs.len() - 1
+        while k > first && !l.pcs[k].brk { k -= 1 }
+        if k > first {
+            let rest: Vec<Piece> = Vec.new()
+            for j in k..l.pcs.len() { rest.push(l.pcs[j]) }
+            l.pcs.truncate(k)
+            end_line(mut ctx, mut l, false)
+            rest[0].sp = 0
+            for r in rest { l.pcs.push(r); l.sum += r.sp + r.w; if seen(r) { l.vis = true } }
+            continue
+        }
+        // One piece wider than the room: below the next float there is more.
+        if l.right - l.left >= l.iw - l.indent {
+            // Words that hang together but are wider than any line part where
+            // one box ends: what runs past the edge could not be read.
+            let z = l.pcs.len() - 1
+            if z > first && l.pcs[z].k == Q_TEXT && !l.pcs[z].brk && !ctx.comps[ctx.boxes[ctx.boxes[l.pcs[z].b].sty].cx].nowrap { l.pcs[z].brk = true; continue }
+            break
+        }
+        let e = next_end(ctx, l.by + l.y / 64)
+        if e < 0 { break }
+        l.y = (e - l.by) * 64
+        begin_line(ctx, mut l)
+    }
+}
+
+/// Adds a fragment to the inline box `c`.
+priv fn add_frag(mut ctx: Ctx, c: u64, move f: Frag) {
+    if ctx.frags.len() >= 200000 { return }
+    ctx.frags.push(f)
+    let i = ctx.frags.len().to_i64() - 1
+    let last = ctx.boxes[c].r1
+    if last >= 0 { ctx.frags[last.to_u64()].next = i } else { ctx.boxes[c].r0 = i }
+    ctx.boxes[c].r1 = i
+}
+
+/// The fragment of the inline box `c` between `x0` and `x1` on a line.
+priv fn line_frag(mut ctx: Ctx, c: u64, lb: u64, x0: i64, x1: i64, base: i64) {
+    let f = font_of(mut ctx, c)
+    let bx = ctx.boxes[c].bt + ctx.boxes[c].pt
+    let y = base + shift_of(ctx, c) - f.asc - bx
+    let h = f.asc + f.desc + vedge(ctx, c)
+    add_frag(mut ctx, c, Frag { lb: lb, x: x0, y: y, w: std.num.max(x1 - x0, 0), h: h, deco: true, next: -1 })
+}
+
+/// How far below the baseline the content of box `c` sits: sub and sup.
+priv fn shift_of(ctx: Ctx, c: u64) -> i64 {
+    let s = 0i64
+    let cur = c.to_i64()
+    let k = 0u64
+    while cur >= 0 && k < 20 {
+        let u = cur.to_u64()
+        let kind = ctx.boxes[u].kind
+        if kind != K_INLINE && kind != K_TEXT { break }
+        if kind == K_INLINE {
+            let va = ctx.comps[ctx.boxes[u].cx].v_align
+            if va == 1 || va == 2 {
+                let p = ctx.boxes[u].parent
+                let px = if p >= 0 { ctx.comps[ctx.boxes[ctx.boxes[p.to_u64()].sty].cx].font_px } else { 16 }
+                let by = (if px > 0 { std.num.min(px, 96) } else { 16 }).to_i64() * 3 / 10
+                s += if va == 1 { by } else { -by }
+            }
+        }
+        cur = ctx.boxes[u].parent
+        k += 1
+    }
+    s
+}
+
+/// Ends the line: finds its height and baseline, and gives every piece its
+/// place. `force`: a line with nothing on it takes its height too.
+priv fn end_line(mut ctx: Ctx, mut l: Ln, force: bool) {
+    let n = l.pcs.len()
+    // White space at the end of a line hangs.
+    let k = n
+    while k > 0 && !seen(l.pcs[k - 1]) { k -= 1; l.sum -= l.pcs[k].sp; l.pcs[k].sp = 0 }
+    let up = l.strut.up
+    let dn = l.strut.dn
+    if ctx.quirks && n > 0 {
+        // Only a line with words of the block itself is as high as its font.
+        let own = false
+        for p in l.pcs { if p.k == Q_TEXT && ctx.boxes[p.b].parent == l.b.to_i64() { own = true; break } }
+        if !own { up = 0; dn = 0 }
+    }
+    let faces = ctx.fonts.on()
+    for p in l.pcs {
+        if p.k == Q_TEXT {
+            let sh = if faces { p.sh } else { 0 }
+            up = std.num.max(up, p.up - sh)
+            dn = std.num.max(dn, p.dn + sh)
+        }
+        if p.k == Q_ATOM && p.sh == 0 { up = std.num.max(up, p.up); dn = std.num.max(dn, p.dn) }
+    }
+    // What stands at the top or the bottom of the line stretches it.
+    for p in l.pcs {
+        if p.k == Q_ATOM && p.sh != 0 { dn = std.num.max(dn, p.up + p.dn - up) }
+    }
+    let top = l.y / 64
+    let base = top + up
+    let h = up + dn
+    let used = l.sum
+    let room = std.num.max((l.right - l.left) * 64 - used, 0)
+    // The pen, in 64ths of a pixel.
+    let x = l.left * 64 + if l.align == 1 || l.align == 3 { room / 2 } else if l.align == 2 { room } else { 0 }
+    let open: Vec<(u64, i64)> = Vec.new()
+    for c in l.open { open.push((c, px_of(x))) }
+    for p in l.pcs {
+        x += p.sp
+        if p.k == Q_OPEN {
+            open.push((p.b, px_of(x) + ctx.boxes[p.b].ml))
+            x += p.w
+        } else if p.k == Q_CLOSE {
+            let x0 = if open.len() > 0 { open[open.len() - 1].1 } else { px_of(x) }
+            if open.len() > 0 { open.truncate(open.len() - 1) }
+            line_frag(mut ctx, p.b, l.b, x0, px_of(x) + ctx.boxes[p.b].pr + ctx.boxes[p.b].br, base)
+            x += p.w
+        } else if p.k == Q_TEXT {
+            if ctx.runs.len() < 400000 {
+                ctx.runs.push(Run { lb: l.b, s: p.s, e: p.e, x: px_of(x), y: top, w: px_of(x + p.w) - px_of(x), h: h, base: base, sh: p.sh, up: p.up, next: -1 })
+                let i = ctx.runs.len().to_i64() - 1
+                let last = ctx.boxes[p.b].r1
+                if last >= 0 { ctx.runs[last.to_u64()].next = i } else { ctx.boxes[p.b].r0 = i }
+                ctx.boxes[p.b].r1 = i
+            }
+            x += p.w
+        } else {
+            let t = if p.sh == 4 { top } else if p.sh == 5 { top + h - p.up - p.dn } else { base - p.up }
+            ctx.boxes[p.b].cbx = l.b.to_i64()
+            ctx.boxes[p.b].x = px_of(x) + ctx.boxes[p.b].ml
+            ctx.boxes[p.b].y = t + ctx.boxes[p.b].mt
+            x += p.w
+        }
+    }
+    l.open = Vec.new()
+    for o in open { line_frag(mut ctx, o.0, l.b, o.1, px_of(x), base); l.open.push(o.0) }
+    if l.vis || force {
+        if ctx.boxes[l.b].base < 0 { ctx.boxes[l.b].base = base }
+        ctx.boxes[l.b].lbase = base
+        l.y += if h == l.strut.up + l.strut.dn { l.strut.lh } else { h * 64 }
+        l.indent = 0
+    }
+    l.pcs = Vec.new()
+    l.sum = 0
+    l.vis = false
+    l.pend = 0
+    if l.wait.len() > 0 {
+        let w = l.wait.clone()
+        l.wait = Vec.new()
+        for c in w { line_float(mut ctx, mut l, c, 0) }
+    }
+    begin_line(ctx, mut l)
+}
+
+/// Places the float `c` beside the line being made.
+priv fn line_float(mut ctx: Ctx, mut l: Ln, c: u64, d: u64) {
+    place_float(mut ctx, c, l.bx, l.bx + l.iw, l.by + l.y / 64, d)
+    ctx.boxes[c].x -= l.bx
+    ctx.boxes[c].y -= l.by
+    ctx.boxes[c].cbx = l.b.to_i64()
+    begin_line(ctx, mut l)
+}
+
+/// Breaks the inline content of the LINES box `b` into lines; the height back.
+priv fn lay_lines(mut ctx: Ctx, b: u64, iw: i64, bx: i64, by: i64, d: u64) -> i64 {
+    let strut = font_of(mut ctx, b)
+    let st = ctx.boxes[b].sty
+    let p = ctx.boxes[b].parent
+    let first = p >= 0 && ctx.boxes[p.to_u64()].children[0] == b && p.to_u64() == st
+    let l = Ln { b: b, iw: iw, bx: bx, by: by, y: 0, pcs: Vec.new(), sum: 0, vis: false, left: 0, right: iw,
+        indent: if first { ctx.comps[ctx.boxes[st].cx].text_indent } else { 0 }, open: Vec.new(), pend: 0, loose: false,
+        strut: strut, align: ctx.comps[ctx.boxes[st].cx].align, bm: (0, 0), wait: Vec.new() }
+    begin_line(ctx, mut l)
+    for q in flat(ctx, b) {
+        let c = q.1
+        match q.0 {
+            I_OPEN => {
+                resolve(mut ctx, c, iw)
+                ctx.boxes[c].laid = true
+                ctx.boxes[c].r0 = -1
+                ctx.boxes[c].r1 = -1
+                let w = ctx.boxes[c].ml + ctx.boxes[c].bl + ctx.boxes[c].pl
+                let sp = l.pend
+                let brk = sp > 0 || l.loose
+                l.pend = 0
+                l.loose = false
+                put(mut ctx, mut l, Piece { k: Q_OPEN, b: c, s: 0, e: 0, sp: sp, w: w * 64, brk: brk, up: 0, dn: 0, sh: 0 })
+                // Nothing on the line yet: the next word may still start it.
+                if brk && !l.vis { l.loose = true }
+            }
+            I_CLOSE => {
+                resolve(mut ctx, c, iw)
+                let w = ctx.boxes[c].mr + ctx.boxes[c].br + ctx.boxes[c].pr
+                let sp = l.pend
+                if sp > 0 { l.loose = true }
+                l.pend = 0
+                put(mut ctx, mut l, Piece { k: Q_CLOSE, b: c, s: 0, e: 0, sp: sp, w: w * 64, brk: false, up: 0, dn: 0, sh: 0 })
+            }
+            I_TEXT => put_text(mut ctx, mut l, c),
+            I_ATOM => {
+                let w = used_w(mut ctx, c, iw, iw, true, d + 1)
+                size(mut ctx, c, iw, w, -1, 0, 0, d + 1)
+                let hh = ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+                let lb = ctx.boxes[c].lbase
+                let up = if lb >= 0 && ctx.comps[ctx.boxes[c].cx].overflow == 0 { ctx.boxes[c].mt + lb } else { hh }
+                let va = ctx.comps[ctx.boxes[c].cx].v_align
+                if va == 3 { up = hh / 2 + l.strut.size.to_i64() / 4 }
+                let sp = l.pend
+                l.pend = 0
+                put(mut ctx, mut l, Piece { k: Q_ATOM, b: c, s: 0, e: 0, sp: sp, w: (w + ctx.boxes[c].ml + ctx.boxes[c].mr) * 64, brk: !l.strut.nowrap,
+                    up: up, dn: hh - up, sh: if va == 4 || va == 5 { va.to_i64() } else { 0 } })
+                l.loose = !l.strut.nowrap
+            }
+            I_BREAK => {
+                end_line(mut ctx, mut l, true)
+                let clr = ctx.comps[ctx.boxes[c].cx].clr
+                if clr != 0 { l.y = std.num.max((clear_to(ctx, clr, by + l.y / 64) - by) * 64, l.y); begin_line(ctx, mut l) }
+            }
+            I_BLOCK => put_block(mut ctx, mut l, c, d),
+            I_FLOAT => {
+                let w = used_w(mut ctx, c, iw, iw, true, d + 1) + ctx.boxes[c].ml + ctx.boxes[c].mr
+                if !l.vis || w <= l.right - l.left - l.sum / 64 { line_float(mut ctx, mut l, c, d) } else { l.wait.push(c) }
+            }
+            _ => {
+                ctx.boxes[c].cbx = b.to_i64()
+                // What was a block stands under the line, not on it.
+                let blk = ctx.boxes[c].blk
+                ctx.boxes[c].x = if blk { 0 } else { l.left + l.sum / 64 }
+                ctx.boxes[c].y = (if blk && l.vis { l.y + l.strut.lh } else { l.y }) / 64
+            }
+        }
+    }
+    end_line(mut ctx, mut l, false)
+    ctx.boxes[b].bmp = l.bm.0
+    ctx.boxes[b].bmn = l.bm.1
+    std.num.max((l.y + 32) / 64, 0)
+}
+
+/// Puts the words of the text box `c` on the line.
+priv fn put_text(mut ctx: Ctx, mut l: Ln, c: u64) {
+    ctx.boxes[c].laid = true
+    ctx.boxes[c].r0 = -1
+    ctx.boxes[c].r1 = -1
+    let f = font_of(mut ctx, c)
+    let sh = shift_of(ctx, c)
+    let (ws, trail) = words_of(ctx.boxes[c].text, f.pre, f.nowrap)
+    for w in ws {
+        if w.nl { end_line(mut ctx, mut l, true); l.loose = false }
+        if w.s == w.e { continue }
+        let t = ctx.boxes[c].text[w.s..w.e].clone()
+        let ww = width_of(mut ctx, f, t)
+        let sp = if w.sp && l.pend == 0 { f.space } else { l.pend }
+        let brk = w.brk || (l.pend > 0 && !f.nowrap) || l.loose
+        l.pend = 0
+        l.loose = false
+        let p = Piece { k: Q_TEXT, b: c, s: w.s, e: w.e, sp: sp, w: ww, brk: brk, up: f.up, dn: f.dn, sh: sh }
+        if ww <= l.iw * 64 || f.nowrap { put(mut ctx, mut l, p); continue }
+        // A word wider than the whole line is cut into pieces that fit.
+        let s = 0u64
+        let n = t.len()
+        let guard = 0u64
+        while s < n && guard < 100000 {
+            guard += 1
+            let e = match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
+                .Some(face) => px_chunk_end(face, t, s, l.iw * 64, f.q, true),
+                .None => chunk_end(t, s, std.num.max(l.iw / (8 * f.scale), 1), true),
+            }
+            e = std.num.min(std.num.max(e, s + 1), n)
+            while e < n && !t.is_char_boundary(e) { e += 1 }
+            p.s = w.s + s
+            p.e = w.s + e
+            p.w = width_of(mut ctx, f, t[s..e].clone())
+            put(mut ctx, mut l, p)
+            p.sp = 0
+            p.brk = true
+            s = e
+        }
+    }
+    if trail { l.pend = f.space; if f.nowrap { l.pend = f.space } }
+}
+
+/// A block inside inline content: the line ends, the block takes the whole
+/// width, and the inline content goes on below it.
+priv fn put_block(mut ctx: Ctx, mut l: Ln, c: u64, d: u64) {
+    end_line(mut ctx, mut l, false)
+    let j = join(l.bm, top_margin(mut ctx, c, l.iw, d + 1))
+    let y = std.num.max(l.y / 64 + j.0 + j.1, 0)
+    let clr = ctx.comps[ctx.boxes[c].cx].clr
+    if clr != 0 { y = clear_to(ctx, clr, l.by + y) - l.by }
+    let w = used_w(mut ctx, c, l.iw, l.iw, false, d + 1)
+    let spare = std.num.max(l.iw - w - ctx.boxes[c].ml - ctx.boxes[c].mr, 0)
+    let x = ctx.boxes[c].ml
+    let la = ctx.comps[ctx.boxes[c].cx].ml_auto
+    let ra = ctx.comps[ctx.boxes[c].cx].mr_auto
+    if (la && ra) || (l.align == 3 && !ra) { x += spare / 2 } else if la { x += spare }
+    size(mut ctx, c, l.iw, w, -1, l.bx + x, l.by + y, d + 1)
+    ctx.boxes[c].cbx = l.b.to_i64()
+    ctx.boxes[c].x = x
+    ctx.boxes[c].y = y
+    let h = ctx.boxes[c].h
+    for o in l.open.clone() { add_frag(mut ctx, o, Frag { lb: l.b, x: x, y: y, w: w, h: h, deco: false, next: -1 }) }
+    if ctx.boxes[c].base >= 0 {
+        if ctx.boxes[l.b].base < 0 { ctx.boxes[l.b].base = y + ctx.boxes[c].base }
+        ctx.boxes[l.b].lbase = y + ctx.boxes[c].lbase
+    }
+    if ctx.boxes[c].empty && h == 0 { l.bm = j; return }
+    l.y = (y + h) * 64
+    l.bm = if ctx.boxes[c].kind == K_BLOCK && !is_bfc(ctx, c) { (ctx.boxes[c].bmp, ctx.boxes[c].bmn) } else { parts(ctx.boxes[c].mb) }
+    begin_line(ctx, mut l)
+}
+
+// ---------------------------------------------------------------- flex
+
+/// Gives a box that is already laid out another height. Only a box whose
+/// children follow its height is laid out again.
+priv fn stretch(mut ctx: Ctx, c: u64, cw: i64, h: i64, d: u64) {
+    if ctx.boxes[c].h == h { return }
+    let k = ctx.boxes[c].kind
+    if k == K_FLEX || k == K_GRID { let w = ctx.boxes[c].w; size(mut ctx, c, cw, w, h, 0, 0, d + 1) }
+    else if k != K_REPL { ctx.boxes[c].h = h }
+}
+
+/// Shares `room` between the items of one flex line: each grows or shrinks
+/// from its base by its factor, and stops at its limits.
+priv fn flex_sizes(base: [i64], lo: [i64], hi: [i64], grow: [i64], shrink: [i64], room: i64) -> Vec<i64> {
+    let n = base.len()
+    let out: Vec<i64> = Vec.new()
+    let done: Vec<bool> = Vec.new()
+    let sum = 0i64
+    for i in 0..n {
+        let v = std.num.max(std.num.min(base[i], hi[i]), lo[i])
+        out.push(v)
+        done.push(false)
+        sum += v
+    }
+    let up = sum < room
+    let round = 0u64
+    while round <= n && round < 64 {
+        round += 1
+        let free = room
+        let factor = 0i64
+        for i in 0..n {
+            free -= if done[i] { out[i] } else { base[i] }
+            if !done[i] { factor += if up { grow[i] } else { shrink[i] * std.num.max(base[i], 1) } }
+        }
+        if factor == 0 || (up && free <= 0) || (!up && free >= 0) { break }
+        let hit = false
+        for i in 0..n {
+            if done[i] { continue }
+            let f = if up { grow[i] } else { shrink[i] * std.num.max(base[i], 1) }
+            let v = base[i] + free * f / factor
+            let c = std.num.max(std.num.min(v, hi[i]), lo[i])
+            out[i] = c
+            if c != v { done[i] = true; hit = true }
+        }
+        if !hit { break }
+    }
+    out
+}
+
+/// Where the items start and how much more stands between them, for `free`
+/// pixels left over and `n` items.
+priv fn justify(how: u64, free: i64, n: i64) -> (i64, i64) {
+    if free <= 0 && how >= 3 { return (0, 0) }
+    match how {
+        1 => (free / 2, 0),
+        2 => (free, 0),
+        3 => (0, if n > 1 { free / (n - 1) } else { 0 }),
+        4 => (free / (2 * n), free / n),
+        5 => (free / (n + 1), free / (n + 1)),
+        _ => (0, 0),
+    }
+}
+
+/// How the items stand along the line: a reversed one starts at its end.
+priv fn turned(ctx: Ctx, b: u64) -> u64 {
+    let how = ctx.comps[ctx.boxes[b].cx].justify
+    if !ctx.comps[ctx.boxes[b].cx].flex_rev || how > 2 { how } else if how == 0 { 2 } else if how == 2 { 0 } else { how }
+}
+
+/// The alignment of the item `c` across its container: 0 stretch, 1 start,
+/// 2 centre, 3 end, 4 baseline.
+priv fn align_of(ctx: Ctx, b: u64, c: u64) -> u64 {
+    let own = ctx.comps[ctx.boxes[c].cx].align_s
+    if own != 9 { own } else { ctx.comps[ctx.boxes[b].cx].align_i }
+}
+
+priv fn lay_flex(mut ctx: Ctx, b: u64, iw: i64, ih: i64, d: u64) -> i64 {
+    let items = items_of(ctx, b)
+    let x0 = ctx.boxes[b].bl + ctx.boxes[b].pl
+    let y0 = ctx.boxes[b].bt + ctx.boxes[b].pt
+    for c in ctx.boxes[b].children.clone() { ctx.boxes[c].cbx = b.to_i64(); ctx.boxes[c].x = x0; ctx.boxes[c].y = y0 }
+    if items.len() == 0 { return 0 }
+    if ctx.comps[ctx.boxes[b].cx].flex_dir != 0 && ctx.comps[ctx.boxes[b].cx].flex_rev { items.reverse() }
+    if ctx.comps[ctx.boxes[b].cx].flex_dir != 0 { return lay_column(mut ctx, b, items, iw, ih, d) }
+    let gap = ctx.comps[ctx.boxes[b].cx].gap
+    let base: Vec<i64> = Vec.new()
+    let lo: Vec<i64> = Vec.new()
+    let hi: Vec<i64> = Vec.new()
+    let grow: Vec<i64> = Vec.new()
+    let shrink: Vec<i64> = Vec.new()
+    let mar: Vec<i64> = Vec.new()
+    for c in items {
+        let (mn, mx) = intr(mut ctx, c, d + 1)
+        resolve(mut ctx, c, iw)
+        let fb = ctx.comps[ctx.boxes[c].cx].flex_basis
+        let sw = ctx.boxes[c].sw
+        let v = if fb != bloodos.css.UNSET {
+            let fb2 = if ctx.boxes[c].pct >= 0 { ctx.comps[ctx.boxes[c].pct.to_u64()].flex_basis } else { fb }
+            std.num.max(lin(fb, fb2, iw) + if ctx.comps[ctx.boxes[c].cx].box_sizing { 0 } else { hedge(ctx, c) }, hedge(ctx, c))
+        } else if sw >= 0 { sw } else { mx }
+        let least = if ctx.comps[ctx.boxes[c].cx].overflow != 0 { hedge(ctx, c) } else if sw >= 0 { std.num.min(mn, sw) } else { mn }
+        base.push(std.num.min(v, BIG))
+        lo.push(std.num.max(std.num.min(least, ctx.boxes[c].max_w), ctx.boxes[c].min_w))
+        hi.push(std.num.max(ctx.boxes[c].max_w, ctx.boxes[c].min_w))
+        grow.push(ctx.comps[ctx.boxes[c].cx].flex_grow)
+        shrink.push(ctx.comps[ctx.boxes[c].cx].flex_shrink)
+        mar.push(ctx.boxes[c].ml + ctx.boxes[c].mr)
+    }
+    let wrap = ctx.comps[ctx.boxes[b].cx].flex_wrap != 0
+    let y = y0
+    let i = 0u64
+    let n = items.len()
+    while i < n {
+        // The items of this line.
+        let e = i
+        let used = 0i64
+        while e < n {
+            let need = std.num.max(std.num.min(base[e], hi[e]), lo[e]) + mar[e] + if e > i { gap } else { 0 }
+            if wrap && e > i && used + need > iw { break }
+            used += need
+            e += 1
+        }
+        let cnt = (e - i).to_i64()
+        let edge = gap * (cnt - 1)
+        for k in i..e { edge += mar[k] }
+        let ws = flex_sizes(base[i..e], lo[i..e], hi[i..e], grow[i..e], shrink[i..e], iw - edge)
+        // Their heights, then the height of the line.
+        let cross = 0i64
+        let top = 0i64
+        let below = 0i64
+        for k in i..e {
+            let c = items[k]
+            if ctx.boxes[c].kind == K_REPL { fix_repl(mut ctx, c, ws[k - i]) } else { size(mut ctx, c, iw, ws[k - i], -1, 0, 0, d + 1) }
+            let hh = ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+            cross = std.num.max(cross, hh)
+            if align_of(ctx, b, c) == 4 && ctx.boxes[c].base >= 0 {
+                top = std.num.max(top, ctx.boxes[c].base + ctx.boxes[c].mt)
+                below = std.num.max(below, hh - ctx.boxes[c].base - ctx.boxes[c].mt)
+            }
+        }
+        cross = std.num.max(cross, top + below)
+        if !wrap {
+            if ih >= 0 { cross = ih } else { cross = std.num.max(cross, ctx.boxes[b].min_h - vedge(ctx, b)) }
+        }
+        // What is left over goes to auto margins first, then between them.
+        let free = iw - edge - sum_of(ws)
+        let autos = 0i64
+        for k in i..e {
+            let c = items[k]
+            if ctx.comps[ctx.boxes[c].cx].ml_auto { autos += 1 }
+            if ctx.comps[ctx.boxes[c].cx].mr_auto { autos += 1 }
+        }
+        let each = if autos > 0 && free > 0 { free / autos } else { 0 }
+        let (off, more) = if autos > 0 { (0i64, 0i64) } else { justify(turned(ctx, b), free, cnt) }
+        let x = x0 + off
+        for z in i..e {
+            let k = if ctx.comps[ctx.boxes[b].cx].flex_rev { i + e - 1 - z } else { z }
+            let c = items[k]
+            let mt = ctx.boxes[c].mt
+            let mb = ctx.boxes[c].mb
+            let al = align_of(ctx, b, c)
+            let ta = ctx.comps[ctx.boxes[c].cx].mt_auto
+            let ba = ctx.comps[ctx.boxes[c].cx].mb_auto
+            if al == 0 && ctx.boxes[c].sh < 0 && !ta && !ba {
+                let h = clamp_h(ctx, c, cross - mt - mb)
+                stretch(mut ctx, c, iw, std.num.max(h, 0), d)
+            }
+            let slack = cross - ctx.boxes[c].h - mt - mb
+            let dy = if ta && ba { slack / 2 } else if ta { slack } else if ba { 0 }
+                else if al == 2 { slack / 2 } else if al == 3 { slack }
+                else if al == 4 && ctx.boxes[c].base >= 0 { top - ctx.boxes[c].base - mt } else { 0 }
+            x += ctx.boxes[c].ml
+            if ctx.comps[ctx.boxes[c].cx].ml_auto { x += each }
+            ctx.boxes[c].x = x
+            ctx.boxes[c].y = y + mt + dy
+            x += ctx.boxes[c].w + ctx.boxes[c].mr + gap + more
+            if ctx.comps[ctx.boxes[c].cx].mr_auto { x += each }
+            if ctx.boxes[b].base < 0 && ctx.boxes[c].base >= 0 {
+                ctx.boxes[b].base = ctx.boxes[c].y + ctx.boxes[c].base
+                ctx.boxes[b].lbase = ctx.boxes[b].base
+            }
+        }
+        y += cross
+        i = e
+        if i < n { y += ctx.comps[ctx.boxes[b].cx].gap_r }
+    }
+    y - y0
+}
+
+/// Gives a picture or field the width a flex line chose for it.
+priv fn fix_repl(mut ctx: Ctx, c: u64, w: i64) {
+    ctx.boxes[c].laid = true
+    let was = ctx.boxes[c].w
+    if was == w { return }
+    let hx = hedge(ctx, c)
+    if ctx.boxes[c].repl == R_IMG && was > hx && ctx.comps[ctx.boxes[c].cx].height == 0 {
+        let vx = vedge(ctx, c)
+        ctx.boxes[c].h = (ctx.boxes[c].h - vx) * std.num.max(w - hx, 0) / (was - hx) + vx
+    }
+    ctx.boxes[c].w = w
+}
+
+priv fn lay_column(mut ctx: Ctx, b: u64, items: Vec<u64>, iw: i64, ih: i64, d: u64) -> i64 {
+    let x0 = ctx.boxes[b].bl + ctx.boxes[b].pl
+    let y0 = ctx.boxes[b].bt + ctx.boxes[b].pt
+    let gap = ctx.comps[ctx.boxes[b].cx].gap_r
+    let n = items.len().to_i64()
+    let total = gap * (n - 1)
+    let grow = 0i64
+    let autos = 0i64
+    for c in items {
+        let (_, mx) = intr(mut ctx, c, d + 1)
+        let _ = mx
+        resolve(mut ctx, c, iw)
+        let side = ctx.comps[ctx.boxes[c].cx].ml_auto || ctx.comps[ctx.boxes[c].cx].mr_auto
+        let w = used_w(mut ctx, c, iw, iw, align_of(ctx, b, c) != 0 || side, d + 1)
+        size(mut ctx, c, iw, w, -1, 0, 0, d + 1)
+        total += ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+        grow += ctx.comps[ctx.boxes[c].cx].flex_grow
+        if ctx.comps[ctx.boxes[c].cx].mt_auto { autos += 1 }
+        if ctx.comps[ctx.boxes[c].cx].mb_auto { autos += 1 }
+    }
+    let room = if ih >= 0 { ih } else { std.num.max(ctx.boxes[b].min_h - vedge(ctx, b), 0) }
+    let free = std.num.max(room - total, 0)
+    let each = 0i64
+    let off = 0i64
+    let more = 0i64
+    if free > 0 && grow > 0 {
+        for c in items {
+            let g = ctx.comps[ctx.boxes[c].cx].flex_grow
+            if g > 0 { let h = ctx.boxes[c].h + free * g / grow; stretch(mut ctx, c, iw, h, d) }
+        }
+    } else if free > 0 && autos > 0 { each = free / autos }
+    else { let (a, m) = justify(turned(ctx, b), free, n); off = a; more = m }
+    let y = y0 + off
+    for c in items {
+        if ctx.comps[ctx.boxes[c].cx].mt_auto { y += each }
+        let slack = iw - ctx.boxes[c].w - ctx.boxes[c].ml - ctx.boxes[c].mr
+        let al = align_of(ctx, b, c)
+        let la = ctx.comps[ctx.boxes[c].cx].ml_auto
+        let ra = ctx.comps[ctx.boxes[c].cx].mr_auto
+        let dx = if la && ra { std.num.max(slack / 2, 0) } else if la { std.num.max(slack, 0) } else if ra { 0 }
+            else if al == 2 { slack / 2 } else if al == 3 { slack } else { 0 }
+        ctx.boxes[c].x = x0 + ctx.boxes[c].ml + dx
+        ctx.boxes[c].y = y + ctx.boxes[c].mt
+        if ctx.boxes[c].base >= 0 {
+            if ctx.boxes[b].base < 0 { ctx.boxes[b].base = ctx.boxes[c].y + ctx.boxes[c].base }
+            ctx.boxes[b].lbase = ctx.boxes[c].y + ctx.boxes[c].lbase
+        }
+        y += ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb + gap + more
+        if ctx.comps[ctx.boxes[c].cx].mb_auto { y += each }
+    }
+    std.num.max(total, 0)
+}
+
+// ---------------------------------------------------------------- grid
+
+const T_PX: u64 = 0
+const T_FR: u64 = 1
+const T_AUTO: u64 = 2
+const T_MIN: u64 = 3
+
+/// One column or row of a grid: its least size, its share in hundredths, and
+/// whether its content cannot make it wider.
+@derive(Copy)
+priv struct Track { kind: u64, px: i64, fr: i64, fix: bool }
+
+/// The pieces of `s` between white space and commas, brackets kept whole.
+priv fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let depth = 0u64
+    let from = 0u64
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if depth == 0 && (is_ws(c) || c == ',') {
+            if i > from { out.push(s[from..i].clone()) }
+            from = i + 1
+        }
+        if out.len() >= 200 { return out }
+    }
+    if n > from { out.push(s[from..n].clone()) }
+    out
+}
+
+/// The tracks of `grid-template-columns` in a grid `iw` wide.
+priv fn parse_tracks(s: str, iw: i64, gap: i64) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    if s.len() == 0 || s == "none" || s == "auto" { return out }
+    for p in pieces(s) {
+        if p.starts_with("[") { continue }
+        if p.starts_with("repeat(") && p.ends_with(")") {
+            let inner = p[7..p.len() - 1].clone()
+            let comma = inner.find(",") ?? 0
+            if comma == 0 { continue }
+            let list: Vec<Track> = Vec.new()
+            for q in pieces(inner[comma + 1..inner.len()].clone()) { if !q.starts_with("[") { list.push(track_of(q, iw)) } }
+            if list.len() == 0 { continue }
+            let many = inner[0..comma].clone().trim()
+            let cnt = if many == "auto-fill" || many == "auto-fit" {
+                let one = 0i64
+                for t in list { one += std.num.max(t.px, 0) + gap }
+                if one > 0 { std.num.max((iw + gap) / one, 1).to_u64() } else { 1 }
+            } else { std.num.max(attr_num(many), 1) }
+            for _ in 0..std.num.min(cnt, 64) { for t in list { if out.len() < 64 { out.push(t) } } }
+            continue
+        }
+        if out.len() < 64 { out.push(track_of(p, iw)) }
+    }
+    out
+}
+
+/// One track: a length, a share, `auto`, or `minmax(a, b)`. `iw` below 0
+/// stands for a size that is not known, of which no share can be taken.
+priv fn track_of(p: str, iw: i64) -> Track {
+    if p.starts_with("minmax(") && p.ends_with(")") {
+        let ab = pieces(p[7..p.len() - 1].clone())
+        if ab.len() == 2 {
+            let a = track_of(ab[0], iw)
+            let b = track_of(ab[1], iw)
+            if b.kind == T_PX { return if a.kind == T_PX { Track { kind: T_PX, px: std.num.max(a.px, b.px), fr: 0, fix: true } } else { b } }
+            return Track { kind: b.kind, px: a.px, fr: b.fr, fix: a.kind == T_PX }
+        }
+    }
+    if p.ends_with("fr") {
+        let v = bloodos.css.length_of("${p[0..p.len() - 2]}em", 100, 100, 100, 0, 0)
+        return Track { kind: T_FR, px: 0, fr: if v <= 0 { 100 } else { std.num.min(v, 100000) }, fix: false }
+    }
+    if p == "min-content" { return Track { kind: T_MIN, px: 0, fr: 0, fix: false } }
+    let px = bloodos.css.length_of(p, 16, 16, std.num.max(iw, 0).to_u64(), 0, 0)
+    let num = p.len() > 0 && (p.byte(0) == '.' || (p.byte(0) >= '0' && p.byte(0) <= '9') || p.starts_with("calc") || p.starts_with("min(") || p.starts_with("max(") || p.starts_with("clamp("))
+    if px < 0 || !num || (iw < 0 && p.contains("%")) { return Track { kind: T_AUTO, px: 0, fr: 0, fix: false } }
+    Track { kind: T_PX, px: px, fr: 0, fix: true }
+}
+
+// ---------------------------------------------------------------- tables
+
+/// The rows of table `t`, those of its groups among them, in order.
+priv fn rows_of(ctx: Ctx, t: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for c in ctx.boxes[t].children {
+        if ctx.boxes[c].kind == K_ROW { out.push(c) }
+        if ctx.boxes[c].kind == K_GROUP {
+            for r in ctx.boxes[c].children { if ctx.boxes[r].kind == K_ROW { out.push(r) } }
+        }
+    }
+    out
+}
+
+/// The column each cell of table `t` starts in, kept in the cell's `nw`, and
+/// how many columns there are. Cells that span rows hold their columns.
+priv fn columns_of(mut ctx: Ctx, t: u64, rows: Vec<u64>) -> u64 {
+    let held: Vec<u64> = Vec.new()
+    let r = 0u64
+    for row in rows {
+        let col = 0u64
+        for c in ctx.boxes[row].children.clone() {
+            if ctx.boxes[c].kind != K_CELL { continue }
+            while col < held.len() && held[col] > r { col += 1 }
+            if col >= MAX_COLS { col = MAX_COLS - 1 }
+            let cs = std.num.min(ctx.boxes[c].colspan, MAX_COLS - col)
+            ctx.boxes[c].colspan = cs
+            ctx.boxes[c].nw = col.to_i64()
+            ctx.boxes[c].nh = r.to_i64()
+            for q in col..col + cs {
+                while held.len() <= q { held.push(0) }
+                held[q] = r + ctx.boxes[c].rowspan
+            }
+            col += cs
+        }
+        r += 1
+    }
+    let n = held.len()
+    if ctx.comps[ctx.boxes[t].cx].collapse {
+        // Neighbours share a border: the one on the left, or above, draws it.
+        for row in rows {
+            for c in ctx.boxes[row].children.clone() {
+                if ctx.boxes[c].kind != K_CELL { continue }
+                let first = ctx.boxes[c].nw == 0
+                let top = ctx.boxes[c].nh == 0
+                let last = ctx.boxes[c].nw.to_u64() + ctx.boxes[c].colspan >= n
+                let low = ctx.boxes[c].nh.to_u64() + ctx.boxes[c].rowspan >= rows.len()
+                let tc = (ctx.comps[ctx.boxes[t].cx].bl > 0, ctx.comps[ctx.boxes[t].cx].bt > 0, ctx.comps[ctx.boxes[t].cx].br > 0, ctx.comps[ctx.boxes[t].cx].bb > 0)
+                let own = ctx.comps[ctx.boxes[c].cx].clone()
+                if !first || tc.0 { own.bl = 0 }
+                if !top || tc.1 { own.bt = 0 }
+                if last && tc.2 { own.br = 0 }
+                if low && tc.3 { own.bb = 0 }
+                ctx.boxes[c].cx = file_style(mut ctx, own)
+            }
+        }
+    }
+    n
+}
+
+/// What each column of a table asks for.
+priv struct Cols { mn: Vec<i64>, mx: Vec<i64>, px: Vec<i64>, pct: Vec<i64> }
+
+priv fn cols_of(mut ctx: Ctx, t: u64, rows: Vec<u64>, n: u64, d: u64) -> Cols {
+    let o = Cols { mn: Vec.new(), mx: Vec.new(), px: Vec.new(), pct: Vec.new() }
+    for _ in 0..n { o.mn.push(0); o.mx.push(0); o.px.push(-1); o.pct.push(0) }
+    let wide: Vec<u64> = Vec.new()
+    for row in rows {
+        for c in ctx.boxes[row].children.clone() {
+            if ctx.boxes[c].kind != K_CELL { continue }
+            let (a, z) = intr(mut ctx, c, d + 2)
+            let q = ctx.boxes[c].nw.to_u64()
+            if ctx.boxes[c].colspan > 1 { wide.push(c); continue }
+            o.mn[q] = std.num.max(o.mn[q], a)
+            o.mx[q] = std.num.max(o.mx[q], z)
+            let w1 = ctx.comps[ctx.boxes[c].cx].width.to_i64()
+            if w1 > 0 {
+                let w2 = if ctx.boxes[c].pct >= 0 { ctx.comps[ctx.boxes[c].pct.to_u64()].width.to_i64() } else { w1 }
+                if w2 != w1 { o.pct[q] = std.num.max(o.pct[q], w2 - w1) }
+                else { resolve(mut ctx, c, 0); o.px[q] = std.num.max(o.px[q], ctx.boxes[c].sw) }
+            }
+        }
+    }
+    let sp = spacing_of(ctx, t)
+    // A cell over several columns: what they lack, they share.
+    for c in wide {
+        let (a, z) = intr(mut ctx, c, d + 2)
+        let q = ctx.boxes[c].nw.to_u64()
+        let e = std.num.min(q + ctx.boxes[c].colspan, n)
+        let k = (e - q).to_i64()
+        let gap = sp * (k - 1)
+        let have = 0i64
+        let have_x = 0i64
+        for i in q..e { have += o.mn[i]; have_x += std.num.max(o.mx[i], o.px[i]) }
+        let more = a - gap - have
+        if more > 0 { for i in q..e { let g = if have_x > 0 { more * std.num.max(o.mx[i], o.px[i]) / have_x } else { more / k }; o.mn[i] += g; o.mx[i] = std.num.max(o.mx[i], o.mn[i]) } }
+        let more_x = z - gap - have_x
+        if more_x > 0 { for i in q..e { if o.px[i] < 0 { o.mx[i] += if have_x > 0 { more_x * o.mx[i] / have_x } else { more_x / k } } } }
+    }
+    for i in 0..n {
+        o.mx[i] = std.num.min(std.num.max(o.mx[i], o.mn[i]), BIG)
+        if o.px[i] >= 0 { o.px[i] = std.num.max(o.px[i], o.mn[i]); o.mx[i] = o.px[i] }
+    }
+    o
+}
+
+priv fn spacing_of(ctx: Ctx, t: u64) -> i64 {
+    if ctx.comps[ctx.boxes[t].cx].collapse { 0 } else { std.num.max(ctx.comps[ctx.boxes[t].cx].spacing, 0) }
+}
+
+priv fn intr_table(mut ctx: Ctx, t: u64, d: u64) -> (i64, i64) {
+    let rows = rows_of(ctx, t)
+    let n = columns_of(mut ctx, t, rows)
+    let o = cols_of(mut ctx, t, rows, n, d)
+    let sp = spacing_of(ctx, t) * (n.to_i64() + 1)
+    let mn = sum_of(o.mn) + sp
+    let mx = sum_of(o.mx) + sp
+    // A column that wants a share of the table wants the table wide enough.
+    let left = 100i64 * 100
+    let rest = 0i64
+    for i in 0..n {
+        if o.pct[i] > 0 { mx = std.num.max(mx, o.mx[i] * 10000 / o.pct[i]); left -= o.pct[i] } else { rest += o.mx[i] }
+    }
+    if left > 0 && left < 10000 && rest > 0 { mx = std.num.max(mx, rest * 10000 / left) }
+    for c in ctx.boxes[t].children.clone() {
+        if ctx.boxes[c].kind == K_CAPTION { let (a, _) = intr_m(mut ctx, c, d + 1); mn = std.num.max(mn, a); mx = std.num.max(mx, a) }
+    }
+    if n == 0 { return (mn - sp, std.num.min(mx, BIG)) }
+    (std.num.min(mn, BIG), std.num.min(mx, BIG))
+}
+
+/// The column widths of a table with `room` pixels for them.
+priv fn col_widths(o: Cols, room: i64) -> Vec<i64> {
+    let n = o.mn.len()
+    let ws: Vec<i64> = Vec.new()
+    for i in 0..n { ws.push(o.mn[i]) }
+    let left = room - sum_of(ws)
+    if left < 0 {
+        // Wider than the page: the widest columns give way, and their words
+        // are cut, because nothing here scrolls sideways.
+        let lo = 0i64
+        let hi = BIG
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let sum = 0i64
+            for w in ws { sum += std.num.min(w, mid) }
+            if sum <= room { lo = mid } else { hi = mid - 1 }
+        }
+        for i in 0..n { ws[i] = std.num.min(ws[i], lo) }
+    }
+    if left <= 0 { return ws }
+    // First the columns that name a share, then those that name a length,
+    // then the others up to what they like: each step as far as it goes.
+    for step in 0..3u64 {
+        let want: Vec<i64> = Vec.new()
+        let sum = 0i64
+        for i in 0..n {
+            let kind = if o.pct[i] > 0 { 0u64 } else if o.px[i] >= 0 { 1u64 } else { 2u64 }
+            let to = if kind != step { 0 } else if step == 0 { room * o.pct[i] / 10000 } else if step == 1 { o.px[i] } else { o.mx[i] }
+            let g = std.num.max(to - ws[i], 0)
+            want.push(g)
+            sum += g
+        }
+        if sum == 0 { continue }
+        let give = std.num.min(sum, left)
+        for i in 0..n { let g = want[i] * give / sum; ws[i] += g; left -= g }
+        if left <= 0 { return ws }
+    }
+    // Still room: the columns with no width of their own take it, wider ones
+    // more; when every column has one, all do.
+    for pass in 0..3u64 {
+        let sum = 0i64
+        for i in 0..n { if (pass == 0 && o.pct[i] == 0 && o.px[i] < 0) || (pass == 1 && o.pct[i] == 0) || pass == 2 { sum += std.num.max(ws[i], 1) } }
+        if sum == 0 { continue }
+        let give = left
+        for i in 0..n {
+            if (pass == 0 && o.pct[i] == 0 && o.px[i] < 0) || (pass == 1 && o.pct[i] == 0) || pass == 2 {
+                let g = give * std.num.max(ws[i], 1) / sum
+                ws[i] += g
+                left -= g
+            }
+        }
+        break
+    }
+    // The pixels lost to rounding.
+    let i = 0u64
+    while left > 0 && i < n { ws[i] += 1; left -= 1; i += 1 }
+    ws
+}
+
+/// Where the content of a cell stands when the cell is higher: 4 top, 3
+/// middle, 5 bottom. The cell says so, or its row, or its group.
+priv fn cell_align(ctx: Ctx, c: u64) -> u64 {
+    let cur = c.to_i64()
+    for _ in 0..3u64 {
+        if cur < 0 { break }
+        let u = cur.to_u64()
+        if ctx.boxes[u].kind == K_TABLE { break }
+        let v = ctx.comps[ctx.boxes[u].cx].v_align
+        if v == 6 { return 4 }
+        if v >= 3 { return v }
+        cur = ctx.boxes[u].parent
+    }
+    3
+}
+
+/// Lays out the captions of a table that stand above it, or below it, from `y`
+/// on, and gives their height.
+priv fn captions(mut ctx: Ctx, t: u64, iw: i64, y: i64, below: bool, d: u64) -> i64 {
+    let at = y
+    for c in ctx.boxes[t].children.clone() {
+        if ctx.boxes[c].kind != K_CAPTION || ctx.comps[ctx.boxes[c].cx].cap_low != below { continue }
+        let w = used_w(mut ctx, c, iw, iw, false, d + 1)
+        size(mut ctx, c, iw, w, -1, 0, 0, d + 1)
+        ctx.boxes[c].cbx = t.to_i64()
+        ctx.boxes[c].x = ctx.boxes[t].bl + ctx.boxes[t].pl + ctx.boxes[c].ml
+        ctx.boxes[c].y = at + ctx.boxes[c].mt
+        at += ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+    }
+    at - y
+}
+
+priv fn lay_table(mut ctx: Ctx, t: u64, iw: i64, d: u64) -> i64 {
+    let x0 = ctx.boxes[t].bl + ctx.boxes[t].pl
+    let y0 = ctx.boxes[t].bt + ctx.boxes[t].pt
+    let y = y0
+    y += captions(mut ctx, t, iw, y, false, d)
+    let rows = rows_of(ctx, t)
+    let n = columns_of(mut ctx, t, rows)
+    if n == 0 { y += captions(mut ctx, t, iw, y, true, d); return y - y0 }
+    let sp = spacing_of(ctx, t)
+    let o = cols_of(mut ctx, t, rows, n, d)
+    let ws = col_widths(o, iw - sp * (n.to_i64() + 1))
+    let xs: Vec<i64> = Vec.new()
+    let at = 0i64
+    for w in ws { xs.push(at); at += w + sp }
+    // Every cell once, at its width; then the rows are as high as their cells.
+    let hs: Vec<i64> = Vec.new()
+    for row in rows { resolve(mut ctx, row, iw); hs.push(std.num.max(ctx.boxes[row].sh, 0)) }
+    let long: Vec<u64> = Vec.new()
+    for r in 0..rows.len() {
+        let row = rows[r]
+        for c in ctx.boxes[row].children.clone() {
+            if ctx.boxes[c].kind != K_CELL { continue }
+            let q = ctx.boxes[c].nw.to_u64()
+            let e = std.num.min(q + ctx.boxes[c].colspan, n)
+            if q >= e { continue }
+            let w = xs[e - 1] + ws[e - 1] - xs[q]
+            size(mut ctx, c, iw, w, -1, 0, 0, d + 2)
+            ctx.boxes[c].cbx = row.to_i64()
+            ctx.boxes[c].x = xs[q]
+            ctx.boxes[c].y = 0
+            if ctx.boxes[c].rowspan > 1 { long.push(c) } else { hs[r] = std.num.max(hs[r], ctx.boxes[c].h) }
+        }
+    }
+    for c in long {
+        let r = ctx.boxes[c].nh.to_u64()
+        let e = std.num.min(r + ctx.boxes[c].rowspan, rows.len())
+        let have = sp * ((e - r).to_i64() - 1)
+        for i in r..e { have += hs[i] }
+        if ctx.boxes[c].h > have { hs[e - 1] += ctx.boxes[c].h - have }
+    }
+    // A table with a height of its own shares the rest among its rows.
+    let want = ctx.boxes[t].sh - vedge(ctx, t) - (y - y0) - sp * (rows.len().to_i64() + 1) - sum_of(hs)
+    if want > 0 { let k = rows.len().to_i64(); for i in 0..rows.len() { hs[i] += want / k } }
+    let ys: Vec<i64> = Vec.new()
+    y += sp
+    for r in 0..rows.len() {
+        let row = rows[r]
+        ys.push(y)
+        ctx.boxes[row].laid = true
+        ctx.boxes[row].cbx = t.to_i64()
+        ctx.boxes[row].x = x0 + sp
+        ctx.boxes[row].y = y
+        ctx.boxes[row].w = std.num.max(at - sp, 0)
+        ctx.boxes[row].h = hs[r]
+        y += hs[r] + sp
+    }
+    for r in 0..rows.len() {
+        for c in ctx.boxes[rows[r]].children.clone() {
+            if ctx.boxes[c].kind != K_CELL { continue }
+            let e = std.num.min(r + ctx.boxes[c].rowspan, rows.len()) - 1
+            let h = ys[e] + hs[e] - ys[r]
+            let va = cell_align(ctx, c)
+            let slack = std.num.max(h - ctx.boxes[c].h, 0)
+            let dy = if va == 3 { slack / 2 } else if va == 5 { slack } else { 0 }
+            ctx.boxes[c].h = h
+            if dy > 0 {
+                for k in ctx.boxes[c].children.clone() { ctx.boxes[k].y += dy }
+                if ctx.boxes[c].base >= 0 { ctx.boxes[c].base += dy; ctx.boxes[c].lbase += dy }
+            }
+            if r == 0 && ctx.boxes[t].base < 0 && ctx.boxes[c].base >= 0 { ctx.boxes[t].base = ys[0] + ctx.boxes[c].base; ctx.boxes[t].lbase = ctx.boxes[t].base }
+        }
+    }
+    // A group is as large as its rows.
+    for g in ctx.boxes[t].children.clone() {
+        if ctx.boxes[g].kind != K_GROUP { continue }
+        ctx.boxes[g].cbx = t.to_i64()
+        let top = -1i64
+        let end = 0i64
+        for row in ctx.boxes[g].children.clone() {
+            if ctx.boxes[row].kind != K_ROW { continue }
+            if top < 0 { top = ctx.boxes[row].y }
+            end = ctx.boxes[row].y + ctx.boxes[row].h
+        }
+        ctx.boxes[g].laid = true
+        ctx.boxes[g].x = x0 + sp
+        ctx.boxes[g].w = std.num.max(at - sp, 0)
+        ctx.boxes[g].y = if top >= 0 { top } else { y }
+        ctx.boxes[g].h = if top >= 0 { end - top } else { 0 }
+    }
+    y += captions(mut ctx, t, iw, y, true, d)
+    y - y0
+}
+
+// ---------------------------------------------------------------- placed boxes
+
+/// How far a `position:relative` box is drawn from its place.
+priv fn nudge(ctx: Ctx, b: u64) -> (i64, i64) {
+    if ctx.comps[ctx.boxes[b].cx].pos != P_RELATIVE { return (0, 0) }
+    let c = ctx.comps[ctx.boxes[b].cx]
+    let x = if c.left != bloodos.css.UNSET { side(ctx, b, 3, ctx.boxes[b].rcw) } else if c.right != bloodos.css.UNSET { -side(ctx, b, 1, ctx.boxes[b].rcw) } else { 0 }
+    let y = if c.top != bloodos.css.UNSET { side(ctx, b, 0, 0) } else if c.bottom != bloodos.css.UNSET { -side(ctx, b, 2, 0) } else { 0 }
+    (x, y)
+}
+
+/// The offset `which` of a placed box, 0 top, 1 right, 2 bottom, 3 left,
+/// against a length `of` for its percentages.
+priv fn side(ctx: Ctx, b: u64, which: u64, of: i64) -> i64 {
+    let c = ctx.comps[ctx.boxes[b].cx]
+    let a = if which == 0 { c.top } else if which == 1 { c.right } else if which == 2 { c.bottom } else { c.left }
+    if ctx.boxes[b].pct < 0 { return lin(a, a, of) }
+    let e = ctx.comps[ctx.boxes[b].pct.to_u64()]
+    lin(a, if which == 0 { e.top } else if which == 1 { e.right } else if which == 2 { e.bottom } else { e.left }, of)
+}
+
+/// Sizes and places every absolute and fixed box. Parents come first, so the
+/// box one is placed in has its size by then.
+priv fn out_of_flow(mut ctx: Ctx) {
+    for b in 0..ctx.boxes.len() {
+        let pos = ctx.comps[ctx.boxes[b].cx].pos
+        if pos < P_ABSOLUTE || ctx.boxes[b].sty != b { continue }
+        // The box it is placed in: the nearest one that is placed itself.
+        let a = ctx.boxes[b].parent
+        let k = 0u64
+        let ok = true
+        while a >= 0 && k < 100000 {
+            if !ctx.boxes[a.to_u64()].laid { ok = false }
+            if pos == P_ABSOLUTE && ctx.comps[ctx.boxes[a.to_u64()].cx].pos != 0 { break }
+            a = ctx.boxes[a.to_u64()].parent
+            k += 1
+        }
+        if !ok { continue }
+        // The corner of that box's padding, seen from the box that holds `b`.
+        let (cx, cy, cw, ch) = (0i64, 0i64, ctx.width, std.num.max(ctx.vp_h, 0))
+        let stop = -1i64
+        if a >= 0 {
+            let u = a.to_u64()
+            if ctx.boxes[u].kind == K_INLINE {
+                let r = ctx.boxes[u].r0
+                if r < 0 { continue }
+                let f = ctx.frags[r.to_u64()]
+                cx = f.x
+                cy = f.y
+                cw = f.w
+                ch = f.h
+                stop = f.lb.to_i64()
+            } else {
+                stop = a
+                cx = ctx.boxes[u].bl
+                cy = ctx.boxes[u].bt
+                cw = std.num.max(ctx.boxes[u].w - ctx.boxes[u].bl - ctx.boxes[u].br, 0)
+                ch = std.num.max(ctx.boxes[u].h - ctx.boxes[u].bt - ctx.boxes[u].bb, 0)
+            }
+        }
+        let o = ctx.boxes[b].cbx
+        let g = 0u64
+        while o >= 0 && o != stop && g < 100000 {
+            let (nx, ny) = nudge(ctx, o.to_u64())
+            cx -= ctx.boxes[o.to_u64()].x + nx
+            cy -= ctx.boxes[o.to_u64()].y + ny
+            o = ctx.boxes[o.to_u64()].cbx
+            g += 1
+        }
+        let c = ctx.comps[ctx.boxes[b].cx]
+        let hl = c.left != bloodos.css.UNSET
+        let hr = c.right != bloodos.css.UNSET
+        let ht = c.top != bloodos.css.UNSET
+        let hb = c.bottom != bloodos.css.UNSET
+        let (la, ra) = (c.ml_auto, c.mr_auto)
+        let l = if hl { side(ctx, b, 3, cw) } else { 0 }
+        let r = if hr { side(ctx, b, 1, cw) } else { 0 }
+        let t = if ht { side(ctx, b, 0, ch) } else { 0 }
+        let e = if hb { side(ctx, b, 2, ch) } else { 0 }
+        let sx = ctx.boxes[b].x
+        let sy = ctx.boxes[b].y
+        let both = hl && hr
+        let room = std.num.max(cw - l - r, 0)
+        let w = used_w(mut ctx, b, cw, room, !both, 1)
+        let fh = if ht && hb && ctx.boxes[b].sh < 0 { std.num.max(ch - t - e - ctx.boxes[b].mt - ctx.boxes[b].mb, 0) } else { -1 }
+        size(mut ctx, b, cw, w, fh, 0, 0, 1)
+        let spare = if both { std.num.max(room - w - ctx.boxes[b].ml - ctx.boxes[b].mr, 0) } else { 0 }
+        let x = if hl { cx + l + ctx.boxes[b].ml + if la && ra { spare / 2 } else if la { spare } else { 0 } }
+            else if hr { cx + cw - r - w - ctx.boxes[b].mr } else { sx + ctx.boxes[b].ml }
+        let y = if ht { cy + t + ctx.boxes[b].mt }
+            else if hb { cy + ch - e - ctx.boxes[b].h - ctx.boxes[b].mb } else { sy + ctx.boxes[b].mt }
+        ctx.boxes[b].x = x
+        ctx.boxes[b].y = y
+    }
+}
+
+// ---------------------------------------------------------------- the page
+
+/// A rectangle content is cut off at.
+@derive(Copy)
+priv struct Clip { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+/// Turns the relative places into places on the page and files everything the
+/// window draws, in the page's order. Parents come before their children, so
+/// one pass over the boxes is enough.
+priv fn emit(mut ctx: Ctx) {
+    let ax: Vec<i64> = Vec.new()
+    let ay: Vec<i64> = Vec.new()
+    let show: Vec<bool> = Vec.new()
+    // True for what keeps its room but is not drawn.
+    let dark: Vec<bool> = Vec.new()
+    let clip_of: Vec<u64> = Vec.new()
+    let clips: Vec<Clip> = Vec.new()
+    clips.push(Clip { x0: -BIG, y0: -BIG, x1: BIG, y1: BIG * 100 })
+    for b in 0..ctx.boxes.len() {
+        let kind = ctx.boxes[b].kind
+        let p = ctx.boxes[b].parent
+        let up = if p >= 0 { p.to_u64() } else { 0 }
+        let hidden = kind == K_REPL && ctx.boxes[b].repl == R_FIELD && !ctx.boxes[b].laid
+        if hidden { file_field(mut ctx, b, 0, 0, true) }
+        let vis = ctx.boxes[b].laid && (p < 0 || show[up])
+        // An inline box has no place of its own, only what moves its content.
+        let inside = p >= 0 && ctx.boxes[up].kind == K_INLINE
+        let (nx, ny) = nudge(ctx, b)
+        let x = nx + if inside { ax[up] } else { 0 }
+        let y = ny + if inside { ay[up] } else { 0 }
+        if kind != K_INLINE && kind != K_TEXT {
+            x += ctx.boxes[b].x
+            y += ctx.boxes[b].y
+            let o = ctx.boxes[b].cbx
+            if o >= 0 && o.to_u64() < b { x += ax[o.to_u64()]; y += ay[o.to_u64()] }
+        }
+        ax.push(x)
+        ay.push(y)
+        show.push(vis)
+        let faint = p >= 0 && dark[up] || ctx.comps[ctx.boxes[b].cx].clear
+        dark.push(faint)
+        let gone = faint || ctx.comps[ctx.boxes[ctx.boxes[b].sty].cx].invis
+        let ci = if p >= 0 { clip_of[up] } else { 0 }
+        if ctx.comps[ctx.boxes[b].cx].pos == P_FIXED { ci = 0 }
+        let clip = clips[ci]
+        let w = ctx.boxes[b].w
+        let h = ctx.boxes[b].h
+        if vis && b > 1 && (ctx.comps[ctx.boxes[b].cx].overflow == 1 || small_pane(ctx, ctx.comps[ctx.boxes[b].cx])) && kind != K_INLINE && kind != K_REPL {
+            let c2 = Clip {
+                x0: std.num.max(clip.x0, x + ctx.boxes[b].bl), y0: std.num.max(clip.y0, y + ctx.boxes[b].bt),
+                x1: std.num.min(clip.x1, x + w - ctx.boxes[b].br), y1: std.num.min(clip.y1, y + h - ctx.boxes[b].bb),
+            }
+            clips.push(c2)
+            ci = clips.len() - 1
+        }
+        clip_of.push(ci)
+        if !vis { continue }
+        if kind == K_TEXT {
+            if !gone { emit_text(mut ctx, b, x, y, clip, ax, ay) }
+            continue
+        }
+        if kind == K_INLINE {
+            emit_inline(mut ctx, b, x, y, clip, ax, ay, gone)
+            continue
+        }
+        if kind == K_LINES { continue }
+        file_rect(mut ctx, b, x, y, w, h)
+        if y + h > ctx.height && ctx.comps[ctx.boxes[b].cx].pos != P_FIXED && y < clip.y1 { ctx.height = std.num.min(y + h, clip.y1) }
+        if ctx.boxes[b].node == NO_NODE {
+            // `::before` and its like are drawn, but are no element.
+            if b > 1 && ctx.boxes[b].sty == b && !gone { file_deco(mut ctx, b, x, y, w, h, clip) }
+            continue
+        }
+        if ctx.anchors.len() < MAX_ANCHORS { file_anchor(mut ctx, b, y) }
+        if gone {
+            // A field nobody sees still belongs to its form.
+            if kind == K_REPL && ctx.boxes[b].repl == R_FIELD { file_field(mut ctx, b, -10000, y, false) }
+            continue
+        }
+        if is_hr(ctx, b) && ctx.boxes[b].bt + ctx.boxes[b].bb == 0 && ctx.comps[ctx.boxes[b].cx].bg == bloodos.css.NO_COLOR {
+            if ctx.rules.len() < MAX_RULES { ctx.rules.push(bloodos.html.Rule { x: x, y: y, w: w }) }
+            continue
+        }
+        if kind != K_REPL || ctx.boxes[b].repl != R_FIELD { file_deco(mut ctx, b, x, y, w, h, clip) }
+        if kind == K_REPL {
+            let shown = x < clip.x1 && x + w > clip.x0 && y < clip.y1 && y + h > clip.y0
+            if ctx.boxes[b].repl == R_FIELD { if shown { file_field(mut ctx, b, x, y, false) } }
+            else if ctx.boxes[b].repl == R_IMG && shown {
+                let ix = x + ctx.boxes[b].bl + ctx.boxes[b].pl
+                let iy = y + ctx.boxes[b].bt + ctx.boxes[b].pt
+                let (iw, ih) = (std.num.max(w - hedge(ctx, b), 0), std.num.max(h - vedge(ctx, b), 0))
+                file_image(mut ctx, b, ix, iy, iw, ih)
+            }
+        }
+        if ctx.boxes[b].is_li { file_marker(mut ctx, b, x, y, clip) }
+    }
+    ctx.height = std.num.max(ctx.height, 0)
+}
+
+/// Files the words of a text box.
+priv fn emit_text(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>) {
+    let r = ctx.boxes[b].r0
+    if r < 0 { return }
+    let f = font_of(mut ctx, b)
+    let st = ctx.boxes[b].sty
+    let link = ctx.boxes[b].link
+    let bold = f.bold
+    let hd = ctx.boxes[b].heading
+    let style = if ctx.boxes[b].code { bloodos.html.Style.Code }
+        else if hd == 1 { bloodos.html.Style.H1 } else if hd == 2 { bloodos.html.Style.H2 } else if hd == 3 { bloodos.html.Style.H3 }
+        else if hd > 0 || bold { bloodos.html.Style.Bold } else if f.italic { bloodos.html.Style.Italic }
+        else if link >= 0 { bloodos.html.Style.Link } else { bloodos.html.Style.Normal }
+    let c = ctx.comps[ctx.boxes[st].cx]
+    // 0 stands for "not set" in an item, so a page's own black is almost black.
+    let color = if c.color == 0 && link >= 0 { 0x000001 } else { c.color }
+    let under = c.underline
+    let bg = inline_bg(ctx, b)
+    let faces = ctx.fonts.on()
+    while r >= 0 && ctx.items.len() < MAX_ITEMS {
+        let u = ctx.runs[r.to_u64()]
+        let (s, e, w, sh, rup, line_h, base, next) = (u.s, u.e, u.w, u.sh, u.up, u.h, u.base, u.next)
+        let x = u.x + dx + ax[u.lb]
+        let top = u.y + dy + ay[u.lb]
+        let bl = base + dy + ay[u.lb] + sh
+        r = next
+        let cut = x >= clip.x1 || x + w <= clip.x0 || bl - rup / 2 >= clip.y1 || bl <= clip.y0
+        let text = if cut { "" } else { ctx.boxes[b].text[s..e].clone() }
+        if f.pre && !cut { text = detab(text) }
+        if faces {
+            ctx.items.push(bloodos.html.Item { x: x, y: top, text: text, style: style, scale: 1, link: link, size: f.size, q: f.q, mono: f.mono,
+                bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: w, h: line_h, asc: rup, base: bl })
+        } else {
+            let h = 16 * f.scale
+            let y = bl - rup
+            ctx.items.push(bloodos.html.Item { x: x, y: y, text: text, style: style, scale: f.scale.to_u64(), link: link, color: color, bg: bg,
+                underline: under, w: w, h: h, asc: h, base: y + h })
+        }
+        // A page is as high as its lowest word, wherever a box put it.
+        if !cut && top + line_h > ctx.height && ctx.comps[ctx.boxes[b].cx].pos != P_FIXED { ctx.height = std.num.min(top + line_h, clip.y1) }
+    }
+}
+
+/// A tab as spaces: the fonts have no tab.
+priv fn detab(t: str) -> str {
+    if !t.contains("\t") { return t.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.len() { if t.byte(i) == 9 { out.push_str("    ") } else { out.push_byte(t.byte(i)) } }
+    out.to_str() ?? t.clone()
+}
+
+/// The background the inline boxes around the text `b` give it.
+priv fn inline_bg(ctx: Ctx, b: u64) -> u32 {
+    let cur = ctx.boxes[b].parent
+    let k = 0u64
+    while cur >= 0 && k < 200 {
+        let u = cur.to_u64()
+        if ctx.boxes[u].kind != K_INLINE { break }
+        // One with edges of its own draws a box instead.
+        if ctx.comps[ctx.boxes[u].cx].bg != bloodos.css.NO_COLOR { return if has_edges(ctx, u) { bloodos.css.NO_COLOR } else { ctx.comps[ctx.boxes[u].cx].bg } }
+        cur = ctx.boxes[u].parent
+        k += 1
+    }
+    bloodos.css.NO_COLOR
+}
+
+priv fn has_edges(ctx: Ctx, b: u64) -> bool { hedge(ctx, b) > 0 || vedge(ctx, b) > 0 }
+
+/// Files the rect of an inline box, which is all of its pieces together, and
+/// the backgrounds of those pieces.
+priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i64>, ay: Vec<i64>, gone: bool) {
+    let r = ctx.boxes[b].r0
+    let (x0, y0, x1, y1) = (BIG * 100, BIG * 100, -BIG * 100, -BIG * 100)
+    let edges_ = has_edges(ctx, b)
+    let any = false
+    let first = true
+    while r >= 0 {
+        let f = ctx.frags[r.to_u64()]
+        let (fw, fh, deco, next) = (f.w, f.h, f.deco, f.next)
+        let x = f.x + dx + ax[f.lb]
+        let y = f.y + dy + ay[f.lb]
+        r = next
+        if first && ctx.boxes[b].repl == R_IMG && !gone {
+            // A picture that is not loaded yet: the window fetches it.
+            file_image(mut ctx, b, std.num.max(x, 0), y, 0, 0)
+        }
+        first = false
+        // A piece with nothing in it says nothing about where the box is,
+        // unless it is all there is.
+        if any && fw == 0 { continue }
+        if !any || (x1 == x0 && fw > 0) { x0 = x; y0 = y; x1 = x + fw; y1 = y + fh; any = true }
+        else { x0 = std.num.min(x0, x); y0 = std.num.min(y0, y); x1 = std.num.max(x1, x + fw); y1 = std.num.max(y1, y + fh) }
+        if deco && edges_ && fw > 0 && !gone { file_deco(mut ctx, b, x, y, fw, fh, clip) }
+    }
+    if !any { return }
+    file_rect(mut ctx, b, x0, y0, x1 - x0, y1 - y0)
+    if ctx.boxes[b].node != NO_NODE && ctx.anchors.len() < MAX_ANCHORS { file_anchor(mut ctx, b, y0) }
+}
+
+priv fn file_rect(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
+    let n = ctx.boxes[b].node
+    if n == NO_NODE || n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return }
+    let class = class_of(ctx, n)
+    let key = if class.len() > 0 { class } else { attr(ctx, n, "id") }
+    ctx.erecs.push(ERec { tag: bloodos.dom.Doc.tag_of(ctx.doc, n), key: key, x: x, y: y, w: w, h: h })
+}
+
+priv fn file_anchor(mut ctx: Ctx, b: u64, y: i64) {
+    let n = ctx.boxes[b].node
+    let id = attr(ctx, n, "id")
+    if id.len() > 0 { ctx.anchors.push((id, y)) }
+    if bloodos.dom.Doc.tag_of(ctx.doc, n) == "a" {
+        let nm = attr(ctx, n, "name")
+        if nm.len() > 0 { ctx.anchors.push((nm, y)) }
+    }
+}
+
+/// Files a filled rectangle, cut at the clip.
+priv fn fill(mut ctx: Ctx, x: i64, y: i64, w: i64, h: i64, color: u32, clip: Clip) {
+    let x0 = std.num.max(x, clip.x0)
+    let y0 = std.num.max(y, clip.y0)
+    let x1 = std.num.min(x + w, clip.x1)
+    let y1 = std.num.min(y + h, clip.y1)
+    if x1 <= x0 || y1 <= y0 || ctx.decos.len() >= MAX_DECOS { return }
+    ctx.decos.push(bloodos.html.BoxDeco { x: x0, y: y0, w: x1 - x0, h: y1 - y0, bg: color })
+}
+
+/// Files the background and the borders of a box.
+priv fn file_deco(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, clip: Clip) {
+    let c = ctx.comps[ctx.boxes[b].cx]
+    let (bg, bt, br, bb, bl) = (if c.masked { bloodos.css.NO_COLOR } else { c.bg }, c.bt, c.br, c.bb, c.bl)
+    let (ct, cr, cb, cl) = (c.bct, c.bcr, c.bcb, c.bcl)
+    let whole = x >= clip.x0 && y >= clip.y0 && x + w <= clip.x1 && y + h <= clip.y1
+    if whole && bt > 0 && bt == br && br == bb && bb == bl && ct != bloodos.css.CLEAR && ct == cr && cr == cb && cb == cl {
+        if w > 0 && h > 0 && ctx.decos.len() < MAX_DECOS {
+            ctx.decos.push(bloodos.html.BoxDeco { x: x, y: y, w: w, h: h, bg: bg, border_col: ct, border_w: bt.to_u64() })
+        }
+        return
+    }
+    if bg != bloodos.css.NO_COLOR { fill(mut ctx, x, y, w, h, bg, clip) }
+    let none = bloodos.css.CLEAR
+    if bt > 0 && ct != none { fill(mut ctx, x, y, w, bt, ct, clip) }
+    if bb > 0 && cb != none { fill(mut ctx, x, y + h - bb, w, bb, cb, clip) }
+    if bl > 0 && cl != none { fill(mut ctx, x, y, bl, h, cl, clip) }
+    if br > 0 && cr != none { fill(mut ctx, x + w - br, y, br, h, cr, clip) }
+}
+
+priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
+    if ctx.images.len() >= MAX_PICS { return }
+    let n = ctx.boxes[b].node
+    let src = attr(ctx, n, "src")
+    if src.len() == 0 { return }
+    ctx.images.push(bloodos.html.Picture { src: src, alt: attr(ctx, n, "alt"), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link })
+}
+
+/// Files the bullet or the number of a list item, in the room before it.
+priv fn file_marker(mut ctx: Ctx, b: u64, x: i64, y: i64, clip: Clip) {
+    let how = ctx.comps[ctx.boxes[b].cx].bullet
+    if how == 3 || ctx.items.len() >= MAX_ITEMS { return }
+    let num = ctx.boxes[b].li_num
+    let lvl = ctx.boxes[b].li_level
+    let faces = ctx.fonts.on()
+    let t = if num > 0 { "${num}." } else if !faces { "*" } else if how == 1 { "○" } else if how == 2 { "▪" }
+        else if lvl == 0 { "•" } else if lvl == 1 { "◦" } else { "▪" }
+    let f = font_of(mut ctx, b)
+    let w = px_of(width_of(mut ctx, f, t))
+    let at = x + ctx.boxes[b].bl + ctx.boxes[b].pl
+    let mx = if num > 0 { at - 8 - w } else if faces { at - 8 - w } else { at - 24 }
+    let base = y + if ctx.boxes[b].base >= 0 { ctx.boxes[b].base } else { ctx.boxes[b].bt + ctx.boxes[b].pt + f.up }
+    if base <= clip.y0 || base - f.up / 2 >= clip.y1 || mx >= clip.x1 || mx + w <= clip.x0 { return }
+    let c = ctx.comps[ctx.boxes[b].cx].color
+    if faces {
+        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, size: f.size, q: f.q, mono: f.mono,
+            bold: f.bold, italic: f.italic, color: c, w: w, h: f.up + f.dn, asc: f.up, base: base })
+    } else {
+        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, color: c, w: w, h: 16, asc: 16, base: base - f.up + 16 })
+    }
+}
+
+/// Files a form field, and its form the first time. A field of no form is not
+/// one of the page's fields.
+priv fn file_field(mut ctx: Ctx, b: u64, x: i64, y: i64, hidden: bool) {
+    let n = ctx.boxes[b].node
+    let form = form_node(ctx, n)
+    if form == 0 || ctx.fields.len() >= MAX_FIELDS * 2 { return }
+    let tag = bloodos.dom.Doc.tag_of(ctx.doc, n)
+    let kind = field_of(tag, attr(ctx, n, "type"))
+    if hidden && kind != bloodos.html.FieldKind.Hidden { return }
+    let fi = 0u64
+    while fi < ctx.form_nodes.len() && ctx.form_nodes[fi] != form { fi += 1 }
+    if fi == ctx.form_nodes.len() {
+        if fi >= MAX_FORMS { return }
+        let m = lower_of(attr(ctx, form, "method"))
+        ctx.form_nodes.push(form)
+        ctx.forms.push(bloodos.html.Form { action: attr(ctx, form, "action"), method: if m == "post" { "POST" } else { "GET" } })
+    }
+    let usable = ctx.fields.len() < MAX_FIELDS
+    let opts: Vec<(str, str)> = Vec.new()
+    let chosen = 0u64
+    if tag == "select" { let (o, c) = select_options(ctx, n); opts = o; chosen = c }
+    let value = if hidden { attr(ctx, n, "value") } else { ctx.boxes[b].text.clone() }
+    let (w, h) = if hidden { (0i64, 0i64) } else { (ctx.boxes[b].w, ctx.boxes[b].h) }
+    ctx.fields.push(bloodos.html.Field {
+        form: fi, name: attr(ctx, n, "name"), kind: kind, x: x, y: y, w: w, h: h, value: value,
+        on: bloodos.dom.Doc.has_attr(ctx.doc, n, "checked"),
+        chosen: if chosen < opts.len() { chosen } else { 0 }, options: opts, usable: usable,
+    })
+}
+
+// ---------------------------------------------------------------- grid
+
+/// A named area, or an item: its first column and row and how many it spans.
+/// A first one of -1 is to be found.
+@derive(Copy)
+priv struct Spot { b: u64, c: i64, cs: i64, r: i64, rs: i64 }
+
+const MAX_LINE: i64 = 1000
+const MAX_SPAN: i64 = 64
+
+/// The areas a `grid-template-areas` value names, with their names.
+priv fn areas_of(s: str) -> Vec<(str, Spot)> {
+    let out: Vec<(str, Spot)> = Vec.new()
+    let r = 0i64
+    let i = 0u64
+    while i < s.len() && r < MAX_SPAN {
+        let q = s.byte(i)
+        if q != 34 && q != 39 { i += 1; continue }
+        let e = i + 1
+        while e < s.len() && s.byte(e) != q { e += 1 }
+        let c = 0i64
+        for name in pieces(s[i + 1..e].clone()) {
+            if c >= MAX_SPAN { break }
+            let found = name.starts_with(".")
+            for k in 0..out.len() {
+                if out[k].0 != name { continue }
+                found = true
+                out[k].1.cs = std.num.max(out[k].1.cs, c - out[k].1.c + 1)
+                out[k].1.rs = std.num.max(out[k].1.rs, r - out[k].1.r + 1)
+            }
+            if !found { out.push((name.clone(), Spot { b: 0, c: c, cs: 1, r: r, rs: 1 })) }
+            c += 1
+        }
+        r += 1
+        i = e + 1
+    }
+    out
+}
+
+/// One end of a `grid-column` or `grid-row`: the line, counted from 0, or -1
+/// for none; and the span, or 0 for none. `n` is the number of tracks named.
+priv fn grid_end(t: str, n: i64, areas: Vec<(str, Spot)>, row: bool, last: bool) -> (i64, i64) {
+    if t.len() == 0 || t == "auto" { return (-1, 0) }
+    if t.starts_with("span") { return (-1, std.num.min(std.num.max(attr_num(t[4..t.len()].trim()), 1).to_i64(), MAX_SPAN)) }
+    let k = try { std.num.parse_i64(t)? } catch { _ => 0 }
+    if k > 0 { return (std.num.min(k - 1, MAX_LINE), 0) }
+    if k < 0 { return (std.num.max(n + 1 + std.num.max(k, -MAX_LINE), 0), 0) }
+    for a in areas {
+        if a.0 != t && "${a.0}-start" != t && "${a.0}-end" != t { continue }
+        let z = if t.ends_with("-end") { true } else if t.ends_with("-start") { false } else { last }
+        let (at, sp) = if row { (a.1.r, a.1.rs) } else { (a.1.c, a.1.cs) }
+        return (if z { at + sp } else { at }, 0)
+    }
+    (-1, 0)
+}
+
+/// A whole `grid-column` or `grid-row`: the first track, or -1, and how many.
+priv fn grid_range(v: str, n: i64, areas: Vec<(str, Spot)>, row: bool) -> (i64, i64) {
+    let p = v.split("/")
+    let a = if p.len() > 0 { p[0].trim() } else { "" }
+    let named = a.len() > 0 && a.byte(0) >= 'A' && a != "auto" && !a.starts_with("span")
+    let z = if p.len() > 1 { p[1].trim() } else if named { a.clone() } else { "" }
+    let (s, sp) = grid_end(a, n, areas, row, false)
+    let (e, ep) = grid_end(z, n, areas, row, true)
+    if s >= 0 && e >= 0 { return (std.num.min(s, e), std.num.min(std.num.max(if e > s { e - s } else { s - e }, 1), MAX_SPAN)) }
+    let many = std.num.max(std.num.max(sp, ep), 1)
+    if e >= 0 { return (std.num.max(e - many, 0), many) }
+    (s, many)
+}
+
+/// The cells that are taken, row by row.
+priv struct Taken { n: u64, on: Vec<bool> }
+
+priv fn is_free(t: Taken, c: i64, cs: i64, r: i64, rs: i64) -> bool {
+    for y in r..r + rs {
+        for x in c..c + cs {
+            let k = y.to_u64() * t.n + x.to_u64()
+            if k < t.on.len() && t.on[k] { return false }
+        }
+    }
+    true
+}
+
+priv fn take(mut t: Taken, s: Spot) {
+    for y in s.r..s.r + s.rs {
+        for x in s.c..std.num.min(s.c + s.cs, t.n.to_i64()) {
+            let k = y.to_u64() * t.n + x.to_u64()
+            if k > 4000000 { return }
+            while t.on.len() <= k { t.on.push(false) }
+            t.on[k] = true
+        }
+    }
+}
+
+/// Finds every item its cells: first those that name both, then the rest in
+/// order, each after the one before. Returns them and the number of columns.
+priv fn place(ctx: Ctx, b: u64, items: Vec<u64>, named: i64, areas: Vec<(str, Spot)>, rows: i64) -> (Vec<Spot>, u64) {
+    let out: Vec<Spot> = Vec.new()
+    let n = std.num.max(named, 1)
+    let down = ctx.comps[ctx.boxes[b].cx].grid_down
+    let k = 0i64
+    for c in items {
+        let q = ctx.comps[ctx.boxes[c].cx]
+        let s = Spot { b: c, c: -1, cs: 1, r: -1, rs: 1 }
+        let (col, row) = if q.g_area.len() > 0 {
+            let p = q.g_area.split("/")
+            if p.len() == 1 { (p[0].trim(), p[0].trim()) }
+            else { ("${p[1]}/${if p.len() > 3 { p[3].clone() } else { "" }}", "${p[0]}/${if p.len() > 2 { p[2].clone() } else { "" }}") }
+        } else { (q.g_col.clone(), q.g_row.clone()) }
+        if col.len() > 0 { let (x, w) = grid_range(col, named, areas, false); s.c = x; s.cs = w }
+        if row.len() > 0 { let (y, h) = grid_range(row, rows, areas, true); s.r = y; s.rs = h }
+        if down && s.c < 0 && s.r < 0 {
+            // Filled column by column.
+            s.r = k % std.num.max(rows, 1)
+            s.c = std.num.min(k / std.num.max(rows, 1), MAX_LINE)
+            k += 1
+        }
+        n = std.num.max(n, std.num.min(std.num.max(s.c, 0) + s.cs, MAX_LINE + MAX_SPAN))
+        out.push(s)
+    }
+    let t = Taken { n: n.to_u64(), on: Vec.new() }
+    for s in out { if s.c >= 0 && s.r >= 0 { take(mut t, s) } }
+    for i in 0..out.len() {
+        let s = out[i]
+        if s.r < 0 || s.c >= 0 { continue }
+        let x = 0i64
+        while x + s.cs < n && !is_free(t, x, s.cs, s.r, s.rs) { x += 1 }
+        out[i].c = x
+        take(mut t, out[i])
+    }
+    let (x, y) = (0i64, 0i64)
+    for i in 0..out.len() {
+        let s = out[i]
+        if s.r >= 0 { continue }
+        if s.c >= 0 { if s.c < x { y += 1 }; x = s.c }
+        let guard = 0u64
+        while guard < 100000 {
+            guard += 1
+            if x + s.cs > n && x > 0 { x = if s.c >= 0 { s.c } else { 0 }; y += 1; if s.c < 0 { continue } }
+            if is_free(t, x, s.cs, y, s.rs) { break }
+            if s.c >= 0 { y += 1 } else { x += 1 }
+        }
+        out[i].c = x
+        out[i].r = y
+        take(mut t, out[i])
+        if s.c < 0 { x += s.cs }
+    }
+    (out, n.to_u64())
+}
+
+/// Adds what an item over several tracks still lacks to those that may grow:
+/// the shares first, else the automatic ones, else none.
+priv fn spread(mut ws: Vec<i64>, tracks: Vec<Track>, from: u64, to: u64, lack: i64) {
+    if lack <= 0 { return }
+    for kind in [T_FR, T_AUTO, T_MIN] {
+        let m = 0i64
+        for q in from..to { if tracks[q].kind == kind && !tracks[q].fix { m += 1 } }
+        if m == 0 { continue }
+        let left = lack
+        for q in from..to {
+            if tracks[q].kind != kind || tracks[q].fix { continue }
+            let add = (left + m - 1) / m
+            ws[q] += add
+            left -= add
+            m -= 1
+        }
+        return
+    }
+}
+
+/// The least and the wanted width of every column, from what stands in it.
+priv fn grid_needs(mut ctx: Ctx, spots: Vec<Spot>, tracks: Vec<Track>, gap: i64, d: u64) -> (Vec<i64>, Vec<i64>) {
+    let mins: Vec<i64> = Vec.new()
+    let ws: Vec<i64> = Vec.new()
+    for t in tracks { mins.push(t.px); ws.push(t.px) }
+    let wide: Vec<(Spot, i64, i64)> = Vec.new()
+    for s in spots {
+        let q = s.c.to_u64()
+        if s.cs == 1 && (tracks[q].kind == T_PX || (tracks[q].kind == T_FR && tracks[q].fix)) { continue }
+        let (a, z) = intr_m(mut ctx, s.b, d + 1)
+        if ctx.comps[ctx.boxes[s.b].cx].overflow != 0 && tracks[q].kind == T_FR { a = hedge(ctx, s.b) }
+        if s.cs > 1 { wide.push((s, a, z)); continue }
+        if !tracks[q].fix { mins[q] = std.num.max(mins[q], a) }
+        ws[q] = std.num.max(ws[q], if tracks[q].kind == T_MIN { a } else { z })
+    }
+    for w in wide {
+        let from = w.0.c.to_u64()
+        let to = std.num.min(from + w.0.cs.to_u64(), tracks.len())
+        let (ha, hz) = (gap * (w.0.cs - 1), gap * (w.0.cs - 1))
+        let share = false
+        for q in from..to { ha += mins[q]; hz += ws[q]; if tracks[q].kind == T_FR { share = true } }
+        spread(mut mins, tracks, from, to, w.1 - ha)
+        if !share { spread(mut ws, tracks, from, to, w.2 - hz) }
+    }
+    for q in 0..tracks.len() { ws[q] = std.num.max(ws[q], mins[q]) }
+    (mins, ws)
+}
+
+/// Shares `room` out to the tracks: the wanted sizes `ws` stay unless they do
+/// not fit, and what is left goes to the shares, or to the automatic ones.
+priv fn share_out(mut ws: Vec<i64>, mins: Vec<i64>, tracks: Vec<Track>, room: i64, grow: bool) {
+    let n = tracks.len()
+    let fr = 0i64
+    let autos = 0i64
+    let used = 0i64
+    for q in 0..n { if tracks[q].kind == T_FR { fr += tracks[q].fr } else { used += ws[q]; if tracks[q].kind == T_AUTO { autos += 1 } } }
+    if used > room && autos > 0 {
+        let over = used - room
+        let give = 0i64
+        for q in 0..n { if tracks[q].kind == T_AUTO { give += ws[q] - mins[q] } }
+        for q in 0..n {
+            if tracks[q].kind != T_AUTO || give <= 0 { continue }
+            let cut = std.num.min((ws[q] - mins[q]) * over / give, ws[q] - mins[q])
+            ws[q] -= cut
+        }
+    } else if fr == 0 && autos > 0 && grow {
+        for q in 0..n { if tracks[q].kind == T_AUTO { ws[q] += (room - used) / autos } }
+    }
+    if fr == 0 { return }
+    let left = std.num.max(room - used, 0)
+    let held: Vec<bool> = Vec.new()
+    for _ in 0..n { held.push(false) }
+    for _ in 0..n + 1 {
+        let hit = false
+        for q in 0..n {
+            if tracks[q].kind != T_FR || held[q] { continue }
+            ws[q] = if fr > 0 { std.num.max(left, 0) * tracks[q].fr / std.num.max(fr, 100) } else { 0 }
+            if ws[q] < mins[q] { ws[q] = mins[q]; held[q] = true; hit = true; left -= mins[q]; fr -= tracks[q].fr; break }
+        }
+        if !hit { break }
+    }
+}
+
+/// The columns of the grid `b`: those it names, and one for every further
+/// column an item stands in.
+priv fn grid_cols_of(ctx: Ctx, b: u64, iw: i64, items: Vec<u64>) -> (Vec<Track>, Vec<Track>, Vec<Spot>) {
+    let gap = ctx.comps[ctx.boxes[b].cx].gap
+    let tracks = parse_tracks(ctx.comps[ctx.boxes[b].cx].grid_cols, iw, gap)
+    let rows = parse_tracks(ctx.comps[ctx.boxes[b].cx].grid_rows, -1, 0)
+    let areas = areas_of(ctx.comps[ctx.boxes[b].cx].grid_areas)
+    let named = tracks.len().to_i64()
+    for a in areas { named = std.num.max(named, a.1.c + a.1.cs) }
+    let (spots, n) = place(ctx, b, items, named, areas, rows.len().to_i64())
+    while tracks.len() < n { tracks.push(Track { kind: T_AUTO, px: 0, fr: 0, fix: false }) }
+    let last = rows.len()
+    for s in spots { last = std.num.max(last, (s.r + s.rs).to_u64()) }
+    while rows.len() < last { rows.push(Track { kind: T_AUTO, px: 0, fr: 0, fix: false }) }
+    (tracks, rows, spots)
+}
+
+/// The least and the wanted width of a whole grid.
+priv fn intr_grid(mut ctx: Ctx, b: u64, d: u64) -> (i64, i64) {
+    let items = items_of(ctx, b)
+    let gap = ctx.comps[ctx.boxes[b].cx].gap
+    let (tracks, _, spots) = grid_cols_of(ctx, b, 0, items)
+    let (mins, ws) = grid_needs(mut ctx, spots, tracks, gap, d)
+    let edge = gap * (tracks.len().to_i64() - 1)
+    (std.num.min(sum_of(mins) + edge, BIG), std.num.min(sum_of(ws) + edge, BIG))
+}
+
+priv fn lay_grid(mut ctx: Ctx, b: u64, iw: i64, ih: i64, d: u64) -> i64 {
+    let x0 = ctx.boxes[b].bl + ctx.boxes[b].pl
+    let y0 = ctx.boxes[b].bt + ctx.boxes[b].pt
+    for c in ctx.boxes[b].children.clone() { ctx.boxes[c].cbx = b.to_i64(); ctx.boxes[c].x = x0; ctx.boxes[c].y = y0 }
+    let items = items_of(ctx, b)
+    let gap = ctx.comps[ctx.boxes[b].cx].gap
+    let gap_r = ctx.comps[ctx.boxes[b].cx].gap_r
+    let (tracks, rows, spots) = grid_cols_of(ctx, b, iw, items)
+    let (mins, ws) = grid_needs(mut ctx, spots, tracks, gap, d)
+    let how = ctx.comps[ctx.boxes[b].cx].justify
+    share_out(mut ws, mins, tracks, std.num.max(iw - gap * (tracks.len().to_i64() - 1), 0), how == 0)
+    // Where each column starts, and one place past the last.
+    let (off, more) = justify(how, iw - sum_of(ws) - gap * (ws.len().to_i64() - 1), ws.len().to_i64())
+    let xs: Vec<i64> = Vec.new()
+    let x = x0 + off
+    for w in ws { xs.push(x); x += w + gap + more }
+    xs.push(x)
+    // The items as wide as their columns; then the rows as high as the items.
+    let hs: Vec<i64> = Vec.new()
+    for t in rows { hs.push(t.px) }
+    let tall: Vec<(Spot, i64)> = Vec.new()
+    for s in spots {
+        let e = std.num.min((s.c + s.cs).to_u64(), ws.len())
+        let cw = xs[e] - xs[s.c.to_u64()] - gap - more
+        let c = s.b
+        resolve(mut ctx, c, cw)
+        let js = if ctx.comps[ctx.boxes[c].cx].just_s != 9 { ctx.comps[ctx.boxes[c].cx].just_s } else { ctx.comps[ctx.boxes[b].cx].just_i }
+        let loose = js != 0 || ctx.comps[ctx.boxes[c].cx].ml_auto || ctx.comps[ctx.boxes[c].cx].mr_auto
+        let w = used_w(mut ctx, c, cw, cw, loose, d + 1)
+        size(mut ctx, c, cw, w, -1, 0, 0, d + 1)
+        let spare = cw - w - ctx.boxes[c].ml - ctx.boxes[c].mr
+        let (la, ra) = (ctx.comps[ctx.boxes[c].cx].ml_auto, ctx.comps[ctx.boxes[c].cx].mr_auto)
+        ctx.boxes[c].x = xs[s.c.to_u64()] + ctx.boxes[c].ml
+            + if la && ra { spare / 2 } else if la { spare } else if ra { 0 } else if js == 2 { spare / 2 } else if js == 3 { spare } else { 0 }
+        let h = ctx.boxes[c].h + ctx.boxes[c].mt + ctx.boxes[c].mb
+        let r = s.r.to_u64()
+        if s.rs > 1 { tall.push((s, h)) } else if rows[r].kind != T_PX { hs[r] = std.num.max(hs[r], h) }
+    }
+    for t in tall {
+        let from = t.0.r.to_u64()
+        let to = from + t.0.rs.to_u64()
+        let have = gap_r * (t.0.rs - 1)
+        for q in from..to { have += hs[q] }
+        spread(mut hs, rows, from, to, t.1 - have)
+    }
+    let room = std.num.max(ih, ctx.boxes[b].min_h - vedge(ctx, b))
+    if room > 0 { let least = hs.clone(); share_out(mut hs, least, rows, std.num.max(room - gap_r * (rows.len().to_i64() - 1), sum_of(hs)), ctx.comps[ctx.boxes[b].cx].align_c == 0) }
+    let ys: Vec<i64> = Vec.new()
+    let y = y0
+    for h in hs { ys.push(y); y += h + gap_r }
+    ys.push(y)
+    for s in spots {
+        let c = s.b
+        let r = s.r.to_u64()
+        let ch = ys[r + s.rs.to_u64()] - ys[r] - gap_r
+        let al = align_of(ctx, b, c)
+        let outer = ctx.boxes[c].mt + ctx.boxes[c].mb
+        if al == 0 && ctx.boxes[c].sh < 0 { let h = std.num.max(clamp_h(ctx, c, ch - outer), 0); stretch(mut ctx, c, iw, h, d) }
+        let slack = ch - ctx.boxes[c].h - outer
+        ctx.boxes[c].y = ys[r] + ctx.boxes[c].mt + if al == 2 { slack / 2 } else if al == 3 { slack } else { 0 }
+        if ctx.boxes[b].base < 0 && ctx.boxes[c].base >= 0 { ctx.boxes[b].base = ctx.boxes[c].y + ctx.boxes[c].base; ctx.boxes[b].lbase = ctx.boxes[b].base }
+    }
+    if hs.len() == 0 { return 0 }
+    y - y0 - gap_r
+}
+

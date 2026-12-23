@@ -452,6 +452,80 @@ pub fn advance_cp(face: Face, cp: u64, size: u64) -> u64 {
     cell_advance(face, glyph_of(face, cp), clamp_size(size))
 }
 
+// ---- fractions of a pixel ---------------------------------------------------------
+
+// The text of a web page is set in fractions of a pixel, as browsers do, or a
+// line of small print would end far from where the page expects it. Sizes and
+// widths here are in 64ths of a pixel: 13.33 pixels is 853.
+
+/// The size in 64ths a call uses: 1 to 96 pixels.
+priv fn clamp_q(q: u64) -> u64 { std.num.max(std.num.min(q, 6144), 64) }
+
+/// The advance of one code point at `q`, in 64ths of a pixel.
+pub fn advance_q(face: Face, cp: u64, q: u64) -> u64 {
+    let q = clamp_q(q)
+    let gid = glyph_of(face, cp)
+    let h = face.hmetrics
+    if h.is_empty() { return 0 }
+    let a = rdiv_u(h[if gid < h.len() { gid } else { h.len() - 1 }] * q, face.upem)
+    if gid == 0 && a < 128 { return q / 2 }
+    std.num.min(a, 4 * q)
+}
+
+/// The width of `text` at `q`, in 64ths of a pixel.
+pub fn width_q(face: Face, text: str, q: u64) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let (cp, nb) = decode_at(text, i)
+        i += if nb == 0 { 1 } else { nb }
+        total += advance_q(face, cp, q)
+    }
+    total
+}
+
+/// The ascent and descent at `q`, in whole pixels, as browsers round them.
+pub fn metrics_q(face: Face, q: u64) -> (i64, i64) {
+    let q = clamp_q(q).to_i64()
+    let cap = q / 8
+    (clamp_i(rdiv(face.ascent * q, face.upem * 64), 0, cap), clamp_i(rdiv(-face.descent * q, face.upem * 64), 0, cap))
+}
+
+/// Draws `text` at `q` with `face`, already the one of its style, from `x` on.
+/// Every glyph stands at the nearest quarter of a pixel.
+pub fn draw_q(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i64, text: str, q: u64, color: u32) {
+    let q = clamp_q(q)
+    let baseline = clamp_pen(baseline)
+    let pen = clamp_pen(x) * 64
+    let i = 0u64
+    while i < text.len() {
+        let (cp, nb) = decode_at(text, i)
+        i += if nb == 0 { 1 } else { nb }
+        let at = fdiv(pen + 8, 16)
+        let px = fdiv(at, 4)
+        let part = (at - px * 4).to_u64()
+        // The other cache keys are far below this bit.
+        let key = (1u64 << 60) | (cp << 16) | (q << 2) | part
+        if face.cache.lookup(key).is_none() {
+            let gid = glyph_of(face, cp)
+            let g = if gid == 0 { box_glyph(face, (q + 32) / 64) } else { raster_q(face, gid, q, part) }
+            cache_put(mut face, key, move g)
+        }
+        if face.cache.get_view(key) is .Some(g) { blend_glyph(mut c, clamp_pen(px) + g.x_off, baseline + g.y_off, g, color) }
+        pen = std.num.min(pen + advance_q(face, cp, q).to_i64(), 6400000)
+    }
+}
+
+/// Draws `text` as `draw_q` does, with the face of its style.
+pub fn draw_q_style(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64, baseline: i64, text: str, q: u64, color: u32) {
+    match style {
+        .Bold => { if !face.bold.is_empty() { draw_q(mut c, mut face.bold[0], x, baseline, text, q, color); return } }
+        .Italic => { if !face.italic.is_empty() { draw_q(mut c, mut face.italic[0], x, baseline, text, q, color); return } }
+        .Regular => {}
+    }
+    draw_q(mut c, mut face, x, baseline, text, q, color)
+}
+
 // ---- drawing ----------------------------------------------------------------------
 
 /// The style of a draw call.
@@ -666,13 +740,19 @@ priv fn decode_at(s: str, i: u64) -> (u64, u64) {
 /// Rasterises glyph `gid` at `size`: collects its outline (through compound glyphs),
 /// flattens the curves, and scans it with nonzero winding. A damaged or empty glyph
 /// gives a zero-sized bitmap; the advance is always the cell's.
-priv fn raster_glyph(f: Face, gid: u64, size: u64) -> Glyph {
+priv fn raster_glyph(f: Face, gid: u64, size: u64) -> Glyph { raster_q(f, gid, size * 64, 0) }
+
+/// The same at a size in 64ths of a pixel, moved `part` quarters of a pixel to
+/// the right.
+priv fn raster_q(f: Face, gid: u64, q: u64, part: u64) -> Glyph {
+    let size = q / 64
+    let shift = part.to_i64() * 16384
     let contours: Vec<Vec<Pt>> = Vec.new()
     collect(f, gid, 0, MAX_PARTS, 16384, 0, 0, 16384, 0, 0, mut contours)
     if contours.is_empty() {
         return Glyph { w: 0, h: 0, x_off: 0, y_off: 0, advance: advance_scaled(f, gid, size), alpha: Vec.new() }
     }
-    let sn = (size * 65536).to_i64()
+    let sn = (q * 1024).to_i64()
     let upem = f.upem.to_i64()
     // Scale every point to 16.16 pixels and gather the outline's box.
     let xmn: i64 = PX_CLAMP
@@ -683,7 +763,7 @@ priv fn raster_glyph(f: Face, gid: u64, size: u64) -> Glyph {
     for contour in contours {
         let sc: Vec<Pt> = Vec.with_capacity(contour.len())
         for p in contour {
-            let qx = clamp_px(p.x * sn / upem)
+            let qx = clamp_px(p.x * sn / upem + shift)
             let qy = clamp_px(p.y * sn / upem)
             if qx < xmn { xmn = qx }
             if qx > xmx { xmx = qx }

@@ -12,11 +12,15 @@ namespace bloodos.css
 
 /// How many rules one page keeps, how many steps one selector may have, and
 /// the default budget of match steps per page.
-pub const MAX_RULES: u64 = 2000
-pub const MAX_STEPS: u64 = 6
-pub const DEFAULT_BUDGET: i64 = 100000
+pub const MAX_RULES: u64 = 30000
+pub const MAX_STEPS: u64 = 12
+pub const DEFAULT_BUDGET: i64 = 3000000
 /// Declaration values are cut here, so nothing runs away.
-const MAX_VALUE: u64 = 200
+const MAX_VALUE: u64 = 400
+
+/// The "not set" sentinel for signed lengths and offsets: real values are
+/// clamped to +-100000, so this never collides with one.
+pub const UNSET: i64 = -200000
 
 // ---------------------------------------------------------------- tokens
 
@@ -74,161 +78,437 @@ priv fn hex_val(c: u8) -> i64 {
 
 // ---------------------------------------------------------------- declarations
 
-/// One declaration: the property, lowercased, and the value as written.
-pub struct Decl { prop: str, value: str }
+/// One declaration: the property, lowercased, the value as written, and
+/// whether `!important` marked it.
+pub struct Decl { prop: str, value: str, imp: bool = false }
 
 /// Parses declaration text (`a: b; c: d`) into declarations. A piece without
 /// a colon, or with an empty property or value, is skipped; so is anything
-/// past the limit of declarations one block may hold.
+/// past the limit of declarations one block may hold. A `;` inside quotes or
+/// brackets does not end a declaration.
 pub fn parse_decls(text: str) -> Vec<Decl> {
     let out: Vec<Decl> = Vec.new()
-    let n = std.num.min(text.len(), 8192)
+    let n = text.len()
     let i: u64 = 0
-    while i < n && out.len() < 64 {
+    while i < n && out.len() < 3000 {
         let start = i
-        while i < n && text.byte(i) != ';' { i += 1 }
-        let piece = text[start..i].clone()
+        let colon = 0u64
+        let depth = 0u64
+        while i < n {
+            let c = text.byte(i)
+            if c == 34 || c == 39 { i = quote_end(text, i); continue }
+            if c == '(' { depth += 1 }
+            if c == ')' && depth > 0 { depth -= 1 }
+            if c == ';' && depth == 0 { break }
+            if c == ':' && colon == 0 { colon = i }
+            i += 1
+        }
+        let end = std.num.min(i, n)
         i += 1
-        let colon = piece.find(":") ?? 0
-        if colon == 0 || colon >= piece.len() { continue }
-        let prop = lower(piece[0..colon].clone()).trim()
-        let value = piece[colon + 1..piece.len()].clone().trim()
+        if colon <= start || colon + 1 >= end { continue }
+        let prop = lower(text[start..colon].trim())
+        let value = text[colon + 1..end].trim()
         if prop.len() == 0 || value.len() == 0 { continue }
-        let value = if value.len() > MAX_VALUE { value[0..MAX_VALUE].clone() } else { value }
-        out.push(Decl { prop: prop, value: value })
+        // `!important` marks the declaration; the flag sorts it above the rest.
+        let imp = false
+        if value.len() >= 10 && lower(value).ends_with("!important") {
+            value = value[0..value.len() - 10].trim()
+            if value.len() == 0 { continue }
+            imp = true
+        }
+        if value.len() > MAX_VALUE { value = value[0..value.floor_char_boundary(MAX_VALUE)].clone() }
+        add_decl(mut out, prop, value, imp)
     }
     out
+}
+
+/// The position after the quoted string that starts at `t[i]`.
+priv fn quote_end(t: str, i: u64) -> u64 {
+    let q = t.byte(i)
+    let j = i + 1
+    while j < t.len() && t.byte(j) != q { if t.byte(j) == 92 { j += 1 }; j += 1 }
+    std.num.min(j + 1, t.len())
+}
+
+/// Files a declaration, a logical or combined property as the plain ones it
+/// stands for.
+priv fn add_decl(mut out: Vec<Decl>, prop: str, value: str, imp: bool) {
+    let two = value.split(" ")
+    let a = two[0].clone()
+    let b = if two.len() > 1 { two[two.len() - 1].clone() } else { two[0].clone() }
+    let one = match prop {
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        "inline-size" => "width",
+        "block-size" => "height",
+        "max-inline-size" => "max-width",
+        "min-inline-size" => "min-width",
+        "min-block-size" => "min-height",
+        "max-block-size" => "max-height",
+        "inset-inline-start" => "left",
+        "inset-inline-end" => "right",
+        "border-inline-start" => "border-left",
+        "border-inline-end" => "border-right",
+        "border-block-start" => "border-top",
+        "border-block-end" => "border-bottom",
+        _ => "",
+    }
+    if one.len() > 0 { out.push(Decl { prop: one, value: value.clone(), imp: imp }); return }
+    let pair = match prop {
+        "margin-inline" => ("margin-left", "margin-right"),
+        "margin-block" => ("margin-top", "margin-bottom"),
+        "padding-inline" => ("padding-left", "padding-right"),
+        "padding-block" => ("padding-top", "padding-bottom"),
+        "gap" | "grid-gap" => ("row-gap", "column-gap"),
+        "flex-flow" => ("flex-direction", "flex-wrap"),
+        "place-items" => ("align-items", "justify-items"),
+        "place-content" => ("align-content", "justify-content"),
+        "inset-inline" => ("left", "right"),
+        "inset-block" => ("top", "bottom"),
+        _ => ("", ""),
+    }
+    if pair.0.len() > 0 && !value.contains("(") {
+        // `flex-flow: wrap` names only the second.
+        if prop == "flex-flow" && two.len() == 1 && a.contains("wrap") { out.push(Decl { prop: pair.1, value: a, imp: imp }); return }
+        out.push(Decl { prop: pair.0, value: a, imp: imp })
+        if prop != "flex-flow" || two.len() > 1 { out.push(Decl { prop: pair.1, value: b, imp: imp }) }
+        return
+    }
+    if pair.0.len() > 0 {
+        out.push(Decl { prop: pair.0, value: value.clone(), imp: imp })
+        out.push(Decl { prop: pair.1, value: value.clone(), imp: imp })
+        return
+    }
+    if prop == "inset" && !value.contains("(") {
+        let n = two.len()
+        out.push(Decl { prop: "top", value: two[0].clone(), imp: imp })
+        out.push(Decl { prop: "right", value: two[if n > 1 { 1u64 } else { 0u64 }].clone(), imp: imp })
+        out.push(Decl { prop: "bottom", value: two[if n > 2 { 2u64 } else { 0u64 }].clone(), imp: imp })
+        out.push(Decl { prop: "left", value: two[if n > 3 { 3u64 } else if n > 1 { 1u64 } else { 0u64 }].clone(), imp: imp })
+        return
+    }
+    if prop == "grid-template" || prop == "grid" {
+        let slash = value.find("/") ?? 0
+        let rows = if slash > 0 { value[0..slash].trim() } else { value.clone() }
+        if slash > 0 && slash + 1 < value.len() { out.push(Decl { prop: "grid-template-columns", value: value[slash + 1..value.len()].trim(), imp: imp }) }
+        if rows.contains("\"") || rows.contains("'") { out.push(Decl { prop: "grid-template-areas", value: rows, imp: imp }) }
+        else if rows.len() > 0 { out.push(Decl { prop: "grid-template-rows", value: rows, imp: imp }) }
+        return
+    }
+    out.push(Decl { prop: prop.clone(), value: value.clone(), imp: imp })
 }
 
 // ---------------------------------------------------------------- selectors
 
-/// One step of a selector: what it asks of one element. An empty tag, class
-/// or id asks nothing of that part; `star` is `*`.
-pub struct Step { tag: str, cls: str, id: str, child: bool, star: bool }
+/// One attribute test of a selector. The operator: 0 exists, 1 =, 2 ^=,
+/// 3 $=, 4 *=, 5 ~=, 6 |=.
+pub struct Att { name: str, op: u64, value: str }
 
-/// One selector: its steps, left to right.
-pub struct Sel { steps: Vec<Step> }
+/// One pseudo-class. `Nth` counts `a*n+b` from the first sibling or, with
+/// `last`, from the last one; with `kind` only siblings of the same tag count.
+pub enum Pseudo {
+    Nth { a: i64, b: i64, last: bool, kind: bool },
+    Only,
+    Root,
+    Link,
+    Empty,
+    Has(str),
+    /// A field that is not switched off.
+    Enabled,
+    Not(Vec<Sel>),
+    Any(Vec<Sel>),
+    /// One that never holds in a page nobody touches: `:hover` and its kin.
+    Never,
+}
+
+/// What a selector asks of one element: every part must hold. `tie` says how
+/// it is tied to the part before it: 0 inside it, 1 its child, 2 the element
+/// right after it, 3 any element after it.
+pub struct Step {
+    tag: str = "",
+    id: str = "",
+    cls: Vec<str> = Vec.new(),
+    att: Vec<Att> = Vec.new(),
+    pseudos: Vec<Pseudo> = Vec.new(),
+    tie: u64 = 0,
+}
+
+/// One selector: its steps, left to right, and its weight: a million for an
+/// id, a thousand for a class, one for a tag.
+pub struct Sel {
+    steps: Vec<Step>,
+    weight: u64,
+    /// 1 when it asks for the `::before` of the element, 2 for its `::after`.
+    pse: u64 = 0,
+}
 
 /// True when `class` holds the white-space separated token `tok`.
 pub fn class_has(class: str, tok: str) -> bool {
     let n = class.len()
+    let m = tok.len()
+    if m == 0 || n < m { return false }
     let i: u64 = 0
-    while i < n {
+    while i + m <= n {
         while i < n && is_ws(class.byte(i)) { i += 1 }
-        let start = i
+        let s = i
         while i < n && !is_ws(class.byte(i)) { i += 1 }
-        if class[start..i].clone() == tok { return true }
+        if i - s == m {
+            let k = 0u64
+            while k < m && class.byte(s + k) == tok.byte(k) { k += 1 }
+            if k == m { return true }
+        }
     }
     false
 }
 
-/// Parses one selector list (`a, b.c > d`) into selectors. A selector with a
-/// pseudo-class, an attribute, another unsupported construct or more steps
-/// than the cap is dropped; the others stand.
-pub fn parse_selectors(text: str) -> Vec<Sel> {
+/// The pieces of `t` between the commas that stand outside brackets.
+priv fn commas(t: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let depth = 0u64
+    let from = 0u64
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 34 || c == 39 { i = quote_end(t, i); continue }
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 { out.push(t[from..i].trim()); from = i + 1 }
+        i += 1
+    }
+    if from < t.len() { out.push(t[from..t.len()].trim()) }
+    out
+}
+
+/// Parses a selector list. A selector this engine does not understand is
+/// dropped; the others stand.
+pub fn parse_selectors(text: str) -> Vec<Sel> { selectors_at(text, 0) }
+
+priv fn selectors_at(text: str, depth: u64) -> Vec<Sel> {
     let out: Vec<Sel> = Vec.new()
-    for part in text.split(",") {
-        let t = part.trim()
+    for t in commas(text) {
         if t.len() == 0 { continue }
-        match parse_one(t) {
-            .Some(s) => out.push(s),
-            .None => {}
-        }
+        if parse_one(t, depth) is .Some(s) { out.push(s) }
     }
     out
 }
 
-/// Parses one selector without commas, or none when it is not one this
-/// engine understands.
-priv fn parse_one(t: str) -> Option<Sel> {
-    let n = t.len()
-    let steps: Vec<Step> = Vec.new()
-    // The step being read, and the combinator seen after the last one.
-    let cur = Step { tag: "", cls: "", id: "", child: false, star: false }
-    let has = false
-    // 0 none, 1 descendant (white space), 2 child ('>').
-    let pend = 0u64
-    let pend_set = false
-    let i: u64 = 0
-    while i < n {
-        let c = t.byte(i)
-        if is_ws(c) {
-            i += 1
-            if has {
-                if pend == 2 { return .None }
-                steps.push(cur)
-                cur = Step { tag: "", cls: "", id: "", child: false, star: false }
-                has = false
-                pend = 1
-                pend_set = true
-            }
-            continue
-        }
-        if c == '>' {
-            i += 1
-            if pend == 2 || (!has && pend_set && steps.len() == 0) { return .None }
-            if has {
-                steps.push(cur)
-                cur = Step { tag: "", cls: "", id: "", child: false, star: false }
-                has = false
-            }
-            pend = 2
-            pend_set = true
-            continue
-        }
-        if pend == 2 { cur.child = true }
-        else if pend == 1 { cur.child = false }
-        pend_set = false
-        let got = false
-        if c == '*' {
-            cur.star = true
-            got = true
-            i += 1
-        } else if c == '.' {
-            let j = i + 1
-            while j < n && ident_char(t.byte(j)) { j += 1 }
-            if j == i + 1 { return .None }
-            cur.cls = t[(i + 1)..j].clone()
-            got = true
-            i = j
-        } else if c == '#' {
-            let j = i + 1
-            while j < n && ident_char(t.byte(j)) { j += 1 }
-            if j == i + 1 { return .None }
-            cur.id = t[(i + 1)..j].clone()
-            got = true
-            i = j
-        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-            let j = i
-            while j < n && ident_char(t.byte(j)) { j += 1 }
-            cur.tag = lower(t[i..j].clone())
-            got = true
-            i = j
-        }
-        if !got {
-            // ':' pseudo-class, '[' attribute, '+' '~' or anything else.
-            return .None
-        }
-        has = true
+/// A name in a selector from `t[i]` on, with its escapes taken out, and the
+/// position after it.
+priv fn name_at(t: str, i: u64) -> (str, u64) {
+    let j = i
+    let esc = false
+    while j < t.len() && (ident_char(t.byte(j)) || t.byte(j) >= 128 || t.byte(j) == 92) {
+        if t.byte(j) == 92 { esc = true; j += 1; if j >= t.len() { break } }
+        j += 1
+        while j < t.len() && !t.is_char_boundary(j) { j += 1 }
     }
-    if !has || pend_set && !has { return .None }
-    if pend_set { return .None }
-    steps.push(cur)
-    if steps.len() == 0 || steps.len() > MAX_STEPS { return .None }
-    .Some(Sel { steps: steps })
+    let raw = t[i..j].clone()
+    if !esc { return (raw, j) }
+    let b = std.bytes.Bytes.new()
+    for k in 0..raw.len() { if raw.byte(k) != 92 { b.push_byte(raw.byte(k)) } }
+    (b.to_str() ?? raw, j)
 }
 
-/// The specificity of a selector: (ids, classes, tags), each clamped to 255.
-pub fn specificity(sel: Sel) -> (u64, u64, u64) {
-    let ids: u64 = 0
-    let cls: u64 = 0
-    let tags: u64 = 0
-    for st in sel.steps {
-        if st.id.len() > 0 { ids = std.num.min(ids + 1, 255) }
-        if st.cls.len() > 0 { cls = std.num.min(cls + 1, 255) }
-        if st.tag.len() > 0 { tags = std.num.min(tags + 1, 255) }
+/// Parses one selector without outer commas.
+priv fn parse_one(t: str, depth: u64) -> Option<Sel> {
+    let n = t.len()
+    let steps: Vec<Step> = Vec.new()
+    let cur = Step { }
+    let has = false
+    let tie = 0u64
+    let i: u64 = 0
+    let weight = 0u64
+    let pse = 0u64
+    while i < n {
+        let c = t.byte(i)
+        // Nothing follows a pseudo-element.
+        if pse > 0 { return .None }
+        if is_ws(c) || c == '>' || c == '+' || c == '~' {
+            // Between two steps: white space, a combinator, or both.
+            let sign = 0u64
+            while i < n {
+                let q = t.byte(i)
+                if is_ws(q) { i += 1; continue }
+                let s = if q == '>' { 1u64 } else if q == '+' { 2u64 } else if q == '~' { 3u64 } else { 0u64 }
+                if s == 0 { break }
+                if sign != 0 { return .None }
+                sign = s
+                i += 1
+            }
+            if !has { if sign != 0 || steps.len() > 0 { return .None } else { continue } }
+            if i >= n { if sign != 0 { return .None } else { break } }
+            cur.tie = tie
+            steps.push(cur)
+            cur = Step { }
+            has = false
+            tie = sign
+            continue
+        }
+        has = true
+        if c == '*' { i += 1; continue }
+        if c == '.' || c == '#' {
+            let (name, j) = name_at(t, i + 1)
+            if name.len() == 0 { return .None }
+            if c == '.' { cur.cls.push(name); weight += 1000 } else { cur.id = name; weight += 1000000 }
+            i = j
+            continue
+        }
+        if c == '[' {
+            let (att, j) = parse_att(t, i)
+            if att is .Some(a) { cur.att.push(a) } else { return .None }
+            weight += 1000
+            i = j
+            continue
+        }
+        if c == ':' {
+            let (nm, e) = name_at(t, if i + 1 < n && t.byte(i + 1) == ':' { i + 2 } else { i + 1 })
+            let which = lower(nm)
+            if which == "before" || which == "after" {
+                pse = if which == "before" { 1 } else { 2 }
+                weight += 1
+                i = e
+                continue
+            }
+            let (p, w, j) = parse_pseudo(t, i, depth)
+            if p is .Some(q) { cur.pseudos.push(q) } else { return .None }
+            weight += w
+            i = j
+            continue
+        }
+        let (name, j) = name_at(t, i)
+        if name.len() == 0 { return .None }
+        cur.tag = lower(name)
+        weight += 1
+        i = j
     }
-    (ids, cls, tags)
+    if !has { return .None }
+    cur.tie = tie
+    steps.push(cur)
+    if steps.len() > MAX_STEPS { return .None }
+    .Some(Sel { steps: steps, weight: weight, pse: pse })
+}
+
+/// Parses the attribute test at `t[i]`, and the position after it.
+priv fn parse_att(t: str, i: u64) -> (Option<Att>, u64) {
+    let n = t.len()
+    let j = i + 1
+    while j < n && is_ws(t.byte(j)) { j += 1 }
+    let (nm, k) = name_at(t, j)
+    j = k
+    while j < n && is_ws(t.byte(j)) { j += 1 }
+    if nm.len() == 0 || j >= n { return (.None, n) }
+    let name = lower(nm)
+    if t.byte(j) == ']' { return (.Some(Att { name: name, op: 0, value: "" }), j + 1) }
+    let op: u64 = match t.byte(j) { '=' => 1, '^' => 2, '$' => 3, '*' => 4, '~' => 5, '|' => 6, _ => 0 }
+    if op == 0 { return (.None, n) }
+    if op > 1 { j += 1 }
+    if j >= n || t.byte(j) != '=' { return (.None, n) }
+    j += 1
+    while j < n && is_ws(t.byte(j)) { j += 1 }
+    let value: str = ""
+    if j < n && (t.byte(j) == 34 || t.byte(j) == 39) {
+        let e = quote_end(t, j)
+        if e < j + 2 || t.byte(e - 1) != t.byte(j) { return (.None, n) }
+        value = t[j + 1..e - 1].clone()
+        j = e
+    } else {
+        let s = j
+        while j < n && !is_ws(t.byte(j)) && t.byte(j) != ']' { j += 1 }
+        value = t[s..j].clone()
+    }
+    // What may follow is a letter that asks for any case; it is not read.
+    while j < n && t.byte(j) != ']' { j += 1 }
+    if j >= n { return (.None, n) }
+    (.Some(Att { name: name, op: op, value: value }), j + 1)
+}
+
+/// Parses the pseudo-class at `t[i]`: it, its weight, and the position after.
+/// A pseudo-element is no element, so its selector drops.
+priv fn parse_pseudo(t: str, i: u64, depth: u64) -> (Option<Pseudo>, u64, u64) {
+    let n = t.len()
+    let (nm, j) = name_at(t, i + 1)
+    let name = lower(nm)
+    if name.len() == 0 { return (.None, 0, n) }
+    let arg = ""
+    let k = j
+    if k < n && t.byte(k) == '(' {
+        let d = 0u64
+        while k < n {
+            let c = t.byte(k)
+            if c == 34 || c == 39 { k = quote_end(t, k); continue }
+            if c == '(' { d += 1 }
+            if c == ')' { d -= 1; if d == 0 { break } }
+            k += 1
+        }
+        if k >= n { return (.None, 0, n) }
+        arg = t[j + 1..k].trim()
+        k += 1
+    }
+    let one = 1000u64
+    match name {
+        "first-child" => (.Some(Pseudo.Nth { a: 0, b: 1, last: false, kind: false }), one, k),
+        "last-child" => (.Some(Pseudo.Nth { a: 0, b: 1, last: true, kind: false }), one, k),
+        "first-of-type" => (.Some(Pseudo.Nth { a: 0, b: 1, last: false, kind: true }), one, k),
+        "last-of-type" => (.Some(Pseudo.Nth { a: 0, b: 1, last: true, kind: true }), one, k),
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let (a, b) = parse_anb(lower(arg))
+            if a == UNSET { return (.None, 0, n) }
+            (.Some(Pseudo.Nth { a: a, b: b, last: name.contains("last"), kind: name.contains("type") }), one, k)
+        }
+        "enabled" => (.Some(Pseudo.Enabled), one, k),
+        "only-child" => (.Some(Pseudo.Only), one, k),
+        "root" => (.Some(Pseudo.Root), one, k),
+        "link" | "any-link" => (.Some(Pseudo.Link), one, k),
+        "empty" => (.Some(Pseudo.Empty), one, k),
+        "checked" | "disabled" | "required" => (.Some(Pseudo.Has(name)), one, k),
+        "not" | "is" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
+            if depth > 3 { return (.None, 0, n) }
+            let l = selectors_at(arg, depth + 1)
+            let w = 0u64
+            if name != "where" { for s in l { w = std.num.max(w, s.weight) } }
+            // A list of nothing it knows: `:not` of that holds, `:is` does not.
+            (.Some(if name == "not" { Pseudo.Not(l) } else { Pseudo.Any(l) }), w, k)
+        }
+        "hover" | "focus" | "focus-within" | "focus-visible" | "active" | "visited" | "target" | "lang" | "dir" | "has"
+        | "invalid" | "valid" | "placeholder-shown" | "indeterminate" | "autofill" | "-webkit-autofill" | "fullscreen" | "modal" | "open" | "defined"
+            => (.Some(Pseudo.Never), one, k),
+        _ => (.None, 0, n),
+    }
+}
+
+/// A whole number with an optional sign; UNSET when it is not one.
+priv fn whole_of(s: str) -> i64 {
+    let u = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    try { std.num.parse_i64(u)? } catch { _ => UNSET }
+}
+
+/// Parses `An+B`, `odd` and `even` into the coefficients; UNSET when it is
+/// not one.
+priv fn parse_anb(t: str) -> (i64, i64) {
+    let b = std.bytes.Bytes.new()
+    for i in 0..t.len() { if !is_ws(t.byte(i)) { b.push_byte(t.byte(i)) } }
+    let c = b.to_str() ?? ""
+    if c == "odd" { return (2, 1) }
+    if c == "even" { return (2, 0) }
+    let at = -1i64
+    for i in 0..c.len() { if c.byte(i) == 'n' { at = i.to_i64(); break } }
+    if at < 0 {
+        let v = whole_of(c)
+        return if v == UNSET || v > 100000 || v < -100000 { (UNSET, 0) } else { (0, v) }
+    }
+    let p = at.to_u64()
+    let l = c[0..p].clone()
+    let r = c[p + 1..c.len()].clone()
+    let a = if l == "" || l == "+" { 1 } else if l == "-" { -1 } else { whole_of(l) }
+    let z = if r == "" { 0 } else { whole_of(r) }
+    if a == UNSET || z == UNSET || a > 100000 || a < -100000 || z > 100000 || z < -100000 { return (UNSET, 0) }
+    (a, z)
 }
 
 // ---------------------------------------------------------------- the sheet
@@ -236,318 +516,434 @@ pub fn specificity(sel: Sel) -> (u64, u64, u64) {
 /// One rule: its selector list and its declarations in order.
 pub struct Rule { sels: Vec<Sel>, decls: Vec<Decl> }
 
-/// A parsed style sheet: the rules, and indexes of the rules whose last step
-/// can match an element by tag, class or id, so matching never tests every
-/// rule against every element.
+/// A parsed style sheet: the rules, and an index from what a selector asks of
+/// the element itself -- its id, a class, its tag, or nothing -- to the
+/// selectors that ask it. Each selector stands in exactly one list, so an
+/// element is only tested against the few that may fit.
 pub struct Sheet {
     rules: Vec<Rule>,
-    by_tag: std.Map<str, Vec<u64>>,
-    by_cls: std.Map<str, Vec<u64>>,
-    by_id: std.Map<str, Vec<u64>>,
-    by_star: Vec<u64>,
-    /// True when some selector reaches over an ancestor, so a match needs the
-    /// stack; a sheet of plain selectors never does.
-    needs_anc: bool = false,
+    keys: std.Map<str, u64> = std.Map.new(),
+    lists: Vec<Vec<(u64, u64)>> = Vec.new(),
+    /// True when some selector counts siblings, or looks at those before.
+    has_pos: bool = false,
+    has_prev: bool = false,
+    /// True when some `::before` or `::after` is given content.
+    has_pse: bool = false,
 }
 
 /// An empty sheet.
-pub fn Sheet.new() -> Sheet {
-    Sheet { rules: Vec.new(), by_tag: std.Map.new(), by_cls: std.Map.new(), by_id: std.Map.new(), by_star: Vec.new(), needs_anc: false }
-}
+pub fn Sheet.new() -> Sheet { Sheet { rules: Vec.new() } }
 
-/// True when the index holds `key`.
-priv fn index_has(m: std.Map<str, Vec<u64>>, key: str) -> bool {
-    let v: Vec<u64> = try { m.get(key)? } catch { _ => Vec.new() }
-    v.len() > 0
+/// Notes what the selector needs to know about an element's siblings.
+priv fn note_needs(mut sheet: Sheet, s: Sel) {
+    for st in s.steps {
+        if st.tie >= 2 { sheet.has_prev = true }
+        for p in st.pseudos {
+            match p {
+                .Nth { .. } => { sheet.has_pos = true }
+                .Only => { sheet.has_pos = true }
+                .Not(l) => { for q in l { note_needs(mut sheet, q) } }
+                .Any(l) => { for q in l { note_needs(mut sheet, q) } }
+                _ => {}
+            }
+        }
+    }
 }
-
-/// True when some selector of the sheet reaches over an ancestor.
-pub fn Sheet.needs_anc(sheet: Sheet) -> bool { sheet.needs_anc }
 
 /// Adds one rule to the sheet, up to the cap.
 priv fn add_rule(mut sheet: Sheet, move rule: Rule) {
     if sheet.rules.len() >= MAX_RULES { return }
-    let idx = sheet.rules.len()
-    sheet.rules.push(rule)
-    let r = sheet.rules[idx]
-    let star = false
-    for sel in r.sels {
-        if sel.steps.len() == 0 { continue }
-        if sel.steps.len() > 1 { sheet.needs_anc = true }
+    let r = sheet.rules.len()
+    let s = 0u64
+    for sel in rule.sels {
+        let si = s
+        s += 1
         let last = sel.steps[sel.steps.len() - 1]
-        if last.star { star = true }
-        if last.tag.len() > 0 { index_into(mut sheet.by_tag, last.tag, idx) }
-        if last.cls.len() > 0 { index_into(mut sheet.by_cls, last.cls, idx) }
-        if last.id.len() > 0 { index_into(mut sheet.by_id, last.id, idx) }
+        let dead = false
+        for st in sel.steps { for p in st.pseudos { if p is .Never { dead = true } } }
+        if dead { continue }
+        note_needs(mut sheet, sel)
+        let key = if last.id.len() > 0 { "#${last.id}" } else if last.cls.len() > 0 { ".${last.cls[0]}" } else if last.tag.len() > 0 { last.tag.clone() } else { "*" }
+        if sel.pse > 0 {
+            key = "${sel.pse}${key}"
+            for d in rule.decls { if d.prop == "content" { sheet.has_pse = true } }
+        }
+        let at = sheet.keys.get(key) ?? NO_LIST
+        if at == NO_LIST {
+            at = sheet.lists.len()
+            sheet.lists.push(Vec.new())
+            sheet.keys.insert(key, at)
+        }
+        sheet.lists[at].push((r, si))
     }
-    if star { sheet.by_star.push(idx) }
+    sheet.rules.push(rule)
 }
 
-/// Pushes `idx` onto the list for `key` in `m`.
-priv fn index_into(mut m: std.Map<str, Vec<u64>>, key: str, idx: u64) {
-    let v = try { m.get(key.clone())? } catch { _ => Vec.new() }
-    v.push(idx)
-    m.insert(key.clone(), v)
-}
+const NO_LIST: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// Parses `text`, a `<style>` block or a whole document scan, for a viewport
-/// `width` pixels wide. `@media` rules of a screen of that width apply; every
-/// other kind of `@media` and every other at-rule is skipped.
+/// Parses `text`, every style sheet of a page in order, for a window `width`
+/// pixels wide.
 pub fn parse(text: str, width: i64) -> Sheet {
     let sheet = Sheet.new()
-    parse_into(mut sheet, strip_comments(text), width)
+    parse_into(mut sheet, strip_comments(text), width, 0)
     sheet
 }
 
+/// The position of the `}` that closes the block whose content starts at `i`,
+/// or the end of the text.
+priv fn block_end(t: str, i: u64) -> u64 {
+    let depth: u64 = 1
+    let j = i
+    while j < t.len() {
+        let c = t.byte(j)
+        if c == 34 || c == 39 {
+            // A quote never runs past its line; one that does was no quote.
+            let e = quote_end(t, j)
+            let k = j
+            while k < e && t.byte(k) != 10 { k += 1 }
+            j = if k < e { j + 1 } else { e }
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1; if depth == 0 { return j } }
+        j += 1
+    }
+    t.len()
+}
+
 /// Parses rules from comment-free `text` into `sheet`.
-priv fn parse_into(mut sheet: Sheet, text: str, width: i64) {
+priv fn parse_into(mut sheet: Sheet, text: str, width: i64, depth: u64) {
     let n = text.len()
     let i: u64 = 0
     while i < n && sheet.rules.len() < MAX_RULES {
-        while i < n && is_ws(text.byte(i)) { i += 1 }
+        while i < n && (is_ws(text.byte(i)) || text.byte(i) == '}') { i += 1 }
         if i >= n { break }
-        if text.byte(i) == '@' {
-            // An at-rule: @media is looked at, everything else is skipped.
-            let head_start = i
-            while i < n && text.byte(i) != '{' && text.byte(i) != ';' { i += 1 }
-            let head = text[head_start..i].clone()
-            if i >= n { break }
-            if text.byte(i) == ';' { i += 1; continue }
-            i += 1
-            let block_start = i
-            let depth: u64 = 1
-            while i < n && depth > 0 {
-                if text.byte(i) == '{' { depth += 1 }
-                if text.byte(i) == '}' { depth -= 1 }
-                i += 1
-            }
-            if i <= block_start { continue }
-            let body = text[block_start..i - 1].clone()
-            let h = lower(head.trim())
-            if h.starts_with("@media") {
-                let cond = head.trim()[6..head.trim().len()].clone()
-                if media_applies(cond.trim(), width) { parse_into(mut sheet, body, width) }
-            }
+        let at = text.byte(i) == '@'
+        let start = i
+        while i < n && text.byte(i) != '{' && text.byte(i) != '}' && !(at && text.byte(i) == ';') { i += 1 }
+        if i >= n { break }
+        if text.byte(i) != '{' { i += 1; continue }
+        let head = text[start..i].trim()
+        let end = block_end(text, i + 1)
+        let body = text[i + 1..end].clone()
+        i = end + 1
+        if at {
+            if depth > 8 { continue }
+            let h = lower(head)
+            let into = if h.starts_with("@media") { media_applies(h[6..h.len()].trim(), width) }
+                else if h.starts_with("@supports") { !h.contains("not ") && !h.contains("not(") }
+                else { h.starts_with("@layer") }
+            if into { parse_into(mut sheet, body, width, depth + 1) }
             continue
         }
-        // A rule: the selector list runs to '{', the declarations to '}'.
-        let sel_start = i
-        while i < n && text.byte(i) != '{' && text.byte(i) != '}' { i += 1 }
-        if i >= n { break }
-        let sel_text = text[sel_start..i].clone()
-        i += 1
-        let decl_start = i
-        let depth: u64 = 1
-        while i < n && depth > 0 {
-            if text.byte(i) == '{' { depth += 1 }
-            if text.byte(i) == '}' { depth -= 1 }
-            i += 1
-        }
-        if i <= decl_start { continue }
-        let decl_text = text[decl_start..i - 1].clone()
-        let sels = parse_selectors(sel_text.trim())
+        let sels = parse_selectors(head)
         if sels.len() == 0 { continue }
-        let decls = parse_decls(decl_text)
+        let decls = parse_decls(body)
         if decls.len() == 0 { continue }
         add_rule(mut sheet, Rule { sels: sels, decls: decls })
     }
 }
 
-/// True when a `@media` condition applies to a screen of `width`: the screen
-/// kind or no kind, with only simple min-width and max-width constraints.
-/// Everything else -- print, speech, other features -- is skipped.
+/// True when a `@media` condition, in lower case, holds for a screen `width`
+/// wide: a list, any one of which is enough.
 priv fn media_applies(cond: str, width: i64) -> bool {
-    let c = lower(cond)
-    if c.contains("print") || c.contains("speech") { return false }
-    let n = c.len()
-    let i: u64 = 0
-    let typed = false
-    while i < n {
-        let ch = c.byte(i)
-        if ch == '(' {
-            let j = i + 1
-            while j < n && c.byte(j) != ')' { j += 1 }
-            let inner = c[(i + 1)..std.num.min(j, n)].clone()
-            if !inner.starts_with("min-width") && !inner.starts_with("max-width") { return false }
-            let colon = inner.find(":") ?? 0
-            if colon == 0 || colon + 1 >= inner.len() { return false }
-            let num = parse_px(inner[colon + 1..inner.len()].clone())
-            if num is .None { return false }
-            let v = num.unwrap_or(0).to_i64()
-            if inner.starts_with("min-width") && width < v { return false }
-            if inner.starts_with("max-width") && width > v { return false }
-            i = if j > i { j + 1 } else { i + 1 }
-            continue
-        }
-        if !is_ws(ch) && ch != ',' {
-            // A word: the first is the media kind and must be screen or all;
-            // "and" and "only" stand for nothing here, "not" and any other
-            // kind of media are skipped.
-            let j = i
-            while j < n && !is_ws(c.byte(j)) && c.byte(j) != '(' && c.byte(j) != ',' { j += 1 }
-            let w = c[i..j].clone()
-            i = j
-            if w == "and" || w == "only" { continue }
-            if w == "not" { return false }
-            if !typed {
-                if w != "screen" && w != "all" { return false }
-                continue
-            }
-            return false
-        }
-        i += 1
-    }
-    true
+    if cond.len() == 0 { return true }
+    for part in commas(cond) { if media_one(part, width) { return true } }
+    false
 }
 
-/// A whole number of pixels, or none when the value is not one.
-priv fn parse_px(v: str) -> Option<u64> {
-    let t = v.trim()
-    let i: u64 = 0
-    let acc: u64 = 0
-    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
-        acc = acc * 10 + (t.byte(i) - 48).to_u64()
-        if acc > 1000000 { acc = 1000000 }
+/// One media query: a kind, and features in brackets, all of which must hold.
+priv fn media_one(t: str, width: i64) -> bool {
+    let n = t.len()
+    let i = 0u64
+    let not = false
+    let ok = true
+    let any = false
+    while i < n {
+        let c = t.byte(i)
+        if is_ws(c) { i += 1; continue }
+        if c == '(' {
+            let d = 0u64
+            let j = i
+            while j < n {
+                if t.byte(j) == '(' { d += 1 }
+                if t.byte(j) == ')' { d -= 1; if d == 0 { break } }
+                j += 1
+            }
+            let hit = media_feature(t[i + 1..std.num.min(j, n)].trim(), width)
+            if any { ok = ok || hit; any = false } else { ok = ok && hit }
+            i = j + 1
+            continue
+        }
+        let s = i
+        while i < n && !is_ws(t.byte(i)) && t.byte(i) != '(' { i += 1 }
+        let w = t[s..i].clone()
+        if w == "not" { not = !not }
+        else if w == "or" { any = true }
+        else if w != "and" && w != "only" && w != "screen" && w != "all" { ok = false }
+    }
+    ok != not
+}
+
+/// One feature: `min-width: 40em`, `width >= 600px`, or one that asks about
+/// the reader's machine.
+priv fn media_feature(f: str, width: i64) -> bool {
+    let colon = f.find(":") ?? 0
+    if colon == 0 {
+        if f.starts_with("(") || f.starts_with("not") { return media_one(f, width) }
+        if f.contains("width") && (f.contains("<") || f.contains(">")) { return media_range(f, width) }
+        return f == "hover" || f == "color" || f == "width" || f == "pointer"
+    }
+    let name = f[0..colon].trim()
+    let v = f[colon + 1..f.len()].trim()
+    match name {
+        "min-width" | "min-device-width" => { let x = length_of(v, 16, 16, 0, 0, 0); x >= 0 && width >= x }
+        "max-width" | "max-device-width" => { let x = length_of(v, 16, 16, 0, 0, 0); x >= 0 && width <= x }
+        "min-height" => true,
+        "prefers-color-scheme" => v == "light",
+        "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" => v == "no-preference",
+        "hover" | "any-hover" => v == "hover",
+        "pointer" | "any-pointer" => v == "fine",
+        "orientation" => v == "landscape",
+        "display-mode" => v == "browser",
+        "scripting" => v == "none",
+        _ => false,
+    }
+}
+
+/// A range: `width >= 600px`, `600px <= width < 900px`.
+priv fn media_range(f: str, width: i64) -> bool {
+    let left: i64 = -1
+    let op = 0u64
+    let i = 0u64
+    let s = 0u64
+    let ok = true
+    while i <= f.len() {
+        let c = if i < f.len() { f.byte(i) } else { '<' }
+        if c == '<' || c == '>' || i == f.len() {
+            let t = f[s..i].trim()
+            let v = if t == "width" { width } else { length_of(t, 16, 16, 0, 0, 0) }
+            if v < 0 { return false }
+            if op == 1 { ok = ok && left < v }
+            if op == 2 { ok = ok && left <= v }
+            if op == 3 { ok = ok && left > v }
+            if op == 4 { ok = ok && left >= v }
+            left = v
+            op = if c == '<' { 1 } else { 3 }
+            i += 1
+            if i < f.len() && f.byte(i) == '=' { op += 1; i += 1 }
+            s = std.num.min(i, f.len())
+            if i > f.len() { break }
+            continue
+        }
         i += 1
     }
-    if i == 0 { return .None }
-    .Some(acc)
+    ok
 }
 
 // ---------------------------------------------------------------- matching
 
-/// True when one step matches the element `tag`, `class`, `id`.
-priv fn step_matches(st: Step, tag: str, class: str, id: str) -> bool {
-    (st.star || st.tag.len() == 0 || st.tag == tag)
-        && (st.cls.len() == 0 || class_has(class, st.cls))
-        && (st.id.len() == 0 || st.id == id)
+/// One element, as the selector matcher sees it: its name, class and id, its
+/// attributes, and where it sits among its element siblings (1-based; 0 when
+/// the caller does not know, so the tests of place never hold).
+pub struct ElInfo {
+    tag: str,
+    class: str,
+    id: str,
+    attrs: Vec<(str, str)>,
+    pos: u64,
+    sibs: u64,
+    /// True when no element stands above it: the page's root element.
+    root: bool = false,
+    /// The same among the siblings of its own tag.
+    tpos: u64 = 0,
+    tsibs: u64 = 0,
+    /// True when it has no children at all.
+    bare: bool = false,
+    /// The siblings before it, nearest first, when a selector asks for them.
+    prev: Vec<ElInfo> = Vec.new(),
+    /// 1 or 2 when not the element is meant but its `::before` or `::after`.
+    pse: u64 = 0,
 }
 
-/// True when `sel` matches the element, walking `anc` -- the open elements
-/// from the outermost in, each (tag, class, id) -- for the steps before the
-/// last one.
-pub fn sel_matches(sel: Sel, tag: str, class: str, id: str, anc: [(str, str, str)]) -> bool {
-    if sel.steps.len() == 0 { return false }
-    let si = sel.steps.len().to_i64() - 1
-    if !step_matches(sel.steps[si.to_u64()], tag, class, id) { return false }
-    si -= 1
-    let ai = anc.len().to_i64() - 1
-    while si >= 0 {
-        let st = sel.steps[si.to_u64()]
-        if st.child {
-            if ai < 0 { return false }
-            let (at, ac, aid) = anc[ai.to_u64()]
-            if !step_matches(st, at, ac, aid) { return false }
-            ai -= 1
-            si -= 1
-            continue
+/// True when the attribute test `a` holds for `el`.
+priv fn att_hit(a: Att, el: ElInfo) -> bool {
+    for kv in el.attrs {
+        if kv.0 != a.name { continue }
+        let v = kv.1
+        return match a.op {
+            0 => true,
+            1 => v == a.value,
+            2 => a.value.len() > 0 && v.starts_with(a.value),
+            3 => a.value.len() > 0 && v.ends_with(a.value),
+            4 => a.value.len() > 0 && v.contains(a.value),
+            5 => class_has(v, a.value),
+            _ => v == a.value || v.starts_with("${a.value}-"),
         }
-        let found = false
-        while ai >= 0 {
-            let (at, ac, aid) = anc[ai.to_u64()]
-            if step_matches(st, at, ac, aid) { found = true; break }
-            ai -= 1
+    }
+    false
+}
+
+/// True when the 1-based place `pos` is a*n+b for some n >= 0.
+priv fn nth_hit(a: i64, b: i64, pos: u64) -> bool {
+    if pos == 0 { return false }
+    let d = pos.to_i64() - b
+    if a == 0 { return d == 0 }
+    d % a == 0 && d / a >= 0
+}
+
+/// True when the step holds for the element at `lev` in `anc` -- one past the
+/// end is `el` itself -- or, with `off`, its `off`th sibling before.
+priv fn step_hit(st: Step, e: ElInfo, el: ElInfo, anc: [ElInfo], lev: u64, off: u64, mut left: i64) -> bool {
+    left -= 1
+    if st.tag.len() > 0 && st.tag != e.tag { return false }
+    if st.id.len() > 0 && st.id != e.id { return false }
+    for c in st.cls { if !class_has(e.class, c) { return false } }
+    for a in st.att { if !att_hit(a, e) { return false } }
+    for p in st.pseudos {
+        let ok = match p {
+            .Nth { a, b, last, kind } => {
+                let (at, of) = if kind { (e.tpos, e.tsibs) } else { (e.pos, e.sibs) }
+                nth_hit(a, b, if at == 0 { 0 } else if last { of - at + 1 } else { at })
+            }
+            .Only => e.sibs == 1,
+            .Root => e.root,
+            .Link => e.tag == "a" && has_att(e, "href"),
+            .Empty => e.bare,
+            .Has(n) => has_att(e, n),
+            .Enabled => (e.tag == "input" || e.tag == "button" || e.tag == "select" || e.tag == "textarea") && !has_att(e, "disabled"),
+            .Not(l) => !any_hit(l, el, anc, lev, off, mut left),
+            .Any(l) => any_hit(l, el, anc, lev, off, mut left),
+            .Never => false,
         }
-        if !found { return false }
-        ai -= 1
-        si -= 1
+        if !ok { return false }
     }
     true
 }
 
-/// One declaration in cascade order: its selector's specificity, where the
-/// rule, the selector and the declaration sit in the sheet, and the value.
-priv struct Cand {
-    ids: u64,
-    cls: u64,
-    tags: u64,
-    order: u64,
-    decl: Decl,
+priv fn has_att(e: ElInfo, name: str) -> bool {
+    for kv in e.attrs { if kv.0 == name { return true } }
+    false
 }
 
-/// The declarations that apply to the element `tag.class#id` inside the
-/// elements `anc` (outermost first), weakest first: the cascade order, so the
-/// caller reads them in order and the last word on a property wins.
-/// `budget` is the match work left; what is spent comes back with the
-/// declarations, and matching stops when it runs out.
-pub fn decls_for(sheet: Sheet, tag: str, class: str, id: str, anc: [(str, str, str)], budget: i64) -> (Vec<Decl>, i64) {
-    let out: Vec<Decl> = Vec.new()
-    let left = budget
-    if left <= 0 { return (out, left) }
-    // The fast path: an element no index can reach matches nothing, and a
-    // page of thousands of plain elements takes no allocations at all.
-    let reachable = sheet.by_star.len() > 0 || index_has(sheet.by_tag, tag) || index_has(sheet.by_id, id)
-    let ci0: u64 = 0
-    let ci = ci0
-    while !reachable && ci < class.len() {
-        while ci < class.len() && is_ws(class.byte(ci)) { ci += 1 }
-        let start = ci
-        while ci < class.len() && !is_ws(class.byte(ci)) { ci += 1 }
-        if start < ci && index_has(sheet.by_cls, class[start..ci].clone()) { reachable = true }
+priv fn any_hit(l: Vec<Sel>, el: ElInfo, anc: [ElInfo], lev: u64, off: u64, mut left: i64) -> bool {
+    for s in l { if hits(s, s.steps.len() - 1, el, anc, lev, off, mut left) { return true } }
+    false
+}
+
+/// True when the steps of `sel` up to `si` hold, the last of them for the
+/// element at `lev` and `off`. `left` is the work it may still do.
+priv fn hits(sel: Sel, si: u64, el: ElInfo, anc: [ElInfo], lev: u64, off: u64, mut left: i64) -> bool {
+    if left <= 0 { return false }
+    let st = sel.steps[si]
+    let fits = if off == 0 {
+        if lev < anc.len() { step_hit(st, anc[lev], el, anc, lev, off, mut left) } else { step_hit(st, el, el, anc, lev, off, mut left) }
+    } else if lev < anc.len() {
+        off <= anc[lev].prev.len() && step_hit(st, anc[lev].prev[off - 1], el, anc, lev, off, mut left)
+    } else {
+        off <= el.prev.len() && step_hit(st, el.prev[off - 1], el, anc, lev, off, mut left)
     }
-    if !reachable { return (out, left) }
-    // Candidate rules: those whose last step can match by tag, class or id.
-    let cand: Vec<u64> = Vec.new()
-    collect_index(sheet.by_tag, tag, mut cand)
-    let n = class.len()
-    let ci: u64 = 0
-    while ci < n {
-        while ci < n && is_ws(class.byte(ci)) { ci += 1 }
-        let start = ci
-        while ci < n && !is_ws(class.byte(ci)) { ci += 1 }
-        collect_index(sheet.by_cls, class[start..ci].clone(), mut cand)
-    }
-    if id.len() > 0 { collect_index(sheet.by_id, id, mut cand) }
-    for si in sheet.by_star { cand.push(si) }
-    let cands: Vec<Cand> = Vec.new()
-    let ri: u64 = 0
-    while ri < cand.len() {
-        let ridx = cand[ri]
-        ri += 1
-        if ridx >= sheet.rules.len() { continue }
-        let rule = sheet.rules[ridx]
-        let so: u64 = 0
-        for sel in rule.sels {
-            so += 1
-            left -= 1
-            if left <= 0 { return (out, left) }
-            if !sel_matches(sel, tag, class, id, anc) { continue }
-            let (ids, cls, tags) = specificity(sel)
-            let di: u64 = 0
-            for d in rule.decls {
-                di += 1
-                // The order weighs the rule, then the selector, then the
-                // declaration, so a later declaration of one selector wins.
-                cands.push(Cand {
-                    ids: ids,
-                    cls: cls,
-                    tags: tags,
-                    order: ridx * 1000000 + so * 1000 + di,
-                    decl: d.clone(),
-                })
+    if !fits { return false }
+    if si == 0 { return true }
+    match st.tie {
+        0 => {
+            let l = lev
+            while l > 0 {
+                l -= 1
+                if hits(sel, si - 1, el, anc, l, 0, mut left) { return true }
             }
+            false
+        }
+        1 => lev > 0 && hits(sel, si - 1, el, anc, lev - 1, 0, mut left),
+        2 => hits(sel, si - 1, el, anc, lev, off + 1, mut left),
+        _ => {
+            let n = if lev < anc.len() { anc[lev].prev.len() } else { el.prev.len() }
+            let k = off + 1
+            while k <= n {
+                if hits(sel, si - 1, el, anc, lev, k, mut left) { return true }
+                k += 1
+            }
+            false
         }
     }
-    // Weakest first; equal specificity keeps sheet order.
-    let sorted = cands
-    sorted.sort_by { a, b =>
-        if a.ids != b.ids { if a.ids < b.ids { Ordering.Less } else { Ordering.Greater } }
-        else if a.cls != b.cls { if a.cls < b.cls { Ordering.Less } else { Ordering.Greater } }
-        else if a.tags != b.tags { if a.tags < b.tags { Ordering.Less } else { Ordering.Greater } }
-        else if a.order < b.order { Ordering.Less } else if a.order > b.order { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// True when `sel` matches the element `el` inside the ancestors `anc`, the
+/// outermost first.
+pub fn sel_matches_el(sel: Sel, el: ElInfo, anc: [ElInfo]) -> bool {
+    if sel.steps.len() == 0 || sel.pse != el.pse { return false }
+    let left = 100000i64
+    hits(sel, sel.steps.len() - 1, el, anc, anc.len(), 0, mut left)
+}
+
+/// An element of which only the tag, class and id are known.
+priv fn plain(tag: str, class: str, id: str) -> ElInfo {
+    ElInfo { tag: tag.clone(), class: class.clone(), id: id.clone(), attrs: Vec.new(), pos: 0, sibs: 0 }
+}
+
+/// The same for elements given as (tag, class, id).
+pub fn sel_matches(sel: Sel, tag: str, class: str, id: str, anc: [(str, str, str)]) -> bool {
+    let up: Vec<ElInfo> = Vec.new()
+    for a in anc { up.push(plain(a.0, a.1, a.2)) }
+    sel_matches_el(sel, plain(tag, class, id), up.view_of())
+}
+
+/// The declarations that apply to an element given as (tag, class, id).
+pub fn decls_for(sheet: Sheet, tag: str, class: str, id: str, anc: [(str, str, str)], budget: i64) -> (Vec<Decl>, i64) {
+    let up: Vec<ElInfo> = Vec.new()
+    for a in anc { up.push(plain(a.0, a.1, a.2)) }
+    decls_for_el(sheet, plain(tag, class, id), up.view_of(), budget)
+}
+
+/// The declarations that apply to `el` inside the ancestors `anc`, weakest
+/// first, so the caller reads them in order and the last word on a property
+/// wins. `budget` is the match work left; what is left of it comes back, and
+/// matching stops when it runs out.
+pub fn decls_for_el(sheet: Sheet, el: ElInfo, anc: [ElInfo], budget: i64) -> (Vec<Decl>, i64) {
+    let left = budget
+    // (weight, rule) of every selector that matches.
+    let won: Vec<(u64, u64)> = Vec.new()
+    try_list(sheet, "*", el, anc, mut left, mut won)
+    try_list(sheet, el.tag, el, anc, mut left, mut won)
+    let n = el.class.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_ws(el.class.byte(i)) { i += 1 }
+        let s = i
+        while i < n && !is_ws(el.class.byte(i)) { i += 1 }
+        if i > s { try_list(sheet, ".${el.class[s..i]}", el, anc, mut left, mut won) }
     }
-    for c in sorted { out.push(c.decl.clone()) }
+    if el.id.len() > 0 { try_list(sheet, "#${el.id}", el, anc, mut left, mut won) }
+    if won.len() > 1 {
+        won.sort_by { a, b =>
+            if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+            else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    let out: Vec<Decl> = Vec.new()
+    let imp = false
+    for w in won { for d in sheet.rules[w.1].decls { if d.imp { imp = true } else { out.push(d.clone()) } } }
+    // `!important` stands above everything else.
+    if imp { for w in won { for d in sheet.rules[w.1].decls { if d.imp { out.push(d.clone()) } } } }
     (out, left)
 }
 
-/// Pushes every index in the list for `key` onto `cand`.
-priv fn collect_index(m: std.Map<str, Vec<u64>>, key: str, mut cand: Vec<u64>) {
-    let v = try { m.get(key)? } catch { _ => Vec.new() }
-    for i in v { cand.push(i) }
+/// Tests the selectors filed under `key`.
+priv fn try_list(sheet: Sheet, key: str, el: ElInfo, anc: [ElInfo], mut left: i64, mut won: Vec<(u64, u64)>) {
+    let at = sheet.keys.get(if el.pse > 0 { "${el.pse}${key}" } else { key.clone() }) ?? NO_LIST
+    if at == NO_LIST { return }
+    for q in sheet.lists[at] {
+        if left <= 0 { return }
+        let sel = sheet.rules[q.0].sels[q.1]
+        if hits(sel, sel.steps.len() - 1, el, anc, anc.len(), 0, mut left) { won.push((sel.weight, q.0)) }
+    }
 }
+
 
 // ---------------------------------------------------------------- colours
 
+/// The colour of a border that takes its room but is not drawn.
+pub const CLEAR: u32 = 0xFFFFFFFE
 /// The "no colour here" sentinel: every real colour fits in 0xRRGGBB, so
 /// black stays a colour of its own and not the absence of one.
 pub const NO_COLOR: u32 = 0xFF00_0000
@@ -649,6 +1045,124 @@ pub fn color_of(v: str) -> Option<u32> {
 
 // ---------------------------------------------------------------- lengths
 
+/// One atomic value of a calc expression, resolved to pixels: the number,
+/// and whether it was a plain number (only those may divide).
+priv struct CalcVal { px: i64, plain: bool }
+
+/// Parses one calc term at `t[i..]`: a number or a length with a unit.
+priv fn calc_atom(t: str, i: u64, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> (CalcVal, u64) {
+    let n = t.len()
+    let j = i
+    while j < n && is_ws(t.byte(j)) { j += 1 }
+    let neg = j < n && t.byte(j) == '-'
+    if neg || (j < n && t.byte(j) == '+') { j += 1 }
+    while j < n && is_ws(t.byte(j)) { j += 1 }
+    if j < n && (t.byte(j) == '(' || t.byte(j) == 'c' || t.byte(j) == 'm') {
+        // A bracket, or a function: its value stands in.
+        let s = j
+        while j < n && t.byte(j) != '(' { j += 1 }
+        let d = 0u64
+        while j < n {
+            if t.byte(j) == '(' { d += 1 }
+            if t.byte(j) == ')' { d -= 1; if d == 0 { break } }
+            j += 1
+        }
+        if j >= n { return (CalcVal { px: UNSET, plain: false }, i) }
+        let whole = t[s..j + 1].clone()
+        let x = length_of(if whole.starts_with("(") { "calc${whole}" } else { whole }, parent_px, root_px, containing, vw, vh)
+        return (CalcVal { px: if neg { -x } else { x }, plain: false }, j + 1)
+    }
+    let ds = j
+    let acc: i64 = 0
+    while j < n && t.byte(j) >= '0' && t.byte(j) <= '9' {
+        acc = acc * 10 + (t.byte(j) - 48).to_i64()
+        if acc > 1000000 { acc = 1000000 }
+        j += 1
+    }
+    let frac: i64 = 0
+    let dd: i64 = 1
+    if j < n && t.byte(j) == '.' {
+        j += 1
+        let d: i64 = 1
+        while j < n && t.byte(j) >= '0' && t.byte(j) <= '9' {
+            if frac < 100000 { frac = frac * 10 + (t.byte(j) - 48).to_i64() }
+            if d < 100000 { d *= 10 }
+            j += 1
+        }
+        dd = d
+    }
+    if j == ds { return (CalcVal { px: UNSET, plain: false }, i) }
+    // The unit: px, em, rem, %, vw, vh, pt or nothing.
+    let us = j
+    while j < n && ((t.byte(j) >= 'a' && t.byte(j) <= 'z') || t.byte(j) == '%') { j += 1 }
+    let unit = t[us..j].clone()
+    let base: i64 = if unit == "px" || unit.len() == 0 { 1 }
+        else if unit == "em" { parent_px.to_i64() }
+        else if unit == "rem" { root_px.to_i64() }
+        else if unit == "%" { containing.to_i64() }
+        else if unit == "vw" { vw }
+        else if unit == "vh" { vh }
+        else if unit == "pt" { 4 }
+        else { return (CalcVal { px: UNSET, plain: false }, i) }
+    let whole = acc * dd + frac
+    let px: i64 = 0
+    if unit == "%" { px = (whole * containing.to_i64()) / (dd * 100) }
+    else { px = (whole * base) / dd }
+    if unit == "vw" || unit == "vh" { px = px / 100 }
+    if unit == "pt" { px = px / 3 }
+    if neg { px = -px }
+    (CalcVal { px: px, plain: unit.len() == 0 }, j)
+}
+
+/// Evaluates a calc expression: terms joined by + and -, with * and / inside
+/// a term. UNSET when it does not parse; division by zero is skipped.
+priv fn calc_len(t: str, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> i64 {
+    let (v, i) = calc_term(t, 0, parent_px, root_px, containing, vw, vh)
+    if i == 0 && v.px == UNSET { return UNSET }
+    let acc = v.px
+    let j = i
+    let n = t.len()
+    loop {
+        let k = j
+        while k < n && is_ws(t.byte(k)) { k += 1 }
+        if k >= n { break }
+        let op = t.byte(k)
+        if op != '+' && op != '-' { break }
+        let (v2, j2) = calc_term(t, k + 1, parent_px, root_px, containing, vw, vh)
+        if v2.px == UNSET { return UNSET }
+        acc = if op == '+' { acc + v2.px } else { acc - v2.px }
+        if acc > 100000000 { acc = 100000000 }
+        if acc < -100000000 { acc = -100000000 }
+        j = j2
+    }
+    acc
+}
+
+/// One term of a calc expression: atoms joined by * and /.
+priv fn calc_term(t: str, i: u64, parent_px: u64, root_px: u64, containing: u64, vw: i64, vh: i64) -> (CalcVal, u64) {
+    let (v, j) = calc_atom(t, i, parent_px, root_px, containing, vw, vh)
+    let n = t.len()
+    loop {
+        let k = j
+        while k < n && is_ws(t.byte(k)) { k += 1 }
+        if k >= n { break }
+        let op = t.byte(k)
+        if op != '*' && op != '/' { break }
+        let (v2, j2) = calc_atom(t, k + 1, parent_px, root_px, containing, vw, vh)
+        if v2.px == UNSET { return (CalcVal { px: UNSET, plain: false }, i) }
+        if op == '*' { v.px = v.px * v2.px }
+        else {
+            if v2.px == 0 { return (CalcVal { px: UNSET, plain: false }, i) }
+            if !v2.plain { return (CalcVal { px: UNSET, plain: false }, i) }
+            v.px = v.px / v2.px
+        }
+        if v.px > 100000000 { v.px = 100000000 }
+        if v.px < -100000000 { v.px = -100000000 }
+        j = j2
+    }
+    (v, j)
+}
+
 /// Parses a length or percentage against its bases: `px` as written, `em`
 /// times the parent font size, `rem` times the root, `%` times `containing`
 /// (the caller passes the containing block for widths and the parent font
@@ -659,6 +1173,25 @@ pub fn length_of(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i64,
     let t = v.trim()
     let n = t.len()
     if n == 0 { return -1 }
+    if n > 5 && t.ends_with(")") && (t.starts_with("min(") || t.starts_with("max(") || t.starts_with("clamp(")) {
+        let open = t.find("(") ?? 0
+        let vs: Vec<i64> = Vec.new()
+        for p in commas(t[open + 1..n - 1].clone()) { vs.push(length_of("calc(${p})", parent_px, root_px, containing, vw, vh)) }
+        if vs.len() == 0 { return -1 }
+        if t.starts_with("clamp(") { return if vs.len() == 3 { std.num.max(vs[0], std.num.min(vs[1], vs[2])) } else { -1 } }
+        let best = vs[0]
+        for v in vs { best = if t.starts_with("min(") { std.num.min(best, v) } else { std.num.max(best, v) } }
+        return best
+    }
+    // calc(...) is an expression of lengths, numbers and the four operations.
+    if n > 5 && t.starts_with("calc(") && t.ends_with(")") {
+        let inner = t[5..n - 1].clone()
+        let x = calc_len(inner, parent_px, root_px, containing, vw, vh)
+        if x == UNSET { return -1 }
+        if x > 100000 { return 100000 }
+        if x < -100000 { return -100000 }
+        return x
+    }
     let neg = t.byte(0) == '-'
     let i: u64 = if neg || t.byte(0) == '+' { 1 } else { 0 }
     let whole: i64 = 0
@@ -733,8 +1266,7 @@ pub fn weight_bold(v: str) -> bool {
 /// The style one element computes: the inherited properties of its parent,
 /// then every declaration that matches it in cascade order. 0, false and -1
 /// mean "not set", and the renderer draws its own default then.
-@derive(Copy)
-pub struct Computed {
+@derive(Eq) pub struct Computed {
     /// Text colour, 0 when not set.
     color: u32 = 0,
     /// True when a colour declaration set it, here or above: the readability
@@ -746,6 +1278,10 @@ pub struct Computed {
     bg_set: bool = false,
     /// Font size in pixels, 0 when not set: the renderer's default then.
     font_px: u64 = 0,
+    /// The same in 64ths of a pixel, and the size `rem` stands for: the page's
+    /// root says it. 0 when not set.
+    font_q: u64 = 0,
+    root_px: u64 = 0,
     bold: bool = false,
     italic: bool = false,
     /// The monospace family; serif and sans stand for the same face here.
@@ -753,18 +1289,18 @@ pub struct Computed {
     /// 0 left, 1 centre, 2 right.
     align: u64 = 0,
     underline: bool = false,
-    /// 0 auto, 1 none, 2 block, 3 inline.
+    /// 0 auto, 1 none, 2 block, 3 inline, 4 inline-block, 5 flex, 6 grid.
     display: u64 = 0,
     /// True when a left or right margin is auto: the renderer centres the
     /// block in what is left.
     ml_auto: bool = false,
     mr_auto: bool = false,
-    /// Margins in pixels; -1 when not set, so the renderer's own default
+    /// Margins in pixels; UNSET when not set, so the renderer's own default
     /// stands. Not inherited.
-    mt: i64 = -1,
-    mr: i64 = -1,
-    mb: i64 = -1,
-    ml: i64 = -1,
+    mt: i64 = UNSET,
+    mr: i64 = UNSET,
+    mb: i64 = UNSET,
+    ml: i64 = UNSET,
     /// Paddings in pixels; 0 when not set. Not inherited.
     pt_: i64 = 0,
     pr: i64 = 0,
@@ -773,15 +1309,226 @@ pub struct Computed {
     /// A solid border of this width and colour; width 0 means none.
     border_w: u64 = 0,
     border_col: u32 = NO_COLOR,
-    /// Set width and max width in pixels; 0 when not set.
+    /// Set width, max width, height and min width or height in pixels;
+    /// 0 when not set.
     width: u64 = 0,
     max_width: u64 = 0,
+    height: u64 = 0,
+    min_width: u64 = 0,
+    min_height: u64 = 0,
+    /// True when width and height count the padding and the border.
+    box_sizing: bool = false,
+    /// 0 none, 1 left, 2 right: the float side.
+    flt: u64 = 0,
+    /// Bits of clear: 1 left, 2 right.
+    clr: u64 = 0,
+    /// 0 static, 1 relative, 2 absolute, 3 fixed.
+    pos: u64 = 0,
+    /// Offsets of a positioned element; UNSET when not set.
+    top: i64 = UNSET,
+    right: i64 = UNSET,
+    bottom: i64 = UNSET,
+    left: i64 = UNSET,
+    /// 0 visible, 1 hidden.
+    overflow: u64 = 0,
+    /// text-indent in pixels.
+    text_indent: i64 = 0,
+    /// 0 baseline, 1 sub, 2 sup, 3 middle, 4 top, 5 bottom.
+    v_align: u64 = 0,
+    /// Flexbox: grow, shrink, basis (UNSET for auto), direction (0 row,
+    /// 1 column), wrap, justify-content, align-items and the gap.
+    flex_grow: i64 = 0,
+    flex_shrink: i64 = 1,
+    flex_basis: i64 = UNSET,
+    flex_dir: u64 = 0,
+    flex_wrap: u64 = 0,
+    justify: u64 = 0,
+    align_i: u64 = 0,
+    gap: i64 = 0,
+    /// The gap between rows; `gap` is the one between columns.
+    gap_r: i64 = 0,
+    /// grid-template-columns as written; "" when not set.
+    grid_cols: str = "",
+    /// The other grid properties, as written.
+    grid_rows: str = "",
+    grid_areas: str = "",
+    g_area: str = "",
+    g_col: str = "",
+    g_row: str = "",
+    /// True when automatic items fill the columns one after the other.
+    grid_down: bool = false,
+    /// justify-items; and justify-self, 9 when not set. As align_i.
+    just_i: u64 = 0,
+    just_s: u64 = 9,
+    /// align-content, as justify.
+    align_c: u64 = 0,
+    flex_rev: bool = false,
+    order: i64 = 0,
+    /// A width of 1 min-content, 2 max-content, 3 fit-content; and a width and
+    /// height of exactly nothing, which 0 in `width` does not say.
+    width_kw: u64 = 0,
+    no_w: bool = false,
+    no_h: bool = false,
+    /// visibility: hidden, which content inherits, and opacity: 0. Both keep
+    /// their room.
+    invis: bool = false,
+    clear: bool = false,
+    /// caption-side: bottom.
+    cap_low: bool = false,
+    /// True when a picture says where the background shows: the pictures are
+    /// not read, and the whole background would only be a block of colour.
+    masked: bool = false,
+    /// True for a box that scrolls up and down by itself.
+    scrolls: bool = false,
+    /// display: flow-root, which keeps floats in and out.
+    root_flow: bool = false,
+    /// border-spacing of a table, in pixels; 0 when not set.
+    spacing: i64 = 0,
     /// line-height as a percentage of the font's own line, 0 for normal.
     line_pct: u64 = 0,
+    /// line-height as an absolute length in pixels, 0 when not set: a length
+    /// stays a length for the whole subtree it is set on.
+    line_abs: u64 = 0,
     pre: bool = false,
     nowrap: bool = false,
     /// The bullet of a list item: 0 disc, 1 circle, 2 square, 3 none.
     bullet: u64 = 0,
+    /// The border of each side, top, right, bottom and left: the width in
+    /// pixels, 0 for none, and the colour.
+    bt: i64 = 0,
+    br: i64 = 0,
+    bb: i64 = 0,
+    bl: i64 = 0,
+    bct: u32 = NO_COLOR,
+    bcr: u32 = NO_COLOR,
+    bcb: u32 = NO_COLOR,
+    bcl: u32 = NO_COLOR,
+    /// align-self, as align_i; 9 when not set.
+    align_s: u64 = 9,
+    mt_auto: bool = false,
+    mb_auto: bool = false,
+    /// border-collapse: collapse. Inherited.
+    collapse: bool = false,
+    /// text-transform: 0 none, 1 upper, 2 lower, 3 capitalize. Inherited.
+    transform: u64 = 0,
+    /// True for inline-flex, inline-grid and inline-table: laid out inside as
+    /// their kind, but standing in a line.
+    inl: bool = false,
+    max_height: u64 = 0,
+}
+
+/// One border shorthand: its width, 0 for none, and its colour.
+priv fn border_of(v: str, own: u64, root: u64, containing: u64, vw: i64, vh: i64) -> (i64, u32) {
+    let w: i64 = -1
+    let col = NO_COLOR
+    let line = false
+    let clear = false
+    for part in v.split(" ") {
+        let t = lower(part.trim())
+        if t.len() == 0 { continue }
+        if t == "none" || t == "hidden" { return (0, NO_COLOR) }
+        if t == "solid" || t == "dashed" || t == "dotted" || t == "double" || t == "inset" || t == "outset" || t == "groove" || t == "ridge" { line = true; continue }
+        if t == "thin" { w = 1; continue }
+        if t == "medium" { w = 3; continue }
+        if t == "thick" { w = 5; continue }
+        let x = length_of(t, own, root, containing, vw, vh)
+        if x >= 0 && w < 0 { w = x }
+        else if t == "transparent" { col = NO_COLOR; clear = true }
+        else if color_of(t) is .Some(z) { col = z }
+    }
+    if !line { return (0, NO_COLOR) }
+    if w < 0 { w = 3 }
+    // No colour named is the ink's; none wanted is none.
+    (std.num.min(w, 24), if clear { CLEAR } else { col })
+}
+
+/// True for less than half a pixel that is not nothing: it rounds to 0, but
+/// pages use such a padding to keep margins apart.
+priv fn some_digit(v: str) -> bool {
+    for i in 0..v.len() { if v.byte(i) >= '1' && v.byte(i) <= '9' { return !v.contains("(") } }
+    false
+}
+
+/// Takes one property from the parent, for the value `inherit`. False for one
+/// not known here.
+priv fn same_as(mut c: Computed, parent: Computed, prop: str) -> bool {
+    match prop {
+        "font" => { c.bold = parent.bold; c.italic = parent.italic; c.mono = parent.mono; c.line_pct = parent.line_pct; c.line_abs = parent.line_abs }
+        "font-size" => {}
+        "font-weight" => { c.bold = parent.bold }
+        "font-style" => { c.italic = parent.italic }
+        "font-family" => { c.mono = parent.mono }
+        "line-height" => { c.line_pct = parent.line_pct; c.line_abs = parent.line_abs }
+        "text-decoration" => { c.underline = parent.underline }
+        "box-sizing" => { c.box_sizing = parent.box_sizing }
+        "background" | "background-color" => { c.bg = parent.bg }
+        "visibility" => { c.invis = parent.invis }
+        "width" => { c.width = parent.width; c.no_w = parent.no_w }
+        "height" => { c.height = parent.height; c.no_h = parent.no_h }
+        "max-width" => { c.max_width = parent.max_width }
+        "overflow" => { c.overflow = parent.overflow }
+        _ => { return false }
+    }
+    true
+}
+
+/// justify-content: 0 start, 1 centre, 2 end, 3 between, 4 around, 5 evenly.
+priv fn justify_of(v: str) -> u64 {
+    let t = lower(v.trim())
+    if t.contains("center") { 1 } else if t.contains("end") || t == "right" { 2 } else if t.starts_with("space-between") { 3 }
+    else if t.starts_with("space-around") { 4 } else if t.starts_with("space-evenly") { 5 } else { 0 }
+}
+
+/// align-items: 0 stretch, 1 start, 2 centre, 3 end, 4 baseline.
+priv fn align_of(v: str) -> u64 {
+    let t = lower(v.trim())
+    if t.contains("center") { 2 } else if t.contains("end") || t == "right" { 3 } else if t.contains("start") || t == "left" { 1 }
+    else if t.contains("baseline") { 4 } else { 0 }
+}
+
+/// True for a number that is a weight in a `font` shorthand: 100 to 900.
+priv fn weight_like(t: str) -> bool { t.len() == 3 && t.ends_with("00") }
+
+/// A font size in 64ths of a pixel, against the parent's `pq`; 0 when the
+/// value is none.
+priv fn font_size(v: str, pq: u64, root: u64, vw: i64, vh: i64) -> u64 {
+    let t = lower(v.trim())
+    match t {
+        "smaller" => { return pq * 10 / 12 }
+        "larger" => { return pq * 12 / 10 }
+        "xx-small" => { return 576 }
+        "x-small" => { return 640 }
+        "small" => { return 832 }
+        "medium" => { return 1024 }
+        "large" => { return 1152 }
+        "x-large" => { return 1536 }
+        "xx-large" => { return 2048 }
+        _ => {}
+    }
+    // A plain number with a unit, to three places; anything else in pixels.
+    let i = 0u64
+    let whole = 0u64
+    let part = 0u64
+    let scale = 1u64
+    let dot = false
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' && !dot { dot = true }
+        else if c >= '0' && c <= '9' {
+            if !dot { whole = std.num.min(whole * 10 + (c - 48).to_u64(), 100000) }
+            else if scale < 1000 { part = part * 10 + (c - 48).to_u64(); scale *= 10 }
+        } else { break }
+        i += 1
+    }
+    let unit = t[i..t.len()].clone()
+    let one = match unit {
+        "px" => 64u64, "em" => pq, "rem" => root * 64, "" => 64u64,
+        "%" => 0u64, "pt" => 0u64, _ => 0xFFFFFFu64,
+    }
+    if i == 0 || one == 0xFFFFFF { return std.num.min(size_of(v, (pq + 32) / 64, root, (pq + 32) / 64, vw, vh), 10000) * 64 }
+    let n = whole * scale + part
+    let q = if unit == "%" { n * pq / (scale * 100) } else if unit == "pt" { n * 256 / (scale * 3) } else { n * one / scale }
+    std.num.min(q, 640000)
 }
 
 /// One value of a shorthand: a length, or "auto" as zero.
@@ -842,23 +1589,27 @@ priv fn margin_part(v: str, parent_px: u64, root_px: u64, containing: u64, vw: i
     (x, t == "auto")
 }
 
-pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64, vp_w: u64, vp_h: u64) -> Computed {
+pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64, vp_w: u64, vp_h: i64) -> Computed {
     let c = Computed {
         color: parent.color,
         color_set: parent.color_set,
         bg: NO_COLOR,
         bg_set: parent.bg_set,
         font_px: parent.font_px,
+        font_q: parent.font_q,
+        root_px: parent.root_px,
+        invis: parent.invis,
+        cap_low: parent.cap_low,
         bold: parent.bold,
         italic: parent.italic,
         mono: parent.mono,
         align: parent.align,
         underline: parent.underline,
         display: 0,
-        mt: -1,
-        mr: -1,
-        mb: -1,
-        ml: -1,
+        mt: UNSET,
+        mr: UNSET,
+        mb: UNSET,
+        ml: UNSET,
         pt_: 0,
         pr: 0,
         pb: 0,
@@ -868,54 +1619,105 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
         width: 0,
         max_width: 0,
         line_pct: parent.line_pct,
+        line_abs: parent.line_abs,
         pre: parent.pre,
         nowrap: parent.nowrap,
         bullet: parent.bullet,
+        collapse: parent.collapse,
+        transform: parent.transform,
+        height: 0,
+        min_width: 0,
+        min_height: 0,
+        box_sizing: false,
+        flt: 0,
+        clr: 0,
+        pos: 0,
+        top: UNSET,
+        right: UNSET,
+        bottom: UNSET,
+        left: UNSET,
+        overflow: 0,
+        text_indent: 0,
+        v_align: 0,
+        flex_grow: 0,
+        flex_shrink: 1,
+        flex_basis: UNSET,
+        flex_dir: 0,
+        flex_wrap: 0,
+        justify: 0,
+        align_i: 0,
+        gap: 0,
+        grid_cols: "",
+        spacing: 0,
     }
-    let root: u64 = 16
+    let root: u64 = if parent.root_px > 0 { parent.root_px } else { 16 }
+    let pq = if parent.font_q > 0 { parent.font_q } else { std.num.max(parent_px, 1) * 64 }
     // The viewport itself: vw and vh take a hundredth of it, after the
     // multiply, so 25vh of 480 is 120 and not 100.
     let vw: i64 = vp_w.to_i64()
-    let vh: i64 = vp_h.to_i64()
+    let vh: i64 = vp_h
     let ppx = if parent_px > 0 { parent_px } else { if parent.font_px > 0 { parent.font_px } else { 16 } }
+    // The first pass reads only the font size, because every other length in
+    // em stands for a share of the element's own size, not the parent's.
     for d in decls {
         let v = d.value
+        if (d.prop == "font-size" || d.prop == "font") && lower(v.trim()) == "inherit" {
+            c.font_q = pq
+        } else if d.prop == "font-size" {
+            let x = font_size(v, pq, root, vw, vh)
+            if x > 0 { c.font_q = x }
+        } else if d.prop == "font" {
+            // The shorthand: a size (with an optional /line-height), in any
+            // order but that one.
+            for part in v.split(" ") {
+                let t = lower(part.trim())
+                if t.len() == 0 || t == "normal" { continue }
+                let slash = t.find("/") ?? 0
+                let x = if slash > 0 { font_size(t[0..slash], pq, root, vw, vh) } else if is_number(t) && weight_like(t) { 0 } else { font_size(t, pq, root, vw, vh) }
+                if x > 0 { c.font_q = x }
+            }
+        }
+    }
+    if c.font_q > 0 { c.font_px = std.num.max((c.font_q + 32) / 64, 1) }
+    // The element's own size: em lengths now stand for it.
+    let own = if c.font_px > 0 { c.font_px } else { ppx }
+    for d in decls {
+        let v = d.value
+        if v.len() <= 8 && lower(v.trim()) == "inherit" && same_as(mut c, parent, d.prop) { continue }
         match d.prop {
             "color" => {
                 let x = color_of(v)
                 if x is .Some(y) { c.color = y; c.color_set = true }
+                else if lower(v.trim()) == "inherit" { c.color = parent.color; c.color_set = parent.color_set }
             }
             "background" | "background-color" => {
                 let x = color_of(v)
                 if x is .Some(y) { c.bg = y; c.bg_set = true }
             }
             "font" => {
-                // The shorthand: a size (with an optional /line-height), a
-                // weight, a style and a family, in any order but that one.
+                // The rest of the shorthand: weight, style and family. What it
+                // does not name goes back to normal.
+                c.line_pct = 0
+                c.line_abs = 0
+                c.bold = false
+                c.italic = false
                 for part in v.split(" ") {
                     let t = lower(part.trim())
-                    if t.len() == 0 { continue }
-                    if t == "normal" { continue }
-                    if t == "bold" || t == "bolder" { c.bold = true; continue }
+                    if t.len() == 0 || t == "normal" { continue }
+                    if t == "bold" || t == "bolder" || (is_number(t) && weight_bold(t)) { c.bold = true; continue }
                     if t.contains("italic") || t.contains("oblique") { c.italic = true; continue }
                     if t.ends_with("serif") || t.ends_with("sans") { c.mono = false; continue }
                     if t.ends_with("mono") || t.ends_with("courier") || t.ends_with("typewriter") { c.mono = true; continue }
                     let slash = t.find("/") ?? 0
                     if slash > 0 {
-                        let sz = size_of(t[0..slash].clone(), ppx, root, ppx, vw, vh)
-                        if sz > 0 { c.font_px = sz }
+                        // The line-height of the shorthand.
                         let lh = t[slash + 1..t.len()].clone()
                         if is_number(lh) { c.line_pct = std.num.min(multi_pct(lh), 1000) }
-                        else if lh.ends_with("%") { c.line_pct = std.num.min(size_of(lh[0..lh.len() - 1].clone(), ppx, root, ppx, vw, vh), 1000) }
+                        else if lh.ends_with("%") { c.line_pct = std.num.min(size_of(lh[0..lh.len() - 1].clone(), own, root, own, vw, vh), 1000) }
                         continue
-                    }
-                    if is_number(t) || t.ends_with("px") || t.ends_with("em") || t.ends_with("rem") || t.ends_with("pt") {
-                        let sz = size_of(t, ppx, root, ppx, vw, vh)
-                        if sz > 0 { c.font_px = sz }
                     }
                 }
             }
-            "font-size" => { let x = size_of(v, ppx, root, ppx, vw, vh); if x > 0 { c.font_px = x } }
             "font-weight" => { c.bold = weight_bold(v) }
             "font-style" => {
                 let t = lower(v)
@@ -928,112 +1730,279 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
             }
             "text-align" => {
                 let t = lower(v)
-                c.align = if t.starts_with("center") { 1 } else if t.starts_with("right") { 2 } else { 0 }
+                c.align = if t.starts_with("center") { 1 } else if t.starts_with("right") || t == "end" { 2 } else if t == "-webkit-center" { 3 } else if t == "inherit" { parent.align } else { 0 }
             }
-            "text-decoration" => { c.underline = (v.contains("underline")) }
+            "text-decoration" | "text-decoration-line" => { c.underline = v.contains("underline") }
+            "text-indent" => { let x = length_of(v, own, root, own, vw, vh); if x != -1 { c.text_indent = x } }
             "display" => {
                 let t = lower(v)
-                c.display = if t == "none" { 1 } else if t == "block" { 2 } else if t == "inline" { 3 } else { 0 }
+                c.inl = t.starts_with("inline-") && t != "inline-block"
+                c.root_flow = t == "flow-root"
+                c.display = if t == "none" { 1 }
+                    else if t == "block" || t == "flow-root" || t == "list-item" { 2 }
+                    else if t == "inline-block" { 4 }
+                    else if t == "flex" || t == "inline-flex" { 5 }
+                    else if t == "grid" || t == "inline-grid" { 6 }
+                    else if t == "inline" { 3 }
+                    else if t == "table" || t == "inline-table" { 7 }
+                    else if t == "table-row" { 8 }
+                    else if t == "table-cell" { 9 }
+                    else if t == "table-row-group" || t == "table-header-group" || t == "table-footer-group" { 10 }
+                    else if t == "contents" { 11 }
+                    else if t == "table-caption" { 12 }
+                    else { 0 }
             }
             // The renderer has no room for an invisible box that still takes
             // its place, so hidden shows nothing, as it always has.
-            "visibility" => { if lower(v) == "hidden" { c.display = 1 } }
+            "visibility" => { let t = lower(v.trim()); c.invis = t == "hidden" || t == "collapse" }
+            "opacity" => { let t = v.trim(); c.clear = t == "0" || t == "0%" || t == "0.0" }
+            "order" => { let x = whole_of(v.trim()); if x != UNSET { c.order = std.num.max(std.num.min(x, 100000), -100000) } }
+            "grid-template-rows" => { c.grid_rows = lower(v.trim()) }
+            "grid-template-areas" => { c.grid_areas = v.trim() }
+            "grid-area" => { c.g_area = v.trim() }
+            "grid-column" => { c.g_col = v.trim() }
+            "grid-row" => { c.g_row = v.trim() }
+            "grid-column-start" => { c.g_col = v.trim() }
+            "grid-column-end" => { c.g_col = "${if c.g_col.len() > 0 { c.g_col.clone() } else { "auto" }} / ${v.trim()}" }
+            "grid-row-start" => { c.g_row = v.trim() }
+            "grid-row-end" => { c.g_row = "${if c.g_row.len() > 0 { c.g_row.clone() } else { "auto" }} / ${v.trim()}" }
+            "grid-auto-flow" => { c.grid_down = lower(v).contains("column") }
+            "align-content" => { c.align_c = justify_of(v) }
+            "justify-items" => { c.just_i = align_of(v) }
+            "justify-self" => { let t = lower(v.trim()); c.just_s = if t == "auto" { 9 } else { align_of(v) } }
+            "overflow" | "overflow-x" | "overflow-y" => {
+                let t = lower(v.trim())
+                let y = if t.contains(" ") { t.ends_with("auto") || t.ends_with("scroll") } else { t == "auto" || t == "scroll" }
+                c.overflow = if t.contains("hidden") || t.contains("clip") { 1 } else if t.contains("auto") || t.contains("scroll") { 2 } else { 0 }
+                if d.prop != "overflow-x" { c.scrolls = y }
+            }
             "margin" => {
                 let parts = v.split(" ")
                 let n = parts.len()
-                let a = margin_part(parts[0], ppx, root, containing, vw, vh)
-                if a.0 >= 0 && n >= 1 {
-                    let b = if n >= 2 { margin_part(parts[1], ppx, root, containing, vw, vh) } else { a }
-                    let cc = if n >= 3 { margin_part(parts[2], ppx, root, containing, vw, vh) } else { if n == 1 { a } else { b } }
-                    let d2 = if n >= 4 { margin_part(parts[3], ppx, root, containing, vw, vh) } else { b }
-                    if a.0 >= 0 { c.mt = a.0 }
-                    if b.0 >= 0 { c.mr = b.0 }
+                let a = margin_part(parts[0], own, root, containing, vw, vh)
+                if a.0 != UNSET && n >= 1 {
+                    let b = if n >= 2 { margin_part(parts[1], own, root, containing, vw, vh) } else { a }
+                    // Two values mean top/bottom and left/right: the second
+                    // value is the side margins, never the bottom.
+                    let cc = if n >= 3 { margin_part(parts[2], own, root, containing, vw, vh) } else { a }
+                    let d2 = if n >= 4 { margin_part(parts[3], own, root, containing, vw, vh) } else { b }
+                    if a.0 != UNSET { c.mt = a.0 }
+                    if b.0 != UNSET { c.mr = b.0 }
                     if b.1 { c.mr_auto = true }
-                    if cc.0 >= 0 { c.mb = cc.0 }
-                    if d2.0 >= 0 { c.ml = d2.0 }
+                    if cc.0 != UNSET { c.mb = cc.0 }
+                    if d2.0 != UNSET { c.ml = d2.0 }
                     if d2.1 { c.ml_auto = true }
+                    c.mr_auto = b.1
+                    c.ml_auto = d2.1
+                    c.mt_auto = a.1
+                    c.mb_auto = cc.1
                 }
             }
-            "margin-top" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mt = x } }
-            "margin-bottom" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mb = x } }
+            "margin-top" => { c.mt_auto = lower(v.trim()) == "auto"; let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.mt = x } }
+            "margin-bottom" => { c.mb_auto = lower(v.trim()) == "auto"; let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.mb = x } }
             "margin-left" => {
-                if lower(v.trim()) == "auto" { c.ml_auto = true }
-                let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.ml = x }
+                c.ml_auto = lower(v.trim()) == "auto"
+                let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.ml = x }
             }
             "margin-right" => {
-                if lower(v.trim()) == "auto" { c.mr_auto = true }
-                let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.mr = x }
+                c.mr_auto = lower(v.trim()) == "auto"
+                let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.mr = x }
             }
             "padding" => {
                 let parts = v.split(" ")
                 let n = parts.len()
-                let a = shorthand_len(parts[0], ppx, root, containing, vw, vh)
-                if a >= 0 && n >= 1 {
-                    let b = if n >= 2 { shorthand_len(parts[1], ppx, root, containing, vw, vh) } else { a }
-                    let cc = if n >= 3 { shorthand_len(parts[2], ppx, root, containing, vw, vh) } else { if n == 1 { a } else { b } }
-                    let d2 = if n >= 4 { shorthand_len(parts[3], ppx, root, containing, vw, vh) } else { b }
-                    if a >= 0 { c.pt_ = a }
-                    if b >= 0 { c.pr = b }
-                    if cc >= 0 { c.pb = cc }
-                    if d2 >= 0 { c.pl = d2 }
+                let a = shorthand_len(parts[0], own, root, containing, vw, vh)
+                if a != UNSET && n >= 1 {
+                    let b = if n >= 2 { shorthand_len(parts[1], own, root, containing, vw, vh) } else { a }
+                    // Two values mean top/bottom and left/right, as with margins.
+                    let cc = if n >= 3 { shorthand_len(parts[2], own, root, containing, vw, vh) } else { a }
+                    let d2 = if n >= 4 { shorthand_len(parts[3], own, root, containing, vw, vh) } else { b }
+                    if a != UNSET { c.pt_ = a }
+                    if b != UNSET { c.pr = b }
+                    if cc != UNSET { c.pb = cc }
+                    if d2 != UNSET { c.pl = d2 }
                 }
             }
-            "padding-top" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pt_ = x } }
-            "padding-bottom" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pb = x } }
-            "padding-left" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pl = x } }
-            "padding-right" => { let x = shorthand_len(v, ppx, root, containing, vw, vh); if x >= 0 { c.pr = x } }
+            "padding-top" => { let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.pt_ = if x == 0 && some_digit(v) { 1 } else { x } } }
+            "padding-bottom" => { let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.pb = if x == 0 && some_digit(v) { 1 } else { x } } }
+            "padding-left" => { let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.pl = x } }
+            "padding-right" => { let x = shorthand_len(v, own, root, containing, vw, vh); if x != UNSET { c.pr = x } }
             "border" => {
-                // A solid border: a width, the word solid, and a colour, in
-                // any order; without "solid" there is no border.
-                let w: i64 = -1
-                let col: Option<u32> = .None
-                let solid = false
-                for part in v.split(" ") {
-                    let t = lower(part.trim())
-                    if t.len() == 0 { continue }
-                    if t == "solid" { solid = true; continue }
-                    if t == "none" || t == "hidden" || t == "dashed" || t == "dotted" { solid = false; continue }
-                    let x = length_of(t, ppx, root, containing, vw, vh)
-                    if x >= 0 && w < 0 { w = x }
-                    let cc2 = color_of(t)
-                    if cc2 is .Some(z) && col is .None { col = .Some(z) }
-                }
-                if solid && w >= 0 {
-                    c.border_w = std.num.min(w.to_u64(), 24)
-                    if col is .Some(x) { c.border_col = x } else { c.border_col = NO_COLOR }
+                let (w, col) = border_of(v, own, root, containing, vw, vh)
+                c.bt = w; c.br = w; c.bb = w; c.bl = w
+                c.bct = col; c.bcr = col; c.bcb = col; c.bcl = col
+            }
+            "border-top" => { let (w, col) = border_of(v, own, root, containing, vw, vh); c.bt = w; c.bct = col }
+            "border-right" => { let (w, col) = border_of(v, own, root, containing, vw, vh); c.br = w; c.bcr = col }
+            "border-bottom" => { let (w, col) = border_of(v, own, root, containing, vw, vh); c.bb = w; c.bcb = col }
+            "border-left" => { let (w, col) = border_of(v, own, root, containing, vw, vh); c.bl = w; c.bcl = col }
+            "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+                // A width counts only where a style drew a border at all; a
+                // width of 0 takes the border away.
+                let parts = v.split(" ")
+                let n = parts.len()
+                let k = 0u64
+                while k < 4 {
+                    let q = if n == 1 { 0 } else if n == 2 { k % 2 } else if n == 3 && k == 3 { 1 } else { std.num.min(k, n - 1) }
+                    let x = length_of(parts[q], own, root, containing, vw, vh)
+                    if x >= 0 {
+                        let w = std.num.min(x, 24)
+                        if k == 0 && (d.prop == "border-width" || d.prop == "border-top-width") { c.bt = w }
+                        if k == 1 && (d.prop == "border-width" || d.prop == "border-right-width") { c.br = w }
+                        if k == 2 && (d.prop == "border-width" || d.prop == "border-bottom-width") { c.bb = w }
+                        if k == 3 && (d.prop == "border-width" || d.prop == "border-left-width") { c.bl = w }
+                    }
+                    k += 1
                 }
             }
-            "border-width" => { let x = length_of(v, ppx, root, containing, vw, vh); if x > 0 { c.border_w = std.num.min(x.to_u64(), 24) } }
-            "border-color" => { let x = color_of(v); if x is .Some(y) { c.border_col = y } }
+            "border-style" => { let t = lower(v.trim()); if t == "none" || t == "hidden" { c.bt = 0; c.br = 0; c.bb = 0; c.bl = 0 } }
+            "border-color" => { if lower(v.trim()) == "transparent" { c.bct = CLEAR; c.bcr = CLEAR; c.bcb = CLEAR; c.bcl = CLEAR } else if color_of(v) is .Some(y) { c.bct = y; c.bcr = y; c.bcb = y; c.bcl = y } }
+            "border-top-color" => { if lower(v.trim()) == "transparent" { c.bct = CLEAR } else if color_of(v) is .Some(y) { c.bct = y } }
+            "border-right-color" => { if lower(v.trim()) == "transparent" { c.bcr = CLEAR } else if color_of(v) is .Some(y) { c.bcr = y } }
+            "border-bottom-color" => { if lower(v.trim()) == "transparent" { c.bcb = CLEAR } else if color_of(v) is .Some(y) { c.bcb = y } }
+            "border-left-color" => { if lower(v.trim()) == "transparent" { c.bcl = CLEAR } else if color_of(v) is .Some(y) { c.bcl = y } }
+            "border-collapse" => { c.collapse = lower(v.trim()) == "collapse" }
+            "text-transform" => {
+                let t = lower(v.trim())
+                c.transform = if t == "uppercase" { 1 } else if t == "lowercase" { 2 } else if t == "capitalize" { 3 } else { 0 }
+            }
+            "max-height" => { let x = size_of(v, own, root, 0, vw, vh); c.max_height = x }
+            "align-self" => {
+                let t = lower(v.trim())
+                c.align_s = if t.starts_with("flex-start") || t == "start" { 1 } else if t == "center" { 2 }
+                    else if t.starts_with("flex-end") || t == "end" { 3 } else if t.starts_with("baseline") { 4 }
+                    else if t == "stretch" { 0 } else { 9 }
+            }
             "width" => {
-                let t = lower(v)
-                if t != "auto" { let x = size_of(v, ppx, root, containing, vw, vh); if x > 0 { c.width = x } }
+                let t = lower(v.trim())
+                c.width_kw = if t == "min-content" || t == "-webkit-min-content" { 1 } else if t == "max-content" || t == "-moz-max-content" || t == "-webkit-max-content" { 2 }
+                    else if t.starts_with("fit-content") || t == "-moz-fit-content" || t == "-webkit-fit-content" { 3 } else { 0 }
+                let x = length_of(v, own, root, containing, vw, vh)
+                c.width = if x > 0 { std.num.min(x, 1000000).to_u64() } else { 0 }
+                c.no_w = x == 0
             }
+            "min-width" => { let t = lower(v); c.min_width = if t == "auto" { 0 } else { size_of(v, own, root, containing, vw, vh) } }
             "max-width" => {
                 let t = lower(v)
-                if t != "none" && t != "auto" { let x = size_of(v, ppx, root, containing, vw, vh); if x > 0 { c.max_width = x } }
+                if t == "none" { c.max_width = 0 } else if t != "auto" { let x = size_of(v, own, root, containing, vw, vh); if x > 0 { c.max_width = x } }
+            }
+            "height" => {
+                // A share of a height nobody set is no height.
+                let x = if v.contains("%") { -1 } else { length_of(v, own, root, 0, vw, vh) }
+                c.height = if x > 0 { std.num.min(x, 1000000).to_u64() } else { 0 }
+                c.no_h = x == 0
+            }
+            "min-height" => { c.min_height = if v.trim().ends_with("%") { 0 } else { size_of(v, own, root, 0, vw, vh) } }
+            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => { let t = lower(v.trim()); c.masked = t.len() > 0 && t != "none" }
+            "caption-side" => { c.cap_low = lower(v.trim()) == "bottom" }
+            "box-sizing" => { c.box_sizing = lower(v) == "border-box" }
+            "float" => {
+                let t = lower(v)
+                c.flt = if t == "left" { 1 } else if t == "right" { 2 } else { 0 }
+            }
+            "clear" => {
+                let t = lower(v)
+                c.clr = if t == "left" { 1 } else if t == "right" { 2 } else if t == "both" { 3 } else { 0 }
+            }
+            "position" => {
+                let t = lower(v)
+                c.pos = if t == "relative" { 1 } else if t == "absolute" { 2 } else if t == "fixed" { 3 } else { 0 }
+            }
+            "top" => { c.top = offset_of(v, own, root, containing, vw, vh) }
+            "right" => { c.right = offset_of(v, own, root, containing, vw, vh) }
+            "bottom" => { c.bottom = offset_of(v, own, root, containing, vw, vh) }
+            "left" => { c.left = offset_of(v, own, root, containing, vw, vh) }
+            "vertical-align" => {
+                let t = lower(v)
+                c.v_align = if t == "sub" { 1 }
+                    else if t == "super" || t == "sup" { 2 }
+                    else if t == "middle" { 3 }
+                    else if t == "top" { 4 }
+                    else if t == "bottom" || t == "text-bottom" { 5 }
+                    else if t == "text-top" { 4 }
+                    else if t == "baseline" { 6 }
+                    else { 0 }
+            }
+            "flex-grow" => { let x = try { std.num.parse_i64(v.trim())? } catch { _ => 0 }; c.flex_grow = std.num.max(std.num.min(x, 1000), 0) }
+            "flex-shrink" => { let x = try { std.num.parse_i64(v.trim())? } catch { _ => 1 }; c.flex_shrink = std.num.max(std.num.min(x, 1000), 0) }
+            "flex-basis" => {
+                let t = lower(v.trim())
+                if t == "auto" || t == "content" { c.flex_basis = UNSET }
+                else { let x = length_of(v, own, root, containing, vw, vh); if x >= 0 { c.flex_basis = x } }
+            }
+            "flex" => {
+                // The shorthand: grow, shrink and basis, in that order but
+                // any of them; auto and none stand for the usual triples.
+                c.flex_grow = 0
+                c.flex_shrink = 1
+                c.flex_basis = UNSET
+                let t = lower(v.trim())
+                if t == "auto" { c.flex_grow = 1; c.flex_shrink = 1 }
+                else if t == "none" { c.flex_grow = 0; c.flex_shrink = 0 }
+                else if t == "initial" { c.flex_grow = 0; c.flex_shrink = 1 }
+                else {
+                    let slot = 0u64
+                    let saw_number = false
+                    let saw_basis = false
+                    for part in t.split(" ") {
+                        let q = part.trim()
+                        if q.len() == 0 { continue }
+                        if is_number(q) {
+                            let x = try { std.num.parse_i64(q)? } catch { _ => 0 }
+                            if slot == 0 { c.flex_grow = std.num.max(x, 0) } else { c.flex_shrink = std.num.max(x, 0) }
+                            slot += 1
+                            saw_number = true
+                        } else if q == "auto" { c.flex_basis = UNSET }
+                        else if q.ends_with("%") || q.ends_with("px") || q.ends_with("em") || q.ends_with("rem") {
+                            let x = length_of(q, own, root, containing, vw, vh)
+                            if x >= 0 { c.flex_basis = x; saw_basis = true }
+                        }
+                    }
+                    // A bare number in the shorthand leaves the basis at 0,
+                    // as the specification asks: the item grows from nothing.
+                    if saw_number && !saw_basis { c.flex_basis = 0 }
+                }
+            }
+            "flex-direction" => {
+                let t = lower(v)
+                c.flex_dir = if t.contains("column") { 1 } else { 0 }
+                c.flex_rev = t.contains("reverse")
+            }
+            "flex-wrap" => { c.flex_wrap = if lower(v).contains("wrap") && !lower(v).contains("nowrap") { 1 } else { 0 } }
+            "justify-content" => { c.justify = justify_of(v) }
+            "align-items" => { c.align_i = align_of(v) }
+            "column-gap" => { let x = length_of(v, own, root, containing, vw, vh); c.gap = std.num.min(std.num.max(x, 0), 1000) }
+            "row-gap" => { let x = length_of(v, own, root, containing, vw, vh); c.gap_r = std.num.min(std.num.max(x, 0), 1000) }
+            "grid-template-columns" => { c.grid_cols = v.trim() }
+            "border-spacing" => {
+                // One value: the same gap everywhere; two: row and column.
+                let parts = v.split(" ")
+                let x = length_of(parts[0], own, root, containing, vw, vh)
+                if x >= 0 { c.spacing = std.num.min(x, 100) }
             }
             "line-height" => {
                 let t = v.trim()
-                if t == "normal" { c.line_pct = 0 }
+                if t == "normal" { c.line_pct = 0; c.line_abs = 0 }
                 else if t.ends_with("%") {
-                    let x = size_of(t[0..t.len() - 1].clone(), ppx, root, ppx, vw, vh)
+                    let x = size_of(t[0..t.len() - 1].clone(), own, root, own, vw, vh)
                     c.line_pct = std.num.min(x, 1000)
+                    c.line_abs = 0
                 } else if is_number(t) {
                     // A unitless line-height is a multiple: 1.6 is 160 per cent.
                     c.line_pct = std.num.min(multi_pct(t), 1000)
+                    c.line_abs = 0
                 } else {
-                    let px = length_of(t, ppx, root, ppx, vw, vh)
-                    if px > 0 {
-                        let f = if c.font_px > 0 { c.font_px.to_i64() } else { ppx.to_i64() }
-                        c.line_pct = std.num.min((px * 100 / f).to_u64(), 1000)
-                    } else { c.line_pct = 0 }
+                    // A length stays a length for the whole subtree.
+                    let px = length_of(t, own, root, own, vw, vh)
+                    c.line_abs = if px > 0 { std.num.min(px.to_u64(), 1000) } else { 0 }
+                    c.line_pct = 0
                 }
             }
             "white-space" => {
                 let t = lower(v)
                 c.pre = t.starts_with("pre")
-                c.nowrap = t == "nowrap"
+                // pre keeps its words whole; pre-wrap wraps like normal text.
+                c.nowrap = t == "nowrap" || t == "pre"
             }
             "list-style" | "list-style-type" => {
                 let t = lower(v)
@@ -1052,10 +2021,22 @@ pub fn apply(decls: Vec<Decl>, parent: Computed, parent_px: u64, containing: u64
         if c.bg_set && !c.color_set { c.bg = NO_COLOR }
     }
     // A border without a colour takes the text colour, as the standard says.
-    if c.border_w > 0 && c.border_col == NO_COLOR {
-        c.border_col = if c.color_set { c.color } else { 0x000000 }
-    }
+    let ink = if c.color_set { c.color } else { 0x000000 }
+    if c.bct == NO_COLOR { c.bct = ink }
+    if c.bcr == NO_COLOR { c.bcr = ink }
+    if c.bcb == NO_COLOR { c.bcb = ink }
+    if c.bcl == NO_COLOR { c.bcl = ink }
+    c.border_w = std.num.max(std.num.max(c.bt, c.br), std.num.max(c.bb, c.bl)).to_u64()
+    c.border_col = if c.bt > 0 { c.bct } else if c.br > 0 { c.bcr } else if c.bb > 0 { c.bcb } else { c.bcl }
     c
+}
+
+/// One offset of a positioned element: its pixels, or UNSET for auto.
+priv fn offset_of(v: str, own: u64, root: u64, containing: u64, vw: i64, vh: i64) -> i64 {
+    let t = lower(v.trim())
+    if t == "auto" { return UNSET }
+    let x = length_of(v, own, root, containing, vw, vh)
+    if x == -1 { UNSET } else { x }
 }
 
 /// How far apart two 0xRRGGBB colours look, on the 0..255 scale a screen

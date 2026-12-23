@@ -447,8 +447,8 @@ test "drawing puts ink on the paper, links underlined" {
     open(mut b, fs, "file:///doc.txt", r)
     draw(mut c, f, r, b)
     let p = page_rect(r)
-    // The first "AAAA" starts at the top left of the page area.
-    assert c.get(p.x + 4, p.y) == 0x000000
+    // The first "AAAA" starts at the body margin: 8px in, one paragraph down.
+    assert c.get(p.x + 12, p.y + 16) == 0x000000
     // Far from any text the paper is white, and the toolbar is chrome.
     assert c.get(p.x + p.w - 40, p.y + p.h - 40) == 0xFFFFFF
     assert c.get(toolbar_rect(r).x + 10, toolbar_rect(r).y + 10) != 0xFFFFFF
@@ -491,12 +491,14 @@ test "headings are drawn at their scale" {
     open(mut b, fs, "file:///doc.txt", r)
     draw(mut c, f, r, b)
     let p = page_rect(r)
-    let sx = p.x + 4
+    // The heading sits under its collapsed margin, 8px in from the page.
+    let sx = p.x + 12
+    let sy = p.y + 21
     // An h1 word is scale 3: each glyph is a 24x48 block, pitch 24.
-    assert c.get(sx, p.y) == 0x000000
-    assert c.get(sx + 23, p.y + 47) == 0x000000
-    assert c.get(sx + 24, p.y) == 0x000000
-    assert c.get(sx + 47, p.y + 1) == 0x000000
+    assert c.get(sx, sy) == 0x000000
+    assert c.get(sx + 23, sy + 47) == 0x000000
+    assert c.get(sx + 24, sy) == 0x000000
+    assert c.get(sx + 47, sy + 1) == 0x000000
 }
 
 test "list numbers fit their indent and align right" {
@@ -555,8 +557,10 @@ test "a link is underlined as one piece per line" {
     open(mut b, fs, "file:///doc.txt", r)
     draw(mut c, f, r, b)
     let p = page_rect(r)
-    let sx = p.x + 4
-    let uy = p.y + 15
+    // The paragraph sits 8px in and one margin down; the underline rides its
+    // bottom row.
+    let sx = p.x + 12
+    let uy = p.y + 31
     // One underline across "aa bb": under both words and through the space.
     assert c.get(sx + 4, uy) == 0x0000CC
     assert c.get(sx + 18, uy) == 0x0000CC
@@ -599,8 +603,9 @@ test "bold thickens strokes without closing gaps" {
     open(mut b, fs, "file:///doc.txt", r)
     draw(mut c, f, r, b)
     let p = page_rect(r)
-    let sx = p.x + 4
-    let sy = p.y
+    // The paragraph sits 8px in and one margin down.
+    let sx = p.x + 12
+    let sy = p.y + 16
     // "A" at column 0: the one-pixel gaps between strokes stay open.
     assert c.get(sx, sy) == 0x000000
     assert c.get(sx + 1, sy) == 0xFFFFFF
@@ -686,9 +691,10 @@ test "latin-1 letters reach the font as code page 437 glyphs" {
     open(mut b, fs, "file:///doc.txt", r)
     draw(mut c, f, r, b)
     let pr = page_rect(r)
-    let sx = pr.x + 4
-    assert c.get(sx + 24, pr.y) == 0x000000
-    assert c.get(sx + 25, pr.y) == 0xFFFFFF
+    // The paragraph sits 8px in and one margin down; é is the fourth glyph.
+    let sx = pr.x + 12
+    assert c.get(sx + 24, pr.y + 16) == 0x000000
+    assert c.get(sx + 25, pr.y + 16) == 0xFFFFFF
 }
 
 test "the address bar can be edited" {
@@ -1423,6 +1429,85 @@ test "a data: picture is decoded without the network" {
     assert im.len() == 1
     assert im[0].w == 4
     assert im[0].h == 3
+}
+
+test "a page lists the style sheets it needs, and they style it when they arrive" {
+    let fs = bloodos.fs.Fs.new()
+    try {
+        fs.write("/s.html", "<html><head><link rel=\"stylesheet\" href=\"s.css\"></head><body><p>x</p></body></html>")?
+    } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///s.html", r)
+    // The sheet is listed for fetching, and the page stands unstyled until it
+    // arrives: the first display is never blocked on it.
+    assert b.stodo.len() == 1
+    let url = take_picture(mut b, r)
+    assert url == "file:///s.css"
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "text/css",
+        body: std.bytes.of_str("p { color: #ff0000 }"),
+        url: "file:///s.css",
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    pic_answer(mut b, a, r)
+    let red = false
+    for it in b.page.items { if it.color == 0xFF0000 { red = true } }
+    assert red
+    // Nothing is left to fetch, and the window is not busy.
+    assert b.stodo.len() == 0
+    assert !is_busy(b)
+}
+
+test "at most eight style sheets are fetched, and none past a megabyte" {
+    let fs = bloodos.fs.Fs.new()
+    try {
+        let h = std.bytes.Bytes.new()
+        h.push_str("<html><head>")
+        for i in 0..10u64 {
+            h.push_str("<link rel=\"stylesheet\" href=\"s")
+            h.push_u64(i)
+            h.push_str(".css\">")
+        }
+        h.push_str("</head><body><p>")
+        for _ in 0..40u64 { h.push_str("A sentence long enough to count as the first paragraph of the page. ") }
+        h.push_str("</p></body></html>")
+        fs.write("/ten.html", h.to_str() ?? "")?
+    } catch { _ => {} }
+    let r = win()
+    let b = Browser.new()
+    open(mut b, fs, "file:///ten.html", r)
+    assert b.stodo.len() == 8
+    // The window takes the first one, and a sheet past the page's byte budget
+    // is refused: the page stands on the eight it has, and no more go out.
+    let first = take_picture(mut b, r)
+    assert first == "file:///s0.css"
+    let pad = std.bytes.Bytes.new()
+    for _ in 0..70000u64 { pad.push_str("/* a comment to pad the sheet out a little */ ") }
+    let big: Vec<u8> = Vec.new()
+    for by in pad.view_of() { big.push(by) }
+    let a = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "text/css",
+        body: big,
+        url: "file:///s0.css",
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    pic_answer(mut b, a, r)
+    assert b.sheets.len() == 0
+    // Stopping the window cancels the rest.
+    let url = take_picture(mut b, r)
+    assert url == "file:///s1.css"
+    stop(mut b)
+    assert b.stodo.len() == 0
+    assert !is_busy(b)
 }
 
 test "a page lists the pictures it needs, and no more than forty" {

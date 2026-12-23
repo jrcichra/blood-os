@@ -8,7 +8,10 @@ a desktop with a mouse (movable windows, a terminal, a file browser and an edito
 TCP/IP stack: `net`, `ping` and `get https://...` work on the real internet. HTTPS uses Blood's own TLS 1.3
 library (`vendor/tls`, pre-alpha and not audited), so do not trust it with secrets.
 
-**In progress:** proper page layout, a small JavaScript engine, faster and safer networking. The goal is an operating
+The browser lays pages out with its own CSS engine (blocks, floats, flexbox, grid, tables), checked against Chromium's
+measurements in `test/layout-ref`.
+
+**In progress:** a small JavaScript engine, faster and safer networking. The goal is an operating
 system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
@@ -19,9 +22,9 @@ system that is Blood all the way up, with its own programs rather than Linux one
 | Desktop | Editor |
 | ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
 | Browser |
-| ![The Blood Shop page in the browser: a styled bar, a card with border and padding, a red bold list item, right-aligned small print and a pre block, all in smooth TrueType text](docs/browser.png) |
+| ![A small newspaper page in the browser: a red bar with a menu, an article with a floated picture beside a column with a table, and three cards in a row](docs/browser.png) |
 | Wikipedia |
-| ![The Blood article on Wikipedia: proportional text in the TrueType faces, real links underlined, headings in real sizes and lines at the font's own height](docs/wikipedia.png) |
+| ![The Blood article on Wikipedia: text with links and references flowing beside the infobox with its picture and table](docs/wikipedia.png) |
 | Mines and Calculator |
 | ![Minesweeper with a flagged cell and an open area beside the Calculator showing 1+3 = 4](docs/apps.png) |
 | Files, Pictures and Paint |

@@ -600,6 +600,15 @@ pub struct Browser {
     /// The sources of the pictures the page still needs, in the order the page
     /// shows them.
     todo: Vec<str> = Vec.new(),
+    /// The sources of the style sheets the page still needs, in the order the
+    /// page asks for them.
+    stodo: Vec<str> = Vec.new(),
+    /// The text of the external style sheets that have arrived, in fetch order.
+    sheets: Vec<str> = Vec.new(),
+    /// The sources of the sheets that have arrived, parallel to `sheets`.
+    sheet_srcs: Vec<str> = Vec.new(),
+    /// True when what is on its way in is a style sheet of the page on screen.
+    sheet_fetch: bool = false,
     /// The sizes the page is laid out with: (source, width, height) of every
     /// picture that has arrived.
     sizes: Vec<(str, u64, u64)> = Vec.new(),
@@ -697,7 +706,7 @@ pub fn Browser.new() -> Browser {
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     b.last_rect = r
     let w = page_width(r)
-    b.page = bloodos.html.render_fonts(std.bytes.of_str(b.html), w, b.sizes.clone(), b.fonts.clone(), r.h)
+    b.page = bloodos.html.render_sheets(std.bytes.of_str(b.html), w, b.sizes.clone(), b.fonts.clone(), r.h, b.sheets.clone())
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
     // The boxes moved; what the reader typed stays, and so does the cursor.
@@ -798,6 +807,8 @@ pub fn post_body(b: Browser) -> str { b.post.clone() }
 /// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
     b.todo = Vec.new()
+    b.stodo = Vec.new()
+    b.sheet_fetch = false
     if !b.loading { return }
     b.want = ""
     b.loading = false
@@ -810,12 +821,16 @@ pub fn stop(mut b: Browser) {
 priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.pics = Vec.new()
     b.sizes = Vec.new()
+    b.sheets = Vec.new()
+    b.sheet_srcs = Vec.new()
+    b.stodo = Vec.new()
     b.decoded = 0
     b.pause_us = 0
     b.pause_src = ""
     b.reported = false
     relayout(mut b, r)
     b.todo = pictures_todo(b)
+    b.stodo = sheets_todo(b)
     // A new page starts with nothing typed and no cursor in a field.
     reset_fields(mut b)
     b.focus = -1
@@ -874,6 +889,8 @@ priv fn start_scroll(b: Browser, url: str) -> i64 {
 
 /// The most pictures one page fetches.
 const PICS_MAX: u64 = 40
+const SHEETS_MAX: u64 = 8
+const SHEET_BYTES_MAX: u64 = 1048576
 /// The most bytes one field may hold, and the most one form may send.
 const FIELD_MAX: u64 = 4096
 /// The most bytes one picture may be, however long it runs.
@@ -976,6 +993,25 @@ priv fn pictures_todo(b: Browser) -> Vec<str> {
     out
 }
 
+/// The sources of the style sheets the page asks for and the window has not,
+/// in the order the page asks for them, and no more than SHEETS_MAX of them.
+priv fn sheets_todo(b: Browser) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for sh in b.page.sheets {
+        if out.len() >= SHEETS_MAX { break }
+        let dup = false
+        for s in out { if s == sh { dup = true } }
+        if dup { continue }
+        // The window keeps the resolved addresses; the page lists hrefs.
+        let url = picture_url(b.url, sh)
+        let known = false
+        for s in b.sheet_srcs { if s == url { known = true } }
+        if known { continue }
+        out.push(sh.clone())
+    }
+    out
+}
+
 /// The size the layout gave a picture, or (0, 0) when it has none.
 priv fn picture_box(b: Browser, src: str) -> (u64, u64) {
     for im in b.page.images {
@@ -1025,12 +1061,30 @@ pub fn is_pic(b: Browser) -> bool { b.pic }
 
 /// True when the window is waiting for something: a page, a picture, or one of
 /// either on its way in.
-pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 }
+pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 || b.stodo.len() > 0 }
 
 /// The next thing the window wants: the address of the picture it takes next,
 /// which starts that picture's load. A `data:` picture is decoded on the spot
 /// and the next one is taken; "" when the window wants no picture.
 pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
+    // The style sheets first: they say where everything stands. Their answers
+    // come back as sheet text, not pixels.
+    while b.stodo.len() > 0 {
+        let src = b.stodo[0].clone()
+        b.stodo = b.stodo.slice(1, b.stodo.len())
+        if src.trim().starts_with("data:") { continue }
+        let url = picture_url(b.url, src)
+        if url.len() == 0 { continue }
+        let known = false
+        for s in b.sheet_srcs { if s == url { known = true } }
+        if known { continue }
+        b.want = url.clone()
+        b.pic = true
+        b.sheet_fetch = true
+        b.loading = true
+        b.status = "fetching a style sheet"
+        return url
+    }
     while b.todo.len() > 0 {
         let src = b.todo[0].clone()
         b.todo = b.todo.slice(1, b.todo.len())
@@ -1085,9 +1139,34 @@ pub fn pic_answer(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect)
     b.loading = false
     b.pic = false
     b.want = ""
-    store_picture(mut b, a, r)
-    // The last picture in: the status line goes back to what the page earned.
-    if b.todo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
+    if b.sheet_fetch {
+        b.sheet_fetch = false
+        store_sheet(mut b, a, r)
+    } else {
+        store_picture(mut b, a, r)
+    }
+    // The last fetch in: the status line goes back to what the page earned.
+    if b.todo.len() == 0 && b.stodo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
+}
+
+/// Takes in one external style sheet: its text joins the page's, and the page
+/// is laid out again with it, the scroll kept on the text the reader was on.
+/// At most SHEETS_MAX files and SHEET_BYTES_MAX bytes for the whole page.
+priv fn store_sheet(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
+    if !a.ok { return }
+    if b.sheets.len() >= SHEETS_MAX { return }
+    let text = std.text.from_utf8_slice(a.body) ?? ""
+    if text.len() == 0 { return }
+    let total: u64 = 0
+    for t in b.sheets { total += t.len() }
+    if total + text.len() > SHEET_BYTES_MAX { return }
+    b.sheet_srcs.push(a.url.clone())
+    b.sheets.push(text)
+    let mark = top_mark(b, r)
+    relayout(mut b, r)
+    b.scroll = scroll_for_mark(b, mark, r)
+    // The sheet's own @imports may have shown up in the new layout.
+    b.stodo = sheets_todo(b)
 }
 
 /// The work behind `pic_answer` and `inline_picture`: the bytes in, the pixels
@@ -1155,6 +1234,8 @@ priv fn top_mark(b: Browser, r: bloodos.gfx.Rect) -> (str, u64) {
 /// moved it. The new layout is searched where the old one put it, proportionally.
 priv fn scroll_for_mark(b: Browser, mark: (str, u64), r: bloodos.gfx.Rect) -> i64 {
     let text = mark.0
+    // Who has not scrolled yet reads the top, whatever arrives above.
+    if b.scroll == 0 { return 0 }
     if text.len() == 0 { return b.scroll }
     let n = b.page.items.len()
     if n == 0 { return 0 }
@@ -1173,7 +1254,7 @@ priv fn scroll_for_mark(b: Browser, mark: (str, u64), r: bloodos.gfx.Rect) -> i6
 /// The picture report of the page: how many pictures arrived, the longest pause
 /// one of them took and which source took it. "" when there is nothing to say.
 pub fn picture_report(b: Browser) -> str {
-    if b.pics.len() == 0 || b.reported || b.loading || b.todo.len() > 0 { return "" }
+    if b.pics.len() == 0 || b.reported || b.loading || b.todo.len() > 0 || b.stodo.len() > 0 { return "" }
     let n = std.bytes.Bytes.new()
     n.push_u64(b.pics.len())
     let us = std.bytes.Bytes.new()
@@ -2309,7 +2390,14 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     let span_w: i64 = 0
     let span_y: i64 = -1
     let span_h: i64 = 0
+    // The faces of this picture of the page, and with them the glyphs drawn so
+    // far: taken once, not once a word.
+    let faces: Vec<bloodos.type.Face> = Vec.new()
+    if bloodos.html.Fonts.face(fonts, false) is .Some(f1) { faces.push(f1) }
+    if bloodos.html.Fonts.face(fonts, true) is .Some(f2) { faces.push(f2) }
+    let nth = 0u64
     for it in b.page.items {
+        nth += 1
         let h = if it.h > 0 { it.h } else { 16 * it.scale.to_i64() }
         if it.y + h <= top || it.y >= top + p.h { continue }
         let sx = x0 + it.x
@@ -2318,27 +2406,27 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         if it.size > 0 {
             // A TrueType run: its own size, face, weight, slant, colour and
             // measured width, drawn on the baseline the line agreed on.
-            match bloodos.html.Fonts.face(fonts, it.mono) {
-                .None => {}
-                .Some(fc) => {
-                    if it.style == .Code {
-                        let cw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
-                        c.fill(bloodos.gfx.Rect { x: sx - 2, y: sy - 2, w: cw + 4, h: h + 4 }, CODE_BG)
-                    } else if it.bg != bloodos.css.NO_COLOR {
-                        // The run's own background, exactly its measured box:
-                        // bands of neighbouring lines tile, never overlap.
-                        let bw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
-                        c.fill(bloodos.gfx.Rect { x: sx, y: sy, w: bw, h: h }, it.bg)
-                    }
-                    let sty = if it.bold { bloodos.type.Style.Bold } else { if it.italic { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular } }
-                    let col = if it.color != 0 { it.color } else { if is_link { LINK } else { INK } }
-                    let bl = p.y + it.base - top
-                    let _ = bloodos.type.draw_style(mut c, mut fc, sty, sx, bl, it.text, it.size, col, p)
-                    if it.underline || is_link {
-                        let uw = if it.w > 0 { it.w } else { bloodos.type.width(fc, it.text, it.size).to_i64() }
-                        c.fill(bloodos.gfx.Rect { x: sx, y: bl + 2, w: uw, h: 1 }, col)
-                    }
+            if faces.len() == 0 { continue }
+            let at = if it.mono { faces.len() - 1 } else { 0 }
+            if it.bg != bloodos.css.NO_COLOR {
+                // The run's own background, exactly its measured box: bands
+                // of neighbouring lines tile, never overlap.
+                c.fill(bloodos.gfx.Rect { x: sx, y: sy, w: it.w, h: h }, it.bg)
+            } else if it.style == .Code {
+                c.fill(bloodos.gfx.Rect { x: sx - 2, y: sy - 2, w: it.w + 4, h: h + 4 }, CODE_BG)
+            }
+            let sty = if it.bold { bloodos.type.Style.Bold } else if it.italic { bloodos.type.Style.Italic } else { bloodos.type.Style.Regular }
+            let col = if it.color != 0 { it.color } else if is_link { LINK } else { INK }
+            let bl = p.y + it.base - top
+            bloodos.type.draw_q_style(mut c, mut faces[at], sty, sx, bl, it.text, it.q, col)
+            if it.underline {
+                // One line under a whole link, the spaces in it included.
+                let uw = it.w
+                if nth < b.page.items.len() {
+                    let z = b.page.items[nth]
+                    if z.underline && z.link == it.link && z.base == it.base && z.x > it.x && z.x - it.x - it.w < 24 { uw = z.x - it.x }
                 }
+                c.fill(bloodos.gfx.Rect { x: sx, y: bl + 2, w: uw, h: 1 }, col)
             }
             continue
         }

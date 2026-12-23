@@ -1,0 +1,342 @@
+/// The page's DOM: a flat vector of nodes with indices, no recursion and no
+/// unbounded memory. The HTML parser builds it, the layout engine reads it and
+/// JavaScript runs against it, so every entry point takes indices a stranger
+/// chose and answers safely: a bad index finds nothing, a cap stops growth, and
+/// nothing here can trap.
+namespace bloodos.dom
+
+/// How many nodes one document may hold, how deep they may nest, how many
+/// attributes one element may carry, and how long one text node may be.
+pub const MAX_NODES: u64 = 131072
+pub const MAX_DEPTH: u64 = 5000
+pub const MAX_ATTRS: u64 = 24
+pub const MAX_TEXT: u64 = 1048576
+
+/// What a node is.
+pub const ELEMENT: u64 = 0
+pub const TEXT: u64 = 1
+
+/// One node: an element with its tag, attributes and children, or a run of
+/// text. Children and the parent are indices into `Doc.nodes`; -1 is no node.
+pub struct Node {
+    kind: u64,
+    /// The lowercased tag of an element; empty for text.
+    tag: str,
+    attrs: Vec<(str, str)>,
+    children: Vec<u64>,
+    parent: i64,
+    /// The text of a text node; empty for an element.
+    text: str,
+}
+
+/// A document: node 0 is the root element every top-level node hangs from.
+pub struct Doc {
+    nodes: Vec<Node>,
+}
+
+/// An empty document with its root.
+pub fn Doc.new() -> Doc {
+    let d = Doc { nodes: Vec.new() }
+    d.nodes.push(Node { kind: ELEMENT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
+    d
+}
+
+/// The number of nodes, the root included.
+pub fn Doc.count(d: Doc) -> u64 { d.nodes.len() }
+
+/// True when `n` is a valid node index.
+pub fn Doc.has(d: Doc, n: u64) -> bool { n < d.nodes.len() }
+
+/// True when `n` is an element.
+pub fn Doc.is_element(d: Doc, n: u64) -> bool {
+    if n >= d.nodes.len() { return false }
+    d.nodes[n].kind == ELEMENT
+}
+
+/// True when `n` is a text node.
+pub fn Doc.is_text(d: Doc, n: u64) -> bool {
+    if n >= d.nodes.len() { return false }
+    d.nodes[n].kind == TEXT
+}
+
+/// The lowercased tag of `n`, empty for text and for the root.
+pub fn Doc.tag_of(d: Doc, n: u64) -> str {
+    if n >= d.nodes.len() { return "" }
+    d.nodes[n].tag.clone()
+}
+
+/// The text of a text node, empty otherwise.
+pub fn Doc.own_text(d: Doc, n: u64) -> str {
+    if n >= d.nodes.len() { return "" }
+    d.nodes[n].text.clone()
+}
+
+/// The value of attribute `name` of `n`, empty when it has none.
+pub fn Doc.attr(d: Doc, n: u64, name: str) -> str {
+    if n >= d.nodes.len() { return "" }
+    for a in d.nodes[n].attrs {
+        if a.0 == name { return a.1.clone() }
+    }
+    ""
+}
+
+/// True when `n` carries the attribute `name`, whatever its value.
+pub fn Doc.has_attr(d: Doc, n: u64, name: str) -> bool {
+    if n >= d.nodes.len() { return false }
+    for a in d.nodes[n].attrs {
+        if a.0 == name { return true }
+    }
+    false
+}
+
+/// Every attribute of `n`, in order.
+pub fn Doc.attrs_of(d: Doc, n: u64) -> Vec<(str, str)> {
+    if n >= d.nodes.len() { return Vec.new() }
+    d.nodes[n].attrs.clone()
+}
+
+/// The parent of `n`, -1 for the root and for a bad index.
+pub fn Doc.parent_of(d: Doc, n: u64) -> i64 {
+    if n >= d.nodes.len() { return -1 }
+    d.nodes[n].parent
+}
+
+/// How many children `n` has.
+pub fn Doc.child_count(d: Doc, n: u64) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    d.nodes[n].children.len()
+}
+
+/// The k-th child of `n`, 0 when there is none or the index is bad.
+pub fn Doc.child(d: Doc, n: u64, k: u64) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    let ch = d.nodes[n].children
+    if k >= ch.len() { return 0 }
+    ch[k]
+}
+
+/// Every child of `n`, in order.
+pub fn Doc.children_of(d: Doc, n: u64) -> Vec<u64> {
+    if n >= d.nodes.len() { return Vec.new() }
+    d.nodes[n].children.clone()
+}
+
+/// The text of `n` and of every node below it, in order, cut at MAX_TEXT.
+pub fn Doc.text_of(d: Doc, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<u64> = Vec.new()
+    if n < d.nodes.len() { stack.push(n) }
+    while stack.len() > 0 && out.len() < MAX_TEXT {
+        let cur = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if cur >= d.nodes.len() { continue }
+        let node = d.nodes[cur]
+        if node.kind == TEXT {
+            out.push_str(node.text)
+        } else {
+            // Push the children back to front so they come out in order.
+            for k in 0..node.children.len() {
+                stack.push(node.children[node.children.len() - 1 - k])
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// How deep `n` sits below the root: 0 for the root itself. A cycle or a bad
+/// index stops the walk, so the answer is always a plain count.
+pub fn Doc.depth_of(d: Doc, n: u64) -> u64 {
+    let depth: u64 = 0
+    let cur: i64 = n.to_i64()
+    let seen: u64 = 0
+    while cur > 0 && seen < MAX_DEPTH + 1 {
+        let u = cur.to_u64()
+        if u >= d.nodes.len() { break }
+        depth += 1
+        seen += 1
+        cur = d.nodes[u].parent
+    }
+    depth
+}
+
+/// Creates an element `tag` with no parent and returns its index, or 0 when
+/// the document is full.
+pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
+    if d.nodes.len() >= MAX_NODES { return 0 }
+    d.nodes.push(Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
+    d.nodes.len() - 1
+}
+
+/// Creates a text node and returns its index, or 0 when the document is full.
+pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
+    if d.nodes.len() >= MAX_NODES { return 0 }
+    let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
+    d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t.clone() })
+    d.nodes.len() - 1
+}
+
+/// Moves `child` to the end of `parent`'s children. A child already in the
+/// tree moves; the root, a bad index and a node inside itself do nothing.
+pub fn Doc.append(mut d: Doc, parent: u64, child: u64) {
+    if parent >= d.nodes.len() || child >= d.nodes.len() || child == parent { return }
+    if !d.is_element(parent) { return }
+    // A node cannot become its own ancestor.
+    let cur: i64 = child.to_i64()
+    while cur >= 0 {
+        let u = cur.to_u64()
+        if u == parent { return }
+        cur = d.nodes[u].parent
+    }
+    // Take it out of its old parent first.
+    let old = d.nodes[child].parent
+    if old >= 0 {
+        let oc = d.nodes[old.to_u64()].children
+        let kept: Vec<u64> = Vec.new()
+        for c in oc { if c != child { kept.push(c) } }
+        d.nodes[old.to_u64()].children = kept
+    }
+    d.nodes[child].parent = parent.to_i64()
+    d.nodes[parent].children.push(child)
+}
+
+/// Inserts `child` into `parent` at `pos`, past the end when pos is too big.
+pub fn Doc.insert_at(mut d: Doc, parent: u64, pos: u64, child: u64) {
+    if parent >= d.nodes.len() || child >= d.nodes.len() || child == parent { return }
+    if !d.is_element(parent) { return }
+    let cur: i64 = child.to_i64()
+    while cur >= 0 {
+        let u = cur.to_u64()
+        if u == parent { return }
+        cur = d.nodes[u].parent
+    }
+    let old = d.nodes[child].parent
+    if old >= 0 {
+        let oc = d.nodes[old.to_u64()].children
+        let kept: Vec<u64> = Vec.new()
+        for c in oc { if c != child { kept.push(c) } }
+        d.nodes[old.to_u64()].children = kept
+    }
+    d.nodes[child].parent = parent.to_i64()
+    let ch = d.nodes[parent].children
+    let p = if pos > ch.len() { ch.len() } else { pos }
+    // Push then shift the tail one place up.
+    d.nodes[parent].children.push(child)
+    let n = d.nodes[parent].children.len()
+    let k = n - 1
+    while k > p {
+        let v = d.nodes[parent].children[k - 1]
+        d.nodes[parent].children[k] = v
+        k -= 1
+    }
+    d.nodes[parent].children[p] = child
+}
+
+/// Detaches `n` from its parent; the node and its subtree stay in the document
+/// but hang from nothing, so a later append can place them again.
+pub fn Doc.remove(mut d: Doc, n: u64) {
+    if n >= d.nodes.len() || n == 0 { return }
+    let old = d.nodes[n].parent
+    if old < 0 { return }
+    let oc = d.nodes[old.to_u64()].children
+    let kept: Vec<u64> = Vec.new()
+    for c in oc { if c != n { kept.push(c) } }
+    d.nodes[old.to_u64()].children = kept
+    d.nodes[n].parent = -1
+}
+
+/// Sets attribute `name` of `n` to `value`; the first occurrence wins, as the
+/// parser keeps it. More attributes than the cap are dropped.
+pub fn Doc.set_attribute(mut d: Doc, n: u64, name: str, value: str) {
+    if n >= d.nodes.len() || !d.is_element(n) { return }
+    let at = d.nodes[n].attrs.len()
+    for k in 0..at {
+        if d.nodes[n].attrs[k].0 == name {
+            d.nodes[n].attrs[k].1 = value.clone()
+            return
+        }
+    }
+    if at < MAX_ATTRS { d.nodes[n].attrs.push((name.clone(), value.clone())) }
+}
+
+/// Replaces the children of `n` with the one text node `text`.
+pub fn Doc.set_text(mut d: Doc, n: u64, text: str) {
+    if n >= d.nodes.len() || !d.is_element(n) { return }
+    let old = d.nodes[n].children
+    for c in old {
+        if c < d.nodes.len() { d.nodes[c].parent = -1 }
+    }
+    d.nodes[n].children = Vec.new()
+    if text.len() > 0 {
+        let t = d.create_text(text)
+        if t > 0 { d.append(n, t) }
+    }
+}
+
+/// The first element with id `id`, in document order; 0 when there is none.
+pub fn Doc.find_id(d: Doc, id: str) -> u64 {
+    for i in 0..d.nodes.len() {
+        let node = d.nodes[i]
+        if node.kind != ELEMENT { continue }
+        for a in node.attrs {
+            if a.0 == "id" && a.1 == id { return i }
+        }
+    }
+    0
+}
+
+/// Every element with tag `tag`, in document order.
+pub fn Doc.find_tags(d: Doc, tag: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == ELEMENT && d.nodes[i].tag == tag { out.push(i) }
+    }
+    out
+}
+
+/// Every element whose class list holds `cls`, in document order.
+pub fn Doc.find_class(d: Doc, cls: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..d.nodes.len() {
+        let node = d.nodes[i]
+        if node.kind != ELEMENT { continue }
+        for a in node.attrs {
+            if a.0 == "class" && bloodos.css.class_has(a.1, cls) { out.push(i); break }
+        }
+    }
+    out
+}
+
+/// Every element `sel` matches -- a selector list of `tag`, `.class`, `#id`,
+/// `*` steps joined by white space or `>` -- in document order.
+pub fn Doc.query(d: Doc, sel: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for s in bloodos.css.parse_selectors(sel) {
+        for i in 0..d.nodes.len() {
+            let node = d.nodes[i]
+            if node.kind != ELEMENT { continue }
+            // The ancestors from the outermost in, as the sheet matcher reads them.
+            let up: Vec<(str, str, str)> = Vec.new()
+            let cur: i64 = node.parent
+            while cur > 0 && cur.to_u64() < d.nodes.len() {
+                let an = d.nodes[cur.to_u64()]
+                up.push((an.tag.clone(), attr_of(an, "class"), attr_of(an, "id")))
+                cur = an.parent
+            }
+            let anc: Vec<(str, str, str)> = Vec.new()
+            for k in 0..up.len() { anc.push(up[up.len() - 1 - k].clone()) }
+            if bloodos.css.sel_matches(s, node.tag.clone(), attr_of(node, "class"), attr_of(node, "id"), anc.view_of()) {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The value of attribute `name` of `node`, empty when it has none.
+priv fn attr_of(node: Node, name: str) -> str {
+    for a in node.attrs {
+        if a.0 == name { return a.1.clone() }
+    }
+    ""
+}

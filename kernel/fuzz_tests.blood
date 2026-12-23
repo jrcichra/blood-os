@@ -1,0 +1,126 @@
+namespace bloodos.html
+
+// Damaged and hostile pages: none may stop the machine or take long. Every
+// test makes its pages from a fixed seed, so a failure can be repeated.
+
+priv fn next(mut s: u64, n: u64) -> u64 {
+    s ^= (s << 13) & 0xFFFFFFFFFFFFFFFF
+    s ^= s >> 7
+    s ^= (s << 17) & 0xFFFFFFFFFFFFFFFF
+    if n == 0 { 0 } else { s % n }
+}
+
+priv fn pick(mut s: u64, l: Vec<str>) -> str { let k = next(mut s, l.len()); l[k].clone() }
+
+priv fn a_len(mut s: u64) -> str {
+    let units = "px px px em % % rem vw vh pt fr ch q".split(" ")
+    match next(mut s, 12) {
+        0 => "auto", 1 => "0", 2 => "-5px", 3 => "99999999999px", 4 => "calc(100% - ${next(mut s, 300)}px)", 5 => "min(50%, ${next(mut s, 900)}px)",
+        6 => "inherit", 7 => "max-content", 8 => "0.05px",
+        _ => "${next(mut s, 200)}${pick(mut s, units)}",
+    }
+}
+
+priv fn a_decl(mut s: u64) -> str {
+    let lens = "width height min-width max-width min-height max-height margin padding margin-left margin-top padding-top top left right bottom inset gap row-gap font-size line-height flex-basis text-indent border-spacing border-width".split(" ")
+    let words = "display:block display:inline display:inline-block display:flex display:inline-flex display:grid display:table display:table-row display:table-cell display:table-caption display:contents display:flow-root display:none position:relative position:absolute position:fixed position:static float:left float:right clear:both overflow:hidden overflow:auto flex-direction:column flex-direction:row-reverse flex-wrap:wrap flex:1 flex:none align-items:center align-self:flex-end justify-content:space-between justify-content:center white-space:nowrap white-space:pre box-sizing:border-box vertical-align:middle vertical-align:top vertical-align:super text-align:center text-align:right order:-3 order:7 visibility:hidden opacity:0 border-collapse:collapse caption-side:bottom font:inherit grid-auto-flow:column font-weight:bold justify-items:center".split(" ")
+    match next(mut s, 10) {
+        0 => "grid-template-columns:${pick(mut s, "1fr;1fr 2fr;repeat(3,1fr);repeat(auto-fill,minmax(50px,1fr));repeat(99999,1px);minmax(0,1fr) 40px;min-content auto;100px 20%;[a] 1fr [b".split(";"))}",
+        1 => "grid-area:${pick(mut s, "a;b;c;1/1/3/4;2 / 9999;-1/-1/-5/-9;span 3 / span 2;x/y/z/w;/".split(";"))}",
+        2 => "grid-column:${pick(mut s, "1/3;span 99999;-1;5;3/1;a;0;1/-1".split(";"))}",
+        3 => "grid-template-areas:'a b' 'c c'",
+        4 => "border:${a_len(mut s)} solid red",
+        5 | 6 | 7 => "${pick(mut s, lens)}:${a_len(mut s)}",
+        _ => pick(mut s, words),
+    }
+}
+
+priv fn a_style(mut s: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..next(mut s, 6) { out.push_str(a_decl(mut s)); out.push_byte(';') }
+    out.to_str() ?? ""
+}
+
+priv fn a_page(mut s: u64) -> Vec<u8> {
+    let tags = "div div div p span span b i a ul li table tr td th tbody caption h1 pre br img input button select textarea form center blockquote dl dd sup figure label section nav hr".split(" ")
+    let sels = "div p,span .a .b.c #x *  ul>li p+p h1~p :first-child li:nth-child(2n+1) :not(.a) td:last-child [href] a:hover div::before .a::after :is(p,div) div>:only-child :nth-last-child(-n+2) p::before,td a[href^='x']".split(" ")
+    let out = std.bytes.Bytes.new()
+    if next(mut s, 2) == 0 { out.push_str("<!doctype html>") }
+    out.push_str("<style>")
+    for _ in 0..next(mut s, 9) {
+        if next(mut s, 6) == 0 { out.push_str("@media (max-width:${next(mut s, 900)}px){") }
+        out.push_str(pick(mut s, sels))
+        out.push_str("{${a_style(mut s)}content:'x\\201C';--v:${a_len(mut s)};width:var(--v)}")
+        if next(mut s, 6) == 0 { out.push_str("}") }
+    }
+    out.push_str("</style>")
+    for _ in 0..next(mut s, 60) + 3 {
+        match next(mut s, 5) {
+            0 | 1 | 2 => out.push_str("<${pick(mut s, tags)} class='${pick(mut s, "a b c a_b".split(" "))}' colspan=${next(mut s, 400)} rowspan=${next(mut s, 9)} width=${a_len(mut s)} height=${next(mut s, 99)} href=x style=\"${a_style(mut s)}\">"),
+            3 => out.push_str("</${pick(mut s, tags)}>"),
+            _ => out.push_str(pick(mut s, "word;two words ;é ü 漢字;averyveryveryveryveryveryveryverylongword; ;\n;x&nbsp;y&hellip;".split(";"))),
+        }
+    }
+    let v: Vec<u8> = Vec.new()
+    for c in out.view_of() { v.push(c) }
+    // Now and then a byte is wrong, or the end is missing.
+    if v.len() > 0 && next(mut s, 3) == 0 { for _ in 0..next(mut s, 5) { let k = next(mut s, v.len()); v[k] = next(mut s, 256).to_u8() } }
+    if v.len() > 0 && next(mut s, 4) == 0 { let k = next(mut s, v.len()); v.truncate(k) }
+    v
+}
+
+priv fn many(seed: u64, n: u64) needs { std.sys.Fs } {
+    let s = seed
+    let sans = ref_face("vendor/fonts/sans-regular.ttf")
+    let fonts = Fonts { sans: sans, mono: .None }
+    for i in 0..n {
+        let page = a_page(mut s)
+        let w = match next(mut s, 4) { 0 => 1i64, 1 => 160, 2 => 688, _ => next(mut s, 3000).to_i64() }
+        if i % 8 == 0 { let _ = render_with(page.view_of(), w, Vec.new()) }
+        else { let _ = render_fonts(page.view_of(), w, Vec.new(), fonts.clone(), 700) }
+    }
+}
+
+test "fuzz: damaged pages, first part" { provide { std.sys.Host } { many(0x9E3779B97F4A7C15, 1000) } }
+test "fuzz: damaged pages, second part" { provide { std.sys.Host } { many(0x2545F4914F6CDD1D, 1000) } }
+test "fuzz: damaged pages, third part" { provide { std.sys.Host } { many(0xD1342543DE82EF95, 1000) } }
+
+priv fn often(a: str, n: u64, b: str) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    for _ in 0..n { o.push_str(a) }
+    o.push_str(b)
+    std.bytes.of_str(o.to_str() ?? "")
+}
+
+test "hostile pages stay quick" {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        let slow = false
+        let all: Vec<(str, Vec<u8>)> = Vec.new()
+        all.push(("deep div", often("<div>", 5000, "x")))
+        all.push(("deep flex", often("<div style='display:flex'>", 3000, "x")))
+        all.push(("deep grid", often("<div style='display:grid'>", 3000, "x")))
+        all.push(("deep table", often("<table><tr><td>", 3000, "x")))
+        all.push(("deep float", often("<div style='float:left;padding:1px'>", 3000, "x")))
+        all.push(("deep inline-block", often("<div style='display:inline-block'>", 3000, "x")))
+        all.push(("deep vars", often("<div style='--a:var(--a)var(--b);--b:var(--a)var(--a)'>", 2000, "x")))
+        all.push(("many floats", often("<div style='float:left;width:9px;height:9px'></div>", 9000, "x")))
+        all.push(("many items", often("<b>x</b>", 60000, "")))
+        all.push(("grid spans", often("<i style='grid-area:span 64/span 64'>x</i>", 5000, "")))
+        all.push(("wide rows", often("<td colspan=200 rowspan=1000>x", 9000, "")))
+        all.push(("absolute", often("<div style='position:absolute;right:1%'>x</div>", 9000, "")))
+        all.push(("siblings", often("<p>x", 9000, "<style>p~p~p~p{color:red}p+p+p{color:blue}:nth-child(3n){top:1px}:nth-last-child(7){top:0}</style>")))
+        all.push(("selectors", often("<div class=a>", 200, "<style>.a .a .a .a .a .a .a .a .b .a{color:red}</style>")))
+        for c in all {
+            let head = std.bytes.of_str(if c.0 == "grid spans" { "<!doctype html><div style='display:grid'>" } else { "<!doctype html>" })
+            for x in c.1 { head.push(x) }
+            let t0 = std.sys.Clock.now()
+            let p = render(head.view_of(), 688)
+            let ms = (std.sys.Clock.now() - t0) / 1000000
+            out.push_str("${c.0}: ${ms} ms, ${p.items.len()} words\n")
+            if ms > 3000 { slow = true }
+        }
+        std.sys.Fs.write("build/hostile.txt", std.bytes.of_str(out.to_str() ?? ""))?
+        assert !slow
+    }
+}
