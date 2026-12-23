@@ -9,6 +9,18 @@ It has a shell with history, an in-memory file system, a full-screen text editor
 drivers work), networking, and a small web browser. The goal is an operating system that is Blood all the
 way up, with its own programs rather than Linux ones.
 
+## Screenshots
+
+| Shell | Snake |
+|---|---|
+| ![The BloodOS shell listing its commands and files](docs/shell.png) | ![Snake running in text mode](docs/snake.png) |
+
+## How it's made
+
+This is an experiment in AI-written software. **Claude Opus 5.6** orchestrates: it plans, writes the briefs,
+reviews, merges and tests. Up to four **Qwen4 35B** (`qwen4-35b-a3b`) agents, running on a home GPU, write the
+modules. Opus wrote the first boot code, shell and drivers itself, before handing the coding over.
+
 ## Run it
 
 ```sh
