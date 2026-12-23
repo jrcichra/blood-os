@@ -1,0 +1,1642 @@
+/// Tests for the network stack: a fake peer parses our frames and answers them.
+namespace bloodos.net
+
+const T_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2]
+const T_PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 3]
+const T_IP: u32 = 0x0A00_010A // 10.0.1.10
+const T_PEER_IP: u32 = 0x0A00_0114 // 10.0.1.20
+const T_MASK: u32 = 0xFFFF_FF00
+const T_GW: u32 = 0x0A00_0101 // 10.0.1.1
+const T_DNS: u32 = 0x0A00_0133 // 10.0.1.51
+const T_OFFER_IP: u32 = 0x0A00_0164 // 10.0.1.100
+const T_SERVER: u32 = 0x0A00_0102 // 10.0.1.2, the DHCP server identifier
+const T_ONLINK2: u32 = 0x0A00_0163 // 10.0.1.99, on our subnet and never cached
+const T_REMOTE: u32 = 0x0A00_0205 // 10.0.2.5, off our subnet
+
+// --- byte helpers for the fake peer ---
+
+@overflow(wrap)
+priv fn t_wadd(a: u32, b: u32) -> u32 { a + b }
+
+priv fn t_cksum(v: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        let w = ((v[i].to_u16()) << 8) | v[i + 1].to_u16()
+        sum += w.to_u64()
+        i += 2
+    }
+    if i < v.len() { sum += v[i].to_u64() << 8 }
+    while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+    (0xFFFF ^ sum).to_u16()
+}
+
+priv fn t_push16(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+priv fn t_push32(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24).to_u8())
+    v.push((x >> 16).to_u8())
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+/// Reads a big-endian u16; out of range reads as zero.
+priv fn t_rd16(v: [u8], off: u64) -> u16 {
+    if off + 2 > v.len() { return 0 }
+    (v[off].to_u16() << 8) | v[off + 1].to_u16()
+}
+
+/// Reads a big-endian u32; out of range reads as zero.
+priv fn t_rd32(v: [u8], off: u64) -> u32 {
+    if off + 4 > v.len() { return 0 }
+    (v[off].to_u32() << 24) | (v[off + 1].to_u32() << 16) | (v[off + 2].to_u32() << 8) | v[off + 3].to_u32()
+}
+
+// --- frame builders for the fake peer ---
+
+priv fn t_eth(dst: [u8; 6], src: [u8; 6], type_: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..6 { v.push(dst[i]) }
+    for i in 0..6 { v.push(src[i]) }
+    t_push16(mut v, type_)
+    for b in payload { v.push(b) }
+    v
+}
+
+/// Builds an IPv4 packet with a correct header checksum.
+priv fn t_ipv4(src: u32, dst: u32, proto: u8, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(0x45)
+    v.push(0)
+    t_push16(mut v, (20 + payload.len()).to_u16())
+    t_push16(mut v, 0)
+    t_push16(mut v, 0x4000)
+    v.push(64)
+    v.push(proto)
+    t_push16(mut v, 0)
+    t_push32(mut v, src)
+    t_push32(mut v, dst)
+    let c = t_cksum(v.view_of())
+    v[10] = (c >> 8).to_u8()
+    v[11] = c.to_u8()
+    for b in payload { v.push(b) }
+    v
+}
+
+priv fn t_udp(sport: u16, dport: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    t_push16(mut v, sport)
+    t_push16(mut v, dport)
+    t_push16(mut v, (8 + payload.len()).to_u16())
+    t_push16(mut v, 0)
+    for b in payload { v.push(b) }
+    v
+}
+
+/// Builds an ICMP message with a correct checksum.
+priv fn t_icmp(type_: u8, code: u8, id: u16, seq: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(type_)
+    v.push(code)
+    t_push16(mut v, 0)
+    t_push16(mut v, id)
+    t_push16(mut v, seq)
+    for b in payload { v.push(b) }
+    let c = t_cksum(v.view_of())
+    v[2] = (c >> 8).to_u8()
+    v[3] = c.to_u8()
+    v
+}
+
+/// Builds a full TCP segment frame with a correct checksum, for the peer to send us.
+priv fn t_tcp_seg_win(src: u32, dst: u32, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, window: u16, payload: [u8]) -> Vec<u8> {
+    let seg: Vec<u8> = Vec.new()
+    t_push16(mut seg, sport)
+    t_push16(mut seg, dport)
+    t_push32(mut seg, seq)
+    t_push32(mut seg, ack)
+    seg.push(0x50)
+    seg.push(flags)
+    t_push16(mut seg, window)
+    t_push16(mut seg, 0)
+    t_push16(mut seg, 0)
+    for b in payload { seg.push(b) }
+    let cs: Vec<u8> = Vec.new()
+    t_push32(mut cs, src)
+    t_push32(mut cs, dst)
+    cs.push(0)
+    cs.push(6)
+    t_push16(mut cs, (20 + payload.len()).to_u16())
+    for b in seg.view_of() { cs.push(b) }
+    let c = t_cksum(cs.view_of())
+    seg[16] = (c >> 8).to_u8()
+    seg[17] = c.to_u8()
+    t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(src, dst, 6, seg.view_of()).view_of())
+}
+
+priv fn t_tcp_seg(src: u32, dst: u32, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: [u8]) -> Vec<u8> {
+    t_tcp_seg_win(src, dst, sport, dport, seq, ack, flags, 32768, payload)
+}
+
+/// Parses a TCP segment out of one of our frames: (sport, dport, seq, ack, flags, payload offset).
+priv fn t_tcp_parse(frame: [u8]) -> Option<(u16, u16, u32, u32, u8, u64)> {
+    if frame.len() < 54 { return .None }
+    if t_rd16(frame, 12) != 0x0800 { return .None }
+    let ihl = (frame[14] & 0x0F).to_u64()
+    let hdrlen = ihl * 4
+    let tcp_off = 14 + hdrlen
+    if frame.len() < tcp_off + 20 { return .None }
+    let sport = t_rd16(frame, tcp_off)
+    let dport = t_rd16(frame, tcp_off + 2)
+    let seq = t_rd32(frame, tcp_off + 4)
+    let ack = t_rd32(frame, tcp_off + 8)
+    let doff = (frame[tcp_off + 12] >> 4).to_u64()
+    let flags = frame[tcp_off + 13]
+    .Some((sport, dport, seq, ack, flags, tcp_off + doff * 4))
+}
+
+// --- DNS helpers ---
+
+/// The label encoding of a DNS name, root included.
+priv fn t_dns_name_enc(name: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let parts = name.split(".")
+    for p in parts {
+        out.push(p.len().to_u8())
+        for i in 0..p.len() { out.push(p.byte(i)) }
+    }
+    out.push(0)
+    out
+}
+
+/// Builds a DNS response message: header, the question, then the answer records.
+priv fn t_dns_build_g(id: u16, flags: u16, qname: [u8], records: Vec<(Vec<u8>, u16, Vec<u8>)>) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    t_push16(mut p, id)
+    t_push16(mut p, flags)
+    t_push16(mut p, 1)
+    t_push16(mut p, records.len().to_u16())
+    t_push16(mut p, 0)
+    t_push16(mut p, 0)
+    for b in qname { p.push(b) }
+    t_push16(mut p, 1)
+    t_push16(mut p, 1)
+    for r in records {
+        for b in r.0 { p.push(b) }
+        t_push16(mut p, r.1)
+        t_push16(mut p, 1)
+        t_push32(mut p, 300)
+        t_push16(mut p, r.2.len().to_u16())
+        for b in r.2 { p.push(b) }
+    }
+    p
+}
+
+priv fn t_dns_build(id: u16, qname: [u8], records: Vec<(Vec<u8>, u16, Vec<u8>)>) -> Vec<u8> {
+    t_dns_build_g(id, 0x8180, qname, records)
+}
+
+/// Extracts (id, source port, question name bytes) from one of our DNS queries.
+priv fn t_dns_query(frame: [u8]) -> Option<(u16, u16, Vec<u8>)> {
+    if frame.len() < 66 { return .None }
+    if t_rd16(frame, 12) != 0x0800 { return .None }
+    let sport = t_rd16(frame, 34)
+    let id = t_rd16(frame, 42)
+    let pos: u64 = 54
+    let end: u64 = 54
+    while pos < frame.len() {
+        let l = frame[pos].to_u64()
+        if l == 0 { end = pos + 1; break }
+        if (l & 0xC0) != 0 { return .None }
+        if pos + 1 + l > frame.len() { return .None }
+        pos += 1 + l
+    }
+    if end == 54 { return .None }
+    let qn: Vec<u8> = Vec.new()
+    for b in frame[54..end] { qn.push(b) }
+    .Some((id, sport, qn))
+}
+
+/// Wraps a DNS message into a full response frame from the DNS server to us.
+priv fn t_dns_wrap_src(src: u32, sport: u16, msg: [u8]) -> Vec<u8> {
+    let udp = t_udp(53, sport, msg)
+    let ip = t_ipv4(src, T_IP, 17, udp.view_of())
+    t_eth(T_MAC, T_PEER_MAC, 0x0800, ip.view_of())
+}
+
+priv fn t_dns_wrap(sport: u16, msg: [u8]) -> Vec<u8> {
+    t_dns_wrap_src(T_DNS, sport, msg)
+}
+
+/// An ARP reply frame from `from_ip`/`from_mac` to `to_mac`, answering for `target_ip`.
+priv fn t_arp_reply_frame(from_ip: u32, from_mac: [u8; 6], target_ip: u32, to_mac: [u8; 6]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    t_push16(mut p, 1)
+    t_push16(mut p, 0x0800)
+    p.push(6)
+    p.push(4)
+    t_push16(mut p, 2)
+    for i in 0..6 { p.push(from_mac[i]) }
+    t_push32(mut p, from_ip)
+    for i in 0..6 { p.push(to_mac[i]) }
+    t_push32(mut p, target_ip)
+    t_eth(to_mac, from_mac, 0x0806, p.view_of())
+}
+
+/// An ARP request from the peer asking who has `tpa`, claiming `spa`.
+priv fn t_arp_request_frame(spa: u32, tpa: u32) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    t_push16(mut p, 1)
+    t_push16(mut p, 0x0800)
+    p.push(6)
+    p.push(4)
+    t_push16(mut p, 1)
+    for i in 0..6 { p.push(T_PEER_MAC[i]) }
+    t_push32(mut p, spa)
+    for i in 0..6 { p.push(T_MAC[i]) }
+    t_push32(mut p, tpa)
+    t_eth(T_MAC, T_PEER_MAC, 0x0806, p.view_of())
+}
+
+/// Sets up a Net with one DNS query in flight; returns (net, id, sport, qname).
+priv fn t_dns_setup(seed: u64) -> (Net, u16, u16, Vec<u8>) {
+    let n = Net.new(T_MAC, seed)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    n.lookup("www.example.com", 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let reply = t_arp_answer(T_MAC, T_DNS, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let q = t_dns_query(frames[0].view_of()) ?? (0, 0, Vec.new())
+    (n, q.0, q.1, q.2)
+}
+
+// --- DHCP helpers ---
+
+/// Builds a DHCP reply (offer or ack) for `xid`, addressed to our MAC.
+priv fn t_dhcp_reply(our_mac: [u8; 6], xid: u32, yiaddr: u32, msg_type: u8) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    p.push(2)
+    p.push(1)
+    p.push(6)
+    p.push(0)
+    t_push32(mut p, xid)
+    t_push16(mut p, 0) // secs
+    t_push16(mut p, 0) // flags
+    for i in 0..4 { p.push(0) } // ciaddr
+    t_push32(mut p, yiaddr)
+    for i in 0..8 { p.push(0) } // siaddr, giaddr
+    for i in 0..6 { p.push(our_mac[i]) }
+    for i in 0..10 { p.push(0) }
+    for i in 0..64 { p.push(0) }
+    for i in 0..128 { p.push(0) }
+    p.push(0x63)
+    p.push(0x82)
+    p.push(0x53)
+    p.push(0x63)
+    p.push(53)
+    p.push(1)
+    p.push(msg_type)
+    p.push(54) // server identifier
+    p.push(4)
+    t_push32(mut p, T_SERVER)
+    p.push(1)
+    p.push(4)
+    t_push32(mut p, T_MASK)
+    p.push(3)
+    p.push(4)
+    t_push32(mut p, T_GW)
+    p.push(6)
+    p.push(4)
+    t_push32(mut p, T_DNS)
+    p.push(255)
+    let udp = t_udp(67, 68, p.view_of())
+    let ip = t_ipv4(0, 0xFFFF_FFFF, 17, udp.view_of())
+    t_eth([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], T_PEER_MAC, 0x0800, ip.view_of())
+}
+
+/// The fake DHCP server: answers our discover with an offer and our request with an ack.
+priv fn t_dhcp_server(our_mac: [u8; 6], frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 286 { return .None }
+    if t_rd16(frame, 12) != 0x0800 { return .None }
+    if t_rd16(frame, 34) != 68 { return .None }
+    let xid = t_rd32(frame, 46)
+    let pos: u64 = 282
+    let msg_type: u8 = 0
+    while pos < frame.len() {
+        let opt = frame[pos]
+        if opt == 255 { break }
+        if opt == 0 { pos += 1; continue }
+        if pos + 2 > frame.len() { return .None }
+        let olen = frame[pos + 1].to_u64()
+        if opt == 53 && olen >= 1 { msg_type = frame[pos + 2] }
+        pos += 2 + olen
+    }
+    if msg_type == 1 { .Some(t_dhcp_reply(our_mac, xid, T_OFFER_IP, 2)) }
+    else if msg_type == 3 { .Some(t_dhcp_reply(our_mac, xid, T_OFFER_IP, 5)) }
+    else { .None }
+}
+
+// --- ARP helper ---
+
+/// Answers one of our ARP requests for `peer_ip` from the peer side.
+priv fn t_arp_answer(our_mac: [u8; 6], peer_ip: u32, frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 42 { return .None }
+    if t_rd16(frame, 12) != 0x0806 { return .None }
+    if t_rd16(frame[14..], 6) != 1 { return .None }
+    let tpa = t_rd32(frame[14..], 24)
+    let sha = [frame[22], frame[23], frame[24], frame[25], frame[26], frame[27]]
+    let spa = t_rd32(frame, 28)
+    let p: Vec<u8> = Vec.new()
+    t_push16(mut p, 1)
+    t_push16(mut p, 0x0800)
+    p.push(6)
+    p.push(4)
+    t_push16(mut p, 2)
+    for i in 0..6 { p.push(T_PEER_MAC[i]) }
+    t_push32(mut p, peer_ip)
+    for i in 0..6 { p.push(sha[i]) }
+    t_push32(mut p, spa)
+    .Some(t_eth(our_mac, T_PEER_MAC, 0x0806, p.view_of()))
+}
+
+/// Connects to the peer, resolves ARP and completes the handshake, advertising `window`.
+/// Returns (connection id, our source port, our initial sequence number).
+priv fn t_handshake_win(mut n: Net, peer_isn: u32, now: u64, window: u16) -> (u64, u16, u32) {
+    let id = n.connect(T_PEER_IP, 80, now)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let arp = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(arp.view_of(), now)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // the first SYN: SYN only, ack zero, and a strictly parsed MSS option
+    let syn = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    let (sport, dport, seq, ack, flags, poff) = syn
+    assert dport == 80
+    assert flags == 0x02 // SYN only: no ACK, no FIN
+    assert ack == 0
+    assert frames[0][34 + 20] == 2 // MSS option kind
+    assert frames[0][34 + 21] == 4 // MSS option length: kind, length and two value bytes
+    assert t_rd16(frames[0].view_of(), 34 + 22) == 1460
+    assert t_rd16(frames[0].view_of(), 34 + 14) == 32768 // receive window
+    let synack = t_tcp_seg_win(T_PEER_IP, T_IP, 80, sport, peer_isn, t_wadd(seq, 1), 0x12, window, [])
+    n.receive(synack.view_of(), now)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert n.state(id) == .Open
+    (id, sport, seq)
+}
+
+priv fn t_handshake(mut n: Net, peer_isn: u32, now: u64) -> (u64, u16, u32) {
+    t_handshake_win(mut n, peer_isn, now, 32768)
+}
+
+// --- tests ---
+
+test "ip_text formats host-order addresses" {
+    assert ip_text(0x0A00_010A) == "10.0.1.10"
+    assert ip_text(0) == "0.0.0.0"
+    assert ip_text(0xFFFF_FFFF) == "255.255.255.255"
+    assert ip_text(0x0102_0304) == "1.2.3.4"
+}
+
+test "wrapping sequence arithmetic" {
+    assert wadd(0xFFFF_FFFF, 1) == 0
+    assert wadd(0x8000_0000, 2) == 0x8000_0002
+    assert wsub(0, 1) == 0xFFFF_FFFF
+    assert wsub(5, 5) == 0
+    assert seq_after(1, 0xFFFF_FFFF)
+    assert !seq_after(0, 0x7FFF_FFFF)
+    assert !seq_after(0, 1)
+    assert !seq_after(5, 5)
+    assert !seq_after(0x8000_0000, 0)
+}
+
+test "DHCP discover, offer, request and ack" {
+    let n = Net.new(T_MAC, 42)
+    assert !n.ready()
+    n.dhcp(0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let offer = t_dhcp_server(T_MAC, frames[0].view_of()) ?? Vec.new()
+    assert !offer.is_empty()
+    n.receive(offer.view_of(), 10)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let ack = t_dhcp_server(T_MAC, frames[0].view_of()) ?? Vec.new()
+    assert !ack.is_empty()
+    n.receive(ack.view_of(), 20)
+    assert n.ready()
+    assert n.ip == T_OFFER_IP
+    assert n.mask == T_MASK
+    assert n.gateway == T_GW
+    assert n.dns == T_DNS
+}
+
+test "DHCP retries every two seconds and restarts after four sends" {
+    let n = Net.new(T_MAC, 42)
+    n.dhcp(0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let xid0 = t_rd32(frames[0].view_of(), 46)
+    n.tick(1000)
+    assert n.take_out().len() == 0 // the retry deadline has not arrived
+    n.tick(2000)
+    let frames = n.take_out()
+    assert frames.len() == 1 // retry 1
+    assert t_rd32(frames[0].view_of(), 46) == xid0 // same transaction
+    n.tick(4000)
+    assert n.take_out().len() == 1 // retry 2
+    n.tick(6000)
+    assert n.take_out().len() == 1 // retry 3: four sends in all
+    n.tick(7000)
+    assert n.take_out().len() == 0 // the deadline moved with each send
+    n.tick(8000)
+    let frames = n.take_out()
+    assert frames.len() == 1 // four unanswered sends: back to discover
+    assert t_rd32(frames[0].view_of(), 46) != xid0 // a fresh transaction id
+    // a malformed offer does nothing
+    let bad = t_eth([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], T_PEER_MAC, 0x0800, t_ipv4(0, 0xFFFF_FFFF, 17, t_udp(67, 68, []).view_of()).view_of())
+    n.receive(bad.view_of(), 9000)
+    assert n.take_out().len() == 0
+}
+
+test "a DHCP NAK restarts the exchange" {
+    let n = Net.new(T_MAC, 43)
+    n.dhcp(0)
+    let frames = n.take_out()
+    let xid0 = t_rd32(frames[0].view_of(), 46)
+    let nak = t_dhcp_reply(T_MAC, xid0, 0, 6)
+    n.receive(nak.view_of(), 10)
+    let frames = n.take_out()
+    assert frames.len() == 1 // a fresh discover
+    assert t_rd32(frames[0].view_of(), 46) != xid0
+    assert !n.ready()
+}
+
+test "ping, pong and answering incoming pings" {
+    let n = Net.new(T_MAC, 31)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.ping(T_PEER_IP, 100)
+    let frames = n.take_out()
+    assert frames.len() == 1 // ARP request first
+    let reply = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 100)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the echo request
+    let id = t_rd16(frames[0].view_of(), 38) // icmp id at eth+ip+4
+    let payload: Vec<u8> = Vec.new()
+    let resp = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(0, 0, id, 1, payload.view_of()).view_of()).view_of())
+    n.receive(resp.view_of(), 150)
+    assert n.pong() == .Some(50)
+    // now the peer pings us: the cache is warm, so the reply goes straight out
+    let req = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 0x1234, 7, payload.view_of()).view_of()).view_of())
+    n.receive(req.view_of(), 200)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert frames[0][34] == 0 // echo reply type
+    assert t_rd16(frames[0].view_of(), 38) == 0x1234 // same id
+}
+// --- more test helpers ---
+
+priv fn t_bytes(s: str) -> Vec<u8> {
+    let r: Vec<u8> = Vec.new()
+    for i in 0..s.len() { r.push(s.byte(i)) }
+    r
+}
+
+priv fn t_eq_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "empty state and unknown ids" {
+    let n = Net.new(T_MAC, 1)
+    assert n.lookup_result().is_none()
+    assert n.pong().is_none()
+    assert !n.ready()
+    assert n.state(999) == .Failed
+    let none: Vec<u8> = Vec.new()
+    n.send(999, none.view_of(), 0)
+    assert n.recv(999).len() == 0
+    n.close(999, 0)
+    assert n.state(999) == .Failed
+    let id1 = n.connect(T_PEER_IP, 80, 0)
+    let id2 = n.connect(T_PEER_IP, 81, 0)
+    assert id1 != id2
+}
+
+test "off-subnet traffic goes to the gateway" {
+    let n = Net.new(T_MAC, 61)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.gateway = T_GW
+    n.ping(T_REMOTE, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // the ARP request targets the gateway, not the remote host
+    assert t_rd32(frames[0].view_of()[14..], 24) == T_GW
+    let reply = t_arp_answer(T_MAC, T_GW, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // the echo request still goes to the remote IP, via the gateway's MAC
+    assert t_rd32(frames[0].view_of(), 30) == T_REMOTE
+    assert frames[0][0] == 0x02
+}
+
+test "DNS dotted quads resolve at once" {
+    let n = Net.new(T_MAC, 51)
+    n.lookup("1.2.3.4", 0)
+    assert n.lookup_result() == .Some(.Ok(0x0102_0304))
+    n.lookup("255.255.255.255", 0)
+    assert n.lookup_result() == .Some(.Ok(0xFFFF_FFFF))
+    n.lookup("0.0.0.0", 0)
+    assert n.lookup_result() == .Some(.Ok(0))
+}
+
+test "DNS needs a server and a well-formed name" {
+    let n = Net.new(T_MAC, 52)
+    n.lookup("example.com", 0)
+    assert n.lookup_result() == .Some(.Err("no dns server"))
+    n.dns = T_DNS
+    n.lookup("", 0)
+    assert n.lookup_result() == .Some(.Err("bad name"))
+    n.lookup("a..b", 0)
+    assert n.lookup_result() == .Some(.Err("bad name"))
+    n.lookup("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com", 0) // 62 a's: the label fits, a query starts
+    assert n.lookup_result().is_none()
+    let n2 = Net.new(T_MAC, 53)
+    n2.dns = T_DNS
+    n2.lookup("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.com", 0) // 64: too long
+    assert n2.lookup_result() == .Some(.Err("bad name"))
+}
+
+test "DNS follows a CNAME to an A record" {
+    let n = Net.new(T_MAC, 21)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    n.lookup("www.example.com", 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // ARP for the DNS server
+    let reply = t_arp_answer(T_MAC, T_DNS, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the query
+    let q = t_dns_query(frames[0].view_of()) ?? (0, 0, Vec.new())
+    let (id, sport, qname) = q
+    assert qname.len() > 0
+    let cname = t_dns_name_enc("alias.example.com")
+    let ip_bytes: Vec<u8> = Vec.new()
+    ip_bytes.push(93)
+    ip_bytes.push(184)
+    ip_bytes.push(216)
+    ip_bytes.push(34)
+    let records: Vec<(Vec<u8>, u16, Vec<u8>)> = Vec.new()
+    records.push((qname.clone(), 5, cname.clone()))
+    records.push((cname.clone(), 1, ip_bytes))
+    let msg = t_dns_build(id, qname.view_of(), records)
+    let resp = t_dns_wrap(sport, msg.view_of())
+    n.receive(resp.view_of(), 10)
+    assert n.lookup_result() == .Some(.Ok(0x5DB8_D822))
+    // the query is done: further ticks do nothing
+    n.tick(10000)
+    assert n.take_out().len() == 0
+}
+
+test "DNS gives up on a looping compression pointer" {
+    let n = Net.new(T_MAC, 22)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    n.lookup("www.example.com", 0)
+    let frames = n.take_out()
+    let reply = t_arp_answer(T_MAC, T_DNS, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    let q = t_dns_query(frames[0].view_of()) ?? (0, 0, Vec.new())
+    let (id, sport, qname) = q
+    // a response whose answer owner is a pointer to itself
+    let m: Vec<u8> = Vec.new()
+    t_push16(mut m, id)
+    t_push16(mut m, 0x8180)
+    t_push16(mut m, 1) // one question
+    t_push16(mut m, 1) // one answer
+    t_push16(mut m, 0)
+    t_push16(mut m, 0)
+    for b in qname.view_of() { m.push(b) }
+    t_push16(mut m, 1)
+    t_push16(mut m, 1)
+    let off = 12 + qname.len() + 4
+    m.push(0xC0)
+    m.push(off.to_u8())
+    m.push(0) // trailing byte
+    let resp = t_dns_wrap(sport, m.view_of())
+    n.receive(resp.view_of(), 10)
+    assert n.lookup_result().is_none() // the broken answer changes nothing
+    // no answer arrives: the query retries, then fails
+    n.tick(2000)
+    assert n.take_out().len() == 1 // retry 1
+    n.tick(4000)
+    assert n.take_out().len() == 1 // retry 2
+    n.tick(6000)
+    assert n.take_out().len() == 0
+    let r = n.lookup_result()
+    assert r.is_some()
+    if r is .Some(x) { assert x.is_err() }
+}
+
+test "TCP session with data both ways" {
+    let n = Net.new(T_MAC, 17)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    assert n.state(id) == .Open
+    // the peer sends "hello"
+    let hello = t_bytes("hello")
+    let seg = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x18, hello.view_of())
+    n.receive(seg.view_of(), 10)
+    assert t_eq_bytes(n.recv(id), hello)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the ACK
+    let ackd = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert ackd.3 == 5006 // cumulative ACK of 5001 + 5
+    // we send "world"
+    let world = t_bytes("world")
+    n.send(id, world.view_of(), 20)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let sent = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert sent.2 == t_wadd(isn, 1) // our first data sequence
+    assert (sent.4 & 0x08) != 0 // PSH
+    // the peer acknowledges it
+    let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5006, t_wadd(t_wadd(isn, 1), 5), 0x10, [])
+    n.receive(ack.view_of(), 30)
+    assert n.state(id) == .Open
+    // the peer FINs
+    let fin = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5006, t_wadd(t_wadd(isn, 1), 5), 0x11, [])
+    n.receive(fin.view_of(), 40)
+    assert n.state(id) == .PeerClosed
+    let frames = n.take_out()
+    assert frames.len() == 1 // our ACK of the FIN
+    let a = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a.3 == 5007
+    // closing our side sends a FIN and reaches Closed when it is acked
+    n.close(id, 50)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let f = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert (f.4 & 0x01) != 0
+    let finack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5007, t_wadd(t_wadd(isn, 1), 6), 0x10, [])
+    n.receive(finack.view_of(), 60)
+    assert n.state(id) == .Closed
+    assert n.recv(id).len() == 0
+}
+
+test "a lost SYN is retransmitted with back-off, then fails" {
+    let n = Net.new(T_MAC, 11)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let id = n.connect(T_PEER_IP, 80, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // ARP request
+    let reply = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the SYN
+    assert n.state(id) == .Connecting
+    n.tick(1000)
+    assert n.take_out().len() == 0 // the timer is only armed
+    n.tick(2000)
+    assert n.take_out().len() == 1 // retransmit 1
+    n.tick(4000)
+    assert n.take_out().len() == 1 // retransmit 2
+    n.tick(8000)
+    assert n.take_out().len() == 1 // retransmit 3
+    n.tick(16000)
+    assert n.take_out().len() == 1 // retransmit 4
+    n.tick(32000)
+    assert n.take_out().len() == 1 // retransmit 5: six transmissions in all
+    assert n.state(id) == .Connecting
+    n.tick(64000)
+    assert n.take_out().len() == 0
+    assert n.state(id) == .Failed
+}
+
+test "a lost data segment is retransmitted byte for byte" {
+    let n = Net.new(T_MAC, 12)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let data = t_bytes("ABC")
+    n.send(id, data.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let orig = frames[0].clone()
+    let seg1 = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    // no ACK arrives: the segment times out and is sent again
+    n.tick(1000)
+    assert n.take_out().len() == 0
+    n.tick(2000)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let seg2 = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert seg2.2 == seg1.2 // the same sequence number
+    let p1 = seg1.5
+    let p2 = seg2.5
+    assert orig.len() - p1 == frames[0].len() - p2
+    let same = true
+    for i in 0..orig.len() - p1 {
+        if orig.view_of()[p1 + i] != frames[0].view_of()[p2 + i] { same = false }
+    }
+    assert same
+    // once it is acknowledged, nothing more is retransmitted
+    let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5006, t_wadd(t_wadd(isn, 1), 3), 0x10, [])
+    n.receive(ack.view_of(), 3000)
+    n.tick(20000)
+    assert n.take_out().len() == 0
+}
+
+test "duplicate segments are dropped and re-acked" {
+    let n = Net.new(T_MAC, 13)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let ab = t_bytes("AB")
+    let seg = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x18, ab.view_of())
+    n.receive(seg.view_of(), 0)
+    assert t_eq_bytes(n.recv(id), ab)
+    n.receive(seg.view_of(), 1) // the very same segment again
+    let frames = n.take_out()
+    assert frames.len() == 2 // an ACK for the first and a re-ACK for the duplicate
+    let a = t_tcp_parse(frames[1].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a.3 == 5003 // still expecting the byte after "AB"
+    assert n.recv(id).len() == 0 // the duplicate delivered nothing new
+}
+
+test "out-of-order segments are dropped until the gap fills" {
+    let n = Net.new(T_MAC, 14)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let a = t_bytes("A")
+    let b = t_bytes("B")
+    // "B" arrives first: out of order, dropped and re-acked
+    let segb = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5002, t_wadd(isn, 1), 0x18, b.view_of())
+    n.receive(segb.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let ack = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert ack.3 == 5001 // still waiting for the byte at 5001
+    assert n.recv(id).len() == 0
+    // "A" arrives and is accepted
+    let sega = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x18, a.view_of())
+    n.receive(sega.view_of(), 1)
+    assert t_eq_bytes(n.recv(id), a)
+    // "B" again: now it is in order
+    n.receive(segb.view_of(), 2)
+    assert t_eq_bytes(n.recv(id), b)
+    let frames = n.take_out()
+    assert frames.len() == 2 // ACKs for "A" and for "B"
+}
+
+test "a FIN from the peer ends the read side" {
+    let n = Net.new(T_MAC, 15)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let fin = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x11, [])
+    n.receive(fin.view_of(), 0)
+    assert n.state(id) == .PeerClosed
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let a = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a.3 == 5002 // the ACK covers the FIN byte
+    // data after the FIN is ignored
+    let x = t_bytes("x")
+    let seg = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5002, t_wadd(isn, 1), 0x18, x.view_of())
+    n.receive(seg.view_of(), 1)
+    assert n.take_out().len() == 0
+    assert n.recv(id).len() == 0
+    // closing now sends our FIN, and its ACK closes the connection
+    n.close(id, 2)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let f = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert (f.4 & 0x01) != 0
+    let finack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5002, t_wadd(isn, 2), 0x10, [])
+    n.receive(finack.view_of(), 3)
+    assert n.state(id) == .Closed
+}
+
+test "RST fails the connection when it fits the state" {
+    let n = Net.new(T_MAC, 16)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    // an RST out of window is ignored
+    let rst0 = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 0, 0, 0x04, [])
+    n.receive(rst0.view_of(), 0)
+    assert n.state(id) == .Open
+    assert n.take_out().len() == 0
+    // an RST in window kills the connection
+    let rst = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, 0, 0x04, [])
+    n.receive(rst.view_of(), 1)
+    assert n.state(id) == .Failed
+    // a connection that never opened: an RST must acknowledge our SYN
+    let id2 = n.connect(T_PEER_IP, 81, 2)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the SYN: the ARP cache is warm
+    let syn = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    let rst1 = t_tcp_seg(T_PEER_IP, T_IP, 81, syn.0, 0, 0, 0x04, []) // no ack of our SYN
+    n.receive(rst1.view_of(), 3)
+    assert n.state(id2) == .Connecting
+    let rst2 = t_tcp_seg(T_PEER_IP, T_IP, 81, syn.0, 0, t_wadd(syn.2, 1), 0x04, [])
+    n.receive(rst2.view_of(), 4)
+    assert n.state(id2) == .Failed
+    // an RST for an unknown connection changes nothing
+    let rst3 = t_tcp_seg(T_PEER_IP, T_IP, 99, 1234, 0, 0, 0x04, [])
+    n.receive(rst3.view_of(), 5)
+    assert n.state(id) == .Failed
+}
+
+test "sequence numbers wrap past 2^32" {
+    let n = Net.new(T_MAC, 18)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let peer_isn = 0xFFFF_FFFE
+    let (id, sport, isn) = t_handshake(mut n, peer_isn, 0)
+    // the peer's first data byte sits at 0xFFFFFFFF and wraps to 0
+    let ab = t_bytes("AB")
+    let seg1 = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 0xFFFF_FFFF, t_wadd(isn, 1), 0x18, ab.view_of())
+    n.receive(seg1.view_of(), 0)
+    assert t_eq_bytes(n.recv(id), ab)
+    let frames = n.take_out()
+    let a = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a.3 == 1 // the ACK wrapped past zero
+    let cd = t_bytes("CD")
+    let seg2 = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 1, t_wadd(isn, 1), 0x18, cd.view_of())
+    n.receive(seg2.view_of(), 1)
+    assert t_eq_bytes(n.recv(id), cd)
+    let frames = n.take_out()
+    let a2 = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a2.3 == 3
+}
+
+test "truncated frames never trap" {
+    let payload: Vec<u8> = Vec.new()
+    let fs: Vec<Vec<u8>> = Vec.new()
+    // an ARP reply to one of our requests
+    let na = Net.new(T_MAC, 71)
+    na.ip = T_IP
+    na.mask = T_MASK
+    na.ping(T_PEER_IP, 0)
+    let fa = na.take_out()
+    let arp_reply = t_arp_answer(T_MAC, T_PEER_IP, fa[0].view_of()) ?? Vec.new()
+    fs.push(arp_reply)
+    // an ARP request addressed to us
+    let ar: Vec<u8> = Vec.new()
+    t_push16(mut ar, 1)
+    t_push16(mut ar, 0x0800)
+    ar.push(6)
+    ar.push(4)
+    t_push16(mut ar, 1)
+    for i in 0..6 { ar.push(T_PEER_MAC[i]) }
+    t_push32(mut ar, T_PEER_IP)
+    for i in 0..6 { ar.push(T_MAC[i]) }
+    t_push32(mut ar, T_IP)
+    fs.push(t_eth(T_MAC, T_PEER_MAC, 0x0806, ar.view_of()))
+    // an echo request and an echo reply to us
+    fs.push(t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of()))
+    fs.push(t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(0, 0, 1, 1, payload.view_of()).view_of()).view_of()))
+    // a DHCP offer
+    let nd = Net.new(T_MAC, 72)
+    nd.dhcp(0)
+    let offer = t_dhcp_server(T_MAC, nd.take_out()[0].view_of()) ?? Vec.new()
+    fs.push(offer)
+    // a DNS response with a CNAME, for a query that is actually in flight
+    let nn = Net.new(T_MAC, 73)
+    nn.ip = T_IP
+    nn.mask = T_MASK
+    nn.dns = T_DNS
+    nn.lookup("www.example.com", 0)
+    let q1 = nn.take_out()
+    let areply = t_arp_answer(T_MAC, T_DNS, q1[0].view_of()) ?? Vec.new()
+    nn.receive(areply.view_of(), 0)
+    let q2 = nn.take_out()
+    let q = t_dns_query(q2[0].view_of()) ?? (0, 0, Vec.new())
+    let (did, dsport, dqn) = q
+    let cname = t_dns_name_enc("alias.example.com")
+    let ip_bytes: Vec<u8> = Vec.new()
+    ip_bytes.push(93)
+    ip_bytes.push(184)
+    ip_bytes.push(216)
+    ip_bytes.push(34)
+    let rr: Vec<(Vec<u8>, u16, Vec<u8>)> = Vec.new()
+    rr.push((dqn.clone(), 5, cname.clone()))
+    rr.push((cname.clone(), 1, ip_bytes))
+    let msg = t_dns_build(did, dqn.view_of(), rr)
+    fs.push(t_dns_wrap(dsport, msg.view_of()))
+    // TCP frames on an established connection
+    let nt = Net.new(T_MAC, 74)
+    nt.ip = T_IP
+    nt.mask = T_MASK
+    let (tid, tsport, tisn) = t_handshake(mut nt, 5000, 0)
+    let _ = nt.take_out()
+    fs.push(t_tcp_seg(T_PEER_IP, T_IP, 80, tsport, 5001, t_wadd(tisn, 1), 0x18, t_bytes("AB").view_of()))
+    fs.push(t_tcp_seg(T_PEER_IP, T_IP, 80, tsport, 5001, t_wadd(tisn, 1), 0x11, []))
+    // cut every frame at every length: nothing may trap
+    let fi: u64 = 0
+    while fi < fs.len() {
+        let f: Vec<u8> = fs[fi].clone()
+        let len = f.len()
+        for k in 0..=len {
+            let n = Net.new(T_MAC, 71)
+            n.ip = T_IP
+            n.mask = T_MASK
+            n.gateway = T_GW
+            n.dns = T_DNS
+            n.receive(f.view_of()[0..k], 0)
+            // also feed the DNS frame to the in-flight query and the TCP frames to
+            // the established connection, so the deeper parsers see them too
+            if fi == 5 { nn.receive(f.view_of()[0..k], 0) }
+            if fi == 6 || fi == 7 { nt.receive(f.view_of()[0..k], 0) }
+        }
+        fi += 1
+    }
+}
+
+test "corrupt frames are dropped" {
+    let n = Net.new(T_MAC, 81)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    let payload: Vec<u8> = Vec.new()
+    // wrong destination MAC
+    let f1 = t_eth([0, 0, 0, 0, 0, 9], T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of())
+    n.receive(f1.view_of(), 0)
+    assert n.take_out().len() == 0
+    // bad IP checksum: flip the TTL
+    let f2 = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of())
+    f2[22] ^= 0xFF
+    n.receive(f2.view_of(), 0)
+    assert n.take_out().len() == 0
+    // version 6
+    let f3 = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of())
+    f3[14] = 0x65
+    n.receive(f3.view_of(), 0)
+    assert n.take_out().len() == 0
+    // header length 4 words
+    let f4 = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of())
+    f4[14] = 0x44
+    n.receive(f4.view_of(), 0)
+    assert n.take_out().len() == 0
+    // more-fragments set
+    let f5 = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, payload.view_of()).view_of()).view_of())
+    f5[20] |= 0x20
+    n.receive(f5.view_of(), 0)
+    assert n.take_out().len() == 0
+    // bad ICMP checksum: flip an echoed payload byte
+    let pl = t_bytes("ping!")
+    let f6 = t_eth(T_MAC, T_PEER_MAC, 0x0800, t_ipv4(T_PEER_IP, T_IP, 1, t_icmp(8, 0, 1, 1, pl.view_of()).view_of()).view_of())
+    f6[42] ^= 0xFF
+    n.receive(f6.view_of(), 0)
+    assert n.take_out().len() == 0
+    // a DHCP reply with a bad UDP checksum
+    let nd = Net.new(T_MAC, 82)
+    nd.dhcp(0)
+    let offer = t_dhcp_server(T_MAC, nd.take_out()[0].view_of()) ?? Vec.new()
+    let f7 = offer
+    f7[40] = 0xDE
+    f7[41] = 0xAD
+    n.receive(f7.view_of(), 0)
+    assert n.take_out().len() == 0
+    // ARP with a bogus operation
+    let ar: Vec<u8> = Vec.new()
+    t_push16(mut ar, 1)
+    t_push16(mut ar, 0x0800)
+    ar.push(6)
+    ar.push(4)
+    t_push16(mut ar, 3)
+    for i in 0..6 { ar.push(T_PEER_MAC[i]) }
+    t_push32(mut ar, T_PEER_IP)
+    for i in 0..6 { ar.push(T_MAC[i]) }
+    t_push32(mut ar, T_IP)
+    let f8 = t_eth(T_MAC, T_PEER_MAC, 0x0806, ar.view_of())
+    n.receive(f8.view_of(), 0)
+    assert n.take_out().len() == 0
+    // a TCP segment for an unknown connection is ignored
+    let f9 = t_tcp_seg(T_PEER_IP, T_IP, 99, 1234, 0, 0, 0x10, [])
+    n.receive(f9.view_of(), 0)
+    assert n.take_out().len() == 0
+}
+
+test "the output queue holds at most 64 frames" {
+    let n = Net.new(T_MAC, 91)
+    n.ip = T_IP
+    n.mask = T_MASK
+    // warm the ARP cache
+    n.ping(T_PEER_IP, 0)
+    let frames = n.take_out()
+    let reply = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let _ = n.take_out()
+    // 70 pings now go straight out; only the first 64 fit
+    let j: u64 = 0
+    while j < 70 {
+        n.ping(T_PEER_IP, j)
+        j += 1
+    }
+    assert n.take_out().len() == 64
+}
+
+test "unread data is capped at one MiB per connection" {
+    let n = Net.new(T_MAC, 92)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let chunk: Vec<u8> = Vec.new()
+    for i in 0..1460 { chunk.push('x') }
+    let s: u32 = 5001
+    let k: u64 = 0
+    while k < 719 {
+        let seg = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, s, t_wadd(isn, 1), 0x18, chunk.view_of())
+        n.receive(seg.view_of(), k)
+        s = t_wadd(s, 1460)
+        k += 1
+    }
+    // 718 full segments fit in a MiB; the 719th must be dropped
+    let got = n.recv(id)
+    assert got.len() == 718 * 1460
+}
+
+test "the ARP request matches RFC 826 byte for byte" {
+    let n = Net.new(T_MAC, 3)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.ping(T_PEER_IP, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // Ethernet II + ARP request, written out from the RFC 826 layout:
+    // broadcast dst, our src, htype 1, ptype 0x0800, hlen 6, plen 4, oper 1,
+    // our sha and spa, zero tha, and the target as tpa
+    let exp: [u8; 42] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x01,
+        0x08, 0x00, 0x06, 0x04, 0x00, 0x01, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x0A, 0x00, 0x01, 0x0A,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x00,
+        0x01, 0x14,
+    ]
+    assert frames[0].len() == 42
+    let bad = false
+    let i: u64 = 0
+    while i < 42 {
+        if frames[0][i] != exp[i] { bad = true }
+        i += 1
+    }
+    assert !bad
+}
+
+test "the DHCP discover matches the RFC 2131 layout byte for byte" {
+    let n = Net.new(T_MAC, 4)
+    n.dhcp(0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // Ethernet + IPv4 (src 0.0.0.0 to broadcast, UDP, checksummed) + a 300-byte
+    // BOOTREQUEST: broadcast flag, our chaddr, magic cookie, option 53 Discover,
+    // option 55 asking for mask, router and DNS, END, and zero padding
+    let exp: [u8; 342] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x00, 0x45, 0x00,
+        0x01, 0x48, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
+        0x39, 0xA6, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+        0xFF, 0xFF, 0x00, 0x44, 0x00, 0x43, 0x01, 0x34,
+        0x00, 0x00, 0x01, 0x01, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0x82,
+        0x53, 0x63, 0x35, 0x01, 0x01, 0x37, 0x03, 0x01,
+        0x03, 0x06, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    assert frames[0].len() == 342
+    let bad = false
+    let i: u64 = 0
+    while i < 342 {
+        let e = exp[i]
+        if i >= 46 && i < 50 { e = frames[0][i] } // the transaction id is random
+        if frames[0][i] != e { bad = true }
+        i += 1
+    }
+    assert !bad
+}
+
+test "the DNS query matches RFC 1035 byte for byte" {
+    let n = Net.new(T_MAC, 5)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    n.lookup("example.com", 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the ARP request comes first
+    let reply = t_arp_answer(T_MAC, T_DNS, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // Ethernet + IPv4 + UDP + a query: id, recursion desired, one question
+    // "example.com" as labels, type A, class IN
+    let exp: [u8; 71] = [
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x03, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x00, 0x45, 0x00,
+        0x00, 0x39, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
+        0x24, 0x78, 0x0A, 0x00, 0x01, 0x0A, 0x0A, 0x00,
+        0x01, 0x33, 0x00, 0x00, 0x00, 0x35, 0x00, 0x25,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x65,
+        0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x03, 0x63,
+        0x6F, 0x6D, 0x00, 0x00, 0x01, 0x00, 0x01,
+    ]
+    assert frames[0].len() == 71
+    let bad = false
+    let i: u64 = 0
+    while i < 71 {
+        let e = exp[i]
+        if (i >= 34 && i < 36) || (i >= 42 && i < 44) { e = frames[0][i] } // port and id are random
+        if frames[0][i] != e { bad = true }
+        i += 1
+    }
+    assert !bad
+}
+
+test "the TCP SYN matches RFC 793 byte for byte" {
+    let n = Net.new(T_MAC, 6)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let _id = n.connect(T_PEER_IP, 80, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the ARP request comes first
+    let reply = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // Ethernet + IPv4 + a TCP segment: SYN only with a zero ack, data offset 6,
+    // window 32768, and the MSS option 02 04 05 B4
+    let exp: [u8; 58] = [
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x03, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x00, 0x45, 0x00,
+        0x00, 0x2C, 0x00, 0x00, 0x40, 0x00, 0x40, 0x06,
+        0x24, 0xAF, 0x0A, 0x00, 0x01, 0x0A, 0x0A, 0x00,
+        0x01, 0x14, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x02,
+        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04,
+        0x05, 0xB4,
+    ]
+    assert frames[0].len() == 58
+    let bad = false
+    let i: u64 = 0
+    while i < 58 {
+        let e = exp[i]
+        if (i >= 34 && i < 36) || (i >= 38 && i < 42) || (i >= 50 && i < 52) {
+            e = frames[0][i] // the port, the ISN and the checksum are random
+        }
+        if frames[0][i] != e { bad = true }
+        i += 1
+    }
+    assert !bad
+}
+
+test "an unanswered ARP request is repeated, then gives up" {
+    let n = Net.new(T_MAC, 61)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.ping(T_PEER_IP, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the ARP request; the echo waits in the queue
+    n.tick(1000)
+    assert n.take_out().len() == 1 // repeated once a second
+    n.tick(2000)
+    assert n.take_out().len() == 1
+    n.tick(3000)
+    assert n.take_out().len() == 1
+    n.tick(4000)
+    assert n.take_out().len() == 1 // five requests in all
+    n.tick(5000)
+    assert n.take_out().len() == 0 // gave up: the queued echo was dropped
+    // a late reply for a hop nobody waits for anymore changes nothing
+    let late = t_arp_reply_frame(T_PEER_IP, T_PEER_MAC, T_IP, T_MAC)
+    n.receive(late.view_of(), 6000)
+    assert n.take_out().len() == 0
+    // a later packet starts the whole thing again
+    n.ping(T_PEER_IP, 7000)
+    let frames = n.take_out()
+    assert frames.len() == 1 // a fresh ARP request
+}
+
+test "ARP replies are learned only for asked-about hops" {
+    let n = Net.new(T_MAC, 62)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.ping(T_PEER_IP, 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // an unsolicited reply for another address is ignored
+    let unsolicited = t_arp_reply_frame(T_ONLINK2, T_PEER_MAC, T_IP, T_MAC)
+    n.receive(unsolicited.view_of(), 0)
+    assert n.take_out().len() == 0
+    // so a packet to T_ONLINK2 still has to ask for it
+    n.ping(T_ONLINK2, 1)
+    let frames = n.take_out()
+    assert frames.len() == 1 // an ARP request, not a direct echo
+    assert t_rd16(frames[0].view_of(), 12) == 0x0806
+    // the reply to the request we did send is learned
+    let reply = t_arp_answer(T_MAC, T_ONLINK2, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 2)
+    assert n.take_out().len() == 1 // the queued echo went out
+    // and now T_ONLINK2 is cached: a ping to it goes straight out
+    n.ping(T_ONLINK2, 3)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert t_rd16(frames[0].view_of(), 12) == 0x0800
+}
+
+test "the ARP cache caps at 64 entries" {
+    let n = Net.new(T_MAC, 63)
+    n.ip = T_IP
+    n.mask = T_MASK
+    // learn one entry through an ARP request addressed to us
+    let first_ip: u32 = 0x0A00_0180 // 10.0.1.128
+    let req1 = t_arp_request_frame(first_ip, T_IP)
+    n.receive(req1.view_of(), 0)
+    let _ = n.take_out() // our reply
+    // push it out with 64 more entries
+    let i: u64 = 0
+    let j: u64 = i
+    while j < 64 {
+        let ip = 0x0A00_0181 + j.to_u32()
+        let req = t_arp_request_frame(ip, T_IP)
+        n.receive(req.view_of(), j)
+        let _ = n.take_out()
+        j += 1
+    }
+    // the first entry is gone: a ping to it asks again
+    n.ping(first_ip, 100)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert t_rd16(frames[0].view_of(), 12) == 0x0806 // an ARP request, not a direct echo
+}
+
+test "the ARP queue caps at 64 packets" {
+    let n = Net.new(T_MAC, 64)
+    n.ip = T_IP
+    n.mask = T_MASK
+    // 70 pings to an unresolved hop: one ARP request, 64 queued echoes, 5 dropped
+    let i: u64 = 0
+    let j: u64 = i
+    while j < 70 {
+        n.ping(T_PEER_IP, j)
+        j += 1
+    }
+    let frames = n.take_out()
+    assert frames.len() == 1 // just the ARP request so far
+    let reply = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(reply.view_of(), 100)
+    assert n.take_out().len() == 64 // the queued echoes, capped
+}
+
+test "a new lookup clears the previous result" {
+    let n = Net.new(T_MAC, 65)
+    n.ip = T_IP
+    n.mask = T_MASK
+    n.dns = T_DNS
+    n.lookup("1.2.3.4", 0)
+    assert n.lookup_result() == .Some(.Ok(0x0102_0304))
+    n.lookup("example.com", 1)
+    assert n.lookup_result().is_none() // the old answer is gone while the query runs
+    // a bad name after a running query stops the query for good
+    let n2 = Net.new(T_MAC, 66)
+    n2.ip = T_IP
+    n2.mask = T_MASK
+    n2.dns = T_DNS
+    n2.lookup("example.com", 0)
+    let frames = n2.take_out()
+    let reply = t_arp_answer(T_MAC, T_DNS, frames[0].view_of()) ?? Vec.new()
+    n2.receive(reply.view_of(), 0)
+    assert n2.take_out().len() == 1 // the query went out
+    n2.lookup("a..b", 1)
+    assert n2.lookup_result() == .Some(.Err("bad name"))
+    n2.tick(10000)
+    assert n2.take_out().len() == 0 // the old query is not retried anymore
+}
+
+test "DNS responses are checked before use" {
+    let (n, id, sport, qname) = t_dns_setup(71)
+    let cname = t_dns_name_enc("alias.example.com")
+    let ip_bytes: Vec<u8> = Vec.new()
+    let ib: Vec<u8> = ip_bytes
+    ib.push(93)
+    ib.push(184)
+    ib.push(216)
+    ib.push(34)
+    let recs: Vec<(Vec<u8>, u16, Vec<u8>)> = Vec.new()
+    let rr: Vec<(Vec<u8>, u16, Vec<u8>)> = recs
+    rr.push((qname.clone(), 5, cname.clone()))
+    rr.push((cname.clone(), 1, ib))
+    // a response from somewhere else is ignored
+    let wrong_src = t_dns_wrap_src(0x0A00_0999, sport, t_dns_build(id, qname.view_of(), rr.clone()).view_of())
+    n.receive(wrong_src.view_of(), 1)
+    assert n.lookup_result().is_none()
+    // a response without the response bit is ignored
+    let noresp = t_dns_wrap(sport, t_dns_build_g(id, 0x0100, qname.view_of(), rr.clone()).view_of())
+    n.receive(noresp.view_of(), 2)
+    assert n.lookup_result().is_none()
+    // a different question name is ignored
+    let other = t_dns_name_enc("other.example.com")
+    let wrongq = t_dns_wrap(sport, t_dns_build(id, other.view_of(), rr.clone()).view_of())
+    n.receive(wrongq.view_of(), 3)
+    assert n.lookup_result().is_none()
+    // NXDOMAIN fails at once
+    let nx = t_dns_wrap(sport, t_dns_build_g(id, 0x8183, qname.view_of(), rr.clone()).view_of())
+    n.receive(nx.view_of(), 4)
+    assert n.lookup_result() == .Some(.Err("no such host"))
+    // another non-zero rcode fails at once too
+    let (n2, id2, sport2, qname2) = t_dns_setup(72)
+    let err = t_dns_wrap(sport2, t_dns_build_g(id2, 0x8182, qname2.view_of(), Vec.new()).view_of())
+    n2.receive(err.view_of(), 1)
+    assert n2.lookup_result() == .Some(.Err("dns error"))
+    // and a valid CNAME response still resolves
+    let ok = t_dns_wrap(sport, t_dns_build(id, qname.view_of(), rr.clone()).view_of())
+    let (n3, id3, sport3, qname3) = t_dns_setup(73)
+    let ok3 = t_dns_wrap(sport3, t_dns_build(id3, qname3.view_of(), rr.clone()).view_of())
+    n3.receive(ok3.view_of(), 1)
+    assert n3.lookup_result() == .Some(.Ok(0x5DB8_D822))
+    let _ = ok
+}
+
+test "a repeated SYN+ACK is answered with an ACK" {
+    let n = Net.new(T_MAC, 81)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    // our third ACK was lost: the peer repeats the SYN+ACK
+    let synack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5000, t_wadd(isn, 1), 0x12, [])
+    n.receive(synack.view_of(), 1)
+    let frames = n.take_out()
+    assert frames.len() == 1 // an ACK, not silence
+    let a = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert (a.4 & 0x10) != 0 // ACK
+    assert (a.4 & 0x02) == 0 // and not a SYN
+    assert n.state(id) == .Open
+}
+
+test "a partial or bogus ACK does not clear a segment" {
+    let n = Net.new(T_MAC, 82)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let data = t_bytes("ABCDEFGHIJ") // 10 bytes at isn+1
+    n.send(id, data.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    // a partial ack covers only 3 of the 10 bytes: the segment stays pending
+    let part = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 3), 0x10, [])
+    n.receive(part.view_of(), 1)
+    n.tick(1000)
+    assert n.take_out().len() == 0 // the timer is only armed
+    n.tick(2000)
+    let frames = n.take_out()
+    assert frames.len() == 1 // retransmitted: the partial ack did not clear it
+    let seg = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert seg.2 == t_wadd(isn, 1)
+    // an ack beyond everything we sent is garbage and changes nothing either
+    let bogus = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 15), 0x10, [])
+    n.receive(bogus.view_of(), 3)
+    n.tick(4000)
+    let frames = n.take_out()
+    assert frames.len() == 1 // retransmitted again
+}
+
+test "closing first still acknowledges the peer's data and FIN" {
+    let n = Net.new(T_MAC, 83)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let hi = t_bytes("hi")
+    n.send(id, hi.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 2), 0x10, [])
+    n.receive(ack.view_of(), 1)
+    // we close first: the FIN sits right after our data
+    n.close(id, 2)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let f = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert f.2 == t_wadd(t_wadd(isn, 1), 2) // seq_next advanced past "hi"
+    assert (f.4 & 0x01) != 0
+    // the peer acknowledges our FIN
+    let finack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5003, t_wadd(t_wadd(t_wadd(isn, 1), 2), 1), 0x10, [])
+    n.receive(finack.view_of(), 3)
+    assert n.state(id) == .Closed
+    // the peer now sends data and a FIN: they still get an ACK, the data is thrown away
+    let xy = t_bytes("xy")
+    let data = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 3), 0x18, xy.view_of())
+    n.receive(data.view_of(), 4)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let a = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert a.3 == 5003 // the ACK covers the thrown-away data
+    let fin = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5003, t_wadd(t_wadd(isn, 1), 3), 0x11, [])
+    n.receive(fin.view_of(), 5)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    assert n.recv(id).len() == 0
+}
+
+test "nothing but a SYN+ACK or RST is accepted while connecting" {
+    let n = Net.new(T_MAC, 84)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let id = n.connect(T_PEER_IP, 80, 0)
+    let frames = n.take_out()
+    let arp = t_arp_answer(T_MAC, T_PEER_IP, frames[0].view_of()) ?? Vec.new()
+    n.receive(arp.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the SYN
+    let syn = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    let sport = syn.0
+    let isn = syn.2
+    // data while connecting is ignored
+    let data = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x18, t_bytes("x").view_of())
+    n.receive(data.view_of(), 1)
+    assert n.take_out().len() == 0
+    assert n.recv(id).len() == 0
+    // a FIN while connecting is ignored
+    let fin = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x11, [])
+    n.receive(fin.view_of(), 2)
+    assert n.take_out().len() == 0
+    assert n.state(id) == .Connecting
+    // a bare ACK while connecting is ignored
+    let ackonly = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x10, [])
+    n.receive(ackonly.view_of(), 3)
+    assert n.take_out().len() == 0
+    assert n.state(id) == .Connecting
+    // a SYN that does not acknowledge our SYN is ignored
+    let badsyn = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5000, 0, 0x12, [])
+    n.receive(badsyn.view_of(), 4)
+    assert n.take_out().len() == 0
+    assert n.state(id) == .Connecting
+    // the proper SYN+ACK opens it
+    let synack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5000, t_wadd(isn, 1), 0x12, [])
+    n.receive(synack.view_of(), 5)
+    assert n.state(id) == .Open
+}
+
+test "forget removes a connection" {
+    let n = Net.new(T_MAC, 85)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake(mut n, 5000, 0)
+    let id2 = n.connect(T_PEER_IP, 81, 1)
+    let _ = n.take_out() // its SYN
+    n.forget(id)
+    assert n.state(id) == .Failed // gone: unknown ids are Failed
+    assert n.state(id2) == .Connecting // the other one is untouched
+    // segments for the forgotten connection change nothing
+    let seg = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x18, t_bytes("x").view_of())
+    n.receive(seg.view_of(), 2)
+    assert n.take_out().len() == 0
+}
+
+test "send respects the peer window over 100 KB" {
+    let n = Net.new(T_MAC, 95)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake_win(mut n, 5000, 0, 4096)
+    // 100 KB of data
+    let total: u64 = 100 * 1024
+    let data: Vec<u8> = Vec.new()
+    let d: Vec<u8> = data
+    let i: u64 = 0
+    while i < total {
+        d.push((i % 251).to_u8())
+        i += 1
+    }
+    n.send(id, d.view_of(), 0)
+    let frames = n.take_out()
+    // at most the advertised window stays unacknowledged
+    let sent: u64 = 0
+    for f in frames {
+        let p = t_tcp_parse(f.view_of()) ?? (0, 0, 0, 0, 0, 0)
+        sent += f.len() - p.5
+    }
+    assert sent > 0
+    assert sent <= 4096
+    // acknowledge what the peer has; each ACK releases more, and the segments stay
+    // contiguous
+    let peer_got: u64 = sent
+    let expect_seq: u32 = t_wadd(t_wadd(isn, 1), sent.to_u32())
+    let k: u64 = 0
+    while peer_got < total && k < 200 {
+        k += 1
+        let ack = t_tcp_seg_win(T_PEER_IP, T_IP, 80, sport, 5001, expect_seq, 0x10, 4096, [])
+        n.receive(ack.view_of(), k)
+        let frames = n.take_out()
+        let burst: u64 = 0
+        for f in frames {
+            let p = t_tcp_parse(f.view_of()) ?? (0, 0, 0, 0, 0, 0)
+            assert p.2 == expect_seq // no gaps, no overlaps
+            expect_seq = t_wadd(expect_seq, (f.len() - p.5).to_u32())
+            burst += f.len() - p.5
+            peer_got += f.len() - p.5
+        }
+        assert burst <= 4096 // the window still caps every burst
+    }
+    assert peer_got == total
+}
+
+test "ARP is ignored while we have no address" {
+    let n = Net.new(T_MAC, 96)
+    // an ARP request while unconfigured: even one for 0.0.0.0 gets no reply
+    let req = t_arp_request_frame(0, 0)
+    n.receive(req.view_of(), 0)
+    assert n.take_out().len() == 0
+    let req2 = t_arp_request_frame(T_PEER_IP, T_IP)
+    n.receive(req2.view_of(), 1)
+    assert n.take_out().len() == 0
+    assert !n.ready()
+}
+
+test "a window update is released by the next tick" {
+    let n = Net.new(T_MAC, 97)
+    n.ip = T_IP
+    n.mask = T_MASK
+    let (id, sport, isn) = t_handshake_win(mut n, 5000, 0, 4)
+    let data = t_bytes("0123456789")
+    n.send(id, data.view_of(), 0)
+    let frames = n.take_out()
+    assert frames.len() == 1
+    let p = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert frames[0].len() - p.5 == 4 // the tiny window allowed only 4 bytes
+    // the peer opens the window but acknowledges nothing
+    let winupd = t_tcp_seg_win(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(isn, 1), 0x10, 16384, [])
+    n.receive(winupd.view_of(), 1)
+    assert n.take_out().len() == 0 // no progress: the ACK alone released nothing
+    // the tick releases the wider window
+    n.tick(2)
+    let frames = n.take_out()
+    assert frames.len() == 1 // the remaining 6 bytes went out
+    let p2 = t_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert frames[0].len() - p2.5 == 6
+    assert p2.2 == t_wadd(t_wadd(isn, 1), 4)
+    // acknowledging everything finishes the transfer
+    let ack = t_tcp_seg(T_PEER_IP, T_IP, 80, sport, 5001, t_wadd(t_wadd(isn, 1), 10), 0x10, [])
+    n.receive(ack.view_of(), 3)
+    assert n.recv(id).len() == 0
+}

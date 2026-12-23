@@ -1,0 +1,1333 @@
+/// A tiny IPv4 network stack as a pure state machine: ARP, IPv4, ICMP echo, UDP (for DNS),
+/// DHCP and a TCP client. No hardware and no services: frames go in as bytes and come out as
+/// bytes, and time is milliseconds passed in by the caller. All input is hostile, so every
+/// length, checksum, index and subtraction is checked or guarded before use.
+namespace bloodos.net
+
+@derive(Copy, Eq, Show)
+pub enum TcpState { Connecting, Open, PeerClosed, Closed, Failed }
+
+/// One sent TCP segment waiting for its cumulative ACK.
+struct Pending { seq: u32, data: Vec<u8>, syn: bool = false, fin: bool = false, tries: u64 = 1 }
+
+/// One TCP client connection.
+struct Conn {
+    id: u64
+    ip: u32
+    port: u16
+    /// Our ephemeral source port.
+    sport: u16 = 0
+    /// Our initial sequence number; the SYN consumes it.
+    isn: u32 = 0
+    /// Next sequence number we will send with.
+    seq_next: u32 = 0
+    /// Segments sent but not yet acknowledged, oldest first.
+    pending: Vec<Pending> = Vec.new()
+    /// Data queued by `send` that the window does not allow yet.
+    send_buf: Vec<u8> = Vec.new()
+    /// The receive window the peer last advertised.
+    peer_window: u32 = 0
+    /// When the retransmit timer fires, and the current (doubling) interval.
+    retry_at: u64 = 0
+    retry_in: u64 = 0
+    /// Next byte sequence number we expect from the peer.
+    next_expect: u32 = 0
+    recv: Vec<u8> = Vec.new()
+    fin_sent: bool = false
+    fin_seen: bool = false
+    state: TcpState = .Connecting
+}
+
+pub struct Net {
+    mac: [u8; 6]
+    /// xorshift64 state; never zero.
+    rng: u64
+    /// Our address, mask, gateway and DNS server in host order; 0 until known.
+    pub ip: u32 = 0
+    pub mask: u32 = 0
+    pub gateway: u32 = 0
+    pub dns: u32 = 0
+    /// Frames to transmit, oldest first; at most MAX_OUT of them.
+    out: Vec<Vec<u8>> = Vec.new()
+    /// ARP cache: IP address to hardware address.
+    arp: Vec<(u32, [u8; 6])> = Vec.new()
+    /// Hops with an ARP request in flight: (hop, tries, next retry).
+    arp_waiting: Vec<(u32, u64, u64)> = Vec.new()
+    /// IPv4 packets waiting for their next hop to resolve: (packet, hop).
+    arp_queue: Vec<(Vec<u8>, u32)> = Vec.new()
+    /// 0 idle, 1 discover sent, 2 request sent.
+    dhcp_state: u8 = 0
+    dhcp_next: u64 = 0
+    dhcp_xid: u32 = 0
+    /// Sends of the current DHCP phase so far.
+    dhcp_tries: u64 = 0
+    /// The address offered, waited for in the request phase.
+    dhcp_offer: u32 = 0
+    /// The server identifier from the offer, echoed in the request.
+    dhcp_server: u32 = 0
+    dns_active: bool = false
+    dns_id: u16 = 0
+    dns_port: u16 = 0
+    /// The encoded query name, kept for retries.
+    dns_q: Vec<u8> = Vec.new()
+    dns_tries: u64 = 0
+    dns_next: u64 = 0
+    dns_result: Option<Result<u32, str>> = .None
+    ping_live: bool = false
+    ping_id: u16 = 0
+    ping_at: u64 = 0
+    pong_ms: u64 = 0
+    pong_live: bool = false
+    conns: Vec<Conn> = Vec.new()
+    next_id: u64 = 1
+}
+
+/// A new stack with hardware address `mac`; `seed` drives the random ids and sequence numbers.
+pub fn Net.new(mac: [u8; 6], seed: u64) -> Net {
+    let s = seed
+    let s = if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s }
+    Net { mac: mac, rng: s }
+}
+
+/// Handles one incoming ethernet frame.
+pub fn Net.receive(mut n: Net, frame: [u8], now: u64) {
+    if frame.len() < 14 { return }
+    let dst = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]
+    let bcast: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    if !mac_eq(dst, n.mac) && !mac_eq(dst, bcast) { return }
+    let type_ = be16(frame, 12)
+    if type_ == 0x0806 {
+        n.handle_arp(frame[14..])
+    } else if type_ == 0x0800 {
+        n.handle_ip(frame[14..], now)
+    }
+}
+
+/// True once an address is known (DHCP done or set by hand).
+pub fn Net.ready(n: Net) -> bool { n.ip != 0 }
+
+const MSS: u64 = 1460
+const RTO: u64 = 1000
+/// Total transmissions (initial plus retransmits) before a connection gives up.
+const MAX_TRIES: u64 = 6
+const MAX_OUT: u64 = 64
+/// Unread received data per connection, in bytes.
+const MAX_RECV: u64 = 1048576
+/// The receive window we advertise.
+const WIN: u16 = 32768
+/// The most unacknowledged data bytes we keep in flight, whatever the peer advertises.
+const SEND_WINDOW: u64 = 16384
+const DHCP_RETRY: u64 = 2000
+/// Sends of one DHCP phase before going back to discover.
+const DHCP_MAX_TRIES: u64 = 4
+/// How often an unanswered ARP request is repeated, and how long we keep trying.
+const ARP_RETRY: u64 = 1000
+const ARP_MAX_TRIES: u64 = 5
+/// Entry and queue caps for ARP.
+const ARP_CACHE_MAX: u64 = 64
+const ARP_QUEUE_MAX: u64 = 64
+const DNS_RETRY: u64 = 2000
+const DNS_MAX_TRIES: u64 = 3
+/// Compression-pointer hops allowed while decoding one DNS name.
+const DNS_HOPS: u64 = 32
+/// CNAME chain length allowed while following answers.
+const DNS_MAX_CHAIN: u64 = 8
+
+// --- wrapping sequence arithmetic ---
+// All sequence comparisons stay inside the half-space: a distance of 2^31 or more is
+// treated as "behind", never as "ahead".
+
+@overflow(wrap)
+priv fn wadd(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wsub(a: u32, b: u32) -> u32 { a - b }
+
+/// True when `a` is strictly after `b` in 32-bit sequence space.
+priv fn seq_after(a: u32, b: u32) -> bool {
+    let d = wsub(a, b)
+    d != 0 && (d & 0x8000_0000) == 0
+}
+
+// --- small helpers ---
+
+/// The next xorshift64 value, truncated to 32 bits.
+priv fn Net.rnd(mut n: Net) -> u32 {
+    n.rng ^= n.rng << 13
+    n.rng ^= n.rng >> 7
+    n.rng ^= n.rng << 17
+    n.rng.to_u32()
+}
+
+/// Writes a big-endian u16.
+priv fn w16(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+/// Writes a big-endian u32.
+priv fn w32(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24).to_u8())
+    v.push((x >> 16).to_u8())
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+/// Reads a big-endian u16; the caller must have checked `off + 2 <= v.len()`.
+priv fn be16(v: [u8], off: u64) -> u16 {
+    (v[off].to_u16() << 8) | v[off + 1].to_u16()
+}
+
+/// Reads a big-endian u32; the caller must have checked `off + 4 <= v.len()`.
+priv fn be32(v: [u8], off: u64) -> u32 {
+    (v[off].to_u32() << 24) | (v[off + 1].to_u32() << 16) | (v[off + 2].to_u32() << 8) | v[off + 3].to_u32()
+}
+
+/// The folded one's-complement sum of `v`, shared by both checksum roles.
+priv fn cksum_fold(v: [u8]) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        sum += be16(v, i).to_u64()
+        i += 2
+    }
+    if i < v.len() { sum += v[i].to_u64() << 8 }
+    while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+    sum
+}
+
+/// The internet checksum of `v`: the complement of the folded sum.
+priv fn cksum(v: [u8]) -> u16 { (0xFFFF ^ cksum_fold(v)).to_u16() }
+
+/// True when the checksum of `v`, including its checksum field, folds to all ones.
+priv fn cksum_ok(v: [u8]) -> bool { cksum_fold(v) == 0xFFFF }
+
+/// True when the two hardware addresses are equal.
+priv fn mac_eq(a: [u8; 6], b: [u8; 6]) -> bool {
+    let same = true
+    for i in 0..6 { if a[i] != b[i] { same = false } }
+    same
+}
+
+/// Case-insensitive equality of two byte strings, for DNS names.
+priv fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x >= 'A' && x <= 'Z' { x += 32 }
+        if y >= 'A' && y <= 'Z' { y += 32 }
+        if x != y { return false }
+        i += 1
+    }
+    true
+}
+
+/// "a.b.c.d" for a host-order address.
+pub fn ip_text(ip: u32) -> str {
+    let s: str = ""
+    for i in 0..4 {
+        if i > 0 { s.push(".") }
+        let sh = (3 - i.to_u32()) * 8
+        let octet = ((ip >> sh) & 0xFF).to_u64()
+        std.text.push_u64(mut s, octet)
+    }
+    s
+}
+
+/// Parses a dotted-quad name into a host-order address.
+priv fn parse_quad(name: str) -> Option<u32> {
+    let parts = name.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u32 = 0
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 { return .None }
+        let val: u64 = 0
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b < '0' || b > '9' { return .None }
+            val = val * 10 + (b - '0').to_u64()
+        }
+        if val > 255 { return .None }
+        ip = (ip << 8) | val.to_u32()
+    }
+    .Some(ip)
+}
+
+// --- ethernet ---
+
+/// Builds an ethernet frame around `payload`.
+priv fn eth_frame(dst: [u8; 6], src: [u8; 6], type_: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..6 { v.push(dst[i]) }
+    for i in 0..6 { v.push(src[i]) }
+    w16(mut v, type_)
+    for b in payload { v.push(b) }
+    v
+}
+
+/// Queues an ethernet frame for transmission, dropping new frames past MAX_OUT.
+priv fn Net.push_out(mut n: Net, move frame: Vec<u8>) {
+    if n.out.len() < MAX_OUT { n.out.push(frame) }
+}
+
+/// Frames to transmit, oldest first; empties the queue.
+pub fn Net.take_out(mut n: Net) -> Vec<Vec<u8>> {
+    let out = n.out.clone()
+    n.out.clear()
+    out
+}
+
+// --- IPv4 sending, with ARP ---
+
+/// True when `ip` is on our subnet (a zero mask means nothing is).
+priv fn same_subnet(n: Net, ip: u32) -> bool {
+    n.mask != 0 && (ip & n.mask) == (n.ip & n.mask)
+}
+
+/// The MAC we cached for `ip`, if any.
+priv fn Net.arp_get(n: Net, ip: u32) -> Option<[u8; 6]> {
+    for e in n.arp { if e.0 == ip { return .Some(e.1) } }
+    .None
+}
+
+priv fn Net.arp_set(mut n: Net, ip: u32, mac: [u8; 6]) {
+    for i in 0..n.arp.len() {
+        if n.arp[i].0 == ip { n.arp[i] = (ip, mac); return }
+    }
+    if n.arp.len() >= ARP_CACHE_MAX {
+        // make room by dropping the oldest entry
+        let kept: Vec<(u32, [u8; 6])> = Vec.new()
+        for i in 1..n.arp.len() { kept.push(n.arp[i]) }
+        n.arp = kept
+    }
+    n.arp.push((ip, mac))
+}
+
+/// Learns a mapping, clears any request in flight for it and releases its queue.
+priv fn Net.arp_learn(mut n: Net, ip: u32, mac: [u8; 6]) {
+    n.arp_set(ip, mac)
+    let i: u64 = 0
+    while i < n.arp_waiting.len() {
+        if n.arp_waiting[i].0 == ip {
+            n.arp_waiting[i] = n.arp_waiting[n.arp_waiting.len() - 1]
+            let _ = n.arp_waiting.pop() ?? (0, 0, 0)
+            break
+        }
+        i += 1
+    }
+    n.flush_arp(ip)
+}
+
+/// Sends an IPv4 packet to `ip`: straight out when ARP knows the hop, ARP request plus a
+/// queue entry otherwise. Off-subnet traffic goes to the gateway.
+priv fn Net.send_ip(mut n: Net, ip: u32, move pkt: Vec<u8>, now: u64) {
+    if n.ip == 0 { return }
+    let hop = if same_subnet(n, ip) { ip } else { n.gateway }
+    if hop == 0 { return }
+    let hopmac = n.arp_get(hop)
+    if hopmac is .Some(mac) {
+        n.push_out(eth_frame(mac, n.mac, 0x0800, pkt.view_of()))
+        return
+    }
+    let waiting = false
+    for w in n.arp_waiting { if w.0 == hop { waiting = true } }
+    if !waiting {
+        n.arp_waiting.push((hop, 1, now + ARP_RETRY))
+        n.arp_request(hop)
+    }
+    if n.arp_queue.len() >= ARP_QUEUE_MAX { return } // past the cap, the packet is dropped
+    n.arp_queue.push((pkt, hop))
+}
+
+/// Broadcasts an ARP request for `hop`.
+priv fn Net.arp_request(mut n: Net, hop: u32) {
+    let p: Vec<u8> = Vec.new()
+    w16(mut p, 1) // hardware type: ethernet
+    w16(mut p, 0x0800) // protocol: IPv4
+    p.push(6) // hardware size
+    p.push(4) // protocol size
+    w16(mut p, 1) // operation: request
+    for i in 0..6 { p.push(n.mac[i]) }
+    w32(mut p, n.ip)
+    for i in 0..6 { p.push(0) } // target hardware: unknown
+    w32(mut p, hop)
+    n.push_out(eth_frame([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], n.mac, 0x0806, p.view_of()))
+}
+
+/// Repeats every unanswered ARP request once a second; after ARP_MAX_TRIES the hop's
+/// queued packets are dropped, and a later packet starts the whole thing again.
+priv fn Net.arp_retry(mut n: Net, now: u64) {
+    if n.arp_waiting.len() == 0 { return }
+    let kept: Vec<(u32, u64, u64)> = Vec.new()
+    let dropped: Vec<u32> = Vec.new()
+    let wl = n.arp_waiting.len()
+    let i: u64 = 0
+    while i < wl {
+        let hop = n.arp_waiting[i].0
+        let tries = n.arp_waiting[i].1
+        let next = n.arp_waiting[i].2
+        if now < next {
+            kept.push((hop, tries, next))
+        } else if tries >= ARP_MAX_TRIES {
+            dropped.push(hop)
+        } else {
+            n.arp_request(hop)
+            kept.push((hop, tries + 1, now + ARP_RETRY))
+        }
+        i += 1
+    }
+    n.arp_waiting = kept
+    if dropped.len() > 0 {
+        let qkept: Vec<(Vec<u8>, u32)> = Vec.new()
+        let ql = n.arp_queue.len()
+        let qi: u64 = 0
+        while qi < ql {
+            let k = true
+            for d in dropped { if n.arp_queue[qi].1 == d { k = false } }
+            if k { qkept.push((n.arp_queue[qi].0.clone(), n.arp_queue[qi].1)) }
+            qi += 1
+        }
+        n.arp_queue = qkept
+    }
+}
+
+/// Builds a plain IPv4 header (no options, no fragmentation) around `payload`.
+priv fn ipv4_build(src: u32, dst: u32, proto: u8, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(0x45) // version 4, header length 5
+    v.push(0) // DSCP/ECN
+    w16(mut v, (20 + payload.len()).to_u16())
+    w16(mut v, 0) // identification
+    w16(mut v, 0x4000) // don't fragment
+    v.push(64) // TTL
+    v.push(proto)
+    w16(mut v, 0) // checksum placeholder
+    w32(mut v, src)
+    w32(mut v, dst)
+    let c = cksum(v.view_of())
+    v[10] = (c >> 8).to_u8()
+    v[11] = c.to_u8()
+    for b in payload { v.push(b) }
+    v
+}
+
+/// Builds a UDP datagram with a zero (unset) checksum.
+priv fn udp_build(sport: u16, dport: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    w16(mut v, sport)
+    w16(mut v, dport)
+    w16(mut v, (8 + payload.len()).to_u16())
+    w16(mut v, 0)
+    for b in payload { v.push(b) }
+    v
+}
+
+/// Moves queued packets for `hop` onto the output wire now that its MAC is known.
+priv fn Net.flush_arp(mut n: Net, hop: u32) {
+    if n.arp_queue.len() == 0 { return }
+    if n.arp_get(hop) is .None { return }
+    let kept: Vec<(Vec<u8>, u32)> = Vec.new()
+    let qlen = n.arp_queue.len()
+    let i: u64 = 0
+    while i < qlen {
+        let item_hop = n.arp_queue[i].1
+        if item_hop == hop {
+            let mac = n.arp_get(hop) ?? [0, 0, 0, 0, 0, 0]
+            let pkt = n.arp_queue[i].0.clone()
+            n.push_out(eth_frame(mac, n.mac, 0x0800, pkt.view_of()))
+        } else {
+            kept.push((n.arp_queue[i].0.clone(), item_hop))
+        }
+        i += 1
+    }
+    n.arp_queue = kept
+}
+
+// --- ARP handling ---
+
+priv fn Net.handle_arp(mut n: Net, v: [u8]) {
+    if n.ip == 0 { return } // not configured yet: ignore everything
+    if v.len() < 28 { return }
+    if be16(v, 0) != 1 { return } // hardware type: ethernet
+    if v[4] != 6 { return } // hardware size
+    if be16(v, 2) != 0x0800 { return } // protocol: IPv4
+    if v[5] != 4 { return } // protocol size
+    let op = be16(v, 6)
+    let sha = [v[8], v[9], v[10], v[11], v[12], v[13]]
+    let spa = be32(v, 14)
+    let tpa = be32(v, 24)
+    if op == 1 {
+        // request: answer when it is addressed to us
+        if tpa != n.ip || spa == n.ip || spa == 0 { return }
+        n.arp_learn(spa, sha)
+        let p: Vec<u8> = Vec.new()
+        w16(mut p, 1)
+        w16(mut p, 0x0800)
+        p.push(6)
+        p.push(4)
+        w16(mut p, 2) // reply
+        for i in 0..6 { p.push(n.mac[i]) }
+        w32(mut p, n.ip)
+        for i in 0..6 { p.push(sha[i]) }
+        w32(mut p, spa)
+        n.push_out(eth_frame(sha, n.mac, 0x0806, p.view_of()))
+    } else if op == 2 {
+        // reply: learn the sender, but only for a hop we actually asked about
+        if tpa != n.ip { return }
+        let asked = false
+        for w in n.arp_waiting { if w.0 == spa { asked = true } }
+        if !asked { return }
+        n.arp_learn(spa, sha)
+    }
+}
+
+// --- IPv4 receive ---
+
+priv fn Net.handle_ip(mut n: Net, v: [u8], now: u64) {
+    if v.len() < 20 { return }
+    let vihl = v[0]
+    if vihl >> 4 != 4 { return }
+    let ihl = (vihl & 0x0F).to_u64()
+    if ihl < 5 { return } // no options
+    let hdr = ihl * 4
+    if hdr > v.len() { return }
+    let total = be16(v, 2).to_u64()
+    if total < hdr || total > v.len() { return }
+    if be16(v, 6) & 0x3FFF != 0 { return } // no fragmentation
+    if !cksum_ok(v[0..hdr]) { return }
+    let src = be32(v, 12)
+    let dst = be32(v, 16)
+    if dst != n.ip && dst != 0xFFFF_FFFF { return }
+    let proto = v[9]
+    if proto == 1 {
+        n.handle_icmp(v[hdr..total], src, dst, now)
+    } else if proto == 17 {
+        n.handle_udp(v[hdr..total], src, dst, now)
+    } else if proto == 6 {
+        n.handle_tcp(v[hdr..total], src, dst, now)
+    }
+}
+
+// --- ICMP ---
+
+priv fn Net.handle_icmp(mut n: Net, v: [u8], src: u32, dst: u32, now: u64) {
+    if v.len() < 8 || v.len() > 1500 { return } // oversized pings are ignored
+    if !cksum_ok(v) { return }
+    if v[0] == 8 {
+        // echo request to us: reply with the same id, sequence and payload
+        let id = be16(v, 4)
+        let seq = be16(v, 6)
+        let p: Vec<u8> = Vec.new()
+        p.push(0) // type: echo reply
+        p.push(0) // code
+        w16(mut p, 0) // checksum placeholder
+        w16(mut p, id)
+        w16(mut p, seq)
+        for b in v[8..] { p.push(b) }
+        let c = cksum(p.view_of())
+        p[2] = (c >> 8).to_u8()
+        p[3] = c.to_u8()
+        n.send_ip(src, ipv4_build(dst, src, 1, p.view_of()), now)
+    } else if v[0] == 0 {
+        // echo reply: complete our ping
+        if n.ping_live && be16(v, 4) == n.ping_id {
+            n.ping_live = false
+            n.pong_ms = if now >= n.ping_at { now - n.ping_at } else { 0 }
+            n.pong_live = true
+        }
+    }
+}
+
+/// Sends an echo request to `ip`; the round trip comes back through `pong`.
+pub fn Net.ping(mut n: Net, ip: u32, now: u64) {
+    n.ping_live = true
+    n.pong_live = false
+    n.ping_at = now
+    n.ping_id = n.rnd().to_u16()
+    let p: Vec<u8> = Vec.new()
+    p.push(8) // type: echo request
+    p.push(0)
+    w16(mut p, 0) // checksum placeholder
+    w16(mut p, n.ping_id)
+    w16(mut p, 1) // sequence
+    let c = cksum(p.view_of())
+    p[2] = (c >> 8).to_u8()
+    p[3] = c.to_u8()
+    n.send_ip(ip, ipv4_build(n.ip, ip, 1, p.view_of()), now)
+}
+
+/// The round trip of the last completed ping, in milliseconds.
+pub fn Net.pong(n: Net) -> Option<u64> {
+    if n.pong_live { .Some(n.pong_ms) } else { .None }
+}
+
+// --- UDP and DNS ---
+
+priv fn Net.handle_udp(mut n: Net, v: [u8], src: u32, dst: u32, now: u64) {
+    if v.len() < 8 { return }
+    let ulen = be16(v, 4).to_u64()
+    if ulen < 8 || ulen > v.len() { return }
+    let ck = be16(v, 6)
+    if ck != 0 {
+        let cs: Vec<u8> = Vec.new()
+        w32(mut cs, src)
+        w32(mut cs, dst)
+        cs.push(0)
+        cs.push(17)
+        w16(mut cs, ulen.to_u16())
+        for i in 0..ulen { cs.push(v[i]) }
+        if !cksum_ok(cs.view_of()) { return }
+    }
+    let sport = be16(v, 0)
+    let dport = be16(v, 2)
+    if dport == 68 {
+        n.handle_dhcp(v[8..ulen], now)
+        return
+    }
+    // we only listen for DNS answers on the port we queried from, from our server
+    if sport == 53 && dport == n.dns_port && src == n.dns && n.dns_active {
+        n.handle_dns(v[8..ulen])
+    }
+}
+
+/// Appends the DNS label encoding of `name` to `out`; false when it cannot fit.
+priv fn dns_encode(name: str, mut out: Vec<u8>) -> bool {
+    let parts = name.split(".")
+    if parts.len() == 0 || parts.len() > 127 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 63 { return false }
+        out.push(p.len().to_u8())
+        for i in 0..p.len() { out.push(p.byte(i)) }
+    }
+    out.push(0)
+    out.len() <= 255
+}
+
+/// Decodes the DNS name at `off` in `v`, following compression pointers but counting their
+/// hops so a loop gives up. Returns the name (labels joined with ".") and the offset just
+/// past the name in the original message.
+priv fn dns_name_at(v: [u8], off: u64, limit: u64) -> Option<(u64, Vec<u8>)> {
+    let pos = off
+    let end: u64 = 0
+    let jumped = false
+    let hops: u64 = 0
+    let out: Vec<u8> = Vec.new()
+    let first = true
+    loop {
+        if pos >= v.len() { return .None }
+        let l = v[pos].to_u64()
+        if l == 0 {
+            pos += 1
+            break
+        }
+        if (l & 0xC0) == 0xC0 {
+            if pos + 2 > v.len() { return .None }
+            hops += 1
+            if hops > limit { return .None }
+            let ptr = ((l & 0x3F) << 8) | v[pos + 1].to_u64()
+            if !jumped { end = pos + 2; jumped = true }
+            pos = ptr
+            continue
+        }
+        if pos + 1 + l > v.len() { return .None }
+        if !first { out.push('.') }
+        first = false
+        for i in 1..=l { out.push(v[pos + i]) }
+        pos += 1 + l
+    }
+    if !jumped { end = pos }
+    .Some((end, out))
+}
+
+/// Parses a DNS response and follows CNAMEs to an A record.
+priv fn Net.handle_dns(mut n: Net, v: [u8]) {
+    if v.len() < 12 { return }
+    if be16(v, 0) != n.dns_id { return }
+    let hdrflags = be16(v, 2)
+    if (hdrflags & 0x8000) == 0 { return } // not a response
+    let rcode = (hdrflags & 0x0F).to_u64()
+    if rcode == 3 {
+        n.dns_active = false
+        n.dns_result = .Some(.Err("no such host"))
+        return
+    }
+    if rcode != 0 {
+        n.dns_active = false
+        n.dns_result = .Some(.Err("dns error"))
+        return
+    }
+    if be16(v, 4) != 1 { return } // exactly one question
+    let an = be16(v, 6).to_u64()
+    let qnm = dns_name_at(v, 12, DNS_HOPS)
+    if qnm is .None { return }
+    let pos: u64 = 0
+    let qname: Vec<u8> = Vec.new()
+    if qnm is .Some(t) { pos = t.0; qname = t.1.clone() } else { return }
+    // the question must echo the name we queried
+    let echoed: Vec<u8> = Vec.new()
+    for i in 12..pos { echoed.push(v[i]) }
+    if !bytes_eq_ci(echoed.view_of(), n.dns_q.view_of()) { return }
+    if pos + 4 > v.len() { return }
+    pos += 4 // question type and class
+    // collect the answer records: (owner name, type, rdata offset, rdata length)
+    let answers: Vec<(Vec<u8>, u16, u64, u64)> = Vec.new()
+    let ok = true
+    let i: u64 = 0
+    while i < an {
+        if pos >= v.len() { ok = false; break }
+        let a = dns_name_at(v, pos, DNS_HOPS)
+        let npos: u64 = 0
+        let aname: Vec<u8> = Vec.new()
+        if a is .Some(t) { npos = t.0; aname = t.1.clone() } else { ok = false; break }
+        if npos + 10 > v.len() { ok = false; break }
+        let type_ = be16(v, npos)
+        let rdlen = be16(v, npos + 8).to_u64()
+        if npos + 10 + rdlen > v.len() { ok = false; break }
+        answers.push((aname, type_, npos + 10, rdlen))
+        pos = npos + 10 + rdlen
+        i += 1
+    }
+    if !ok { return }
+    // follow CNAMEs from the query name to an A record
+    let want: Vec<u8> = qname
+    let found: Option<u32> = .None
+    let chain: u64 = 0
+    while found is .None && chain < DNS_MAX_CHAIN {
+        chain += 1
+        let follow: Option<Vec<u8>> = .None
+        let ai: u64 = 0
+        while ai < answers.len() {
+            if bytes_eq_ci(answers[ai].0.view_of(), want.view_of()) {
+                if answers[ai].1 == 1 && answers[ai].3 == 4 {
+                    found = .Some(be32(v, answers[ai].2))
+                } else if answers[ai].1 == 5 && answers[ai].3 > 0 {
+                    let t = dns_name_at(v, answers[ai].2, DNS_HOPS)
+                    if t is .Some(x) { follow = .Some(x.1.clone()) }
+                }
+            }
+            ai += 1
+        }
+        if found is .None {
+            if follow is .Some(t) { want = t.clone() } else { break }
+        }
+    }
+    if found is .Some(ip) {
+        n.dns_active = false
+        n.dns_result = .Some(.Ok(ip))
+    }
+    // otherwise the response did not answer us: keep querying until the tries run out
+}
+
+/// Sends the pending DNS query to our DNS server.
+priv fn Net.dns_send(mut n: Net, now: u64) {
+    if n.dns == 0 { return }
+    let p: Vec<u8> = Vec.new()
+    w16(mut p, n.dns_id)
+    w16(mut p, 0x0100) // flags: recursion desired
+    w16(mut p, 1) // one question
+    w16(mut p, 0)
+    w16(mut p, 0)
+    w16(mut p, 0)
+    for b in n.dns_q.view_of() { p.push(b) }
+    w16(mut p, 1) // type A
+    w16(mut p, 1) // class IN
+    let udp = udp_build(n.dns_port, 53, p.view_of())
+    n.send_ip(n.dns, ipv4_build(n.ip, n.dns, 17, udp.view_of()), now)
+}
+
+/// Starts resolving `name`: a dotted quad resolves at once, anything else goes out as a DNS
+/// A query, retried up to DNS_MAX_TRIES times.
+pub fn Net.lookup(mut n: Net, name: str, now: u64) {
+    let quad = parse_quad(name)
+    if quad is .Some(ip) {
+        n.dns_active = false
+        n.dns_result = .Some(.Ok(ip))
+        return
+    }
+    if n.dns == 0 {
+        n.dns_active = false
+        n.dns_result = .Some(.Err("no dns server"))
+        return
+    }
+    let q: Vec<u8> = Vec.new()
+    if !dns_encode(name, mut q) {
+        n.dns_active = false
+        n.dns_result = .Some(.Err("bad name"))
+        return
+    }
+    n.dns_active = true
+    n.dns_result = .None // a fresh query hides the previous outcome
+    n.dns_q = q
+    n.dns_id = n.rnd().to_u16()
+    n.dns_port = (n.rnd() % 60000 + 1024).to_u16()
+    n.dns_tries = 1
+    n.dns_next = now + DNS_RETRY
+    n.dns_send(now)
+}
+
+/// The outcome of the last lookup, if there is one.
+pub fn Net.lookup_result(n: Net) -> Option<Result<u32, str>> {
+    n.dns_result.clone()
+}
+
+// --- DHCP ---
+
+/// Starts (or restarts) DHCP with a discover, retrying every two seconds from `tick`.
+pub fn Net.dhcp(mut n: Net, now: u64) {
+    n.dhcp_xid = n.rnd()
+    n.dhcp_state = 1
+    n.dhcp_tries = 1
+    n.dhcp_next = now + DHCP_RETRY
+    n.dhcp_send()
+}
+
+/// Sends the discover or request message for the current DHCP state.
+priv fn Net.dhcp_send(mut n: Net) {
+    let type_: u8 = if n.dhcp_state == 1 { 1 } else { 3 }
+    let p: Vec<u8> = Vec.new()
+    p.push(1) // op: BOOTREQUEST
+    p.push(1) // htype: ethernet
+    p.push(6) // hlen
+    p.push(0) // hops
+    w32(mut p, n.dhcp_xid)
+    w16(mut p, 0) // secs
+    w16(mut p, 0x8000) // broadcast flag: we cannot receive unicast yet
+    for i in 0..16 { p.push(0) } // ciaddr, yiaddr, siaddr, giaddr
+    for i in 0..6 { p.push(n.mac[i]) }
+    for i in 0..10 { p.push(0) } // rest of chaddr
+    for i in 0..64 { p.push(0) } // sname
+    for i in 0..128 { p.push(0) } // file
+    p.push(0x63) // magic cookie
+    p.push(0x82)
+    p.push(0x53)
+    p.push(0x63)
+    p.push(53) // option 53: message type
+    p.push(1)
+    p.push(type_)
+    p.push(55) // option 55: ask for mask, router and DNS
+    p.push(3)
+    p.push(1)
+    p.push(3)
+    p.push(6)
+    if n.dhcp_state == 2 {
+        p.push(50) // option 50: requested IP
+        p.push(4)
+        w32(mut p, n.dhcp_offer)
+        if n.dhcp_server != 0 {
+            p.push(54) // option 54: server identifier, from the offer
+            p.push(4)
+            w32(mut p, n.dhcp_server)
+        }
+    }
+    p.push(255) // end
+    // pad the message out to the 300-byte minimum
+    while p.len() < 300 { p.push(0) }
+    let udp = udp_build(68, 67, p.view_of())
+    n.push_out(eth_frame([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], n.mac, 0x0800, ipv4_build(0, 0xFFFF_FFFF, 17, udp.view_of()).view_of()))
+}
+
+/// Handles a DHCP offer or ack: learns the address and moves on to the request.
+priv fn Net.handle_dhcp(mut n: Net, v: [u8], now: u64) {
+    if v.len() < 240 { return }
+    if v[0] != 2 { return } // op: BOOTREPLY
+    if v[1] != 1 || v[2] != 6 { return } // ethernet, hardware length
+    if be32(v, 4) != n.dhcp_xid { return }
+    let same = true
+    for i in 0..6 { if v[28 + i] != n.mac[i] { same = false } }
+    if !same { return }
+    if v[236] != 0x63 || v[237] != 0x82 || v[238] != 0x53 || v[239] != 0x63 { return }
+    let pos: u64 = 240
+    let msg_type: u8 = 0
+    let mask: u32 = 0
+    let router: u32 = 0
+    let dns: u32 = 0
+    let server: u32 = 0
+    let have_mask = false
+    let have_router = false
+    let have_dns = false
+    while pos < v.len() {
+        let opt = v[pos]
+        if opt == 255 { break }
+        if opt == 0 {
+            pos += 1
+            continue
+        }
+        if pos + 2 > v.len() { return }
+        let olen = v[pos + 1].to_u64()
+        if pos + 2 + olen > v.len() { return }
+        let data = v[pos + 2..pos + 2 + olen]
+        if opt == 53 && olen >= 1 { msg_type = data[0] }
+        if opt == 1 && olen == 4 { mask = be32(data, 0); have_mask = true }
+        if opt == 3 && olen >= 4 { router = be32(data, 0); have_router = true }
+        if opt == 6 && olen >= 4 { dns = be32(data, 0); have_dns = true }
+        if opt == 54 && olen >= 4 { server = be32(data, 0) }
+        pos += 2 + olen
+    }
+    let yiaddr = be32(v, 16)
+    if msg_type == 2 {
+        // offer: remember the address and ask for it
+        if yiaddr == 0 || n.dhcp_state != 1 { return }
+        n.dhcp_offer = yiaddr
+        n.dhcp_server = server
+        n.dhcp_state = 2
+        n.dhcp_tries = 1
+        n.dhcp_next = now + DHCP_RETRY
+        n.dhcp_send()
+    } else if msg_type == 5 {
+        // ack: the address is ours
+        if yiaddr == 0 || n.dhcp_state != 2 { return }
+        n.ip = yiaddr
+        n.mask = if have_mask { mask } else { 0xFFFFFF00 }
+        n.gateway = if have_router { router } else { 0 }
+        n.dns = if have_dns { dns } else { 0 }
+        n.dhcp_state = 0
+    } else if msg_type == 6 {
+        // nak: start over with a fresh discover
+        n.dhcp_xid = n.rnd()
+        n.dhcp_state = 1
+        n.dhcp_tries = 1
+        n.dhcp_next = now + DHCP_RETRY
+        n.dhcp_send()
+    }
+}
+
+// --- TCP ---
+
+/// The index of the connection with this id, if any.
+priv fn Net.conn_idx(n: Net, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < n.conns.len() {
+        if n.conns[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the connection a segment from (src, sport) to dport belongs to.
+priv fn Net.tcp_find(n: Net, src: u32, sport: u16, dport: u16) -> Option<u64> {
+    let i: u64 = 0
+    while i < n.conns.len() {
+        if n.conns[i].ip == src && n.conns[i].port == sport && n.conns[i].sport == dport { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Builds and sends one TCP segment for connection `idx`.
+priv fn Net.tcp_seg(mut n: Net, idx: u64, seq: u32, data: [u8], syn: bool, fin: bool, now: u64) {
+    if idx >= n.conns.len() { return }
+    let peer = n.conns[idx].ip
+    // a SYN acknowledges nothing; everything else acknowledges what we have received
+    let ack = if syn { 0 } else { n.conns[idx].next_expect }
+    let optlen: u64 = if syn { 4 } else { 0 }
+    let hdrlen: u64 = 20 + optlen
+    let seg: Vec<u8> = Vec.new()
+    w16(mut seg, n.conns[idx].sport)
+    w16(mut seg, n.conns[idx].port)
+    w32(mut seg, seq)
+    w32(mut seg, ack)
+    seg.push(((hdrlen / 4) * 16).to_u8())
+    let flags: u16 = 0
+    if syn { flags |= 0x02 } else { flags |= 0x10 } // ACK on everything but the SYN itself
+    if fin { flags |= 0x01 }
+    if data.len() > 0 && !syn && !fin { flags |= 0x08 } // PSH
+    seg.push(flags.to_u8())
+    w16(mut seg, WIN)
+    w16(mut seg, 0) // checksum placeholder
+    w16(mut seg, 0) // urgent pointer
+    if syn {
+        seg.push(2) // MSS option
+        seg.push(4) // kind, length and the two value bytes
+        w16(mut seg, MSS.to_u16())
+    }
+    for b in data { seg.push(b) }
+    let cs: Vec<u8> = Vec.new()
+    w32(mut cs, n.ip)
+    w32(mut cs, peer)
+    cs.push(0)
+    cs.push(6)
+    w16(mut cs, (hdrlen + data.len()).to_u16())
+    for b in seg.view_of() { cs.push(b) }
+    let c = cksum(cs.view_of())
+    seg[16] = (c >> 8).to_u8()
+    seg[17] = c.to_u8()
+    n.send_ip(peer, ipv4_build(n.ip, peer, 6, seg.view_of()), now)
+}
+
+/// Sends a pure ACK for connection `idx`.
+priv fn Net.tcp_ack(mut n: Net, idx: u64, now: u64) {
+    if idx >= n.conns.len() { return }
+    let peer = n.conns[idx].ip
+    let seq = n.conns[idx].seq_next
+    let ack = n.conns[idx].next_expect
+    let seg: Vec<u8> = Vec.new()
+    w16(mut seg, n.conns[idx].sport)
+    w16(mut seg, n.conns[idx].port)
+    w32(mut seg, seq)
+    w32(mut seg, ack)
+    seg.push(0x50)
+    seg.push(0x10) // ACK
+    w16(mut seg, WIN)
+    w16(mut seg, 0)
+    w16(mut seg, 0)
+    let cs: Vec<u8> = Vec.new()
+    w32(mut cs, n.ip)
+    w32(mut cs, peer)
+    cs.push(0)
+    cs.push(6)
+    w16(mut cs, 20)
+    for b in seg.view_of() { cs.push(b) }
+    let c = cksum(cs.view_of())
+    seg[16] = (c >> 8).to_u8()
+    seg[17] = c.to_u8()
+    n.send_ip(peer, ipv4_build(n.ip, peer, 6, seg.view_of()), now)
+}
+
+/// Sends as much buffered data as the peer's window allows, oldest first.
+priv fn Net.tcp_flush(mut n: Net, idx: u64, now: u64) {
+    if idx >= n.conns.len() { return }
+    if n.conns[idx].state != .Open { return }
+    let adv = n.conns[idx].peer_window.to_u64()
+    let window = if adv < SEND_WINDOW { adv } else { SEND_WINDOW }
+    if window == 0 { return }
+    loop {
+        if n.conns[idx].send_buf.len() == 0 { break }
+        let unacked: u64 = 0
+        let pl = n.conns[idx].pending.len()
+        let i: u64 = 0
+        while i < pl {
+            let l = n.conns[idx].pending[i].data.len()
+            if n.conns[idx].pending[i].syn { l += 1 }
+            if n.conns[idx].pending[i].fin { l += 1 }
+            unacked += l
+            i += 1
+        }
+        if unacked >= window { break }
+        let take = window - unacked
+        if take > MSS { take = MSS }
+        if take > n.conns[idx].send_buf.len() { take = n.conns[idx].send_buf.len() }
+        let chunk: Vec<u8> = Vec.new()
+        for i in 0..take { chunk.push(n.conns[idx].send_buf[i]) }
+        let seq = n.conns[idx].seq_next
+        n.tcp_seg(idx, seq, chunk.view_of(), false, false, now)
+        n.conns[idx].pending.push(Pending { seq: seq, data: chunk, syn: false, fin: false, tries: 1 })
+        n.conns[idx].seq_next = wadd(seq, take.to_u32())
+        // drop the sent bytes from the front of the buffer
+        let rest: Vec<u8> = Vec.new()
+        for i in take..n.conns[idx].send_buf.len() { rest.push(n.conns[idx].send_buf[i]) }
+        n.conns[idx].send_buf = rest
+    }
+}
+
+/// Drops the pending segments a cumulative ACK covers, and moves the state on.
+priv fn Net.tcp_acked(mut n: Net, idx: u64, ackn: u32, now: u64) {
+    // an acknowledgement beyond everything we sent is garbage
+    if seq_after(ackn, n.conns[idx].seq_next) { return }
+    let syn_acked = false
+    let fin_acked = false
+    let progress = false
+    let pl = n.conns[idx].pending.len()
+    let kept: Vec<Pending> = Vec.new()
+    let i: u64 = 0
+    while i < pl {
+        let pseq = n.conns[idx].pending[i].seq
+        let psyn = n.conns[idx].pending[i].syn
+        let pfin = n.conns[idx].pending[i].fin
+        let pdata: Vec<u8> = n.conns[idx].pending[i].data.clone()
+        let ptries = n.conns[idx].pending[i].tries
+        // covered only when the ack reaches the whole segment: SYN and FIN count as one byte
+        let seglen: u64 = pdata.len()
+        if psyn { seglen += 1 }
+        if pfin { seglen += 1 }
+        let d = wsub(ackn, pseq)
+        let covered = d >= seglen.to_u32() && (d & 0x8000_0000) == 0
+        if covered && psyn { syn_acked = true }
+        if covered && pfin { fin_acked = true }
+        if covered {
+            progress = true
+        } else {
+            kept.push(Pending { seq: pseq, data: pdata, syn: psyn, fin: pfin, tries: ptries })
+        }
+        i += 1
+    }
+    let empty = kept.len() == 0
+    n.conns[idx].pending = kept
+    if empty {
+        n.conns[idx].retry_in = 0
+        n.conns[idx].retry_at = 0
+    }
+    if progress {
+        // the window moved: restart the back-off at the base interval and send more
+        n.conns[idx].retry_in = RTO
+        n.conns[idx].retry_at = 0
+        n.tcp_flush(idx, now)
+    }
+    if syn_acked && n.conns[idx].state == .Connecting { n.conns[idx].state = .Open }
+    if fin_acked { n.conns[idx].state = .Closed }
+}
+
+/// Handles one incoming TCP segment.
+priv fn Net.handle_tcp(mut n: Net, v: [u8], src: u32, dst: u32, now: u64) {
+    if v.len() < 20 { return }
+    let doff = (v[12] >> 4).to_u64()
+    if doff < 5 { return }
+    let hdrlen = doff * 4
+    if hdrlen > v.len() { return }
+    if dst != n.ip { return }
+    let sport = be16(v, 0)
+    let dport = be16(v, 2)
+    let found = n.tcp_find(src, sport, dport)
+    if found is .None { return }
+    let idx: u64 = 0
+    if found is .Some(i) { idx = i } else { return }
+    // checksum over the pseudo-header and the whole segment
+    let cs: Vec<u8> = Vec.new()
+    w32(mut cs, src)
+    w32(mut cs, dst)
+    cs.push(0)
+    cs.push(6)
+    w16(mut cs, v.len().to_u16())
+    for b in v { cs.push(b) }
+    if !cksum_ok(cs.view_of()) { return }
+    let seq = be32(v, 4)
+    let ackn = be32(v, 8)
+    let flags = v[13]
+    // the peer's latest window advertisement
+    n.conns[idx].peer_window = be16(v, 14).to_u32()
+    let state = n.conns[idx].state
+    if state == .Failed { return }
+    if flags & 0x04 != 0 {
+        // RST: while connecting it must acknowledge our SYN, otherwise be in window
+        if state == .Connecting {
+            if ackn == wadd(n.conns[idx].isn, 1) { n.conns[idx].state = .Failed }
+        } else if state == .Open || state == .PeerClosed {
+            if seq == n.conns[idx].next_expect { n.conns[idx].state = .Failed }
+        }
+        return
+    }
+    if state == .Closed {
+        if !n.conns[idx].fin_sent { return }
+        // we closed first: the peer's later data and FIN still get an ACK that covers
+        // them, and the data itself may be thrown away
+        let plen = v.len() - hdrlen
+        let ack_it = false
+        if plen > 0 {
+            if seq == n.conns[idx].next_expect {
+                n.conns[idx].next_expect = wadd(seq, plen.to_u32()) // counted, not kept
+                ack_it = true
+            } else {
+                ack_it = true // out of order: re-ack
+            }
+        }
+        if (flags & 0x01) != 0 {
+            let fseq = wadd(seq, plen.to_u32())
+            if fseq == n.conns[idx].next_expect {
+                n.conns[idx].next_expect = wadd(fseq, 1)
+            }
+            ack_it = true
+        }
+        if ack_it { n.tcp_ack(idx, now) }
+        if flags & 0x10 != 0 { n.tcp_acked(idx, ackn, now) }
+        return
+    }
+    if n.conns[idx].fin_seen {
+        // after the peer's FIN nothing else matters, except ACKs for our own FIN
+        if flags & 0x10 != 0 { n.tcp_acked(idx, ackn, now) }
+        return
+    }
+    let reack = false
+    if flags & 0x02 != 0 {
+        // SYN
+        if state == .Connecting {
+            // only a SYN+ACK acknowledging our SYN is accepted
+            if (flags & 0x10) == 0 || (flags & 0x01) != 0 { return }
+            if ackn != wadd(n.conns[idx].isn, 1) { return }
+            n.conns[idx].next_expect = wadd(seq, 1)
+            reack = true // the handshake's third ACK
+        } else if state == .Open || state == .PeerClosed {
+            // the peer repeated the SYN+ACK: our ACK was lost, acknowledge again
+            if ackn == wadd(n.conns[idx].isn, 1) { reack = true }
+        } else {
+            return
+        }
+    } else if state == .Connecting {
+        return // while connecting, nothing but a SYN+ACK or an RST is accepted
+    }
+    let plen = v.len() - hdrlen
+    if plen > 0 && (flags & 0x02) == 0 {
+        if seq == n.conns[idx].next_expect {
+            if n.conns[idx].recv.len() + plen <= MAX_RECV {
+                for b in v[hdrlen..] { n.conns[idx].recv.push(b) }
+                n.conns[idx].next_expect = wadd(seq, plen.to_u32())
+                reack = true
+            } else {
+                return // receive buffer full: drop the segment without acknowledging
+            }
+        } else {
+            reack = true // out of order or duplicate
+        }
+    }
+    if flags & 0x01 != 0 {
+        if state == .Connecting { return } // a FIN during the handshake is not accepted
+        // FIN: consumes one sequence number after any in-order payload
+        let fseq = wadd(seq, plen.to_u32())
+        if fseq == n.conns[idx].next_expect {
+            n.conns[idx].fin_seen = true
+            n.conns[idx].state = .PeerClosed
+            n.conns[idx].next_expect = wadd(fseq, 1)
+            reack = true
+        } else {
+            reack = true
+        }
+    }
+    if flags & 0x10 != 0 {
+        n.tcp_acked(idx, ackn, now)
+    }
+    if reack { n.tcp_ack(idx, now) }
+}
+
+/// Opens a TCP connection to `ip:port` and returns its id; the SYN goes out at once.
+pub fn Net.connect(mut n: Net, ip: u32, port: u16, now: u64) -> u64 {
+    let id = n.next_id
+    n.next_id += 1
+    let sport = (n.rnd() % 60000 + 1024).to_u16()
+    let isn = n.rnd()
+    let c = Conn { id: id, ip: ip, port: port, sport: sport, isn: isn, seq_next: wadd(isn, 1) }
+    n.conns.push(c)
+    let idx = n.conns.len() - 1
+    let none: Vec<u8> = Vec.new()
+    n.tcp_seg(idx, isn, none.view_of(), true, false, now)
+    n.conns[idx].pending.push(Pending { seq: isn, data: Vec.new(), syn: true, fin: false, tries: 1 })
+    id
+}
+
+/// Queues `data` on connection `id`; the peer's window decides how much goes out now,
+/// and ACKs and ticks release the rest.
+pub fn Net.send(mut n: Net, id: u64, data: [u8], now: u64) {
+    let found = n.conn_idx(id)
+    if found is .None { return }
+    let idx: u64 = 0
+    if found is .Some(i) { idx = i } else { return }
+    if n.conns[idx].state != .Open { return }
+    for b in data { n.conns[idx].send_buf.push(b) }
+    n.tcp_flush(idx, now)
+}
+
+/// Whatever has arrived on connection `id`, in order; empties the receive buffer.
+pub fn Net.recv(mut n: Net, id: u64) -> Vec<u8> {
+    let found = n.conn_idx(id)
+    if found is .None { return Vec.new() }
+    let idx: u64 = 0
+    if found is .Some(i) { idx = i } else { return Vec.new() }
+    let out: Vec<u8> = n.conns[idx].recv.clone()
+    n.conns[idx].recv.clear()
+    out
+}
+
+/// Closes connection `id`: sends a FIN and waits for its ACK.
+pub fn Net.close(mut n: Net, id: u64, now: u64) {
+    let found = n.conn_idx(id)
+    if found is .None { return }
+    let idx: u64 = 0
+    if found is .Some(i) { idx = i } else { return }
+    let state = n.conns[idx].state
+    if state == .Closed || state == .Failed { return }
+    if n.conns[idx].fin_sent { return }
+    n.conns[idx].fin_sent = true
+    let seq = n.conns[idx].seq_next
+    let none: Vec<u8> = Vec.new()
+    n.tcp_seg(idx, seq, none.view_of(), false, true, now)
+    n.conns[idx].pending.push(Pending { seq: seq, data: Vec.new(), syn: false, fin: true, tries: 1 })
+    n.conns[idx].seq_next = wadd(seq, 1) // the FIN consumes one sequence number
+}
+
+/// Removes connection `id` and everything belonging to it.
+pub fn Net.forget(mut n: Net, id: u64) {
+    let found = n.conn_idx(id)
+    if found is .None { return }
+    let idx: u64 = 0
+    if found is .Some(i) { idx = i } else { return }
+    let kept: Vec<Conn> = Vec.new()
+    let cl = n.conns.len()
+    let i: u64 = 0
+    while i < cl {
+        if i != idx { kept.push(n.conns[i].clone()) }
+        i += 1
+    }
+    n.conns = kept
+}
+
+/// The state of connection `id`; unknown ids are Failed.
+pub fn Net.state(n: Net, id: u64) -> TcpState {
+    for c in n.conns { if c.id == id { return c.state } }
+    .Failed
+}
+
+/// Runs the timers: ARP retries, DHCP retries, DNS retries and TCP retransmits.
+pub fn Net.tick(mut n: Net, now: u64) {
+    n.arp_retry(now)
+    if n.dhcp_state != 0 && now >= n.dhcp_next {
+        if n.dhcp_tries >= DHCP_MAX_TRIES {
+            // four unanswered sends: go back to discover with a fresh transaction
+            n.dhcp_xid = n.rnd()
+            n.dhcp_state = 1
+            n.dhcp_tries = 1
+            n.dhcp_next = now + DHCP_RETRY
+            n.dhcp_send()
+        } else {
+            n.dhcp_tries += 1
+            n.dhcp_next = now + DHCP_RETRY
+            n.dhcp_send()
+        }
+    }
+    if n.dns_active && now >= n.dns_next {
+        if n.dns_tries >= DNS_MAX_TRIES {
+            n.dns_active = false
+            n.dns_result = .Some(.Err("dns timeout"))
+        } else {
+            n.dns_tries += 1
+            n.dns_next = now + DNS_RETRY
+            n.dns_send(now)
+        }
+    }
+    let i: u64 = 0
+    while i < n.conns.len() {
+        n.tcp_tick(i, now)
+        i += 1
+    }
+}
+
+/// One connection's retransmit timer: resend the oldest unacked segment with a doubling
+/// interval, give up after MAX_TRIES transmissions, and release window room.
+priv fn Net.tcp_tick(mut n: Net, idx: u64, now: u64) {
+    if idx >= n.conns.len() { return }
+    let state = n.conns[idx].state
+    if state == .Closed || state == .Failed { return }
+    if n.conns[idx].pending.len() == 0 {
+        n.conns[idx].retry_in = 0
+        n.conns[idx].retry_at = 0
+        n.tcp_flush(idx, now)
+        return
+    }
+    if n.conns[idx].retry_at == 0 {
+        // first segment out, or the window just moved: arm at the base interval
+        n.conns[idx].retry_in = RTO
+        n.conns[idx].retry_at = now + RTO
+    } else if now >= n.conns[idx].retry_at {
+        if n.conns[idx].pending[0].tries >= MAX_TRIES {
+            n.conns[idx].state = .Failed
+            return
+        }
+        let seq = n.conns[idx].pending[0].seq
+        let syn = n.conns[idx].pending[0].syn
+        let fin = n.conns[idx].pending[0].fin
+        let data: Vec<u8> = n.conns[idx].pending[0].data.clone()
+        n.conns[idx].pending[0].tries += 1
+        n.conns[idx].retry_in *= 2
+        n.conns[idx].retry_at = now + n.conns[idx].retry_in
+        n.tcp_seg(idx, seq, data.view_of(), syn, fin, now)
+    }
+    n.tcp_flush(idx, now)
+}
