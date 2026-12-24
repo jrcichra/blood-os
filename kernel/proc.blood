@@ -4,6 +4,11 @@
 /// stays one loop and no Blood code ever runs in an interrupt.
 namespace bloodos.proc
 
+/// What a program can wait for: a window event, a pipe, a socket.
+pub const BLOCK_EVENT: u64 = 1
+pub const BLOCK_PIPE: u64 = 2
+pub const BLOCK_SOCKET: u64 = 3
+
 /// Why a slice ended.
 pub enum Why {
     Syscall,
@@ -28,6 +33,12 @@ pub struct Proc {
     heap_used: u64,
     alive: bool,
     sleep_until: u64,
+    /// What a program waits for: 0 is a timer, and the numbers below are the
+    /// things progwin, handles and js wait on.
+    sleep_reason: u64,
+    /// Was asleep at the last look at the table: a sleeper that wakes is the
+    /// only one of them that costs the machine anything.
+    was_sleeping: bool,
     handles: Vec<str>,
     handle_offs: Vec<u64>,
     name: str,
@@ -72,10 +83,20 @@ pub struct Table {
     pub procs: Vec<Proc>,
     pub frames: bloodos.frame.Alloc,
     pub next_pid: u64,
+    /// Where the round robin of the background programs starts next turn: the
+    /// rotor is why nobody starves.
+    pub rotor: u64,
+    /// The heap a program may grow to: sixteen megabytes by default, and the
+    /// browser will need more, so it is a field here and not a constant.
+    pub heap_limit: u64,
+    /// How many times a sleeping program has woken: the sleepers' share of
+    /// the processor, counted in wakeups, because a sleeper that never wakes
+    /// costs nothing at all.
+    pub wakes: u64,
 }
 
 pub fn table_new(base: u64, size: u64) -> Table {
-    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1 }
+    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1, wakes: 0, rotor: 0, heap_limit: 16 << 20 }
 }
 
 /// The kernel's four page directories, read out of its PML4 and its PDPT:
@@ -105,7 +126,8 @@ pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: 
     let p = Proc {
         pid: t.next_pid, slot, store: bloodos.pagemap.tables(lay), frames: Vec.new(),
         table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
-        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, alive: true, sleep_until: 0,
+        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, alive: true,
+        sleep_until: 0, sleep_reason: 0, was_sleeping: false,
         handles: Vec.new(), handle_offs: Vec.new(), name: name.clone(),
     }
     t.next_pid += 1
@@ -361,6 +383,52 @@ pub fn drop_handle(mut sys: bloodos.shell.System, i: u64, h: u64) {
 }
 pub fn set_sleep(mut sys: bloodos.shell.System, i: u64, until: u64) {
     sys.procs.procs[i].sleep_until = until
+    sys.procs.procs[i].sleep_reason = 0
+}
+
+/// A program waits for `reason` until `wake` says it came: it costs nothing
+/// while it waits, and the machine halts when nobody else wants to run.
+pub fn block(mut t: Table, pid: u64, reason: u64) {
+    let i = 0
+    while i < t.procs.len() {
+        if t.procs[i].alive && t.procs[i].pid == pid {
+            t.procs[i].sleep_until = 0xFFFF_FFFF_FFFF_FFFF
+            t.procs[i].sleep_reason = reason
+        }
+        i += 1
+    }
+}
+
+/// Whatever waits for `reason` may run again.
+pub fn wake(mut t: Table, reason: u64) {
+    let i = 0
+    while i < t.procs.len() {
+        if t.procs[i].sleep_reason == reason {
+            t.procs[i].sleep_until = 0
+            t.procs[i].sleep_reason = 0
+        }
+        i += 1
+    }
+}
+
+/// Looks at a program at `now`: true when it was asleep and now is awake.
+pub fn took_a_look(mut t: Table, i: u64, sl: bool) -> bool {
+    let woke = t.procs[i].was_sleeping && !sl
+    t.procs[i].was_sleeping = sl
+    woke
+}
+
+/// A living program with nothing to do, for the units that have no machine.
+pub fn idle_proc(mut t: Table) -> u64 {
+    let p = Proc {
+        pid: t.next_pid, slot: 0, store: bloodos.pagemap.store_new(), frames: Vec.new(),
+        table_frames: Vec.new(), cr3: 0, entry: 0, rsp: 0,
+        heap_va: 0, heap_limit: 0, heap_used: 0, alive: true,
+        sleep_until: 0, sleep_reason: 0, was_sleeping: false, handles: Vec.new(), handle_offs: Vec.new(), name: "idle",
+    }
+    t.next_pid += 1
+    t.procs.push(p)
+    t.procs.len() - 1
 }
 
 /// The slot of `pid`, or `.None`.
@@ -391,29 +459,55 @@ pub fn remove_dead(mut t: Table) {
 /// the desktop keeps turning while the programs turn too.
 pub fn schedule(mut sys: bloodos.shell.System, ticks: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let now = bloodos.hw.Hw.ticks()
-    let i: u64 = 0
-    while i < count(sys.procs) {
+    // the foreground first: it is the program the user is looking at
+    if sys.fg_pid != 0 {
+        match find(sys.procs, sys.fg_pid) {
+            .Some(i) => {
+                let p = get(sys.procs, i)
+                if alive(p) && !sleeping(p, now) { run_one(mut sys, i, pid_of(p), ticks) }
+            },
+            .None => {},
+        }
+    }
+    // then the rest, from the rotor on, so the one that waited longest runs
+    // next and nobody starves
+    let n = count(sys.procs)
+    let start = if n == 0 { 0 } else { sys.procs.rotor % n }
+    let k: u64 = 0
+    while k < n {
+        let i = (start + k) % n
         let p = get(sys.procs, i)
         let pid = pid_of(p)
+        let alive_now = alive(p)
         let bg = pid != sys.fg_pid
-        if bg && alive(p) && !sleeping(p, now) {
-            match run_slice(p, ticks) {
-                .Exit => {
-                    let code = bloodos.hw.Hw.exit_code()
-                    end(mut sys.procs, i)
-                    sys.screen.println("program $pid ended: code $code")
-                },
-                .Fault => {
-                    let (v, c, rip, addr) = fault_what()
-                    end(mut sys.procs, i)
-                    sys.screen.color(.LightRed,
-                        "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
-                },
-                .Syscall => bloodos.sys.dispatch(mut sys, pid),
-                .Tick => {},
-            }
+        let sl = sleeping(p, now)
+        if bg && alive_now && !sl {
+            sys.procs.rotor = i + 1
+            run_one(mut sys, i, pid, ticks)
         }
-        i += 1
+        // after the slice: a sleeper that wakes is the one cost of the sleepers
+        if took_a_look(mut sys.procs, i, sl) { sys.procs.wakes += 1 }
+        k += 1
     }
     remove_dead(mut sys.procs)
+}
+
+/// One program's slice and the reasons that follow it.
+priv fn run_one(mut sys: bloodos.shell.System, i: u64, pid: u64, ticks: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let p = get(sys.procs, i)
+    match run_slice(p, ticks) {
+        .Exit => {
+            let code = bloodos.hw.Hw.exit_code()
+            end(mut sys.procs, i)
+            sys.screen.println("program $pid ended: code $code")
+        },
+        .Fault => {
+            let (v, c, rip, addr) = fault_what()
+            end(mut sys.procs, i)
+            sys.screen.color(.LightRed,
+                "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+        },
+        .Syscall => bloodos.sys.dispatch(mut sys, pid),
+        .Tick => {},
+    }
 }

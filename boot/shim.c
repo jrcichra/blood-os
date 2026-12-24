@@ -107,6 +107,10 @@ uint64_t hw_heap_free(void) { return heap_free; }
 // The largest single free block: a request bigger than this cannot be served
 // even when the sum of the free bytes would fit, because the free list is
 // first fit and never moves a block.
+extern uint64_t entry_tsc;
+
+uint64_t hw_entry_tsc(void) { return entry_tsc; }
+
 uint64_t hw_heap_max(void) {
   size_t best = 0;
   for (block *b = freelist; b; b = b->next) if (b->size > best) best = b->size;

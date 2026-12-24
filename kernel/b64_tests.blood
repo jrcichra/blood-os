@@ -1,0 +1,25 @@
+namespace bloodos.b64
+
+/// The codec against the vectors everyone knows, and against the round trip.
+pub test "b64: encodes the known vectors and decodes them back" {
+    assert encode([102, 111, 111, 98, 97, 114]) == "Zm9vYmFy"
+    assert encode([102, 111, 111]) == "Zm9v"
+    assert encode([102, 111]) == "Zm8="
+    assert encode([102]) == "Zg=="
+    assert encode([]) == ""
+    let d = decode("Zm9vYmFy") ?? Vec.new()
+    assert d.len() == 6
+    assert d[0] == 102 && d[5] == 114
+    assert decode("not! base64 at all") is .None
+    assert decode("A====") is .None
+    // every length round trips through the codec
+    let i: u64 = 0
+    while i < 200 {
+        let b: Vec<u8> = Vec.new()
+        let k: u64 = 0
+        while k < i { b.push((k * 37 + 11).to_u8()); k += 1 }
+        let back = decode(encode(b)) ?? Vec.new()
+        assert back == b
+        i += 1
+    }
+}

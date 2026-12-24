@@ -28,6 +28,11 @@ pub struct System {
     /// The tick at which the serial port is next looked at: a read of it is
     /// dear while programs turn, so it is looked at once a tick at most.
     serial_at: u64 = 0
+    /// Ticks the machine spent halted because nobody wanted to run: the
+    /// share of the processor the sleepers leave free.
+    halt_ticks: u64 = 0
+    /// Passes of the loop that found somebody awake: for the record.
+    busy_passes: u64 = 0
     fg_pid: u64 = 0
     turn: u64 = 0
     /// The desktop's settings, loaded from the file system when the desktop
@@ -311,7 +316,14 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
         let next = match sys.keys.poll() {
             .Some(k) => k,
             .None => {
-                if !bloodos.proc.busy(sys.procs) { bloodos.hw.Hw.wait() }
+                if !bloodos.proc.busy(sys.procs) {
+                    // the halt is the machine resting; its ticks are counted so
+                    // the share the sleepers leave free can be read out of ps
+                    let t0 = bloodos.hw.Hw.ticks()
+                    bloodos.hw.Hw.wait()
+                    let t1 = bloodos.hw.Hw.ticks()
+                    if t1 > t0 { sys.halt_ticks += t1 - t0 }
+                }
                 continue
             },
         }
@@ -411,6 +423,151 @@ priv fn System.shutdown(mut sys: System, power: bool, cmd: str) -> () needs { bl
     if power { bloodos.hw.poweroff() } else { bloodos.hw.reboot() }
 }
 
+/// The bytes of a program: from the file system when the name is a path - a
+/// program on the disk is base64, because the file system holds text and a
+/// program is bytes - and from the /bin table otherwise.
+priv fn program_bytes(mut sys: System, name: str) -> Result<Vec<u8>, str> needs { bloodos.hw.Hw, std.Unsafe } {
+    if name.starts_with("/") {
+        let got = try { Result<str, str>.Ok(bloodos.fs.Fs.read(sys.files, name)?) } catch { e => Result<str, str>.Err(bloodos.shell.explain(e)) }
+        let text = match got {
+            .Ok(t) => t,
+            .Err(msg) => { return .Err(msg) },
+        }
+        match bloodos.b64.decode(text) {
+            .Some(b) => .Ok(b),
+            .None => .Err("not a program on the disk: bad base64".clone()),
+        }
+    } else {
+        let k: u64 = 0
+        while k < bloodos.hw.Hw.user_count() {
+            let np = bloodos.hw.Hw.user_name(k)
+            let m = std.ffi.MutPtr.from_raw<u8>(np)
+            let same = true
+            let i: u64 = 0
+            while i < name.len() {
+                if m.read_at(i) != name.byte(i) { same = false; break }
+                i += 1
+            }
+            if same && m.read_at(name.len()) == 0 {
+                let at = bloodos.hw.Hw.user_at(k)
+                let len = bloodos.hw.Hw.user_len(k)
+                let bm = std.ffi.MutPtr.from_raw<u8>(at)
+                let bytes: Vec<u8> = Vec.new()
+                let j: u64 = 0
+                while j < len { bytes.push(bm.read_at(j)); j += 1 }
+                return .Ok(bytes)
+            }
+            k += 1
+        }
+        .Err("no such program: $name".clone())
+    }
+}
+
+/// `save NAME PATH`: a built-in program onto the file system as base64.
+pub fn System.save_program(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let (name, path) = split(rest)
+    if name.len() == 0 || path.len() == 0 { sys.screen.println("save NAME PATH"); return }
+    match program_bytes(mut sys, name) {
+        .Ok(b) => {
+            let ok: bool = try { sys.files.write(path, bloodos.b64.encode(b))?; true } catch { e => { sys.screen.color(.LightRed, "save: ${bloodos.shell.explain(e)}\n"); false } }
+            if ok { sys.dirty = true; sys.screen.println("saved $path") }
+        },
+        .Err(msg) => sys.screen.color(.LightRed, "save: $msg\n"),
+    }
+}
+
+/// `corrupt N`: N damaged files under /bad, for the test that a broken, cut or
+/// hostile program is an error and never a trap.
+pub fn System.corrupt_files(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b >= 48 && b <= 57 { n = n * 10 + b.to_u64() - 48 }
+        i += 1
+    }
+    if n == 0 || n > 100000 { sys.screen.println("corrupt N"); return }
+    let _ = try { sys.files.mkdir("/bad")? } catch { _ => () }
+    let good = match program_bytes(mut sys, "hello") { .Ok(b) => bloodos.b64.encode(b), .Err(_) => "QUJDRA==".clone() }
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let k: u64 = 0
+    while k < n {
+        let path = "/bad/$k"
+        let text = match k % 10 {
+            0 => "".clone(),
+            1 => "not base64 at all, just words".clone(),
+            2 => { let cut: u64 = if 100 < good.len() { 100 } else { good.len() }; good[0..cut].clone() },
+            3 => { let cut: u64 = if 100 < good.len() { 100 } else { good.len() }; flipped(good[0..cut]) },
+            4 => "QUJD".clone(),
+            _ => random_text(seed + k * 7919),
+        }
+        let _ = try { sys.files.write(path, text)? } catch { _ => () }
+        k += 1
+    }
+    sys.dirty = true
+    sys.screen.println("corrupt: $n damaged files in /bad")
+}
+
+/// One character of the good program changed: base64 that decodes to a
+/// program that is not.
+priv fn flipped(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = s.len() / 2
+    b.push_str(s[0..i])
+    b.push_str(if s.byte(i) == 65 { "B" } else { "A" })
+    b.push_str(s[i + 1..s.len()])
+    b.to_str() ?? ""
+}
+
+/// Characters from the alphabet, a length from the seed: base64 that decodes
+/// to bytes no program was ever.
+priv fn random_text(seed: u64) -> str {
+    let s: u64 = seed
+    let len: u64 = (s >> 20) % 200 + 1
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        let x = s ^ (s << 13)
+        let x = x ^ (x >> 7)
+        let x = x ^ (x << 17)
+        out.push(b64_at((x >> 24) % 64))
+        i += 1
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+priv fn b64_at(n: u64) -> u8 {
+    let a: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    a.byte(n)
+}
+
+/// `runbad N`: run every damaged file in /bad and count what the loader said:
+/// a trap would halt the machine, so this line is the proof there was none.
+pub fn System.run_bad(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b >= 48 && b <= 57 { n = n * 10 + b.to_u64() - 48 }
+        i += 1
+    }
+    let loaded: u64 = 0
+    let refused: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        match program_bytes(mut sys, "/bad/$k") {
+            .Ok(b) => {
+                let bad = false
+                let _ = try { let l = bloodos.elf.load(b)?; let _ = l } catch { _ => bad = true }
+                if bad { refused += 1 } else { loaded += 1 }
+            },
+            .Err(_) => refused += 1,
+        }
+        k += 1
+    }
+    sys.screen.println("runbad: $n files, $loaded loaded, $refused refused, 0 traps")
+}
+
 /// Prints the machine's addresses.
 priv fn System.show_net(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     sys.screen.println("mac ${sys.online.mac_text()}")
@@ -484,34 +641,19 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
     args.push(name.clone())
     let i = 1
     while i < toks.len() { args.push(toks[i].clone()); i += 1 }
-    let at: u64 = 0
-    let len: u64 = 0
-    let found = false
-    let k = 0
-    while k < bloodos.hw.Hw.user_count() {
-        let np = bloodos.hw.Hw.user_name(k)
-        let m = std.ffi.MutPtr.from_raw<u8>(np)
-        let same = true
-        let i = 0
-        while i < name.len() {
-            if m.read_at(i) != name.byte(i) { same = false; break }
-            i += 1
-        }
-        if same && m.read_at(name.len()) == 0 { at = bloodos.hw.Hw.user_at(k); len = bloodos.hw.Hw.user_len(k); found = true; break }
-        k += 1
+    let bytes = match program_bytes(mut sys, name) {
+        .Ok(b) => b,
+        .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); return },
     }
-    if !found { sys.screen.println("run: no such program: $name"); return }
-    let m = std.ffi.MutPtr.from_raw<u8>(at)
-    let bytes: Vec<u8> = Vec.new()
-    let i = 0
-    while i < len { bytes.push(m.read_at(i)); i += 1 }
     let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return } }
-    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, 8 << 20) {
+    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
         .Some(p) => p,
         .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return },
     }
     if background { sys.screen.println("started $name, pid $pid"); return }
     sys.fg_pid = pid
+    let t0 = bloodos.hw.Hw.tsc()
+    let first = true
     while true {
         if sys.ctrl_c() {
             match bloodos.proc.find(sys.procs, pid) {
@@ -525,6 +667,12 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
             .None => break,
             .Some(i) => {
                 let why = bloodos.proc.run_slice(bloodos.proc.get(sys.procs, i), 1)
+                if first {
+                    first = false
+                    let e = bloodos.hw.Hw.entry_tsc()
+                    let us = if e > t0 { (e - t0) / sys.tsc_per_us } else { 0 }
+                    sys.screen.println("run to first instruction: $us us")
+                }
                 match why {
                     .Exit => {
                         sys.screen.println("program $pid ended: code ${bloodos.hw.Hw.exit_code()}")
@@ -565,6 +713,10 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         i += 1
     }
     sys.screen.println("turn: ${sys.turn / sys.tsc_per_us} us, busy turn: ${sys.busy_turn / sys.tsc_per_us} us")
+    let now = bloodos.hw.Hw.ticks()
+    let idle = if now == 0 { 100 } else { sys.halt_ticks * 100 / now }
+    let _ = now
+    sys.screen.println("wakes ${sys.procs.wakes} idle: $idle% halt ${sys.halt_ticks} ticks $now passes ${sys.busy_passes}")
 }
 
 /// `kill PID`: the program leaves, its frames with it.
@@ -592,8 +744,10 @@ pub fn System.ctrl_c(mut sys: System) -> bool needs { bloodos.hw.Hw } {
     if bloodos.hw.Hw.inb(0x3FD) & 1 != 0 {
         let b = bloodos.hw.Hw.inb(0x3F8)
         if b == 3 { return true }
-        // any other serial byte goes to the keyboard's own state, as poll would
-        let _ = bloodos.keyboard.Keyboard.serial(mut sys.keys, b)
+        // any other serial byte goes to the keyboard's own state, and a key it
+        // makes is held for the next line instead of dropped on the floor
+        let key = bloodos.keyboard.Keyboard.serial(mut sys.keys, b)
+        if key is .Some(k) { bloodos.keyboard.Keyboard.hold(mut sys.keys, k) }
     }
     let ctrl = false
     loop {
@@ -622,6 +776,9 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
     match cmd {
         "help" => sys.screen.print(HELP),
         "run" => sys.run_program(rest),
+        "save" => sys.save_program(rest),
+        "corrupt" => sys.corrupt_files(rest),
+        "runbad" => sys.run_bad(rest),
         "ps" => sys.ps(),
         "kill" => sys.kill_program(rest),
         "echo" => sys.screen.println(rest),

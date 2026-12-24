@@ -257,6 +257,12 @@ irq_mouse:
 .global hw_enter_user
 hw_enter_user:
     cli
+    // when the program's first instruction will run, as far as we can say:
+    // here, one cycle before iretq does
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, entry_tsc(%rip)
     mov %rsi, cur_slice(%rip)
     shl $12, %rdi
     lea proc_slots(%rip), %rax
@@ -612,6 +618,8 @@ proc_slots:
 cur_slot: .quad 0
 cur_slice: .quad 0
 slice_reason: .quad 0
+.global entry_tsc
+entry_tsc: .quad 0
 sys_num: .quad 0
 sys_args: .space 6 * 8
 fault_vec: .quad 0

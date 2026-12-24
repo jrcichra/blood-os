@@ -81,6 +81,8 @@ extern service Hw {
     /// The programs packed into the image under /bin: how many, and the bytes,
     /// length and name of each.
     fn user_count() -> u64 = "hw_user_count";
+    /// The timestamp of the last entry to a program, one cycle before iretq.
+    fn entry_tsc() -> u64 = "hw_entry_tsc";
     fn user_at(i: u64) -> u64 = "hw_user_at";
     fn user_len(i: u64) -> u64 = "hw_user_len";
     fn user_name(i: u64) -> u64 = "hw_user_name";
@@ -106,8 +108,13 @@ extern service Hw {
     fn br_trans_end() -> u64 = "hw_br_trans_end";
 }
 
-/// Timer interrupts per second.
-pub const HZ: u64 = 100
+/// Timer interrupts per second. Write waits in terms of it, never as a bare
+/// number of ticks. Ticks a second: a slice is one tick, and one tick is one millisecond, so
+/// four spinning programs cannot hold the desktop's turn past a few of them.
+pub const HZ: u64 = 1000
+
+/// Two presses within this many ticks are a double click: 0.6 seconds.
+pub const DOUBLE_CLICK: u64 = HZ * 6 / 10
 
 /// Where the interrupt table lives: a page of low memory the BIOS leaves unused.
 const IDT: u64 = 0x1000

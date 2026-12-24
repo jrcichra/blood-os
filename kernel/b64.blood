@@ -1,0 +1,80 @@
+/// Base64, for the files the file system can hold: the file system stores
+/// text, and a program is bytes, so a program on the disk is bytes written as
+/// text. The codec is pure, so the units check it without a machine.
+namespace bloodos.b64
+
+const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// The bytes as base64 text.
+pub fn encode(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 3 <= bytes.len() {
+        let a = bytes[i].to_u64()
+        let b = bytes[i + 1].to_u64()
+        let c = bytes[i + 2].to_u64()
+        let n = (a << 16) | (b << 8) | c
+        out.push(at((n >> 18) & 63))
+        out.push(at((n >> 12) & 63))
+        out.push(at((n >> 6) & 63))
+        out.push(at(n & 63))
+        i += 3
+    }
+    let left = bytes.len() - i
+    if left == 1 {
+        let a = bytes[i].to_u64()
+        out.push(at((a >> 2) & 63))
+        out.push(at((a << 4) & 63))
+        out.push(61)
+        out.push(61)
+    } else if left == 2 {
+        let a = bytes[i].to_u64()
+        let b = bytes[i + 1].to_u64()
+        let n = (a << 8) | b
+        out.push(at((n >> 10) & 63))
+        out.push(at((n >> 4) & 63))
+        out.push(at((n << 2) & 63))
+        out.push(61)
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// The base64 text as bytes: `.None` when a character is not in the alphabet,
+/// when the padding lies, or when a tail is left over.
+pub fn decode(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let pad = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == 10 || c == 13 || c == 32 { continue }
+        if c == 61 { pad = true; continue }
+        if pad { return .None }
+        let v = val_of(c)
+        if v == 0xFF { return .None }
+        acc = (acc << 6) | v
+        let b = bits + 6
+        if b >= 8 {
+            out.push(((acc << (64 - b)) >> (64 - 8)).to_u8())
+            bits = b - 8
+        } else {
+            bits = b
+        }
+    }
+    if bits == 6 { return .None }
+    .Some(out)
+}
+
+priv fn at(n: u64) -> u8 { ALPHABET.byte(n) }
+
+priv fn val_of(c: u8) -> u64 {
+    let i: u64 = 0
+    while i < ALPHABET.len() {
+        if ALPHABET.byte(i) == c { return i }
+        i += 1
+    }
+    0xFF
+}

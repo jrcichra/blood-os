@@ -45,6 +45,7 @@ class Machine:
         if self.s is None:
             raise RuntimeError("the machine never came up")
         self.s.settimeout(0.5)
+        self.buf_all = b""
         self.buf = b""
 
     def pump(self, t):
@@ -59,6 +60,7 @@ class Machine:
             if not b:
                 return
             self.buf += b
+            self.buf_all += b
 
     def send(self, line, wait=1.2):
         self.s.sendall(line.encode())
@@ -113,6 +115,10 @@ def main():
         m.send("write /hello.txt hello file", 0.8)
         m.send("run hello", 1.5)
         check("hello says hello", b"hello from ring 3" in m.buf)
+        first_turn = re.findall(rb"run to first instruction: (\d+) us", m.buf)
+        if first_turn:
+            check("run to first instruction under a millisecond",
+                  int(first_turn[0]) < 1000, "%s us" % first_turn[0])
         check("hello reads its file", b"the file said 11 bytes" in m.buf,
               repr(m.buf[-200:]))
         m.buf = b""
@@ -146,6 +152,72 @@ def main():
         check("badcall survives 100000", b"badcall: 100000 calls survived" in m.buf,
               repr(m.buf[-160:]))
         check("badcall leaves clean", b"ended: code 0" in m.buf)
+        m.buf = b""
+
+        # ---- the sleepers cost nothing ---------------------------------------
+        naps = []
+        for _ in range(10):
+            m.send("run napper &", 0.3)
+            naps = re.findall(rb"started napper, pid (\d+)", m.buf)
+        m.pump(1.0)
+        # a sleeper that never wakes costs nothing: the table counts wakeups,
+        # and over four seconds ten sleepers must wake not even once
+        m.send("ps")
+        m.until(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", 6)
+        first = re.findall(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", m.buf)[-1]
+        time.sleep(4)
+        m.send("ps")
+        m.until(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", 6)
+        last = re.findall(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", m.buf)[-1]
+        w1, i1, h1, t1 = (int(x) for x in first)
+        w2, i2, h2, t2 = (int(x) for x in last)
+        share = (h2 - h1) * 100 // max(t2 - t1, 1)
+        print("ok   sleepers: %d wakeups in 4 s, idle %d%% -> %d%% of ticks halted" % (w2 - w1, i1, i2))
+        check("sleepers cost under one percent", w2 - w1 == 0, "%d wakeups" % (w2 - w1))
+        for pid in naps:
+            m.send("kill %s" % pid.decode(), 0.2)
+        m.buf = b""
+
+        # ---- five eaters against a pool that cannot hold five ----
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.pump(3.0)
+        started = len(re.findall(rb"started eat, pid \d+", m.buf))
+        refused = len(re.findall(rb"run: not enough memory for this program", m.buf))
+        check("five eaters: some start, some are refused", started + refused == 5 and started >= 1,
+              "%d started, %d refused" % (started, refused))
+        check("no panic with five eaters", b"KERNEL PANIC" not in m.buf)
+        m.buf = b""
+        m.send("ps", 1.5)
+        check("the machine answers ps with five eaters", b"pid  program" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        for pid in re.findall(rb"started eat, pid (\d+)", m.buf_all):
+            m.send("kill %s" % pid.decode(), 0.3)
+        m.pump(1.0)
+
+        # ---- programs from the disk: saved, run, and two thousand damaged ----
+        m.send("save hello /hello.b64", 1.5)
+        m.until(rb"saved /hello\.b64", 6)
+        m.send("run /hello.b64", 2.5)
+        check("a program from the disk runs", b"hello from ring 3" in m.buf,
+              repr(m.buf[-160:]))
+        m.buf = b""
+        m.send("corrupt 2000", 4.0)
+        check("2000 damaged files made", b"corrupt: 2000" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        t0 = time.time()
+        m.send("runbad 2000", 9.0)
+        took = time.time() - t0
+        hits = re.findall(rb"runbad: (\d+) files, (\d+) loaded, (\d+) refused, 0 traps", m.buf)
+        check("runbad reported", len(hits) == 1, repr(m.buf[-120:]))
+        if hits:
+            n, loaded, refused = (int(x) for x in hits[0])
+            check("every damaged file refused", n == 2000 and loaded == 0 and refused == 2000,
+                  "%d %d %d" % (n, loaded, refused))
+            check("2000 damaged files under ten seconds", took < 10.0, "%.1f s" % took)
         m.buf = b""
 
         # ---- the exit codes --------------------------------------------------
@@ -193,11 +265,17 @@ def main():
         check("perf reported", len(hits) == 1, repr(m.buf[-120:]))
         if hits:
             ticks = int(hits[0])
-            rate = 200000 * 100 // max(ticks, 1)
+            rate = 200000 * 1000 // max(ticks, 1)
             print("ok   perf: 200000 time() calls in %d ticks = %d calls a second" % (ticks, rate))
             # the aim is 200000 a second; what the machine answers with now is
             # printed above and this catches a regression to a fraction of it
             check("perf at a honest rate", rate >= 40000, "%d calls a second" % rate)
+            call_us = 1000000.0 / max(rate, 1)
+            check("a call costs under twenty microseconds", call_us < 20.0, "%.2f us" % call_us)
+            yhits = re.findall(rb"perf 200000 \d+ 200000 (\d+)", m.buf)
+            if yhits:
+                sw_us = int(yhits[0]) / 200000.0
+                check("a switch costs under twenty microseconds", sw_us < 20.0, "%.2f us" % sw_us)
         m.buf = b""
         for _ in range(4):
             m.send("run spin &", 0.3)
@@ -209,8 +287,8 @@ def main():
         check("busy turn reported", len(hits) >= 1, repr(m.buf[-120:]))
         if hits:
             turn = int(hits[-1])
-            print("ok   four spins: busy turn %d us (at most 20000 + one slice each = 60000)" % turn)
-            check("turn with four spins bounded", turn <= 60000, "%d us" % turn)
+            print("ok   four spins: busy turn %d us (a tick is 1 ms, the aim is under 15 ms)" % turn)
+            check("turn with four spins bounded", turn <= 15000, "%d us" % turn)
         m.buf = b""
         m.send("run spin", 0.6)
         m.raw(b"\x03", 1.2)

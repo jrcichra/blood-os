@@ -1,0 +1,74 @@
+namespace bloodos.abi
+
+/// The source of the ABI, read the way a program would read a file.
+priv fn abi_src() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("kernel/abi.blood")? } catch { _ => "" }
+}
+
+/// The contract a program reads is the comment; this test holds the value to
+/// it, so a slip like EBADTEXT saying -13 and being -14 cannot pass again.
+test "each errno equals the number in its comment" {
+    provide { std.sys.Host } {
+    let src = abi_src()
+    assert src.len() > 0
+    let found: u64 = 0
+    for line in src.lines() {
+        if !line.starts_with("pub const E") { continue }
+        let colon = line.find(":") ?? 0
+        let name = line[10..colon].clone()
+        let eq = line.find("=") ?? 0
+        let cm = line.find("//") ?? 0
+        if cm <= eq { continue }
+        let val_part = line[eq + 1..cm].trim()
+        let note = line[cm + 2..line.len()].trim()
+        let want = num_of(note)
+        let got = hex_of(val_part)
+        assert got.to_i64() == want
+        found += 1
+        match name {
+            "ENOMEM" => assert got == ENOMEM,
+            "EBADADDR" => assert got == EBADADDR,
+            "ENOENT" => assert got == ENOENT,
+            "EBADF" => assert got == EBADF,
+            "EBADTEXT" => assert got == EBADTEXT,
+            "ETOOBIG" => assert got == ETOOBIG,
+            _ => assert false,
+        }
+    }
+    assert found == 6
+    }
+}
+
+/// "-13" as a signed number, 0 when the comment says nothing.
+priv fn num_of(s: str) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == 32 { i += 1 }
+    let neg = false
+    let j: u64 = i
+    if j < s.len() && s.byte(j) == 45 { neg = true; j += 1 }
+    let acc: u64 = 0
+    let p: u64 = j
+    while p < s.len() && s.byte(p) >= 48 && s.byte(p) <= 57 {
+        acc = acc * 10 + (s.byte(p).to_u64() - 48)
+        p += 1
+    }
+    if neg { 0 - acc.to_i64() } else { acc.to_i64() }
+}
+
+/// The hex of a constant, with a " - n" tail subtracted.
+priv fn hex_of(s: str) -> u64 {
+    // the hex, and only the hex: a " - n" tail is subtracted, not folded in
+    let head = s
+    let dash = s.find(" - ") ?? 0xFFFF_FFFF_FFFF_FFFF
+    if dash != 0xFFFF_FFFF_FFFF_FFFF { head = s[0..dash] }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < head.len() {
+        let c = head.byte(i)
+        if c >= 48 && c <= 57 { v = v * 16 + (c.to_u64() - 48) }
+        else if c >= 97 && c <= 102 { v = v * 16 + (c.to_u64() - 87) }
+        else if c >= 65 && c <= 70 { v = v * 16 + (c.to_u64() - 55) }
+        i += 1
+    }
+    if dash != 0xFFFF_FFFF_FFFF_FFFF { v - num_of(s[dash + 3..s.len()].trim()).to_u64() } else { v }
+}
