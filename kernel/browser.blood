@@ -738,9 +738,9 @@ pub struct Browser {
     /// The pictures of the page on screen that have arrived, with their pixels
     /// at the size the page was laid out with. All of them go when the page goes.
     pics: Vec<Pic> = Vec.new(),
-    /// The sources of the pictures the page still needs, in the order the page
-    /// shows them.
-    todo: Vec<str> = Vec.new(),
+    /// The pictures the page still wants, as (address, place in the page):
+    /// one list, because the address and its place must agree.
+    todo: Vec<(str, i64)> = Vec.new(),
     picskip: Vec<str> = Vec.new(),
     /// The sources of the style sheets the page still needs, in the order the
     /// page asks for them.
@@ -764,8 +764,31 @@ pub struct Browser {
     /// The bytes the page's moving pictures keep between frames; the page's
     /// animations share one budget and one that does not fit stands still.
     anim_bytes: u64 = 0,
-    /// The places in the page of the pictures in `todo`, in its own order.
-    todo_ids: Vec<i64> = Vec.new(),
+    /// The pictures not wanted, not stored and not refused: (url, state), 1
+    /// on the wire, 2 waiting in `pcq`, 3 decoding now. One picture stands in
+    /// one of these lists once and never twice.
+    pend: Vec<(str, u64)> = Vec.new(),
+    /// The pictures whose answers have come in and wait their turn to decode:
+    /// (address, url, kind, bytes); the bytes stand empty when the cache holds
+    /// them and the queue only names the entry. One of them decodes a turn at
+    /// a time, so a big photo never freezes the desktop for longer than a bite.
+    pcq: Vec<(str, str, str, Vec<u8>)> = Vec.new(),
+    /// The compressed pictures that came in and may be asked for again
+    /// without the network, within four megabytes.
+    pccache: bloodos.cache.Cache = bloodos.cache.Cache {},
+    /// The picture being decoded now: its bytes, its kind and its job.
+    psrc: str = "",
+    purl: str = "",
+    pctype: str = "",
+    pbody: Vec<u8> = Vec.new(),
+    pkind: u64 = 0,
+    pjob: bloodos.image.Job = bloodos.image.job_empty(),
+    pjjob: bloodos.jpeg.Job = bloodos.jpeg.job_empty(),
+    pwjob: bloodos.webp.Job = bloodos.webp.job_empty(),
+    pstarted: bool = false,
+    /// True for the kinds the job cannot stop and go on: one is decoded whole
+    /// in one turn, which is still one a turn.
+    psync: bool = false,
     /// The longest pause a picture has taken, in microseconds, and the source
     /// that took it.
     pause_us: u64 = 0,
@@ -1125,7 +1148,7 @@ pub fn take_force(mut b: Browser) -> bool {
 /// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
     b.todo = Vec.new()
-    b.todo_ids = Vec.new()
+    b.pend = Vec.new()
     b.picskip = Vec.new()
     b.stodo = Vec.new()
     b.sheet_fetch = false
@@ -1155,9 +1178,8 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.pause_src = ""
     b.reported = false
     relayout(mut b, r)
-    let (tdo, tdi) = pictures_todo(b)
+    let tdo = pictures_todo(b)
     b.todo = tdo
-    b.todo_ids = tdi
     b.stodo = sheets_todo(b)
     // A new page starts with nothing typed and no cursor in a field.
     reset_fields(mut b)
@@ -1238,6 +1260,8 @@ const SHEET_BYTES_MAX: u64 = 1048576
 const FIELD_MAX: u64 = 4096
 /// The most bytes one picture may be, however long it runs.
 const PIC_BYTES_MAX: u64 = 4 * 1024 * 1024
+const PCC_BYTES_MAX: u64 = 4 * 1024 * 1024
+const PIC_BITE: u64 = 131072
 /// The most pixels one page keeps rasterized or decoded: 8 MiB of them at
 /// four bytes each, the inline svgs and masks of the page included.
 const PIC_PIXELS_MAX: u64 = bloodos.html.PX_BUDGET
@@ -1349,6 +1373,77 @@ priv fn in_picskip(b: Browser, src: str) -> bool {
     false
 }
 
+/// Whether a url stands in `pend`, for the walks that scan every picture.
+priv fn in_pend(b: Browser, url: str) -> bool {
+    let i = 0u64
+    while i < b.pend.len() {
+        if b.pend[i].0 == url { return true }
+        i += 1
+    }
+    false
+}
+
+/// The one state of one picture: 0 wanted, 1 on the wire, 2 waiting to
+/// decode, 3 decoding now, 4 stored, 5 refused. Only a wanted picture may be
+/// picked, and every walk of the page asks this one.
+pub fn pic_state(b: Browser, src: str) -> u64 {
+    if have_picture(b, src) { return 4 }
+    if in_picskip(b, src) { return 5 }
+    let url = picture_url(b.url, src)
+    let i = 0u64
+    while i < b.pend.len() {
+        if b.pend[i].0 == url { return b.pend[i].1 }
+        i += 1
+    }
+    0
+}
+
+/// Puts the picture at this address in its state, and once in `pend`.
+priv fn set_pend_state(mut b: Browser, move url: str, st: u64) {
+    let i = 0u64
+    while i < b.pend.len() {
+        if b.pend[i].0 == url { b.pend[i].1 = st; return }
+        i += 1
+    }
+    b.pend.push((url, st))
+}
+
+/// Lets the picture at this url go from `pend`, so a walk may pick it again
+/// or may stand it without counting it twice.
+priv fn drop_pend(mut b: Browser, url: str) {
+    let i = 0u64
+    while i < b.pend.len() {
+        if b.pend[i].0 == url {
+            let j = i
+            while j + 1 < b.pend.len() { let t = b.pend[j + 1].clone(); b.pend[j] = t; j += 1 }
+            b.pend = b.pend.slice(0, b.pend.len() - 1)
+            break
+        }
+        i += 1
+    }
+}
+
+/// The page's own address of a url the wire answered.
+priv fn src_of_url(b: Browser, url: str) -> str {
+    let i = 0u64
+    while i < b.page.images.len() {
+        let im = b.page.images[i]
+        if picture_url(b.url, im.src.clone()) == url { return im.src.clone() }
+        i += 1
+    }
+    for m in b.page.masks { if picture_url(b.url, m.src.clone()) == url { return m.src.clone() } }
+    url.clone()
+}
+
+/// The bytes the decode queue holds and the bytes the cache of answers holds,
+/// counted together: one body stands in one place only.
+priv fn pic_total(b: Browser) -> u64 {
+    let t = bloodos.cache.held(b.pccache)
+    let i = 0u64
+    while i < b.pcq.len() { t += b.pcq[i].3.len(); i += 1 }
+    t
+}
+
 /// True when the picture stands near the view: the lazy ones wait for this,
 /// and the far ones are the ones a full budget lets go of.
 /// A sum that stands at the ends of i64 instead of trapping over them.
@@ -1378,17 +1473,19 @@ priv fn pic_dist(b: Browser, im: bloodos.html.Picture) -> i64 {
 /// The sources of the pictures the page shows and the window has not, the
 /// nearest to the view first, and no more than PICS_MAX of them. A lazy one
 /// far from the view waits for the scroll to bring it near.
-priv fn pictures_todo(b: Browser) -> (Vec<str>, Vec<i64>) {
+priv fn pictures_todo(b: Browser) -> Vec<(str, i64)> {
     // Which pictures the page holds already: once a turn, by number.
     let have = turn_have(b)
     let want: Vec<(i64, i64, u64, str)> = Vec.new()
-    let want_ids: Vec<i64> = Vec.new()
     let i = 0u64
     while i < b.page.images.len() {
         let im = b.page.images[i]
         let id = i.to_i64()
         i += 1
+        // Only a picture the window wants stands in the list: one that rides
+        // the wire, waits its turn or decodes now is picked once and no more.
         if have[id.to_u64()] || in_picskip(b, im.src) { continue }
+        if in_pend(b, picture_url(b.url, im.src.clone())) { continue }
         if im.lazy && !near_view(b, im) { continue }
         // The same address twice stands once: the hash is compared by number
         // and the strings only where the hash says the two may be the same.
@@ -1399,7 +1496,6 @@ priv fn pictures_todo(b: Browser) -> (Vec<str>, Vec<i64>) {
         let d = pic_dist(b, im)
         // Insertion by distance, document order keeping the ties.
         want.push((d, id, h, im.src.clone()))
-        want_ids.push(id)
         let k = want.len() - 1
         while k > 0 && want[k - 1].0 > want[k].0 {
             let t = want[k - 1].clone()
@@ -1408,23 +1504,21 @@ priv fn pictures_todo(b: Browser) -> (Vec<str>, Vec<i64>) {
             k -= 1
         }
     }
-    let out: Vec<str> = Vec.new()
-    let ids: Vec<i64> = Vec.new()
+    let out: Vec<(str, i64)> = Vec.new()
     for z in want {
         if out.len() >= PICS_MAX { break }
-        out.push(z.3.clone())
-        ids.push(z.1)
+        out.push((z.3.clone(), z.1))
     }
     // A mask of a url() is fetched like any other picture.
     for m in b.page.masks {
         if out.len() >= PICS_MAX { break }
         if m.local >= 0 || m.src.len() == 0 { continue }
-        if have_picture(b, m.src) || in_picskip(b, m.src) { continue }
+        if pic_state(b, m.src) != 0 { continue }
         let dup = false
-        for s in out { if same_picture(s, m.src) { dup = true } }
-        if !dup { out.push(m.src.clone()); ids.push(-1) }
+        for z in out { if same_picture(z.0, m.src) { dup = true } }
+        if !dup { out.push((m.src.clone(), -1)) }
     }
-    (out, ids)
+    out
 }
 
 /// Which pictures of the page the page holds already, by the place each one
@@ -1499,34 +1593,29 @@ pub fn wake_pics(mut b: Browser) -> bool {
     let have = turn_have(b)
     // The lazy pictures the view has come near join the list, by number and
     // not by comparing every address with every other.
-    let front: Vec<str> = Vec.new()
-    let front_ids: Vec<i64> = Vec.new()
+    let front: Vec<(str, i64)> = Vec.new()
     let i = 0u64
     while i < b.page.images.len() {
         let im = b.page.images[i]
         let id = i.to_i64()
         i += 1
         if !im.lazy || have[id.to_u64()] || in_picskip(b, im.src) { continue }
+        if in_pend(b, picture_url(b.url, im.src.clone())) { continue }
         if !near_view(b, im) { continue }
         let known = false
-        for z in b.todo_ids { if z == id { known = true } }
+        for z in b.todo { if z.1 == id { known = true } }
         if known { continue }
-        front.push(im.src.clone())
-        front_ids.push(id)
+        front.push((im.src.clone(), id))
     }
     if front.len() > 0 {
-        let all: Vec<str> = Vec.new()
-        let all_ids: Vec<i64> = Vec.new()
-        for z in front { all.push(z.clone()) }
-        for z in front_ids { all_ids.push(z) }
+        let all: Vec<(str, i64)> = Vec.new()
+        for z in front { all.push((z.0.clone(), z.1)) }
         let k = 0u64
         while k < b.todo.len() {
-            all.push(b.todo[k].clone())
-            all_ids.push(b.todo_ids[k])
+            all.push((b.todo[k].0.clone(), b.todo[k].1))
             k += 1
         }
         b.todo = all
-        b.todo_ids = all_ids
         woke = true
     }
     let moved = b.scroll - b.wake_scroll
@@ -1536,10 +1625,10 @@ pub fn wake_pics(mut b: Browser) -> bool {
         let by: Vec<(i64, str, i64)> = Vec.new()
         let j = 0u64
         while j < b.todo.len() {
-            let id = b.todo_ids[j]
+            let id = b.todo[j].1
             let d = 0i64
             if id >= 0 && id.to_u64() < b.page.images.len() { d = pic_dist(b, b.page.images[id.to_u64()]) }
-            by.push((d, b.todo[j].clone(), id))
+            by.push((d, b.todo[j].0.clone(), id))
             j += 1
         }
         let k = by.len()
@@ -1551,11 +1640,9 @@ pub fn wake_pics(mut b: Browser) -> bool {
             by[w] = t
             q += 1
         }
-        let ordered: Vec<str> = Vec.new()
-        let ordered_ids: Vec<i64> = Vec.new()
-        for z in by { ordered.push(z.1.clone()); ordered_ids.push(z.2) }
+        let ordered: Vec<(str, i64)> = Vec.new()
+        for z in by { ordered.push((z.1.clone(), z.2)) }
         b.todo = ordered
-        b.todo_ids = ordered_ids
     }
     woke
 }
@@ -1946,9 +2033,8 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     let script = take_script(mut b)
     if script.len() > 0 { return script }
     while b.todo.len() > 0 {
-        let src = b.todo[0].clone()
+        let src = b.todo[0].0.clone()
         b.todo = b.todo.slice(1, b.todo.len())
-        b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
         if have_picture(b, src) { continue }
         if src.trim().starts_with("data:") {
             inline_picture(mut b, src, r)
@@ -1958,6 +2044,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
         }
         let url = picture_url(b.url, src)
         if url.len() == 0 { b.picskip.push(src.clone()); continue }
+        set_pend_state(mut b, url.clone(), 1)
         b.want = url.clone()
         b.want_from = page_host_of(b)
         b.pic = true
@@ -1967,7 +2054,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     }
     // Nothing left in the list: ask the page once more what it wants, a mask
     // of a url() being one of the things it may want late.
-    if b.todo.len() == 0 { let (tdo, tdi) = pictures_todo(b); b.todo = tdo; b.todo_ids = tdi }
+    if b.todo.len() == 0 { let tdo = pictures_todo(b); b.todo = tdo }
     if b.todo.len() > 0 { return take_picture(mut b, r) }
     // Nothing left to fetch: the status line goes back to what the page earned.
     b.status = b.page_status.clone()
@@ -1980,59 +2067,104 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
 /// pictures are decoded on the spot, as before.
 pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
     b.view_h = body_rect(r).h
+    // The view moved: the list stands nearest to the view now, not to where
+    // the view stood when the list was built, and the ties keep their order.
+    let ds: Vec<i64> = Vec.with_capacity(b.todo.len())
+    let i0 = 0u64
+    while i0 < b.todo.len() {
+        let id = b.todo[i0].1
+        let dv = if id < 0 || id.to_u64() >= b.page.images.len() { 0x7FFFFFFF } else { pic_dist(b, b.page.images[id.to_u64()]) }
+        ds.push(dv)
+        i0 += 1
+    }
+    let k = 1u64
+    while k < ds.len() {
+        let kd = ds[k]
+        let kt = b.todo[k].clone()
+        let j = k
+        while j > 0 && ds[j - 1] > kd {
+            ds[j] = ds[j - 1]
+            let tv = b.todo[j - 1].clone()
+            b.todo[j] = tv
+            j -= 1
+        }
+        ds[j] = kd
+        b.todo[j] = kt
+        k += 1
+    }
     let out: Vec<str> = Vec.new()
     let (thost, tport, thttps): (str, u16, bool) = ("", 0, false)
-    while b.todo.len() > 0 && out.len() < n {
-        let src: str = b.todo[0].clone()
-        let trimmed = src.trim()
-        if trimmed.starts_with("data:") {
+    // The list may run dry before the batch is full: ask the page once more
+    // and walk again, twice at most, so a page that wants nothing leaves
+    // the walk in one pass.
+    let rounds = 0u64
+    while rounds < 2 {
+        rounds += 1
+        while b.todo.len() > 0 && out.len() < n {
+            // The queue full of bytes stops the asking: the pictures wait for
+            // the turn to decode them and room to come back.
+            if pic_total(b) >= PCC_BYTES_MAX { break }
+            let src: str = b.todo[0].0.clone()
+            let trimmed = src.trim()
+            if trimmed.starts_with("data:") {
+                b.todo = b.todo.slice(1, b.todo.len())
+                inline_picture(mut b, src, r)
+                // A picture it refused stands nowhere: the list does not ask twice.
+                if !have_picture(b, src) { b.picskip.push(src.clone()) }
+                continue
+            }
+            if have_picture(b, src) {
+                b.todo = b.todo.slice(1, b.todo.len())
+                continue
+            }
+            let url = picture_url(b.url, src)
+            if url.len() == 0 {
+                b.picskip.push(src.clone())
+                b.todo = b.todo.slice(1, b.todo.len())
+                continue
+            }
+            // A picture the window keeps comes back from its own memory: the
+            // queue names the cache's entry and the bytes stand in one place.
+            match pccache_hit(b, url.clone()) {
+                .Some(hit) => {
+                    b.todo = b.todo.slice(1, b.todo.len())
+                    set_pend_state(mut b, url.clone(), 2)
+                    b.pcq.push((src.clone(), url, hit.0, Vec.new()))
+                    continue
+                },
+                .None => {},
+            }
+            let parsed = bloodos.http.parse_url(url)
+            let (uh, up, uscheme): (str, u16, bool) = match parsed {
+                .Some(q) => (q.1.clone(), q.2, q.0),
+                .None => ("", 0, false),
+            }
+            if uh.len() == 0 {
+                b.todo = b.todo.slice(1, b.todo.len())
+                continue
+            }
+            if out.len() == 0 {
+                thost = uh
+                tport = up
+                thttps = uscheme
+            } else if uh != thost || up != tport || uscheme != thttps {
+                // another host: it and everything after it wait for the next batch
+                break
+            }
             b.todo = b.todo.slice(1, b.todo.len())
-            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
-            inline_picture(mut b, src, r)
-            // A picture it refused stands nowhere: the list does not ask twice.
-            if !have_picture(b, src) { b.picskip.push(src.clone()) }
-            continue
+            set_pend_state(mut b, url.clone(), 1)
+            out.push(url)
         }
-        if have_picture(b, src) {
-            b.todo = b.todo.slice(1, b.todo.len())
-            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
-            continue
-        }
-        let url = picture_url(b.url, src)
-        if url.len() == 0 {
-            b.picskip.push(src.clone())
-            b.todo = b.todo.slice(1, b.todo.len())
-            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
-            continue
-        }
-        let parsed = bloodos.http.parse_url(url)
-        let (uh, up, uscheme): (str, u16, bool) = match parsed {
-            .Some(q) => (q.1.clone(), q.2, q.0),
-            .None => ("", 0, false),
-        }
-        if uh.len() == 0 {
-            b.todo = b.todo.slice(1, b.todo.len())
-            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
-            continue
-        }
-        if out.len() == 0 {
-            thost = uh
-            tport = up
-            thttps = uscheme
-        } else if uh != thost || up != tport || uscheme != thttps {
-            // another host: it and everything after it wait for the next batch
+        if out.len() == 0 && b.todo.len() == 0 {
+            // The list ran dry: ask the page once more what it wants, a mask of a
+            // url() being one of the things it may want late; the walk above
+            // goes round again on what the page now wants.
+            let tdo = pictures_todo(b)
+            b.todo = tdo
+            if b.todo.len() == 0 { break }
+        } else {
             break
         }
-        b.todo = b.todo.slice(1, b.todo.len())
-        out.push(url)
-    }
-    if out.len() == 0 && b.todo.len() == 0 {
-        // The list ran dry: ask the page once more what it wants, a mask of a
-        // url() being one of the things it may want late.
-        let (tdo, tdi) = pictures_todo(b)
-        b.todo = tdo
-        b.todo_ids = tdi
-        if b.todo.len() > 0 { return take_pics(mut b, r, n) }
     }
     if out.len() > 0 {
         b.pic = true
@@ -2048,19 +2180,28 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
 /// Puts addresses back at the head of the picture list, in order: a batch the
 /// machine could not use starts over from here.
 pub fn requeue_pics(mut b: Browser, urls: Vec<str>) {
-    let front: Vec<str> = Vec.new()
+    let front: Vec<(str, i64)> = Vec.new()
     let n = urls.len()
     let i = 0u64
     while i < n {
         let u: str = urls[i].clone()
-        front.push(u)
+        // A batch the machine could not use: the picture is wanted again, and
+        // what it waited for is over.
+        drop_pend(mut b, u.clone())
+        let found = false
+        let k = 0u64
+        while k < b.page.images.len() {
+            let im = b.page.images[k]
+            if picture_url(b.url, im.src.clone()) == u { front.push((im.src.clone(), k.to_i64())); found = true }
+            k += 1
+        }
+        if !found { front.push((u, -1)) }
         i += 1
     }
     let m = b.todo.len()
     let j = 0u64
     while j < m {
-        let u: str = b.todo[j].clone()
-        front.push(u)
+        front.push(b.todo[j].clone())
         j += 1
     }
     b.todo = front
@@ -2111,7 +2252,7 @@ pub fn pic_answer(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect)
         b.script_fetch = false
         store_script(mut b, a)
     } else {
-        store_picture(mut b, a, r)
+        queue_picture(mut b, a.clone())
     }
     // The last fetch in: the status line goes back to what the page earned.
     if b.todo.len() == 0 && b.stodo.len() == 0 && b.scripts_todo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
@@ -2200,6 +2341,176 @@ priv fn store_script(mut b: Browser, a: bloodos.online.Answer) {
 
 /// The work behind `pic_answer` and `inline_picture`: the bytes in, the pixels
 /// on the page.
+/// Keeps a picture that came in: its bytes wait the turn to decode, and its
+/// wire bytes wait in the cache of the pictures that may be kept, so a picture
+/// thrown out of the window comes back without the network.
+priv fn queue_picture(mut b: Browser, move a: bloodos.online.Answer) {
+    if !a.ok { return }
+    // The body stands in one place: the cache when it may be kept and has
+    // room, and the queue only names the entry. A `no-store` body stands in
+    // the queue alone; the two counted together never pass the four
+    // megabytes, and a body that finds no room stands out of the queue, so a
+    // walk may pick it again when the turn has decoded what is there.
+    let cached = false
+    if a.keep && a.body.len() > 0 {
+        let held = pic_total(b)
+        let cap = if held + a.body.len() <= PCC_BYTES_MAX { PCC_BYTES_MAX - held } else { 0 }
+        if cap > 0 {
+            let e = bloodos.cache.Entry { url: a.url.clone(), ctype: a.ctype.clone(), body: a.body.clone(), enc: "", stored_at: 0, max_age: 0x3FFFFFFF, certified: a.certified }
+            bloodos.cache.put(mut b.pccache, e, cap)
+            let (l, _at) = bloodos.cache.look(b.pccache, a.url.clone(), 0)
+            cached = l is .Fresh
+        }
+    }
+    let src = src_of_url(b, a.url.clone())
+    if cached {
+        set_pend_state(mut b, a.url.clone(), 2)
+        b.pcq.push((src, a.url, a.ctype, Vec.new()))
+    } else if pic_total(b) + a.body.len() <= PCC_BYTES_MAX {
+        set_pend_state(mut b, a.url.clone(), 2)
+        b.pcq.push((src, a.url, a.ctype, a.body))
+    } else {
+        drop_pend(mut b, a.url.clone())
+    }
+}
+
+
+/// The kept bytes of one address, when the window has them.
+priv fn pccache_hit(b: Browser, url: str) -> Option<(str, Vec<u8>)> {
+    let (l, at) = bloodos.cache.look(b.pccache, url, 0)
+    if l is .Fresh && at < b.pccache.entries.len() {
+        let e = b.pccache.entries[at]
+        return .Some((e.ctype.clone(), e.body.clone()))
+    }
+    .None
+}
+
+/// Decodes one picture a turn, in a bite at a time where the decoder can stop
+/// and go on: a photo of 1200x800 never takes the desktop longer than a bite.
+pub fn step_pics(mut b: Browser, budget: u64) -> bool {
+    // One turn of the desktop: the pictures that decode stand in it while the
+    // turn has room for them, each in a bite of its own, so a big photo never
+    // freezes the desktop and a small picture does not wait behind a queue.
+    let t0 = std.perf.now_ns()
+    let moved = false
+    while std.perf.now_ns() - t0 < budget && (b.pcq.len() > 0 || b.pstarted) {
+        if !b.pstarted && b.psrc.len() == 0 && b.pcq.len() > 0 {
+            let it: (str, str, str, Vec<u8>) = b.pcq[0].clone()
+            let src: str = it.0
+            let url: str = it.1
+            let ctype: str = it.2
+            let body: Vec<u8> = it.3
+            b.pcq = b.pcq.slice(1, b.pcq.len())
+            if body.len() == 0 {
+                // The queue names the cache's entry; when the entry has gone
+                // the picture waits for a walk to pick it again.
+                match pccache_hit(b, url.clone()) {
+                    .Some(h) => { body = h.1 },
+                    .None => { drop_pend(mut b, url.clone()); continue },
+                }
+            }
+            b.psrc = src
+            set_pend_state(mut b, url.clone(), 3)
+            b.purl = url
+            b.pbody = body
+            let low = std.text.lower(ctype)
+            b.pkind = if low.contains("webp") { 1 } else if low.contains("jpeg") || low.contains("jpg") { 0 } else { 2 }
+            // The job of the decoder of its kind, begun here and stepped a
+            // bite at a time after it.
+            let begun = false
+            if b.pkind == 0 {
+                match bloodos.jpeg.job_begin(b.pbody.clone()) {
+                    .Ok(j) => { b.pjjob = j; begun = true },
+                    .Err(_) => {},
+                }
+            } else if b.pkind == 1 {
+                match bloodos.webp.job_begin(b.pbody.clone()) {
+                    .Ok(j) => { b.pwjob = j; begun = true },
+                    .Err(_) => {},
+                }
+            } else {
+                match bloodos.image.job_begin(b.pbody.clone()) {
+                    .Ok(j) => { b.pjob = j; begun = true },
+                    .Err(_) => {},
+                }
+            }
+            if !begun {
+                // The kinds with no job stand whole in one turn: a turn each
+                // all the same.
+                b.psync = b.pkind == 2
+                begun = true
+            }
+            b.pstarted = true
+        }
+        if !b.pstarted { break }
+        let r = b.last_rect
+        let done = false
+        match b.pkind {
+            0 => match bloodos.jpeg.job_step(mut b.pjjob, PIC_BITE) {
+                .Ok(true) => {
+                    let img = bloodos.jpeg.job_image(move b.pjjob)
+                    b.pjjob = bloodos.jpeg.job_empty()
+                    stand_picture(mut b, b.psrc.clone(), b.purl.clone(), img, r, b.pbody.clone())
+                    done = true
+                },
+                .Ok(false) => {},
+                .Err(_) => { drop_pend(mut b, b.purl.clone()); b.picskip.push(b.psrc.clone()); done = true },
+            },
+            1 => match bloodos.webp.job_step(mut b.pwjob, PIC_BITE) {
+                .Ok(true) => {
+                    let img = bloodos.webp.job_image(move b.pwjob)
+                    b.pwjob = bloodos.webp.job_empty()
+                    stand_picture(mut b, b.psrc.clone(), b.purl.clone(), img, r, b.pbody.clone())
+                    done = true
+                },
+                .Ok(false) => {},
+                .Err(_) => { drop_pend(mut b, b.purl.clone()); b.picskip.push(b.psrc.clone()); done = true },
+            },
+            _ if b.psync => {
+                match decode_picture(b.pbody.view_of()) {
+                    .Ok(img) => {
+                        stand_picture(mut b, b.psrc.clone(), b.purl.clone(), img, r, b.pbody.clone())
+                        done = true
+                    },
+                    .Err(_) => { drop_pend(mut b, b.purl.clone()); b.picskip.push(b.psrc.clone()); done = true },
+                }
+            },
+            _ => match bloodos.image.job_step(mut b.pjob, PIC_BITE) {
+                .Ok(true) => {
+                    let img = bloodos.image.job_image(move b.pjob)
+                    b.pjob = bloodos.image.job_empty()
+                    stand_picture(mut b, b.psrc.clone(), b.purl.clone(), img, r, b.pbody.clone())
+                    done = true
+                },
+                .Ok(false) => {},
+                .Err(_) => { drop_pend(mut b, b.purl.clone()); b.picskip.push(b.psrc.clone()); done = true },
+            },
+        }
+        if done {
+            b.pstarted = false
+            b.psync = false
+            b.psrc = ""
+            b.purl = ""
+            b.pctype = ""
+            b.pbody = Vec.new()
+            moved = true
+        }
+    }
+    moved
+}
+
+
+pub fn settle_pics(mut b: Browser) -> bool {
+    let moved = false
+    let k = 0u64
+    while b.pcq.len() > 0 || b.pstarted {
+        if k > 4096 { break }
+        k += 1
+        if step_pics(mut b, 1 << 20) { moved = true }
+    }
+    moved
+}
+
 priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
     let src = a.url.clone()
     if !a.ok { return }
@@ -2208,7 +2519,14 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
         .Ok(i) => i,
         .Err(_) => return,
     }
+    stand_picture(mut b, src, a.url.clone(), img, r, a.body.clone())
+}
+
+priv fn stand_picture(mut b: Browser, src: str, url: str, move img: bloodos.image.Image, r: bloodos.gfx.Rect, body: Vec<u8>) {
     if img.width == 0 || img.height == 0 { return }
+    // One picture stands for one source: a second answer for a source the
+    // window holds adds nothing and is not stored twice.
+    if have_picture(b, src) { return }
     let px = img.width * img.height
     let ow = img.width
     let oh = img.height
@@ -2268,9 +2586,9 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
     // whole canvas and the frame it disposes back to.
     let anim0 = bloodos.gif.anim_empty()
     let anim_on0 = false
-    let est = px * 8 + a.body.len()
-    if bloodos.gif.is_gif(a.body.view_of()) && est <= ANIM_BYTES_MAX - b.anim_bytes && est <= b.room {
-        match bloodos.gif.anim_new(a.body.clone()) {
+    let est = px * 8 + body.len()
+    if bloodos.gif.is_gif(body.view_of()) && est <= ANIM_BYTES_MAX - b.anim_bytes && est <= b.room {
+        match bloodos.gif.anim_new(body.clone()) {
             .Ok(an) => {
                 if bloodos.gif.anim_frames(an) > 1 { anim0 = an; anim_on0 = true; b.anim_bytes += est }
             }
@@ -2280,6 +2598,7 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
     b.pics.push(Pic { src: src.clone(), img: held_img, scaled: scaled0, held, anim_est: if anim_on0 { est } else { 0 }, anim: anim0, anim_on: anim_on0, anim_at: 0, src_id: img_id_of(b, src) })
     // The layout's natural size stays the original's, never the kept copy's.
     b.sizes.push((src.clone(), ow, oh))
+    drop_pend(mut b, url)
     // The page is laid out again with the real size, and the scroll stays on
     // the text the reader was looking at. A picture the layout already gave a
     // box of its own (the width and height the page asked for) needs no new

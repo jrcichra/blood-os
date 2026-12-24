@@ -1455,6 +1455,7 @@ test "a page lists the style sheets it needs, and they style it when they arrive
         blocked: false,
     }
     pic_answer(mut b, a, r)
+    settle_pics(mut b)
     let red = false
     for it in b.page.items { if it.color == 0xFF0000 { red = true } }
     assert red
@@ -1501,6 +1502,7 @@ test "at most eight style sheets are fetched, and none past a megabyte" {
         blocked: false,
     }
     pic_answer(mut b, a, r)
+    settle_pics(mut b)
     assert b.sheets.len() == 0
     // Stopping the window cancels the rest.
     let url = take_picture(mut b, r)
@@ -1584,6 +1586,7 @@ test "a picture is drawn where the page put it, and a page frees its pictures" {
         blocked: false,
     }
     pic_answer(mut b, a, r)
+    settle_pics(mut b)
     assert picture_count(b) == 1
     let gone = false
     for it in b.page.items { if it.text == "[pic]" { gone = true } }
@@ -1722,6 +1725,7 @@ test "a picture over the limit is refused and the page keeps its alt" {
         blocked: false,
     }
     pic_answer(mut b, a, r)
+    settle_pics(mut b)
     // Nothing was kept: the page still shows [far too big].
     assert picture_count(b) == 0
     let alt = false
@@ -1813,9 +1817,8 @@ test "a data: picture of a megabyte is refused, not trapped" {
     h.push_str("</p></body></html>")
     b.html = h.to_str() ?? ""
     relayout(mut b, r)
-    let (tdo, tdi) = pictures_todo(b)
+    let tdo = pictures_todo(b)
     b.todo = tdo
-    b.todo_ids = tdi
     assert take_picture(mut b, r) == ""
     assert picture_count(b) == 0
     assert b.todo.len() == 0
@@ -1834,9 +1837,9 @@ test "a data: picture of a megabyte is refused, not trapped" {
     h2.push_str("\" alt=\"hostile\"></body></html>")
     b2.html = h2.to_str() ?? ""
     relayout(mut b2, r)
-    let (t2do, t2di) = pictures_todo(b2)
+    let t2do = pictures_todo(b2)
     b2.todo = t2do
-    b2.todo_ids = t2di
+
     assert take_picture(mut b2, r) == ""
     assert picture_count(b2) == 0
     assert (b2.page.items.len() > 0)
@@ -2085,6 +2088,7 @@ priv fn form_page(html: str, mut fs: bloodos.fs.Fs) -> (Browser, bloodos.gfx.Rec
     let r = win()
     let b = Browser.new()
     open(mut b, fs, "file:///f.html", r)
+        settle_pics(mut b)
     (b, r)
 }
 
@@ -3067,6 +3071,7 @@ test "browser: scripts stand listed in order and fetched only when they stand on
         let a = bloodos.online.Answer { ok: true, status: 200, ctype: "text/javascript", body: Vec.new(), url: first.clone(), certified: false }
         for _ in 0..1024u64 { a.body.push(120) }
         pic_answer(mut b, a, r)
+        settle_pics(mut b)
         assert b.script_bodies.len() == 1
         assert b.script_srcs.len() == 1
     }

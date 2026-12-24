@@ -3,7 +3,7 @@ namespace bloodos.browser
 // more than its own pixels; a box given later shrinks it and gives the
 // difference back; in view a coarse picture stands rather than an empty
 // place. `held` is always exactly what the picture holds plus its scaled
-// frame, and the test below counts it anew after five hundred random steps.
+// frame, and the test below counts it anew after four walks of 125 random steps.
 
 /// A window rectangle to lay tests out in.
 priv fn heldwin() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 } }
@@ -38,6 +38,7 @@ test "twelve photos of 1200x800 at 150x100 all stand at their boxes" {
     open(mut b, fs, "file:///doc.html", r)
     for i in 0..12u64 {
         pic_answer(mut b, held_answer("file:///a${i}.svg", 1200, 800), r)
+        settle_pics(mut b)
     }
     assert b.pics.len() == 12
     let gone = 0u64
@@ -56,8 +57,11 @@ test "hp3-like: a big first box and small ones stand together" {
     let b = Browser.new()
     open(mut b, fs, "file:///doc.html", r)
     pic_answer(mut b, held_answer("file:///a0.svg", 1200, 800), r)
+    settle_pics(mut b)
     pic_answer(mut b, held_answer("file:///a1.svg", 900, 300), r)
+    settle_pics(mut b)
     pic_answer(mut b, held_answer("file:///a2.svg", 400, 400), r)
+    settle_pics(mut b)
     assert b.pics.len() == 3
     for p in b.pics { assert !p.gone }
     assert held_sum(b) == b.decoded
@@ -72,6 +76,7 @@ test "a picture with no box stands at its own size until the layout gives one" {
     // The layout's natural size is the original's: the picture stands in the
     // page at 1200x800 until the layout gives it a box of the window's own.
     pic_answer(mut b, held_answer("file:///a0.svg", 1200, 800), r)
+    settle_pics(mut b)
     assert b.pics.len() == 1
     assert b.pics[0].img.width <= 712
     assert held_sum(b) == b.decoded
@@ -84,6 +89,7 @@ test "cover and contain of a wide photo stand at their fitted sizes" {
     let b = Browser.new()
     open(mut b, fs, "file:///doc.html", r)
     pic_answer(mut b, held_answer("file:///a0.svg", 400, 100), r)
+    settle_pics(mut b)
     assert b.pics.len() == 1
     // The largest box is the cover one at 100x100, and the picture stands at
     // the fitted size of it; the contain box draws from it scaled.
@@ -94,19 +100,25 @@ test "cover and contain of a wide photo stand at their fitted sizes" {
     assert held_sum(b) == b.decoded
 }
 
-test "held is exactly what the pictures hold after five hundred steps" {
+/// A walk of 125 random steps, the sum counted anew after each. Four walks
+/// run side by side: one of five hundred took half a minute on a busy machine.
+priv fn held_walk(seed0: u64) {
     let fs = bloodos.fs.Fs.new()
     try { fs.write("/doc.html", "<img src=a0.svg width=150 height=100><img src=a1.svg width=300 height=200><img src=a2.svg><img src=a3.svg width=640 height=480 style=\"object-fit:cover\">")? } catch { _ => {} }
     let r = heldwin()
     let b = Browser.new()
     open(mut b, fs, "file:///doc.html", r)
     pic_answer(mut b, held_answer("file:///a0.svg", 1200, 800), r)
+    settle_pics(mut b)
     pic_answer(mut b, held_answer("file:///a1.svg", 900, 300), r)
+    settle_pics(mut b)
     pic_answer(mut b, held_answer("file:///a2.svg", 400, 400), r)
+    settle_pics(mut b)
     pic_answer(mut b, held_answer("file:///a3.svg", 1200, 1200), r)
-    let seed = 0x2545F4914F6CDD1Du64
+    settle_pics(mut b)
+    let seed = seed0
     let now = 0u64
-    for step in 0..500u64 {
+    for step in 0..125u64 {
         seed = seed ^ (seed << 13)
         seed = seed ^ (seed >> 7)
         seed = seed ^ (seed << 17)
@@ -120,6 +132,7 @@ test "held is exactly what the pictures hold after five hundred steps" {
                 urls.push("file:///a2.svg")
                 urls.push("file:///a3.svg")
                 pic_answer(mut b, held_answer(urls[(i + step) % 4], 1200, 800), r)
+                settle_pics(mut b)
             }
         } else if op == 1 {
             b.scroll = ((seed >> 40) % 2000).to_i64()
@@ -130,8 +143,14 @@ test "held is exactly what the pictures hold after five hundred steps" {
         } else {
             // a fetch for a picture the page does not show, out of view
             pic_answer(mut b, held_answer("file:///a4.svg", 2000, 2000), r)
+            settle_pics(mut b)
         }
         now += 1000
         assert held_sum(b) == b.decoded
     }
 }
+
+test "held is exactly what the pictures hold, walk 1" { held_walk(0x2545F4914F6CDD1D) }
+test "held is exactly what the pictures hold, walk 2" { held_walk(0x9E3779B97F4A7C15) }
+test "held is exactly what the pictures hold, walk 3" { held_walk(0x1234567887654321) }
+test "held is exactly what the pictures hold, walk 4" { held_walk(0x0BADF00DDEADBEEF) }

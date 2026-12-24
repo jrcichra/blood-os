@@ -532,19 +532,37 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 s.browser.cookie_sites = sys.online.cookie_sites()
             }
         }
-        // A batch of pictures is over when the machine says so: its answers go
-        // in as pictures, and the batch's cost is noted like a picture's.
-        if pics_slot != 0 && !sys.online.pics_active() {
+        // A batch of pictures hands its answers over as they come, one a turn
+        // to decode; the window then asks again, nearest to the view now, and
+        // the batch takes them on. The batch stands until its last picture
+        // has its answer and its list is dry.
+        if pics_slot != 0 {
             let ans = sys.online.take_pics()
             if ans.len() > 0 {
-                let us = sys.online.paused(pics_mark, "")
-                let first = ans[0].url.clone()
-                for a in ans { put_pic_answer(mut slots, wm, pics_slot, a) }
-                note_picture(mut slots, pics_slot, first, us)
+                for a in ans {
+                    let us = a.pause_us
+                    let src = a.url.clone()
+                    put_pic_answer(mut slots, wm, pics_slot, a)
+                    note_picture(mut slots, pics_slot, src, us)
+                }
                 sys.online.save_cookies(mut sys.files)
+                event = true
             }
-            pics_slot = 0
-            event = true
+            let room = sys.online.pics_room()
+            let urls = if room > 0 { next_pics(mut slots, wm, pics_slot, if room < 4 { room } else { 4 }) } else { Vec.new() }
+            if urls.len() > 0 {
+                if sys.online.pics_active() {
+                    sys.online.more_pics(move urls)
+                } else {
+                    let rest = sys.online.begin_pics(move urls)
+                    if rest.len() > 0 { give_back_pics(mut slots, pics_slot, rest) }
+                }
+                event = true
+            }
+            if !sys.online.pics_active() {
+                pics_slot = 0
+                event = true
+            }
         }
         if loading == 0 && pics_slot == 0 {
             let id = first_waiting(slots)
@@ -558,7 +576,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 } else {
                     // no page of its own: the pictures of the page on screen, up
                     // to four at a time over one connection
-                    let urls = next_pics(mut slots, wm, id)
+                    let urls = next_pics(mut slots, wm, id, bloodos.online.PICS_IN_FLIGHT)
                     if urls.len() > 0 {
                         // the pictures belong to the page on screen: a Lax
                         // cookie of another site does not ride them
@@ -614,7 +632,18 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 if bloodos.viewer.step(mut s.viewer, 131072) { event = true }
             }
             if s.kind == .Paint { bloodos.paint.set_room(mut s.paint, free) }
-            if s.kind == .Browser { bloodos.browser.set_room(mut s.browser, free); if free < GIVE_TIGHT && wm.focused != .Some(s.id) && s.browser.pics.len() > 0 { s.browser.pics = Vec.new(); s.browser.decoded = 0; s.browser.anim_bytes = 0 } }
+            if s.kind == .Browser {
+                bloodos.browser.set_room(mut s.browser, free)
+                if free < GIVE_TIGHT && wm.focused != .Some(s.id) {
+                    // Room is short: a window behind gives its pictures back
+                    // and decodes none until there is room again.
+                    if s.browser.pics.len() > 0 { s.browser.pics = Vec.new(); s.browser.decoded = 0; s.browser.anim_bytes = 0 }
+                } else if bloodos.browser.step_pics(mut s.browser, 49152) {
+                    // One picture decodes a turn, in a bite at a time where
+                    // the decoder can stop and go on.
+                    event = true
+                }
+            }
         }
         // A sliced BASIC run takes one slice per pass, so an endless program
         // keeps the desktop moving; Escape in the window stops it, and the
@@ -761,11 +790,13 @@ priv fn pics_page_host(mut slots: Vec<Slot>, id: u64) -> str {
 
 /// What window `id` wants for its pictures: up to four addresses of one host,
 /// which go side by side over one connection.
-priv fn next_pics(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64) -> Vec<str> {
+priv fn next_pics(mut slots: Vec<Slot>, wm: bloodos.wm.WM, id: u64, n: u64) -> Vec<str> {
     for s in mut slots {
         if s.id == id && s.kind == .Browser {
             if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
-                return bloodos.browser.take_pics(mut s.browser, win.rect, bloodos.online.PICS_IN_FLIGHT)
+                // Lazy pictures the view has come near join in while others load.
+                bloodos.browser.wake_pics(mut s.browser)
+                return bloodos.browser.take_pics(mut s.browser, win.rect, n)
             }
             return Vec.new()
         }

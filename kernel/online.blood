@@ -92,6 +92,8 @@ priv struct Pics {
     /// The pictures sent and not answered yet, in send order; `next_ans` is the
     /// one whose answer the parser is reading.
     inflight: Vec<str> = Vec.new()
+    /// When each of those went on the wire, by the same number.
+    sent_at: Vec<u64> = Vec.new()
     next_ans: u64 = 0
     /// The answers that are whole, in order, for the driver to take.
     answers: Vec<Answer> = Vec.new()
@@ -193,6 +195,11 @@ pub struct Answer {
     pub body: Vec<u8> = Vec.new()
     /// The address the answer finally came from: redirects followed.
     pub url: str = ""
+    /// True when the answer may be kept in memory: a `no-store` answer never
+    /// is, and so comes back from the network every time.
+    pub keep: bool = true
+    /// How long this picture waited, from its GET to its answer, in microseconds.
+    pub pause_us: u64 = 0
     /// True when the page came over https and its certificate checked out.
     pub certified: bool = false
     /// Why there was no page.
@@ -1079,13 +1086,40 @@ pub fn Online.begin_pics(mut o: Online, move urls: Vec<str>) -> Vec<str> needs {
 /// The answers of a finished batch, in order; empty while one is still going.
 /// Taking them ends the batch.
 pub fn Online.take_pics(mut o: Online) -> Vec<Answer> {
-    if !(o.pics.stage is .Done | .Failed) { return Vec.new() }
     let a = std.mem.replace<Vec<Answer>>(mut o.pics.answers, Vec.new())
-    let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
-    wipe(move old)
-    o.pics.stage = .Idle
-    o.pics.active = false
+    // The answers go to the window as they come, a batch at a time no more:
+    // the batch stands until every picture of it has its answer and the list
+    // is dry, and then it ends.
+    if o.pics.stage is .Done | .Failed && o.pics.todo.len() == 0 && o.pics.inflight.len() == 0 {
+        let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
+        wipe(move old)
+        o.pics.stage = .Idle
+        o.pics.active = false
+    }
     a
+}
+
+/// Hands the pictures still to send to a batch that is on the wire: the window
+/// asks again, nearest to the view now, and the batch takes them at the back
+/// of its list.
+/// The send slots free for pictures now: four ride at a time, and what the
+/// wire has not sent yet stands in the list, so the window picks no more than
+/// the wire can take at once and what it picks always goes.
+pub fn Online.pics_room(o: Online) -> u64 {
+    let used = o.pics.inflight.len() + o.pics.todo.len()
+    if used >= PICS_IN_FLIGHT { 0 } else { PICS_IN_FLIGHT - used }
+}
+
+pub fn Online.more_pics(mut o: Online, move urls: Vec<str>) {
+    if o.pics.stage is .Idle | .Done | .Failed { return }
+    // What the window picks joins the list the wire has not sent yet: a pick
+    // stands until the wire takes it, and the window picks no more than the
+    // wire has room for, so the list holds what the window still wants.
+    while urls.len() > 0 {
+        let u: str = urls[0].clone()
+        urls = urls.slice(1, urls.len())
+        o.pics.todo.push(u)
+    }
 }
 
 /// Ends a batch with a reason: every picture not answered yet comes back as a
@@ -1337,6 +1371,7 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
             plain.push_bytes(batch.view_of())
         }
         o.pics.inflight.push(url)
+        o.pics.sent_at.push(o.mark())
     }
     if plain.len() > 0 { o.net.send(o.pics.id, plain.view_of(), o.now_ms()) }
     let got = o.net.recv(o.pics.id)
@@ -1371,6 +1406,10 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         let ctype = bloodos.http.Parser.header(o.pics.parser, "Content-Type") ?? ""
         let keep = bloodos.http.reusable(o.pics.parser)
         let enc = bloodos.http.Parser.header(o.pics.parser, "Content-Encoding") ?? ""
+        // The wire bytes stand with the answer so the window can keep them:
+        // a `no-store` answer keeps nothing, and so comes back from the
+        // network every time.
+        let cc = bloodos.cache.cache_control(bloodos.http.Parser.header(o.pics.parser, "Cache-Control") ?? "")
         let body = bloodos.http.Parser.take_body(mut o.pics.parser)
         let body2 = if holds(enc, "br") {
             match bloodos.brotli.decode(body.view_of(), GZIP_LIMIT) {
@@ -1394,8 +1433,12 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
             pi += 1
         }
         let why = if status == 200 { "" } else { "HTTP $status" }
-        o.pics.answers.push(Answer { ok: status == 200, status: status, ctype: ctype, body: body2, url: url, certified: o.pics.https, reason: why, blocked: false })
+        let pause_us = if o.pics.sent_at.len() > o.pics.next_ans { o.since_us(o.pics.sent_at[o.pics.next_ans]) } else { 0 }
+        o.pics.answers.push(Answer { ok: status == 200, status: status, ctype: ctype, body: body2, url: url, certified: o.pics.https, reason: why, blocked: false, keep: status == 200 && !cc.1, pause_us: pause_us })
         o.pics.next_ans = o.pics.next_ans + 1
+        if o.pics.sent_at.len() > o.pics.next_ans {
+            o.pics.sent_at = o.pics.sent_at.slice(1, o.pics.sent_at.len())
+        }
         // the bytes past this response belong to the next one
         let cut = bloodos.http.Parser.fed(o.pics.parser)
         o.pics.raw = o.pics.raw.slice(cut, o.pics.raw.len())

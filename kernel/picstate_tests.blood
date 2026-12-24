@@ -1,0 +1,69 @@
+namespace bloodos.browser
+
+/// One picture, one state: a picture on the wire, waiting its turn or decoding
+/// now is picked once, and a thousand turns without a decoding turn leave the
+/// queues no longer than the pictures themselves.
+test "a thousand turns without a decoding turn keep every queue as long as the pictures" {
+    let fs = bloodos.fs.Fs.new()
+    let mut_doc = "<p>x</p>"
+    for i in 0..100u64 { mut_doc = "${mut_doc}<img src=ph.svg?${i} width=40 height=20>" }
+    try { fs.write("/doc.html", mut_doc)? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    b.url = "http://x.test/doc.html".clone()
+    let t = 0u64
+    while t < 1000u64 {
+        t += 1
+        let urls = take_pics(mut b, r, 4)
+        let i = 0u64
+        while i < urls.len() {
+            let wb = std.bytes.Bytes.new()
+            wb.push_str("<svg width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>")
+            let a = bloodos.online.Answer { ok: true, status: 200, ctype: "image/svg+xml", body: wb.into_vec(), url: urls[i].clone(), certified: false, reason: "", blocked: false }
+            pic_answer(mut b, a, r)
+            i += 1
+        }
+        // No turn decodes: every queue stands no longer than the pictures.
+        assert b.pcq.len() <= 100
+        assert b.pend.len() <= 100
+        assert b.todo.len() <= 100
+        assert b.pics.len() <= 100
+    }
+    assert b.pcq.len() <= 100
+    assert b.pend.len() <= 100
+}
+
+/// A machine with a decoder allowed only every twentieth turn: the same
+/// pictures stand at the end as went in, and the queues stay bounded all the
+/// while.
+test "a slow machine stands every picture with the decoder every twentieth turn" {
+    let fs = bloodos.fs.Fs.new()
+    let mut_doc = "<p>x</p>"
+    for i in 0..20u64 { mut_doc = "${mut_doc}<img src=ph.svg?${i} width=40 height=20>" }
+    try { fs.write("/doc.html", mut_doc)? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    b.url = "http://x.test/doc.html".clone()
+    let urls = take_pics(mut b, r, 20)
+    assert urls.len() == 20
+    let i = 0u64
+    while i < urls.len() {
+        let wb = std.bytes.Bytes.new()
+        wb.push_str("<svg width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>")
+        let a = bloodos.online.Answer { ok: true, status: 200, ctype: "image/svg+xml", body: wb.into_vec(), url: urls[i].clone(), certified: false, reason: "", blocked: false }
+        pic_answer(mut b, a, r)
+        i += 1
+    }
+    let t = 0u64
+    while t < 600u64 {
+        t += 1
+        if t % 20 == 0 { let _ = step_pics(mut b, 8000000) }
+        assert b.pcq.len() <= 20
+        assert b.pend.len() <= 20
+    }
+    assert b.pics.len() == 20
+    assert b.pcq.len() == 0
+    assert b.pend.len() == 0
+}
