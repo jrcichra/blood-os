@@ -6,6 +6,7 @@ B := build
 QEMU_ARGS := -m 128 -kernel $(B)/bloodos.elf -no-reboot $(if $(wildcard /dev/kvm),-accel kvm -cpu host,-cpu max) -accel tcg
 CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-avx -Wall -Wextra
 FONTS := $(wildcard vendor/fonts/*)
+BROTLI_DATA := $(wildcard vendor/brotli/*)
 
 all: $(B)/bloodos.elf
 
@@ -14,7 +15,7 @@ $(B)/libbloodos.a: package.blood $(wildcard kernel/*.blood)
 	@mkdir -p $(B)
 	BLOOD_CPU=generic $(BLOOD) build bloodos --emit staticlib -o $@
 
-$(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld $(FONTS)
+$(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld $(FONTS) $(BROTLI_DATA)
 	clang -c boot/boot.S -o $(B)/boot.o
 	clang -c $(CFLAGS) boot/shim.c -o $(B)/shim.o
 	ld -n -static --gc-sections -T boot/linker.ld -o $@ $(B)/boot.o $(B)/shim.o $(B)/libbloodos.a
@@ -44,6 +45,7 @@ qemu-image:
 
 test: all
 	BLOOD_CPU=generic $(BLOOD) test --skip-tag speed
+	BLOOD=$(BLOOD) sh test/brotlicheck.sh
 	BLOOD=$(BLOOD) sh test/speed.sh
 	sh test/pngcheck.sh
 	sh test/boot.sh session
@@ -51,6 +53,7 @@ test: all
 	sh test/boot.sh crash 6
 	sh test/boot.sh quick
 	sh test/getnet.sh
+	sh test/brotnet.sh
 	sh test/bootiso.sh
 	BLOOD=$(BLOOD) sh test/webpcheck.sh
 	sh test/persist.sh

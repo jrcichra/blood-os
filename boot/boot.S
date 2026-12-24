@@ -377,4 +377,33 @@ font_blob:
 .incbin "vendor/fonts/bloodos-fonts.bin"
 font_blob_end:
 
+// ---- bundled brotli data for bloodos.brotli ----------------------------------
+// The RFC 7932 static dictionary and the 648-byte table of the 121 word
+// transforms, each a blob in .rodata. The two functions per blob hand Blood the
+// first and the one-past-the-last byte, as for the fonts. They live in .text.boot,
+// which the linker script KEEP()s, so the blobs stay in the image.
+.section .text.boot, "ax"
+.global hw_br_dict, hw_br_dict_end, hw_br_trans, hw_br_trans_end
+hw_br_dict:
+    lea br_dict(%rip), %rax
+    ret
+hw_br_dict_end:
+    lea br_dict_end(%rip), %rax
+    ret
+hw_br_trans:
+    lea br_trans(%rip), %rax
+    ret
+hw_br_trans_end:
+    lea br_trans_end(%rip), %rax
+    ret
+
+.section .rodata.brotli, "a"
+.align 8
+br_dict:
+.incbin "vendor/brotli/brotli-dict.bin"
+br_dict_end:
+br_trans:
+.incbin "vendor/brotli/brotli-trans.bin"
+br_trans_end:
+
 .section .note.GNU-stack, "", @progbits

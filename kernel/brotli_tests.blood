@@ -1,0 +1,358 @@
+namespace bloodos.brotli
+
+// Unit tests for the brotli decoder. The streams are real brotli output (made
+// with the brotli command), embedded as bytes so a fresh clone tests something;
+// the static dictionary and transform table are read from vendor/brotli so
+// dictionary references decode too.
+
+/// Reads the static dictionary and the transform table from vendor/brotli,
+/// or empty bytes when the files are not there.
+priv fn load_dict() -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } {
+    let d = try { std.sys.Fs.read("vendor/brotli/brotli-dict.bin")? } catch { _ => Vec.new() }
+    let t = try { std.sys.Fs.read("vendor/brotli/brotli-trans.bin")? } catch { _ => Vec.new() }
+    (d, t)
+}
+
+priv fn s_empty() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [63u8] { v.push(x) }
+    v
+}
+
+priv fn s_one() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [15u8, 0, 128, 97, 3] { v.push(x) }
+    v
+}
+
+priv fn s_hello() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [15u8, 5, 128, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 3] { v.push(x) }
+    v
+}
+
+priv fn s_rep() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [31u8, 99, 0, 248, 165, 194, 196, 2, 178, 48, 128, 11] { v.push(x) }
+    v
+}
+
+priv fn s_eng() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [31u8, 13, 1, 136, 44, 14, 120, 211, 208, 149, 93, 151, 16, 187, 23, 43, 169, 202, 208, 146] { v.push(x) }
+    for x in [204u8, 140, 173, 65, 92, 230, 242, 54, 200, 25, 158, 158, 10, 123, 131, 13, 56, 112, 72, 32] { v.push(x) }
+    for x in [111u8, 36, 188, 65, 167, 21, 206, 28, 30, 39, 170, 41, 56, 194, 217, 236, 211, 96] { v.push(x) }
+    v
+}
+
+priv fn s_utf() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [31u8, 67, 0, 224, 101, 189, 165, 122, 45, 73, 74, 48, 251, 38, 61, 48, 221, 100, 81, 167] { v.push(x) }
+    for x in [40u8, 237, 210, 83, 131, 12, 54, 224, 192, 161, 104, 208, 73, 7, 193, 219, 212, 122, 233, 252] { v.push(x) }
+    for x in [58u8, 8, 75, 71, 176, 41, 130, 17, 38, 231, 145, 96, 231, 6, 10, 90, 158, 253, 92, 239] { v.push(x) }
+    for x in [26u8, 111, 46, 203, 123, 114, 121, 95, 5, 139, 2] { v.push(x) }
+    v
+}
+
+priv fn s_html() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in [31u8, 50, 0, 248, 29, 7, 118, 140, 54, 42, 125, 127, 109, 172, 121, 124, 216, 218, 166, 24] { v.push(x) }
+    for x in [26u8, 92, 250, 188, 208, 53, 8, 155, 208, 34, 141, 94, 225, 19, 96, 252, 17, 253, 21, 107] { v.push(x) }
+    for x in [67u8, 9, 16, 51, 7] { v.push(x) }
+    v
+}
+
+/// The bytes each stream must decode to.
+priv fn e_empty() -> str { "" }
+
+priv fn e_one() -> str { "a" }
+
+priv fn e_hello() -> str { "hello world" }
+
+priv fn e_rep() -> str { "abababababababababababababababababababababababababababababababababababababababababababababababababab" }
+
+priv fn e_eng() -> str { "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. " }
+
+priv fn e_utf() -> str { "Grüße aus München — 中文测试，你好世界。Hello, world!" }
+
+priv fn e_html() -> str { "<html><body><p>Hello <b>world</b></p></body></html>" }
+/// Decodes `stream` with the dictionary and compares the bytes with `want`.
+priv fn check(stream: [u8], want: str, dict: [u8], trans: [u8]) -> bool {
+    match decode_with(stream, 4194304, dict, trans) {
+        .Ok(v) => {
+            let w = std.bytes.of_str(want)
+            if v.len() != w.len() { return false }
+            let i: u64 = 0
+            while i < v.len() {
+                if v[i] != w[i] { return false }
+                i += 1
+            }
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "brotli: decodes the embedded streams" {
+    provide { std.sys.Host } {
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        assert check(s_empty().view_of(), e_empty(), d, t)
+        assert check(s_one().view_of(), e_one(), d, t)
+        assert check(s_hello().view_of(), e_hello(), d, t)
+        assert check(s_rep().view_of(), e_rep(), d, t)
+        assert check(s_eng().view_of(), e_eng(), d, t)
+        assert check(s_utf().view_of(), e_utf(), d, t)
+        assert check(s_html().view_of(), e_html(), d, t)
+    }
+}
+
+/// Applies transform `tid` to the bytes of `input` and compares with `want`.
+priv fn check_transform(trans: [u8], offs: [u64], tid: u64, input: str, want: str) -> bool {
+    let w = std.bytes.of_str(input)
+    match apply_transform(w, trans, offs, tid) {
+        .Ok(v) => {
+            let e = std.bytes.of_str(want)
+            if v.len() != e.len() { return false }
+            let i: u64 = 0
+            while i < v.len() {
+                if v[i] != e[i] { return false }
+                i += 1
+            }
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "brotli: every word transform applies and the UTF-8 upper-casing is right" {
+    provide { std.sys.Host } {
+        let trans = try { std.sys.Fs.read("vendor/brotli/brotli-trans.bin")? } catch { _ => Vec.new() }
+        assert trans.len() == 648
+        let offs = match trans_offsets(trans.view_of()) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return }
+        }
+        let t = trans.view_of()
+        let o = offs.view_of()
+        // Every one of the 121 transforms applies to a word without trapping,
+        // and the result stays within the 38 bytes a transform may produce.
+        // The same is tried over a UTF-8 word, so every transform is also run
+        // over multibyte characters, which the upper-casing rules expand.
+        let w = std.bytes.of_str("the quick brown fox")
+        let wu = std.bytes.of_str("Grüße ünïcode 中文")
+        let lim = wu.len() * 4 + 38
+        let tid: u64 = 0
+        while tid < 121 {
+            match apply_transform(w, t, o, tid) {
+                .Ok(v) => assert v.len() <= 38,
+                .Err(_) => assert false,
+            }
+            match apply_transform(wu, t, o, tid) {
+                .Ok(v) => assert v.len() <= lim,
+                .Err(_) => assert false,
+            }
+            tid += 1
+        }
+        // Identity leaves the word alone; the suffixes and prefixes wrap it.
+        assert check_transform(t, o, 0, "abc", "abc")
+        assert check_transform(t, o, 5, "book", "book the ")
+        assert check_transform(t, o, 21, "x", "x\">")
+        // FermentFirst upper-cases the first letter, in ASCII and in UTF-8.
+        assert check_transform(t, o, 9, "hello", "Hello")
+        assert check_transform(t, o, 9, "über", "Über")
+        // FermentAll upper-cases every letter, UTF-8 included.
+        assert check_transform(t, o, 44, "hello", "HELLO")
+        assert check_transform(t, o, 44, "über", "ÜBER")
+        // FermentAll flips the second byte of each two- and three-byte UTF-8
+        // character: ü -> Ü and é -> É.
+        assert check_transform(t, o, 44, "Münchén", "MÜNCHÉN")
+        // A transform with both a prefix and a suffix wraps the word.
+        assert check_transform(t, o, 62, "x", " the x of ")
+        // OmitFirst and OmitLast drop bytes from either end, and give the empty
+        // word when the word is shorter than what they omit.
+        assert check_transform(t, o, 3, "abc", "bc")
+        assert check_transform(t, o, 54, "abcde", "")
+        assert check_transform(t, o, 12, "abc", "ab")
+        assert check_transform(t, o, 64, "abcde", "")
+    }
+}
+
+// The driver half of test/brotlicheck.sh: the script makes the 100 streams with
+// the brotli command; here every one in build/brotlicheck is decoded with the
+// kernel decoder and compared byte for byte with its source, and the dictionary
+// references quality-11 text uses are counted.
+test "brotlicheck corpus" {
+    provide { std.sys.Host } {
+        let dir = "build/brotlicheck"
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+        let report = std.bytes.Bytes.new()
+        let checked: u64 = 0
+        let bad: u64 = 0
+        let total_refs: u64 = 0
+        for e in entries {
+            let name = e.name.clone()
+            if !name.starts_with("br-") { continue }
+            if !name.ends_with(".br") { continue }
+            // The index sits between "br-" and ".br".
+            let idx = name[3..(name.len() - 3)].clone()
+            let br = try { std.sys.Fs.read("$dir/$name")? } catch { _ => Vec.new() }
+            let src = try { std.sys.Fs.read("$dir/src-$idx")? } catch { _ => Vec.new() }
+            checked += 1
+            match decode_stats(br.view_of(), 4194304, d, t) {
+                .Ok(pair) => {
+                    total_refs += pair.1
+                    let v = pair.0
+                    if v.len() != src.len() {
+                        bad += 1
+                        report.push_str("$name: length ${v.len()} != ${src.len()}\n")
+                    } else {
+                        let i: u64 = 0
+                        let diff = false
+                        while i < v.len() {
+                            if v[i] != src[i] { diff = true; break }
+                            i += 1
+                        }
+                        if diff {
+                            bad += 1
+                            report.push_str("$name: bytes differ\n")
+                        }
+                    }
+                },
+                .Err(m) => {
+                    bad += 1
+                    report.push_str("$name: decode failed: $m\n")
+                },
+            }
+        }
+        report.push_str("brotlicheck checked=$checked bad=$bad dict_refs=$total_refs\n")
+        let _ = try { std.sys.Fs.write("build/brotlicheck_results.txt", std.bytes.Bytes.into_vec(report))? } catch { _ => () }
+        assert bad == 0
+        // When the streams are there, quality-11 text really uses the
+        // dictionary: references were decoded. An empty directory (the script
+        // has not run) checks nothing and stands.
+        if checked > 0 { assert total_refs > 0 }
+    }
+}
+
+@tag("speed")
+test "brotli: 1 MiB of text decodes under 100 ms" {
+    provide { std.sys.Host } {
+        let br = try { std.sys.Fs.read("build/brotlicheck/speed.br")? } catch { _ => Vec.new() }
+        // Without the brotli command the stream was not made; nothing to measure.
+        if br.len() == 0 { return }
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let t0 = std.sys.Clock.now()
+        match decode_with(br.view_of(), 4194304, d, t) {
+            .Ok(v) => {
+                let took = std.sys.Clock.now() - t0
+                let rep = std.bytes.Bytes.new()
+                rep.push_str("brotli 1 MiB decode ns: ")
+                rep.push_u64(took)
+                rep.push_str(" out ")
+                rep.push_u64(v.len())
+                rep.push_str("\n")
+                let _ = try { std.sys.Fs.write("build/perf-brotli.txt", std.bytes.Bytes.into_vec(rep))? } catch { _ => () }
+                assert v.len() == 1048576
+                // One mebibyte of text in under one hundred milliseconds.
+                assert took < 100000000
+            },
+            .Err(m) => {
+                let rep = std.bytes.Bytes.new()
+                rep.push_str("brotli speed decode failed: ")
+                rep.push_str(m)
+                rep.push_str("\n")
+                let _ = try { std.sys.Fs.write("build/perf-brotli.txt", std.bytes.Bytes.into_vec(rep))? } catch { _ => () }
+                assert false
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fuzz
+
+/// One step of the fuzz random: xorshift, then the remainder of `n`.
+priv fn nextr(mut s: u64, n: u64) -> u64 {
+    s ^= (s << 13) & 0xFFFFFFFFFFFFFFFF
+    s ^= s >> 7
+    s ^= (s << 17) & 0xFFFFFFFFFFFFFFFF
+    if n == 0 { 0 } else { s % n }
+}
+
+/// Damages `base` in one to four places and decodes it; the decoder must give
+/// back bytes or a reason, never trap.
+priv fn damage_round(mut s: u64, base: Vec<u8>, dict: [u8], trans: [u8]) {
+    if base.len() == 0 { return }
+    let damaged = base.clone()
+    let nch = 1 + nextr(mut s, 4)
+    let c: u64 = 0
+    while c < nch {
+        let pos = nextr(mut s, damaged.len())
+        damaged[pos] = nextr(mut s, 256).to_u8()
+        c += 1
+    }
+    let _ = decode_with(damaged.view_of(), 4194304, dict, trans)
+}
+
+/// The streams the fuzz damages: the embedded ones, varied in size and content.
+priv fn fuzz_bases() -> Vec<Vec<u8>> {
+    let bases: Vec<Vec<u8>> = Vec.new()
+    bases.push(s_one())
+    bases.push(s_hello())
+    bases.push(s_rep())
+    bases.push(s_eng())
+    bases.push(s_html())
+    bases.push(s_utf())
+    bases
+}
+
+test "brotli fuzz: damaged streams do not trap, first part" {
+    provide { std.sys.Host } {
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let bases = fuzz_bases()
+        let s = 0x9E3779B97F4A7C15
+        for _ in 0..2500u64 {
+            let bi = nextr(mut s, bases.len())
+            let b = bases[bi].clone()
+            damage_round(mut s, b, d, t)
+        }
+    }
+}
+
+test "brotli fuzz: damaged streams do not trap, second part" {
+    provide { std.sys.Host } {
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let bases = fuzz_bases()
+        let s = 0x2545F4914F6CDD1D
+        for _ in 0..2500u64 {
+            let bi = nextr(mut s, bases.len())
+            let b = bases[bi].clone()
+            damage_round(mut s, b, d, t)
+        }
+    }
+}
+
+test "brotli fuzz: random bytes do not trap" {
+    provide { std.sys.Host } {
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let s = 0xD1342543DE82EF95
+        for _ in 0..1000u64 {
+            let len = nextr(mut s, 80)
+            let stream: Vec<u8> = Vec.new()
+            for _ in 0..len { stream.push(nextr(mut s, 256).to_u8()) }
+            let _ = decode_with(stream.view_of(), 4194304, d, t)
+        }
+    }
+}

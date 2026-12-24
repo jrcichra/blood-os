@@ -1350,7 +1350,12 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         let keep = bloodos.http.reusable(o.pics.parser)
         let enc = bloodos.http.Parser.header(o.pics.parser, "Content-Encoding") ?? ""
         let body = bloodos.http.Parser.take_body(mut o.pics.parser)
-        let body2 = if holds(enc, "gzip") {
+        let body2 = if holds(enc, "br") {
+            match bloodos.brotli.decode(body.view_of(), GZIP_LIMIT) {
+                .Ok(opened) => opened,
+                .Err(msg) => { o.pics_fail(msg); return }
+            }
+        } else if holds(enc, "gzip") {
             match bloodos.image.gunzip(body.view_of(), GZIP_LIMIT) {
                 .Ok(opened) => opened,
                 .Err(msg) => { o.pics_fail(msg); return }
@@ -1746,7 +1751,12 @@ priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         }
     }
     let body = bloodos.http.Parser.take_body(mut o.load.parser)
-    if holds(enc, "gzip") {
+    if holds(enc, "br") {
+        match bloodos.brotli.decode(body.view_of(), GZIP_LIMIT) {
+            .Ok(opened) => body = opened,
+            .Err(msg) => { o.fail(msg); return }
+        }
+    } else if holds(enc, "gzip") {
         match bloodos.image.gunzip(body.view_of(), GZIP_LIMIT) {
             .Ok(opened) => body = opened,
             .Err(msg) => { o.fail(msg); return }
