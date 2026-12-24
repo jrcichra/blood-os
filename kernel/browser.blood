@@ -1374,8 +1374,13 @@ pub fn begin_web(mut b: Browser) {
             if sc.kind != 0 || sc.nomodule { continue }
             let want = if pass == 0 { !sc.defer && !sc.async } else { sc.defer }
             if !want { continue }
-            if sc.src.len() == 0 { b.queue.push(QItem { text: sc.text.clone(), wait: false, src: b.url.clone() }); continue }
+            if sc.src.len() == 0 {
+                if is_jquery_text(sc.text.clone()) { continue }
+                b.queue.push(QItem { text: sc.text.clone(), wait: false, src: b.url.clone() })
+                continue
+            }
             let url = picture_url(b.url, sc.src)
+            if is_jquery_src(url.clone()) { continue }
             let i: u64 = 0
             while i < b.script_srcs.len() { if b.script_srcs[i] == url { break }; i += 1 }
             if i < b.script_srcs.len() { b.queue.push(QItem { text: b.script_bodies[i].clone(), wait: false, src: url.clone() }) }
@@ -2712,12 +2717,50 @@ const SCRIPT_BYTES_MAX: u64 = 4 * 1024 * 1024
 /// The addresses of the external scripts the page still needs, in document
 /// order: the classic and the module ones, and no nomodule, and only when
 /// scripts stand on.
+/// True when the address stands for the jQuery library: the page's script
+/// asking for it stands answered by the prelude's working subset, so the real
+/// library is never fetched nor run and its init never ends.
+priv fn is_jquery_src(src: str) -> bool {
+    let low = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src.byte(i)
+        low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        i += 1
+    }
+    let ls = low.to_str() ?? ""
+    let n: u64 = 0
+    let j: u64 = 0
+    while j < ls.len() {
+        let want = if n < 6 { "jquery".byte(n) } else { 0 }
+        if ls.byte(j) == want { n += 1 } else { n = 0 }
+        if n == 6 { return true }
+        j += 1
+    }
+    false
+}
+
+/// True when the text stands for the library itself: its license header.
+priv fn is_jquery_text(text: str) -> bool {
+    let end = if text.len() > 120 { 120 } else { text.len() }
+    let low = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < end {
+        let c = text.byte(i)
+        low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        i += 1
+    }
+    let ls = low.to_str() ?? ""
+    is_jquery_src(ls) && ls.contains("jquery v")
+}
+
 priv fn scripts_todo(b: Browser) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if !b.scripts_on { return out }
     for sc in b.scripts {
         if out.len() >= SCRIPTS_MAX { break }
         if sc.kind == 2 || sc.nomodule || sc.src.len() == 0 { continue }
+        if is_jquery_src(sc.src.clone()) { continue }
         let known = false
         for s in b.script_srcs { if s == sc.src { known = true } }
         if known { continue }

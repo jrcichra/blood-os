@@ -584,3 +584,104 @@ XMLHttpRequest.prototype.send = function (body) {
   if (self.onreadystatechange) { self.onreadystatechange(); }
 };
 XMLHttpRequest.prototype.getAllResponseHeaders = function () { return String(__net("headers", this._id, "", "")); };
+// ---- jQuery, the named working subset --------------------------------------
+// $(selector) over the document and $(fn) on ready; on a matched set: .each,
+// .on with click and input, .html, .text, .css, .append, .remove and .val on
+// inputs and selects. The real library stands swapped out at the load: a page
+// whose script asks for jQuery stands answered by this subset, so its init
+// never ends and a page walking the subset stands loaded, interactive and
+// quiet. A method or an argument the subset does not stand is missing on
+// purpose: calling it ends with one clear line naming it, never a silent end.
+(function () {
+  var SUBSET_ON = { click: true, input: true };
+
+  function missing(what) {
+    throw new Error("jQuery: " + what + " is not in the working subset");
+  }
+
+  function JQ(refs) {
+    var self = this;
+    for (var i = 0; i < refs.length; i++) { self[i] = refs[i]; }
+    self.length = refs.length;
+  }
+
+  JQ.prototype.each = function (fn) {
+    for (var i = 0; i < this.length; i++) { fn.call(this[i], i, this[i]); }
+    return this;
+  };
+  JQ.prototype.on = function (type, fn) {
+    if (!SUBSET_ON[type]) { missing("on(" + type + ")"); }
+    this.each(function (i, el) { el.addEventListener(type, fn, false); });
+    return this;
+  };
+  JQ.prototype.html = function (v) {
+    if (v === undefined) { return this.length ? this[0].innerHTML : ""; }
+    this.each(function (i, el) { el.innerHTML = String(v); });
+    return this;
+  };
+  JQ.prototype.text = function (v) {
+    if (v === undefined) { return this.length ? this[0].textContent : ""; }
+    this.each(function (i, el) { el.textContent = String(v); });
+    return this;
+  };
+  JQ.prototype.css = function (name, value) {
+    if (typeof name === "object" && name !== null) {
+      this.each(function (i, el) {
+        for (var k in name) { __style(el).setProperty(k, String(name[k])); }
+      });
+      return this;
+    }
+    if (value === undefined) { return this.length ? __style(this[0]).getPropertyValue(String(name)) : ""; }
+    this.each(function (i, el) { __style(el).setProperty(String(name), String(value)); });
+    return this;
+  };
+  JQ.prototype.append = function (what) {
+    this.each(function (i, el) {
+      if (what instanceof JQ) { what.each(function (j, node) { el.appendChild(node); }); }
+      else if (what && what.__ref !== undefined) { el.appendChild(what); }
+      else { missing("append of html text"); }
+    });
+    return this;
+  };
+  JQ.prototype.remove = function () {
+    this.each(function (i, el) { el.parentNode.removeChild(el); });
+    return this;
+  };
+  JQ.prototype.val = function (v) {
+    if (v === undefined) { return this.length ? this[0].value : ""; }
+    this.each(function (i, el) { el.value = String(v); });
+    return this;
+  };
+
+  function $$(what) {
+    if (typeof what === "function") {
+      // Ready: the document stands parsed before the page's scripts run.
+      what(document, $$);
+      return $$;
+    }
+    if (typeof what === "string") { return new JQ(__list(__dom("query", what, "", ""))); }
+    if (what === undefined || what === null) { return new JQ([]); }
+    if (what && what.__ref !== undefined) { return new JQ([what]); }
+    missing("$(" + typeof what + ")");
+  }
+  // The methods a page reaches for and the subset does not stand: each one
+  // stands a thrower of its own name, so a page using anything else fails
+  // with one clear line naming the method, never a silent end.
+  var OUT = ["ajax", "getJSON", "getScript", "post", "get", "load", "find",
+    "closest", "parent", "parents", "children", "siblings", "addClass",
+    "removeClass", "toggleClass", "hasClass", "attr", "removeAttr", "prop",
+    "show", "hide", "fadeIn", "fadeOut", "slideUp", "slideDown", "after",
+    "before", "prepend", "detach", "clone", "empty", "filter", "not", "has",
+    "is", "map", "slice", "first", "last", "eq", "end", "off", "one",
+    "trigger", "hover", "serialize", "extend"];
+  for (var oi = 0; oi < OUT.length; oi++) {
+    (function (nm) {
+      JQ.prototype[nm] = function () { missing(nm); };
+      $$[nm] = function () { missing(nm); };
+    })(OUT[oi]);
+  }
+
+  $$.fn = JQ.prototype;
+  window.jQuery = $$;
+  window.$ = $$;
+})();

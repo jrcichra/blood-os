@@ -57,7 +57,7 @@ M=build/shots/web-drive.mon
     echo "mouse_move 0 -84"
     echo "sleep 0.3"
     i=0
-    for page in anim bubbling clock counter fetch form storage table tabs todo; do
+    for page in anim bubbling clock counter fetch form storage table tabs todo jq2; do
         i=$((i + 1))
         # The pointer stands back at the address bar between pages.
         if [ $i -gt 1 ]; then
@@ -100,7 +100,9 @@ for want in "anim ready" "anim tick 3" "anim go" \
             "storage ready" "store vt" \
             "table ready" "table sorted" \
             "tabs ready" "tab Panel B" \
-            "todo ready" "todo 1"; do
+            "todo ready" "todo 1" \
+            "jq2 ready" "jq2 count 2" "jq2 each 1" "jq2 css red" "jq2 text boxed" \
+            "jq2 appended 1" "jq2 removed 0" "jq2 val v1" "jq2 sel b" "jq2 done"; do
     grep -aq "$want" build/shots/web-drive.log || { echo "web: missing: $want"; fail=1; }
 done
 grep -aq "KERNEL FAULT\|KERNEL PANIC" build/shots/web-drive.log && { echo "web: the kernel faulted"; fail=1; }

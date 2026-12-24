@@ -18,9 +18,11 @@ Chromium for all 242 cases in `test/parse-ref`.
 **JavaScript stands off by default.** The Settings window or `write /settings.txt js=1`
 turns it on; with it off no script is fetched, parsed or run, and pages cost what they
 cost on a machine without a script engine. With it on, pages run: the DOM, events,
-timers, `console` and `fetch` work. Big libraries do not yet: jQuery 3.6.0 still ends
-its init in our engine, and the gaps stand written in `NOTES-web.md`. The goal is an
-operating system that is Blood all the way up, with its own programs rather than Linux ones.
+timers, `console` and `fetch` work. jQuery works in the named subset written in
+`NOTES-web.md`: `$()` over the document, ready, each, on (click and input), html, text,
+css, append, remove and val; the library's own init never runs, and a page using anything
+out of the subset gets one line naming the method. The goal is an operating system that is
+Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
 

@@ -60,6 +60,13 @@ function node(ref) {
   return el;
 }
 
+// An element of the page, stood up by hand over the prelude's Element.
+function elem(ref) {
+  const el = Object.create(ctx.Element.prototype);
+  el.__ref = ref;
+  return el;
+}
+
 // 1. addEventListener tells the host the number, the node, the type and flags.
 log.length = 0;
 const el = node("5:0");
@@ -149,6 +156,44 @@ check(order2 === "stop ", "stopPropagation ends the synthetic event: " + JSON.st
 // 8. One object stands for one node reference, so === holds.
 check(ctx.__wrap("7:0") === ctx.__wrap("7:0"), "the same reference wraps to the same object");
 check(ctx.__wrap("7:0") !== ctx.__wrap("8:0"), "different references wrap to different objects");
+
+// 9. The jQuery subset: $(selector) queries the document, $(fn) stands ready,
+//    the named methods stand and what is missing stands missing loudly.
+const oldDom = ctx.__dom;
+ctx.__dom = (op, a, b, c) => {
+  if (op === "query") { record("__dom", op, a, b, c); return "5:0\n6:0"; }
+  return oldDom(op, a, b, c);
+};
+const $$ = ctx.window.$;
+check($$ === ctx.window.jQuery, "$ and jQuery stand as the same function");
+let readyRan = 0;
+$$(function () { readyRan += 1; });
+check(readyRan === 1, "$(fn) stands run on ready");
+log.length = 0;
+const xs = $$(".x");
+check(xs.length === 2, "$(selector) stands the matched set: " + xs.length);
+check(log.some((c) => c[0] === "__dom" && c[1] === "query" && c[2] === ".x"), "$(selector) queried the host");
+let seen = "";
+xs.each(function (i, el) { seen += i + ":" + el.__ref + " "; });
+check(seen === "0:5:0 1:6:0 ", ".each walked the set in order: " + JSON.stringify(seen));
+log.length = 0;
+xs.on("click", function () {});
+check(log.filter((c) => c[0] === "__listen" && c[3] === "click").length === 2, ".on(click) listened on every match");
+let onMsg = "";
+try { xs.on("mouseover", function () {}); } catch (e) { onMsg = e.message; }
+check(onMsg.indexOf("on(mouseover)") >= 0, ".on stands named when out of the subset: " + onMsg);
+log.length = 0;
+const inp = elem("5:0");
+$$(inp).val("v1");
+check(log.some((c) => c[0] === "__dom" && c[1] === "setattr" && c[3] === "value" && c[4] === "v1"),
+  ".val stands set on an input");
+log.length = 0;
+$$(elem("6:0")).css("color", "red");
+check(log.some((c) => c[0] === "__win" && c[1] === "styleSet" && c[3] === "color" && c[4] === "red"),
+  ".css stands set on an element");
+let ajaxMsg = "";
+try { $$.ajax({}); } catch (e) { ajaxMsg = e.message; }
+check(ajaxMsg.indexOf("ajax") >= 0, "a method out of the subset stands missing by name: " + ajaxMsg);
 
 if (failures === 0) { console.log("prelude test passed"); process.exit(0); }
 else { console.log(failures + " check(s) failed"); process.exit(1); }
