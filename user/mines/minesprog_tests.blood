@@ -1,0 +1,75 @@
+namespace usermines
+
+/// The program and the window it replaces, pixel for pixel after the same
+/// clicks and keys, over the same seed and the same shared draw.
+test "mines program: same clicks and keys as today's window, pixel for pixel" {
+    provide { std.sys.Host } {
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 340 }
+    let g = bloodos.mines.Game.new(7)
+    let g = g
+    let evs: Vec<bloodos.user.Event> = Vec.new()
+    let e = bloodos.user.Event { kind: bloodos.user.PRESS, a: 100, b: 100, c: 1, time: 0 }
+    evs.push(e.clone())
+    g.click(r, 100, 100, 0)
+    let t = 0u64
+    while t < 3u64 {
+        let e = bloodos.user.Event { kind: bloodos.user.TIMER, a: 0, b: 0, c: 0, time: t }
+        evs.push(e.clone())
+        let _ = g.tick()
+        t += 1
+    }
+    let e = bloodos.user.Event { kind: bloodos.user.PRESS, a: 60, b: 60, c: 1, time: 0 }
+    evs.push(e.clone())
+    g.click(r, 60, 60, 0)
+    let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+    let h = bloodos.user.Host.new()
+    let h = h
+    h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+    run(mut h, evs, 7)
+    let f = bloodos.user.font(blank_plane())
+    let tf = match bloodos.type.Face.load(fb.view_of()) { .Ok(v) => v, .Err(_) => bloodos.type.Face {} }
+    let cv = bloodos.gfx.Canvas.new(420, 340)
+    let cv = cv
+    cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 340 }, bloodos.user.WIN_BG)
+    bloodos.mines.draw(mut cv, f, mut tf, r, g)
+    let bad = 0u64
+    let bad = bad
+    let y = 0i64
+    while y < 340i64 {
+        let x = 0i64
+        while x < 420i64 {
+            if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    assert bad == 0
+    }
+}
+
+/// Two thousand random events on the stand-in: keys, presses and timers from
+/// a fixed seed, and the program walks them without a trap and keeps drawing.
+test "mines program: two thousand random events on the stand-in" {
+    let h = bloodos.user.Host.new()
+    let h = h
+    let s = 12345u64
+    let evs: Vec<bloodos.user.Event> = Vec.new()
+    let i = 0u64
+    while i < 2000u64 {
+        s = (s * 1103515245u64 + 12345u64) % 2147483648u64
+        let k = s % 3u64
+        let e = if k == 0u64 {
+            let code = (2u64 + s % 60u64).to_u8()
+            bloodos.user.Event { kind: bloodos.user.KEY, a: code.to_i64(), b: 0, c: 0, time: i }
+        } else if k == 1u64 {
+            bloodos.user.Event { kind: bloodos.user.PRESS, a: (s % 420u64).to_i64(), b: (s % 340u64).to_i64(), c: 1, time: i }
+        } else {
+            bloodos.user.Event { kind: bloodos.user.TIMER, a: 0, b: 0, c: 0, time: i }
+        }
+        evs.push(e)
+        i += 1
+    }
+    run(mut h, evs, 7)
+    assert !h.exited
+    assert h.shown
+}

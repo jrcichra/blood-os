@@ -1,0 +1,44 @@
+namespace userterm
+
+/// The Terminal starts another program and shows what it writes through its
+/// pipe: the stand-in's scripts stand in for the machine's pipes until the
+/// contract has SYS_EXEC.
+test "term program: run shows another program's output through the pipe" {
+    let h = bloodos.user.Host.new()
+    let h = h
+    let evs: Vec<bloodos.user.Event> = Vec.new()
+    // type "run calc" then Enter
+    let codes: Vec<u8> = Vec.new()
+    let codes = codes
+    // PS/2 scan codes for "run calc", then Enter
+    codes.push(0x13u8)
+    codes.push(0x16u8)
+    codes.push(0x31u8)
+    codes.push(0x39u8)
+    codes.push(0x2Eu8)
+    codes.push(0x1Eu8)
+    codes.push(0x26u8)
+    codes.push(0x2Eu8)
+    codes.push(0x1Cu8)
+    let i = 0u64
+    while i < codes.len() {
+        let e = bloodos.user.Event { kind: bloodos.user.KEY, a: codes[i].to_i64(), b: 0, c: 0, time: i }
+        evs.push(e)
+        i += 1
+    }
+    let t = run(mut h, evs)
+
+    let joined = std.bytes.Bytes.new()
+    let joined = joined
+    let i1 = 0u64
+    while i1 < t.lines.len() {
+        joined.push_str(t.lines[i1])
+        joined.push_str("\n")
+        i1 += 1
+    }
+    let joined = joined.to_str() ?? ""
+    assert joined.contains("started calc")
+    assert joined.contains("Calculator")
+    assert joined.contains("0")
+    assert h.procs.len() == 1
+}

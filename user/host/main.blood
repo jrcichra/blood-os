@@ -1,0 +1,34 @@
+namespace userhost
+
+// The host build of the library: the same library the programs ride, with the
+// stand-in's system calls, drawing a scene and writing it out so a reader can
+// look at a program's window without the kernel.
+pub fn main() -> u8 needs { std.sys.Fs } {
+    let h = bloodos.user.Host.new()
+    let h = h
+    let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+    h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+    let _ = bloodos.user.open_win(mut h, "Host", 320, 120)
+    bloodos.user.fill(mut h, bloodos.gfx.Rect { x: 0, y: 0, w: 320, h: 120 }, bloodos.user.WIN_BG)
+    bloodos.user.fill(mut h, bloodos.gfx.Rect { x: 8, y: 8, w: 304, h: 104 }, bloodos.user.ACCENT)
+    bloodos.user.fill(mut h, bloodos.gfx.Rect { x: 16, y: 16, w: 128, h: 88 }, bloodos.user.TITLE_OFF)
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    bloodos.type.draw(mut h.back, mut tf, 24, 60, "Blood OS", 24, bloodos.user.TEXT, bloodos.gfx.Rect { x: 0, y: 0, w: 320, h: 120 })
+    bloodos.user.present_win(mut h, 0, 0, 320, 120)
+    let b = std.bytes.Bytes.new()
+    b.push_str("P6\n320 120\n255\n")
+    let i = 0u64
+    while i < 320u64 {
+        let j = 0u64
+        while j < 120u64 {
+            let p = h.front.get(i.to_i64(), j.to_i64())
+            b.push_byte((p / 65536).to_u8())
+            b.push_byte(((p % 65536) / 256).to_u8())
+            b.push_byte((p % 256).to_u8())
+            j += 1
+        }
+        i += 1
+    }
+    try { std.sys.Fs.write("build/shots/lib-standin.ppm", b.into_vec())? } catch { _ => {} }
+    0
+}

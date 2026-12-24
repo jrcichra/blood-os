@@ -1,0 +1,317 @@
+namespace bloodos.term_app
+
+/// The size of the text rows of the Terminal window.
+const TS: u64 = 13
+/// The band a selection is drawn in.
+const SEL_BG: u32 = 0x3d5a80
+const ACCENT: u32 = 0x8c2334
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+
+// The Terminal window's state, keys and draw, moved out of kernel/desktop.blood
+// in whole blocks so the program (user/term) and the kernel's window ride the
+// one file. The blocks are the desktop's, unchanged but for the wiring the
+// move needs: the state is its own struct, the typed byte becomes text through
+// bloodos.utf8.byte_str, the window's width comes in as a number, and the four
+// commands that read the machine (date, uptime, mem, cpu) take their lines as
+// parameters, so the desktop answers them from the hardware and the program
+// from its own side.
+pub struct Term {
+    pub lines: Vec<str>,
+    pub input: str = "",
+    pub cwd: str = "/",
+    pub hist: Vec<str> = [],
+    /// Steps back from the newest command; 0 is a fresh input line.
+    pub hist_at: i64 = 0,
+    pub basic: bool = false,
+    pub prog: bloodos.basic.Basic,
+    /// The selection over the output, when there is one.
+    pub sel: Option<TSel> = .None,
+    /// Set when a command changed the tree; the desktop saves it afterwards.
+    pub touched: bool = false,
+}
+
+
+@derive(Copy)
+pub struct TSel {
+    pub a_line: u64 = 0,
+    pub a_col: u64 = 0,
+    pub b_line: u64 = 0,
+    pub b_col: u64 = 0,
+}
+
+
+/// Runs a BASIC file's text: the lines the machine's answer would be, minus
+/// the sound, which belongs to the machine and not to the program.
+fn run_basic_text(text: str) -> str {
+    let b = bloodos.basic.Basic.new()
+    for line in text.lines() { if line.trim().len() > 0 { let _ = b.enter(line) } }
+    b.enter("RUN")
+}
+
+/// Terminal columns from a window's width.
+pub fn term_cols(win_w: i64) -> i64 {
+    let c = (win_w - 16) / 8
+    if c < 8 { 8 } else { c }
+}
+
+
+/// One terminal command line, run against the file system. The four commands
+/// that read the machine take their lines as parameters.
+pub fn term_cmd(mut fs: bloodos.fs.Fs, mut t: Term, line: str, cols: i64, date: str, up: str, mem_line: str, cpu: str) -> () {
+    if line.trim().len() == 0 { return }
+    if t.hist.len() == 0 || t.hist[t.hist.len() - 1] != line { t.hist.push(line.clone()) }
+    if t.hist.len() > 50 { t.hist = t.hist.slice(1, t.hist.len()) }
+    t.hist_at = 0
+    let (cmd, rest) = bloodos.shell.split(line)
+    let path = bloodos.fs.resolve(t.cwd, rest)
+    match cmd {
+        "help" => {
+            push_text(mut t, "ls [DIR]  cd DIR  pwd  cat FILE  echo TEXT\nwrite FILE TEXT  rm PATH  mkdir DIR\nbasic [FILE]  date  uptime  mem  cpu  clear", cols)
+        }
+        "ls" => {
+            try {
+                for e in fs.list(path)? {
+                    if e.dir { push_text(mut t, "${e.name}/", cols) } else { push_text(mut t, "${e.name}  ${e.size}", cols) }
+                }
+            } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+        }
+        "cd" => {
+            if fs.is_dir(path) { t.cwd = path } else { push_text(mut t, "cd: no such directory", cols) }
+        }
+        "pwd" => push_text(mut t, t.cwd.clone(), cols),
+        "cat" => {
+            try { push_text(mut t, fs.read(path)?, cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+        }
+        "echo" => push_text(mut t, rest.clone(), cols),
+        "write" => {
+            let (name, text) = bloodos.shell.split(rest)
+            let ok: bool = try { fs.write(bloodos.fs.resolve(t.cwd, name), "$text\n")?; true } catch { e => { t.lines.push(bloodos.shell.explain(e)); false } }
+            if ok { t.touched = true }
+        }
+        "mkdir" => {
+            let ok: bool = try { fs.mkdir(path)?; true } catch { e => { push_text(mut t, bloodos.shell.explain(e), cols); false } }
+            if ok { t.touched = true }
+        }
+        "rm" => {
+            let ok: bool = try { fs.remove(path)?; true } catch { e => { push_text(mut t, bloodos.shell.explain(e), cols); false } }
+            if ok { t.touched = true }
+        }
+        "basic" => {
+            if rest.len() == 0 {
+                t.basic = true
+                t.prog = bloodos.basic.Basic.new_sliced()
+                push_text(mut t, "BASIC. BYE to leave.", cols)
+            } else {
+                try { push_text(mut t, run_basic_text(fs.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+            }
+        }
+        "date" => push_text(mut t, date, cols),
+        "uptime" => push_text(mut t, up, cols),
+        "mem" => push_text(mut t, mem_line, cols),
+        "cpu" => push_text(mut t, cpu, cols),
+        "clear" => t.lines.clear(),
+        _ => push_text(mut t, "unknown command: $cmd", cols),
+    }
+}
+
+/// True when the terminal holds a selection that covers something.
+pub fn term_has_sel(t: Term) -> bool {
+    if t.sel is .None { return false }
+    let s = t.sel.clone().unwrap_or(TSel {})
+    s.a_line != s.b_line || s.a_col != s.b_col
+}
+
+
+/// The terminal's selection in order, clamped to the output.
+pub fn term_sel_now(t: Term) -> (u64, u64, u64, u64) {
+    let s = t.sel.clone().unwrap_or(TSel {})
+    let last = if t.lines.len() == 0 { 0 } else { t.lines.len() - 1 }
+    let al = if s.a_line > last { last } else { s.a_line }
+    let bl = if s.b_line > last { last } else { s.b_line }
+    let ac = if s.a_col > t.lines[al].len() { t.lines[al].len() } else { s.a_col }
+    let bc = if s.b_col > t.lines[bl].len() { t.lines[bl].len() } else { s.b_col }
+    if al < bl || (al == bl && ac <= bc) { (al, ac, bl, bc) } else { (bl, bc, al, ac) }
+}
+
+
+/// The selected output as text, lines joined with newlines.
+pub fn term_sel_text(t: Term) -> str {
+    if !term_has_sel(t) { return "" }
+    let (l0, c0, l1, c1) = term_sel_now(t)
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for li in l0..=l1 {
+        let line = t.lines[li]
+        let from = if li == l0 { c0 } else { 0 }
+        let to = if li == l1 { c1 } else { line.len() }
+        if from >= to { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        let a = line.floor_char_boundary(from)
+        let b = line.floor_char_boundary(to)
+        out.push_str(line[a..b].clone())
+    }
+    out.to_str() ?? ""
+}
+
+
+/// Selects the whole terminal output.
+pub fn term_select_all(mut t: Term) {
+    if t.lines.len() == 0 { t.sel = .None; return }
+    let last = t.lines.len() - 1
+    t.sel = .Some(TSel { a_line: 0, a_col: 0, b_line: last, b_col: t.lines[last].len() })
+}
+
+
+/// Moves the selection's far end by the key: Shift with the arrows, Home and
+/// End. Without a selection one starts at the end of the output. True when it
+/// moved.
+pub fn term_sel_key(mut t: Term, k: bloodos.keyboard.Key) -> bool {
+    if t.lines.len() == 0 { return false }
+    if t.sel is .None {
+        let last = t.lines.len() - 1
+        t.sel = .Some(TSel { a_line: last, a_col: t.lines[last].len(), b_line: last, b_col: t.lines[last].len() })
+    }
+    let s = t.sel.clone().unwrap_or(TSel {})
+    let last = t.lines.len() - 1
+    let bl = if s.b_line > last { last } else { s.b_line }
+    let nl = bl
+    let nc = if s.b_col > t.lines[bl].len() { t.lines[bl].len() } else { s.b_col }
+    match k {
+        .Up => { if nl > 0 { nl -= 1 } }
+        .Down => { if nl + 1 < t.lines.len() { nl += 1 } }
+        .Left => { if nc > 0 { nc -= 1 } }
+        .Right => { if nc < t.lines[nl].len() { nc += 1 } }
+        .Home => { nc = 0 }
+        .End => { nc = t.lines[nl].len() }
+        _ => return false
+    }
+    if nl == s.b_line && nc == s.b_col { return false }
+    t.sel = .Some(TSel { a_line: s.a_line, a_col: s.a_col, b_line: nl, b_col: nc })
+    true
+}
+
+
+/// The output position under a pointer at (x, y) inside `body`: the line and
+/// the column, both clamped to the output.
+pub fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> (u64, u64) {
+    if t.lines.len() == 0 { return (0, 0) }
+    let row: i64 = 16
+    let iy = body.y + body.h - row - 2
+    let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
+    let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    let rel = y - body.y - 4 - start * row
+    let li = if rel < 0 { 0 } else if rel.to_u64() >= t.lines.len() { t.lines.len() - 1 } else { (rel / row).to_u64() }
+    // The column under the pointer: the characters before it, however wide.
+    let dx = x - body.x - 8
+    let line = t.lines[li]
+    let col = 0u64
+    if dx > 0 {
+        let acc = 0i64
+        let i = 0u64
+        while i < line.len() {
+            let (cp, nb) = bloodos.type.decode(line, i)
+            let w = bloodos.type.advance_cp(tm, cp, TS).to_i64()
+            if acc + w > dx { break }
+            acc += w
+            i += if nb == 0 { 1 } else { nb }
+        }
+        col = i
+    }
+    (li, col)
+}
+
+
+/// True when (x, y) is over the terminal's output, above the prompt line.
+pub fn term_in_output(body: bloodos.gfx.Rect, y: i64) -> bool {
+    let row: i64 = 16
+    let iy = body.y + body.h - row - 2
+    y >= body.y && y < iy
+}
+
+
+/// Takes the terminal's selection out of the output: the text between the two
+/// positions goes, and the lines around it join.
+pub fn term_cut_output(mut t: Term) {
+    if !term_has_sel(t) { return }
+    let (l0, c0, l1, c1) = term_sel_now(t)
+    let head = t.lines[l0][0..t.lines[l0].floor_char_boundary(c0)].clone()
+    let tail = t.lines[l1][t.lines[l1].floor_char_boundary(c1)..t.lines[l1].len()].clone()
+    let joined = "${head}${tail}"
+    let lines = Vec.new<str>()
+    for i in 0..l0 { lines.push(t.lines[i].clone()) }
+    lines.push(joined)
+    for i in l1 + 1..t.lines.len() { lines.push(t.lines[i].clone()) }
+    t.lines = lines
+    t.sel = .None
+}
+
+
+/// Pushes text as wrapped lines into the terminal, capped at 400 lines.
+pub fn push_text(mut t: Term, text: str, cols: i64) {
+    let src = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    for line in src.lines() {
+        if line.len() == 0 { t.lines.push(""); continue }
+        let at: u64 = 0
+        while at < line.len() {
+            let want = if at + cols.to_u64() < line.len() { at + cols.to_u64() } else { line.len() }
+            let stop = line.floor_char_boundary(want)
+            t.lines.push(line[at..stop].clone())
+            at = stop
+        }
+    }
+    if t.lines.len() > 400 { t.lines = t.lines.slice(t.lines.len() - 400, t.lines.len()) }
+}
+
+
+/// The terminal: output rows above, prompt and input below. A selection is
+/// drawn as a band behind the text it covers.
+/// The Terminal window's rows and prompt in the TrueType face, so UTF-8 shows
+/// as it is; the selection and the caret sit at the widths the face gives.
+pub fn draw_term(mut c: bloodos.gfx.Canvas, mut tm: bloodos.type.Face, body: bloodos.gfx.Rect, t: Term) {
+    let row: i64 = 16
+    let iy = body.y + body.h - row - 2
+    let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
+    let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    let has = term_has_sel(t)
+    let (sl0, sc0, sl1, sc1) = if has { term_sel_now(t) } else { (0u64, 0u64, 0u64, 0u64) }
+    let cl = c.clip
+    for i in start..t.lines.len().to_i64() {
+        let li = i.to_u64()
+        let y = body.y + 4 + (i - start) * row
+        let base = y + 12
+        if has && li >= sl0 && li <= sl1 {
+            let line = t.lines[li]
+            let from = if li == sl0 { sc0 } else { 0 }
+            let to = if li == sl1 { sc1 } else { line.len() }
+            if to > from {
+                let a = line.floor_char_boundary(from)
+                let b = line.floor_char_boundary(to)
+                let x0 = body.x + 8 + bloodos.type.width(tm, line[0..a].clone(), TS).to_i64()
+                let x1 = body.x + 8 + bloodos.type.width(tm, line[0..b].clone(), TS).to_i64()
+                c.fill(bloodos.gfx.Rect { x: x0, y: y, w: x1 - x0, h: row - 2 }, SEL_BG)
+            }
+        }
+        let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, base, t.lines[li], TS, TEXT, cl)
+    }
+    let prompt = if t.basic { "BASIC> " } else { "> " }
+    let px = body.x + 8 + bloodos.type.width(tm, prompt, TS).to_i64()
+    let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, iy + 12, prompt, TS, DIM, cl)
+    let _ = bloodos.type.draw(mut c, mut tm, px, iy + 12, t.input, TS, TEXT, cl)
+    let cx = px + bloodos.type.width(tm, t.input, TS).to_i64()
+    c.fill(bloodos.gfx.Rect { x: cx + 1, y: iy + 2, w: 2, h: 12 }, ACCENT)
+}
+
+
+/// The command word of a line, the way the shell splits it.
+fn cmd_of(line: str) -> str {
+    let (cmd, _) = bloodos.shell.split(line)
+    cmd
+}
+
+/// The machine answers: date, uptime, mem and cpu come from the machine, so
+/// the window and the program ask their own side for them. Empty when the
+/// command is not one of them.
+fn term_machine(cmd: str) -> str { "" }
+

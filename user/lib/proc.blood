@@ -1,0 +1,51 @@
+namespace bloodos.user
+
+// Starting another program and reading its output: the Terminal's need. The
+// contract does not have the calls yet, so they are named here and asked for
+// in NOTES-apps.md; the smallest interface asked for is one new call,
+// SYS_EXEC(program, argv) -> a handle whose bytes are the program's standard
+// output, readable and closeable with the calls SYS_READ and SYS_CLOSE already
+// have. The stand-in below answers with a scripted program, so a test can
+// drive the Terminal without the kernel.
+
+/// The processes the stand-in started: name, the lines they wrote, and how
+/// many lines have been read so far.
+pub struct Proc { pub name: str, pub lines: Vec<str>, pub at: u64 = 0 }
+
+/// Starts a program: the stand-in registers the name and what it writes, and
+/// a kernel build will ride SYS_EXEC once the contract has it.
+pub fn spawn(mut h: Host, program: str) -> u64 {
+    let p = Proc { name: program.clone(), lines: h.scripted(program) }
+    h.procs.push(p.name.clone())
+    h.pipes.push(p)
+    h.pipes.len() - 1
+}
+
+/// The next line the program has written, or none when it has finished.
+pub fn pipe_read(mut h: Host, pid: u64) -> Option<str> {
+    if pid >= h.pipes.len() { return .None }
+    let p = h.pipes[pid].clone()
+    if p.at >= p.lines.len() { return .None }
+    let line = p.lines[p.at].clone()
+    h.pipes[pid].at += 1
+    .Some(line)
+}
+
+/// What the stand-in's programs write when the Terminal starts them: the real
+/// answer comes from the machine's pipes, and until then the test knows what
+/// each program writes because the stand-in does.
+pub fn Host.scripted(mut h: Host, program: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let out = out
+    if program == "calc" {
+        out.push("Calculator".clone())
+        out.push("0".clone())
+    } else if program == "mines" {
+        out.push("Mines".clone())
+        out.push("9 mines, 16x16".clone())
+    } else {
+        out.push("${program}: started".clone())
+        out.push("${program}: done".clone())
+    }
+    out
+}

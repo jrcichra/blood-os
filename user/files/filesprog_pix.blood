@@ -1,0 +1,46 @@
+namespace userfiles
+
+/// The program and the window it replaces, pixel for pixel after the same
+/// clicks and keys over the same tree.
+test "files program: pixel for pixel with today's window" {
+    provide { std.sys.Host } {
+        let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+        let win = bloodos.wm.Window { id: 1, title: "Files", rect: bloodos.gfx.Rect { x: 0, y: 0, w: 560, h: 320 } }
+        let b = bloodos.user.body_rect(win)
+        let f0 = bloodos.fs.Fs.new()
+        let f0 = f0
+        let listed = bloodos.files_app.read_dir(f0, "/")
+        let fi = bloodos.files_app.Files { entries: listed.0, kinds: listed.1, msg: listed.2 }
+        let fi = fi
+        let evs: Vec<bloodos.user.Event> = Vec.new()
+        let down = bloodos.user.Event { kind: bloodos.user.KEY, a: 0x28, b: 0, c: 0, time: 0 }
+        evs.push(down.clone())
+        bloodos.files_app.files_key(mut fi, mut f0, bloodos.user.key_of(down))
+        let press = bloodos.user.Event { kind: bloodos.user.PRESS, a: b.x + 20, b: b.y + 10, c: 1, time: 1 }
+        evs.push(press.clone())
+        let r = bloodos.files_app.files_click(mut fi, mut f0, b, press.a, press.b, 0)
+        let h = bloodos.user.Host.new()
+        let h = h
+        act(mut h, mut fi, mut f0, r)
+        h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+        run(mut h, evs)
+        let tf = bloodos.user.face(fb.view_of())
+        let f = bloodos.user.font(blank_plane())
+        let cv = bloodos.gfx.Canvas.new(560, 320)
+        let cv = cv
+        cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 560, h: 320 }, bloodos.user.WIN_BG)
+        bloodos.files_app.draw_files(mut cv, f, mut tf, b, fi)
+        let bad = 0u64
+        let bad = bad
+        let y = 0i64
+        while y < 320i64 {
+            let x = 0i64
+            while x < 560i64 {
+                if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+                x += 1
+            }
+            y += 1
+        }
+        assert bad == 0
+    }
+}

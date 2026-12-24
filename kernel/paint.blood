@@ -328,8 +328,11 @@ priv fn paint_dot(mut p: Paint, cx: u64, cy: u64, col: u32) {
     let half = s / 2
     for dy in 0..s {
         for dx in 0..s {
-            let x = cx + dx - half
-            let y = cy + dy - half
+            // A dot near the edge would subtract below zero: put clips it.
+            let xd = cx + dx
+            let yd = cy + dy
+            let x = if xd >= half { xd - half } else { 0 }
+            let y = if yd >= half { yd - half } else { 0 }
             put(mut p, x, y, col)
         }
     }
@@ -351,8 +354,11 @@ priv fn paint_path(mut p: Paint, x0: u64, y0: u64, x1: u64, y1: u64) {
     let sx = if x1 >= x0 { 1i64 } else { -1i64 }
     let sy = if y1 >= y0 { 1i64 } else { -1i64 }
     for i in 0..=steps {
-        let x = (x0.to_i64() + sx * ((dx * i + steps / 2) / steps).to_i64()).to_u64()
-        let y = (y0.to_i64() + sy * ((dy * i + steps / 2) / steps).to_i64()).to_u64()
+        // A path leaving the canvas at the edge stays on it: put clips.
+        let xi = x0.to_i64() + sx * ((dx * i + steps / 2) / steps).to_i64()
+        let yi = y0.to_i64() + sy * ((dy * i + steps / 2) / steps).to_i64()
+        let x = if xi > 0 { xi.to_u64() } else { 0 }
+        let y = if yi > 0 { yi.to_u64() } else { 0 }
         paint_dot(mut p, x, y, col)
     }
     p.lx = x1

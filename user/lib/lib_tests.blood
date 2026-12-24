@@ -1,0 +1,40 @@
+namespace bloodos.user
+
+/// The stand-in: events come from the list the test filled, and the buffer
+/// the program drew is the one the window shows.
+test "stand-in: events from the list and the shown buffer is the drawn one" {
+    let h = Host.new()
+    let w = open_win(mut h, "Stand", 320, 120)
+    assert w.id == 1
+    assert w.w == 320 && w.h == 120
+    h.events.push(Event { kind: KEY, a: 30, b: 97, c: 0, time: 0 })
+    h.events.push(Event { kind: PRESS, a: 5, b: 6, c: 1, time: 0 })
+    h.events.push(Event { kind: CLOSE, a: 0, b: 0, c: 0, time: 0 })
+    let e0 = step(mut h) ?? Event { kind: 99, a: 0, b: 0, c: 0, time: 0 }
+    assert e0.kind == KEY
+    assert key_of(e0) == bloodos.keyboard.Key.Char(97)
+    let e1 = step(mut h) ?? Event { kind: 99, a: 0, b: 0, c: 0, time: 0 }
+    assert e1.kind == PRESS
+    let e2 = step(mut h) ?? Event { kind: 99, a: 0, b: 0, c: 0, time: 0 }
+    assert closing(e2)
+    assert step(mut h) is .None
+    // Draw into the back buffer, show it, and the window shows that colour.
+    fill(mut h, bloodos.gfx.Rect { x: 0, y: 0, w: 320, h: 120 }, ACCENT)
+    present_win(mut h, 0, 0, 320, 120)
+    assert h.front.get(0, 0) == ACCENT
+    assert h.back.get(0, 0) != ACCENT
+    // The clipboard and the files ride the same stand-in.
+    clip_put_test(mut h)
+    assert sys_clip_get(h) == "hello"
+    let nb = std.bytes.Bytes.new()
+    nb.push_str("hi")
+    write(mut h, "/note.txt", nb.into_vec())
+    assert open(mut h, "/note.txt")
+    assert read(mut h, "/note.txt").len() == 2
+    assert list(h).len() == 1
+    close(mut h, "/note.txt")
+    sys_exit(mut h, 3)
+    assert h.exited && h.exit_code == 3
+}
+
+priv fn clip_put_test(mut h: Host) { sys_clip_put(mut h, "hello") }

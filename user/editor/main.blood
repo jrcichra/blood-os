@@ -1,0 +1,60 @@
+namespace usereditor
+
+// The Editor as a program: the state, keys and draw of kernel/editor_app.blood
+// — the one file the kernel's window rides too — over the library's window,
+// with the file tree seeded from the program's files.
+
+pub const W: u64 = 660
+pub const H: u64 = 440
+
+pub fn frame(mut h: bloodos.user.Host, ed: bloodos.editor_app.Editor, win: bloodos.wm.Window) {
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    let tm = bloodos.user.face_of(mut h, bloodos.user.FONT_MONO)
+    let b = bloodos.user.body_rect(win)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.editor_app.draw_editor(mut h.back, mut tf, mut tm, win, b, ed)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
+    let _w = bloodos.user.open_win(mut h, "Editor", W, H)
+    let ed = bloodos.editor_app.Editor { path: "/untitled", buf: bloodos.edit.Buffer.from_text("") }
+    let ed = ed
+    let fs = bloodos.user.seed_fs(mut h)
+    let fs = fs
+    let win = bloodos.wm.Window { id: 1, title: "Editor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.KEY {
+                let clip = bloodos.clip.Clip.new()
+                bloodos.clip.copy(mut clip, bloodos.user.sys_clip_get(h))
+                let wrote = bloodos.editor_app.editor_key(mut ed, bloodos.user.key_of(ev), ev.c != 0, mut clip, mut fs, h.heap_free, h.heap_max)
+                bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip))
+                if wrote { bloodos.user.sync_fs(mut h, fs) }
+            }
+            if ev.kind == bloodos.user.PRESS {
+                let (wc, wrote) = bloodos.editor_app.editor_click(mut ed, win, bloodos.user.body_rect(win), ev.a, ev.b, mut fs)
+                if wrote { bloodos.user.sync_fs(mut h, fs) }
+                if wc { bloodos.user.sys_exit(mut h, 0) }
+            }
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, ed, win)
+        t += 1
+        if h.exited { break }
+    }
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new())
+    0
+}

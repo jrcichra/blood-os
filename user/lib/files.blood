@@ -1,0 +1,54 @@
+namespace bloodos.user
+
+// The files of a program, one file per call so the stand-in can replace them.
+pub fn open(mut h: Host, path: str) -> bool { sys_open(mut h, path) < bloodos.abi.ENOENT }
+pub fn read(mut h: Host, path: str) -> Vec<u8> {
+    let handle = sys_open(mut h, path)
+    if handle >= bloodos.abi.ENOENT { return Vec.new() }
+    let _ = sys_read(mut h, handle)
+    h.last.clone()
+}
+pub fn write(mut h: Host, path: str, body: Vec<u8>) { let _ = sys_write_file(mut h, path, body) }
+pub fn close(mut h: Host, path: str) { let _ = sys_close(mut h, sys_open(mut h, path)) }
+pub fn list(h: Host) -> Vec<str> { sys_list(h, "/") }
+
+/// The in-memory tree the shared apps read, seeded from the program's files.
+pub fn seed_fs(mut h: Host) -> bloodos.fs.Fs {
+    let fs = bloodos.fs.Fs.new()
+    let fs = fs
+    let names = list(h)
+    let i = 0u64
+    while i < names.len() {
+        let body = read(mut h, names[i])
+        let t = std.bytes.Bytes.new()
+        let t = t
+        t.push_bytes(body.clone())
+        try { fs.write(names[i], t.to_str()?)? } catch { _ => {} }
+        i += 1
+    }
+    fs
+}
+
+/// What the shared apps saved, copied back into the program's files. A `for`
+/// loop, so a folder is skipped without a counter to raise: a `while` with a
+/// `continue` and no increment loops for ever on the first one.
+pub fn sync_fs(mut h: Host, fs: bloodos.fs.Fs) {
+    for p in fs.all() {
+        if fs.is_dir(p) { continue }
+        let t = try { fs.read(p)? } catch { _ => "" }
+        let b = std.bytes.Bytes.new()
+        let b = b
+        b.push_str(t.clone())
+        let _ = sys_write_file(mut h, p, b.into_vec())
+    }
+}
+
+/// Copies one file of the shared tree back into the program's files: saving
+/// one setting writes one file, not the whole tree.
+pub fn sync_one(mut h: Host, fs: bloodos.fs.Fs, path: str) {
+    let t = try { fs.read(path)? } catch { _ => "" }
+    let b = std.bytes.Bytes.new()
+    let b = b
+    b.push_str(t.clone())
+    let _ = sys_write_file(mut h, path, b.into_vec())
+}

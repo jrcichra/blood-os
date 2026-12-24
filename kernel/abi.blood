@@ -1,0 +1,56 @@
+/// The contract between the machine and the programs: one file both sides
+/// read, so a program and the kernel never disagree about a number or a
+/// layout. boot.S packs the call into the slot's registers; this file names
+/// them.
+namespace bloodos.abi
+
+/// The call number travels in rax, the arguments in rbx, rcx, rdx, rsi, rdi
+/// and r8, in that order; boot.S saves them all and the kernel reads them back
+/// out of the program's slot.
+pub const SYS_EXIT: u64 = 0           // the program is done: exit code in rbx
+pub const SYS_WRITE: u64 = 1          // (fd, ptr, len): a debug line to the serial
+pub const SYS_MORE_HEAP: u64 = 2      // (pages): grow the heap, 0 or a negative errno
+pub const SYS_TIME: u64 = 3           // () -> ticks
+pub const SYS_YIELD: u64 = 4          // () -> 0: hand the slice back
+pub const SYS_SLEEP: u64 = 5          // (ms): the program waits, the desktop does not
+pub const SYS_OPEN: u64 = 6           // (path ptr, len) -> handle or a negative errno
+pub const SYS_READ: u64 = 7           // (handle, ptr, len) -> bytes read or an errno
+pub const SYS_WRITE_FILE: u64 = 8     // (handle, ptr, len) -> bytes written or an errno
+pub const SYS_CLOSE: u64 = 9          // (handle) -> 0 or an errno
+pub const SYS_LIST: u64 = 10          // (dir ptr, len, ptr, len) -> bytes of names
+
+// Stage 2 (WIN-ABI.md): the windows a program draws into. Reserved here so
+// both sides share the numbers from the day they are first called; nothing
+// below this line is answered at this stage.
+pub const SYS_WIN_OPEN: u64 = 32
+pub const SYS_WIN_BUFFER: u64 = 33
+pub const SYS_WIN_PRESENT: u64 = 34
+pub const SYS_WIN_EVENT: u64 = 35
+pub const SYS_WIN_TITLE: u64 = 36
+pub const SYS_WIN_TIMER: u64 = 37
+pub const SYS_CLIP_GET: u64 = 38
+pub const SYS_CLIP_PUT: u64 = 39
+
+/// The errnos the calls answer with: never a trap, always a number.
+pub const ENOMEM: u64 = 0xFFFF_FFFF_FFFF_FFFF - 0   // -1
+pub const EBADADDR: u64 = 0xFFFF_FFFF_FFFF_FFFE     // -2
+pub const ENOENT: u64 = 0xFFFF_FFFF_FFFF_FFFD       // -3
+pub const EBADF: u64 = 0xFFFF_FFFF_FFFF_FFFC        // -4
+pub const ETOOBIG: u64 = 0xFFFF_FFFF_FFFF_FFFB      // -5
+
+pub fn name_of(n: u64) -> str {
+    match n {
+        SYS_EXIT => "exit",
+        SYS_WRITE => "write",
+        SYS_MORE_HEAP => "more_heap",
+        SYS_TIME => "time",
+        SYS_YIELD => "yield",
+        SYS_SLEEP => "sleep",
+        SYS_OPEN => "open",
+        SYS_READ => "read",
+        SYS_WRITE_FILE => "write_file",
+        SYS_CLOSE => "close",
+        SYS_LIST => "list",
+        _ => "call $n",
+    }
+}

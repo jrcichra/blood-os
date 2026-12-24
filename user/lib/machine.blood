@@ -1,0 +1,34 @@
+namespace bloodos.user
+
+// What the programs ask the machine for that the window interface does not
+// carry: the programs running, the memory, the clock, the power and the
+// settings. Each is one named function over the stand-in's host state, so a
+// kernel build can answer it with the system calls and a test can fill it;
+// the table in NOTES-apps.md says what each app needs.
+
+/// The programs running, by title.
+pub fn processes(h: Host) -> Vec<str> { sys_procs(h) }
+
+/// The memory: free, total, peak and live blocks.
+pub fn mem(h: Host) -> (u64, u64, u64, u64) { sys_mem(h) }
+
+/// The uptime in seconds.
+pub fn uptime(h: Host) -> u64 { sys_ticks(h) / 100 }
+
+/// Turns the machine off (true) or restarts it (false).
+pub fn power(mut h: Host, off: bool) { sys_power(mut h, off) }
+
+/// The settings, loaded from the program's files.
+pub fn settings_load(mut h: Host) -> bloodos.settings.Settings {
+    let fs = seed_fs(mut h)
+    bloodos.settings.Settings.load(fs)
+}
+
+/// Saves the settings into the program's files: one setting, one file.
+pub fn settings_save(mut h: Host, s: bloodos.settings.Settings) -> bool {
+    let fs = seed_fs(mut h)
+    let fs = fs
+    let ok = bloodos.settings.Settings.save(mut fs, s)
+    if ok { sync_one(mut h, fs, bloodos.settings.FILE) }
+    ok
+}

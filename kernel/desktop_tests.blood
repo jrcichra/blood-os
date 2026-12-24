@@ -1,4 +1,4 @@
-/// Tests for the Files window's logic: pure state over the file system, no
+/// Tests for the bloodos.files_app.Files window's logic: pure state over the file system, no
 /// hardware. The fuzz rounds drive the toolbar, the name input, the rows and
 /// the delete question through thousands of random presses without a trap.
 namespace bloodos.desktop
@@ -26,7 +26,7 @@ fn demo_fs() -> bloodos.fs.Fs {
     f
 }
 
-/// The body of a Files window of 440x420, as the desktop lays it out.
+/// The body of a bloodos.files_app.Files window of 440x420, as the desktop lays it out.
 fn fb() -> bloodos.gfx.Rect {
     bloodos.gfx.Rect { x: 1, y: 25, w: 438, h: 396 }
 }
@@ -35,45 +35,45 @@ fn tiny_fb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 12, h: 9 } 
 
 fn huge_fb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: -40000, y: -40000, w: 90000, h: 90000 } }
 
-/// A Files window on `dir`, with the directory listed.
-priv fn fi_at(f: bloodos.fs.Fs, dir: str) -> Files {
-    let (entries, kinds, _) = read_dir(f, dir)
-    let fi = Files { dir: dir.clone() }
+/// A bloodos.files_app.Files window on `dir`, with the directory listed.
+priv fn fi_at(f: bloodos.fs.Fs, dir: str) -> bloodos.files_app.Files {
+    let (entries, kinds, _) = bloodos.files_app.read_dir(f, dir)
+    let fi = bloodos.files_app.Files { dir: dir.clone() }
     fi.entries = entries
     fi.kinds = kinds
     fi
 }
 
-fn rows(f: Files) -> u64 {
+fn rows(f: bloodos.files_app.Files) -> u64 {
     (if f.dir != "/" { 1 } else { 0 }) + f.entries.len()
 }
 
 test "file_kind judges pictures by their bytes" {
     let f = demo_fs()
-    assert file_kind(f, "/a.txt") == KIND_TEXT
-    assert file_kind(f, "/b.html") == KIND_PAGE
-    assert file_kind(f, "/c.bas") == KIND_PROGRAM
-    assert file_kind(f, "/d.png.txt") == KIND_PICTURE
-    assert file_kind(f, "/e.bin") == KIND_BINARY
-    assert file_kind(f, "/nowhere") == KIND_BINARY
+    assert bloodos.files_app.file_kind(f, "/a.txt") == bloodos.files_app.KIND_TEXT
+    assert bloodos.files_app.file_kind(f, "/b.html") == bloodos.files_app.KIND_PAGE
+    assert bloodos.files_app.file_kind(f, "/c.bas") == bloodos.files_app.KIND_PROGRAM
+    assert bloodos.files_app.file_kind(f, "/d.png.txt") == bloodos.files_app.KIND_PICTURE
+    assert bloodos.files_app.file_kind(f, "/e.bin") == bloodos.files_app.KIND_BINARY
+    assert bloodos.files_app.file_kind(f, "/nowhere") == bloodos.files_app.KIND_BINARY
 }
 
 test "read_dir lists the kinds beside the entries" {
     let f = demo_fs()
-    let (entries, kinds, msg) = read_dir(f, "/")
+    let (entries, kinds, msg) = bloodos.files_app.read_dir(f, "/")
     assert msg == ""
     assert entries.len() == kinds.len()
     assert entries.len() == 6
     // Sorted by name: a.txt, b.html, c.bas, d.png.txt, e.bin, sub.
-    assert entries[0].name == "a.txt" && kinds[0] == KIND_TEXT
-    assert entries[5].name == "sub" && kinds[5] == KIND_FOLDER
+    assert entries[0].name == "a.txt" && kinds[0] == bloodos.files_app.KIND_TEXT
+    assert entries[5].name == "sub" && kinds[5] == bloodos.files_app.KIND_FOLDER
 }
 
 test "count_files counts the whole tree" {
     let f = demo_fs()
-    assert count_files(f, "/sub") == 2
-    assert count_files(f, "/sub/deep") == 1
-    assert count_files(f, "/") == 7
+    assert bloodos.files_app.count_files(f, "/sub") == 2
+    assert bloodos.files_app.count_files(f, "/sub/deep") == 1
+    assert bloodos.files_app.count_files(f, "/") == 7
 }
 
 test "the name rules match fs.blood" {
@@ -93,11 +93,11 @@ test "a new folder is made from the typed name" {
     let fi = fi_at(f, "/")
     let b = fb()
     // The New button, the name, Enter.
-    let nb = files_button(b, 0)
-    assert files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0).is_none()
+    let nb = bloodos.files_app.files_button(b, 0)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0).is_none()
     assert fi.mode == 1
-    for c in "newdir".chars() { assert files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())).is_none() }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    for c in "newdir".chars() { assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())).is_none() }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     assert f.is_dir("/newdir")
     assert fi.mode == 0
     assert fi.msg == "made newdir"
@@ -108,15 +108,15 @@ test "a bad name is refused before the file system sees it" {
     let f = demo_fs()
     let fi = fi_at(f, "/")
     let b = fb()
-    let nb = files_button(b, 0)
-    files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0)
-    for c in "no/slash".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    let nb = bloodos.files_app.files_button(b, 0)
+    bloodos.files_app.files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0)
+    for c in "no/slash".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     assert !f.is_dir("/no")
     assert fi.msg.starts_with("bad name")
     // Escape gives the job up without touching the tree.
-    files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0)
-    files_key(mut fi, mut f, bloodos.keyboard.Key.Escape)
+    bloodos.files_app.files_click(mut fi, mut f, b, nb.x + 4, nb.y + 4, 0)
+    bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Escape)
     assert fi.mode == 0 && fi.input == ""
 }
 
@@ -125,14 +125,14 @@ test "rename copies and removes" {
     let fi = fi_at(f, "/")
     let b = fb()
     // Row 0 is a.txt; select it, then Rename starts from its name.
-    let ry = files_row_y(b, fi)
-    assert files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
     assert fi.sel == 0
-    let rb = files_button(b, 1)
-    assert files_click(mut fi, mut f, b, rb.x + 4, rb.y + 4, 0).is_none()
+    let rb = bloodos.files_app.files_button(b, 1)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, rb.x + 4, rb.y + 4, 0).is_none()
     assert fi.input == "a.txt"
-    for c in "2".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    for c in "2".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     assert !f.is_dir("/a.txt") && (try { f.read("/a.txt2")?; true } catch { _ => false })
     assert fi.msg.starts_with("renamed")
 }
@@ -142,14 +142,14 @@ test "copying a folder into itself is refused" {
     let fi = fi_at(f, "/")
     let b = fb()
     // Row 5 is /sub.
-    let ry = files_row_y(b, fi)
-    files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9 + 0, 0)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9 + 0, 0)
     fi.sel = 5
-    let cb = files_button(b, 2)
-    assert files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0).is_none()
+    let cb = bloodos.files_app.files_button(b, 2)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0).is_none()
     assert fi.mode == 3
-    for c in "sub".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    for c in "sub".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     assert fi.msg == "bad name"
     assert !f.is_dir("/sub/sub")
     assert !fi.touched
@@ -159,27 +159,27 @@ test "copying over what is there is refused, moving works" {
     let f = demo_fs()
     let fi = fi_at(f, "/")
     let b = fb()
-    let ry = files_row_y(b, fi)
+    let ry = bloodos.files_app.files_row_y(b, fi)
     // Copy a.txt into /sub: it lands there.
     fi.sel = 0
-    let cb = files_button(b, 2)
-    files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0)
-    for c in "sub".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    let cb = bloodos.files_app.files_button(b, 2)
+    bloodos.files_app.files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0)
+    for c in "sub".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     assert fi.touched
     fi.touched = false
     // The same copy again: /sub/a.txt is there, so it is refused.
-    files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0)
-    for c in "sub".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    files_key(mut fi, mut f, bloodos.keyboard.Key.Enter)
+    bloodos.files_app.files_click(mut fi, mut f, b, cb.x + 4, cb.y + 4, 0)
+    for c in "sub".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter)
     assert fi.msg == "already exists"
     assert !fi.touched
     // Move e.bin into /sub: it is gone from /.
     fi.sel = 4
-    let mb = files_button(b, 3)
-    files_click(mut fi, mut f, b, mb.x + 4, mb.y + 4, 0)
-    for c in "sub".chars() { files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    let mb = bloodos.files_app.files_button(b, 3)
+    bloodos.files_app.files_click(mut fi, mut f, b, mb.x + 4, mb.y + 4, 0)
+    for c in "sub".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
     let gone: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/e.bin")?) } catch { e => .Err(e) }
     assert gone.is_err()
     assert (try { f.read("/sub/e.bin")?; true } catch { _ => false })
@@ -191,18 +191,18 @@ test "delete asks first, and says how many files a folder holds" {
     let fi = fi_at(f, "/")
     let b = fb()
     fi.sel = 5
-    let db = files_button(b, 4)
-    assert files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0).is_none()
+    let db = bloodos.files_app.files_button(b, 4)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0).is_none()
     assert fi.mode == 5
     assert fi.del_count == 2
-    assert delete_question(fi).starts_with("Delete sub? It holds 2 files.")
+    assert bloodos.files_app.delete_question(fi).starts_with("Delete sub? It holds 2 files.")
     // Keep gives up; Delete goes through.
-    let (yes, keep) = delete_buttons(b)
-    files_click(mut fi, mut f, b, keep.x + 4, keep.y + 4, 0)
+    let (yes, keep) = bloodos.files_app.delete_buttons(b)
+    bloodos.files_app.files_click(mut fi, mut f, b, keep.x + 4, keep.y + 4, 0)
     assert fi.mode == 0
     assert f.is_dir("/sub")
-    files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
-    files_click(mut fi, mut f, b, yes.x + 4, yes.y + 4, 0)
+    bloodos.files_app.files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
+    bloodos.files_app.files_click(mut fi, mut f, b, yes.x + 4, yes.y + 4, 0)
     assert !f.is_dir("/sub")
     assert fi.msg.starts_with("deleted")
     assert fi.touched
@@ -213,13 +213,13 @@ test "the delete question answers Y and N on the keyboard" {
     let fi = fi_at(f, "/")
     let b = fb()
     fi.sel = 0
-    let db = files_button(b, 4)
-    files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Char('n')).is_none()
+    let db = bloodos.files_app.files_button(b, 4)
+    bloodos.files_app.files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char('n')).is_none()
     assert fi.mode == 0
     assert (try { f.read("/a.txt")?; true } catch { _ => false })
-    files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Char('y')).is_none()
+    bloodos.files_app.files_click(mut fi, mut f, b, db.x + 4, db.y + 4, 0)
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char('y')).is_none()
     let gone: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/a.txt")?) } catch { e => .Err(e) }
     assert gone.is_err()
 }
@@ -228,33 +228,33 @@ test "a double click opens, a single click only selects" {
     let f = demo_fs()
     let fi = fi_at(f, "/")
     let b = fb()
-    let ry = files_row_y(b, fi)
+    let ry = bloodos.files_app.files_row_y(b, fi)
     // One click: selected, nothing asked for.
-    assert files_click(mut fi, mut f, b, 100, ry + 9, 100).is_none()
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 100).is_none()
     assert fi.sel == 0
     // The same row again, soon after: opened, and a.txt is text, so the editor.
-    match files_click(mut fi, mut f, b, 100, ry + 9, 130) {
+    match bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 130) {
         .Some(.App(app, p)) => { assert app == "Editor"; assert p == "/a.txt" }
         _ => assert false
     }
     // A directory row: one click selects, the next opens into it.
     fi.sel = 5
-    assert files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9, 200).is_none()
-    match files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9, 230) {
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9, 200).is_none()
+    match bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 5 + 9, 230) {
         .Some(.Dir(d)) => assert d == "/sub"
         _ => assert false
     }
     // A picture row opens Pictures, whatever its name says: one click
     // selects, the next one within a few ticks opens.
     fi = fi_at(f, "/")
-    assert files_click(mut fi, mut f, b, 100, ry + 18 * 3 + 9, 300).is_none()
-    match files_click(mut fi, mut f, b, 100, ry + 18 * 3 + 9, 320) {
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 3 + 9, 300).is_none()
+    match bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 3 + 9, 320) {
         .Some(.App(app, p)) => { assert app == "Pictures"; assert p == "/d.png.txt" }
         _ => assert false
     }
     // An unknown binary says so instead of opening the editor.
-    assert files_click(mut fi, mut f, b, 100, ry + 18 * 4 + 9, 400).is_none()
-    match files_click(mut fi, mut f, b, 100, ry + 18 * 4 + 9, 420) {
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 4 + 9, 400).is_none()
+    match bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 18 * 4 + 9, 420) {
         .Some(.Say(m)) => assert m.starts_with("e.bin is a binary")
         _ => assert false
     }
@@ -264,37 +264,37 @@ test "Enter opens, Backspace goes up, Up and Down walk" {
     let f = demo_fs()
     let fi = fi_at(f, "/")
     fi.sel = 5
-    match files_key(mut fi, mut f, bloodos.keyboard.Key.Enter) {
+    match bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter) {
         .Some(.Dir(d)) => assert d == "/sub"
         _ => assert false
     }
     // Inside /sub: row 0 is "..", and Backspace asks to go up.
     fi = fi_at(f, "/sub")
-    match files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace) {
+    match bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace) {
         .Some(.Up) => {}
         _ => assert false
     }
     fi.sel = 99
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Down).is_none()
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Down).is_none()
     assert fi.sel == 99
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Up).is_none()
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Up).is_none()
     assert fi.sel == 98
 }
 
 test "the rows carry name, size and kind in their columns" {
     let f = demo_fs()
     let fi = fi_at(f, "/")
-    let (entries, kinds, _) = read_dir(f, "/")
+    let (entries, kinds, _) = bloodos.files_app.read_dir(f, "/")
     fi.entries = entries
     fi.kinds = kinds
-    let (name, size, kind, col) = files_cells(fi, 0)
+    let (name, size, kind, col) = bloodos.files_app.files_cells(fi, 0)
     assert name == "a.txt"
     assert size == "5"
     assert kind == "text"
-    let (name2, _, kind2, _) = files_cells(fi, 5)
+    let (name2, _, kind2, _) = bloodos.files_app.files_cells(fi, 5)
     assert name2 == "sub/"
     assert kind2 == "folder"
-    let (name3, size3, kind3, _) = files_cells(fi, 3)
+    let (name3, size3, kind3, _) = bloodos.files_app.files_cells(fi, 3)
     assert name3 == "d.png.txt"
     // The size is what the file system holds: the PNG text, however long.
     assert size3.len() > 0
@@ -308,14 +308,14 @@ test "the geometry survives tiny and huge windows" {
     // land where they can.
     for b in [tiny_fb(), huge_fb(), fb()] {
         for i in 0..5u64 {
-            let r = files_button(b, i)
-            assert files_click(mut fi, mut f, b, r.x, r.y, 0).is_none()
+            let r = bloodos.files_app.files_button(b, i)
+            assert bloodos.files_app.files_click(mut fi, mut f, b, r.x, r.y, 0).is_none()
             fi.mode = 0
         }
-        let ry = files_row_y(b, fi)
-        files_click(mut fi, mut f, b, b.x + 2, ry, 0)
-        files_click(mut fi, mut f, b, b.x - 50000, b.y - 50000, 0)
-        files_click(mut fi, mut f, b, b.x + 200000, b.y + 200000, 0)
+        let ry = bloodos.files_app.files_row_y(b, fi)
+        bloodos.files_app.files_click(mut fi, mut f, b, b.x + 2, ry, 0)
+        bloodos.files_app.files_click(mut fi, mut f, b, b.x - 50000, b.y - 50000, 0)
+        bloodos.files_app.files_click(mut fi, mut f, b, b.x + 200000, b.y + 200000, 0)
     }
     assert fi.mode == 0
 }
@@ -331,26 +331,26 @@ test "fuzz: random keys and clicks for thousands of rounds" {
         if pick == 0 {
             // A toolbar button, sometimes.
             let i = rnd(mut r) % 5
-            let br = files_button(b, i)
+            let br = bloodos.files_app.files_button(b, i)
             let fi = f2(mut r)
-            files_click(mut fi, mut f, b, br.x + (rnd(mut r) % 40).to_i64(), br.y + (rnd(mut r) % 12).to_i64(), rnd(mut r) % 500)
+            bloodos.files_app.files_click(mut fi, mut f, b, br.x + (rnd(mut r) % 40).to_i64(), br.y + (rnd(mut r) % 12).to_i64(), rnd(mut r) % 500)
         } else if pick <= 3 {
             // A click in the body, rows and input included.
             let fi = dummy()
-            files_click(mut fi, mut f, b, (rnd(mut r) % 3000).to_i64() - 1500, (rnd(mut r) % 3000).to_i64() - 1500, rnd(mut r) % 500)
+            bloodos.files_app.files_click(mut fi, mut f, b, (rnd(mut r) % 3000).to_i64() - 1500, (rnd(mut r) % 3000).to_i64() - 1500, rnd(mut r) % 500)
         } else if pick <= 7 {
             let fi = dummy2()
-            files_key(mut fi, mut f, rnd_key(mut r))
+            bloodos.files_app.files_key(mut fi, mut f, rnd_key(mut r))
         } else {
             // A whole little session: select, type, run, delete.
             let fi = fi_at(f, "/")
-            let (entries, kinds, _) = read_dir(f, "/")
+            let (entries, kinds, _) = bloodos.files_app.read_dir(f, "/")
             fi.entries = entries
             fi.kinds = kinds
             fi.sel = rnd(mut r) % (rows(fi) + 1)
-            files_key(mut fi, mut f, rnd_key(mut r))
-            files_key(mut fi, mut f, bloodos.keyboard.Key.Enter)
-            files_key(mut fi, mut f, bloodos.keyboard.Key.Escape)
+            bloodos.files_app.files_key(mut fi, mut f, rnd_key(mut r))
+            bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter)
+            bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Escape)
         }
         // The file system is still a file system.
         assert (try { f.list("/")?; true } catch { _ => false })
@@ -387,11 +387,11 @@ priv fn pick_rect(mut r: u64) -> bloodos.gfx.Rect {
     else { fb() }
 }
 
-priv fn dummy() -> Files { Files { dir: "/" } }
+priv fn dummy() -> bloodos.files_app.Files { bloodos.files_app.Files { dir: "/" } }
 
-priv fn dummy2() -> Files { Files { dir: "/sub" } }
+priv fn dummy2() -> bloodos.files_app.Files { bloodos.files_app.Files { dir: "/sub" } }
 
-priv fn f2(mut r: u64) -> Files {
+priv fn f2(mut r: u64) -> bloodos.files_app.Files {
     let fi = dummy()
     fi.sel = rnd(mut r) % 6
     fi
@@ -401,10 +401,10 @@ test "backspace drops a whole wide letter, not half of it" {
     let fi = fi_at(f, "/")
     fi.mode = 2
     fi.input = "xä"
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
     assert fi.input == "x"
     fi.input = "a€𝈀"
-    assert files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
     assert fi.input == "a€"
 }
 
@@ -421,7 +421,7 @@ test "bench: listing a folder of 1 MB files" {
     let best = 1000000000000u64
     for _ in 0..5u64 {
         let t0 = std.perf.now_ns()
-        let (entries, kinds, msg) = read_dir(f, "/")
+        let (entries, kinds, msg) = bloodos.files_app.read_dir(f, "/")
         best = std.num.min(best, std.perf.now_ns() - t0)
         assert entries.len() == 7
     }
@@ -436,15 +436,15 @@ test "the tree loops walk a folder tree as deep as a disk can name" {
         f.mkdir(p)?
     }
     f.write("${p}/leaf.txt", "x")?
-    assert count_files(f, "/d1") == 1
-    copy_tree(mut f, "/d1", "/deep")?
-    assert count_files(f, "/deep") == 1
+    assert bloodos.files_app.count_files(f, "/d1") == 1
+    bloodos.files_app.copy_tree(mut f, "/d1", "/deep")?
+    assert bloodos.files_app.count_files(f, "/deep") == 1
     let deep: str = "/deep"
     for i in 2..=400u64 { deep = "${deep}/d${i}" }
     assert (try { f.read("${deep}/leaf.txt")?; true } catch { _ => false })
-    remove_tree(mut f, "/deep")?
+    bloodos.files_app.remove_tree(mut f, "/deep")?
     assert !f.is_dir("/deep")
-    remove_tree(mut f, "/d1")?
+    bloodos.files_app.remove_tree(mut f, "/d1")?
     assert !f.is_dir("/d1")
 }
 
@@ -454,14 +454,14 @@ test "a copy that fails half way leaves nothing behind" {
     for n in ["a.bin", "b.bin", "c.bin", "d.bin"] { f.write("/t/${n}", n.clone())? }
     // The third write fails, the way a full disk would.
     f.fail_writes_after(3)
-    let bad = try { copy_tree(mut f, "/t", "/out")?; false } catch { bloodos.fs.FsError.TooBig => true, _ => false }
+    let bad = try { bloodos.files_app.copy_tree(mut f, "/t", "/out")?; false } catch { bloodos.fs.FsError.TooBig => true, _ => false }
     assert bad
     assert !f.is_dir("/out")
     for n in ["a.bin", "b.bin", "c.bin", "d.bin"] {
         assert (try { f.read("/t/${n}")?; true } catch { _ => false })
     }
     // The same copy, with room, still works.
-    copy_tree(mut f, "/t", "/out")?
+    bloodos.files_app.copy_tree(mut f, "/t", "/out")?
     assert (try { f.read("/out/c.bin")?; true } catch { _ => false })
 }
 
@@ -471,7 +471,7 @@ test "a rename that fails half way keeps the original" {
     f.write("/t/a.bin", "a")?
     f.write("/t/b.bin", "b")?
     f.fail_writes_after(2)
-    let bad = try { rename_tree(mut f, "/t", "/t3")?; false } catch { _ => true }
+    let bad = try { bloodos.files_app.rename_tree(mut f, "/t", "/t3")?; false } catch { _ => true }
     assert bad
     assert !f.is_dir("/t3")
     assert f.is_dir("/t")
@@ -493,7 +493,7 @@ test "fuzz: terminal selection and editor geometry at every size" {
                 for j in 0..(rnd(mut r) % 40) { s.push_byte((97 + rnd(mut r) % 26).to_u8()) }
                 lines.push(s.to_str() ?? "")
             }
-            let t = Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
+            let t = bloodos.term_app.Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
             // A body from one pixel to five thousand, wherever it likes.
             let b = bloodos.gfx.Rect {
                 x: (rnd(mut r) % 10000).to_i64() - 5000,
@@ -503,8 +503,8 @@ test "fuzz: terminal selection and editor geometry at every size" {
             }
             let t2 = t
             // A press in the output, a drag, and the release.
-            let (l, c) = term_pos(t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
-            t2.sel = .Some(TSel { a_line: l, a_col: c, b_line: l, b_col: c })
+            let (l, c) = bloodos.term_app.term_pos(t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
+            t2.sel = .Some(bloodos.term_app.TSel { a_line: l, a_col: c, b_line: l, b_col: c })
             for _ in 0..(rnd(mut r) % 5) {
                 desktop_term_move(mut t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
             }
@@ -515,26 +515,26 @@ test "fuzz: terminal selection and editor geometry at every size" {
                 let k = if v == 0 { bloodos.keyboard.Key.Up } else if v == 1 { bloodos.keyboard.Key.Down }
                     else if v == 2 { bloodos.keyboard.Key.Left } else if v == 3 { bloodos.keyboard.Key.Right }
                     else if v == 4 { bloodos.keyboard.Key.Home } else { bloodos.keyboard.Key.End }
-                term_sel_key(mut t2, k)
+                bloodos.term_app.term_sel_key(mut t2, k)
             }
-            term_select_all(mut t2)
-            let _ = term_sel_text(t2)
-            term_cut_output(mut t2)
-            term_select_all(mut t2)
-            let _ = term_sel_text(t2)
+            bloodos.term_app.term_select_all(mut t2)
+            let _ = bloodos.term_app.term_sel_text(t2)
+            bloodos.term_app.term_cut_output(mut t2)
+            bloodos.term_app.term_select_all(mut t2)
+            let _ = bloodos.term_app.term_sel_text(t2)
             // The editor's geometry computes for the same wild bodies.
             let text = std.bytes.Bytes.new()
             for i in 0..(rnd(mut r) % 5) {
                 if i > 0 { text.push_byte('\n') }
                 for j in 0..(rnd(mut r) % 20) { text.push_byte((97 + rnd(mut r) % 26).to_u8()) }
             }
-            let ed = Editor { path: "/x", buf: bloodos.edit.Buffer.from_text(text.to_str() ?? "") }
-            let (vr, vc) = editor_view(b, ed)
+            let ed = bloodos.editor_app.Editor { path: "/x", buf: bloodos.edit.Buffer.from_text(text.to_str() ?? "") }
+            let (vr, vc) = bloodos.editor_app.editor_view(b, ed)
             let _ = vr
             let _ = vc
-            for i in 0..6u64 { let _ = editor_button(b, i) }
-            for i in 0..3u64 { let _ = editor_bar_button(b, i, 3) }
-            let _ = editor_bar(b)
+            for i in 0..6u64 { let _ = bloodos.editor_app.editor_button(b, i) }
+            for i in 0..3u64 { let _ = bloodos.editor_app.editor_bar_button(b, i, 3) }
+            let _ = bloodos.editor_app.editor_bar(b)
             // The settings' controls too.
             for i in 0..6u64 { let _ = bloodos.settings.wallpaper_rect(b, i) }
             let _ = bloodos.settings.click(b, bloodos.settings.Settings.default(), b.x - 10, b.y + 10)
@@ -547,9 +547,9 @@ fn slot_of(kind: Kind, id: u64) -> Slot {
     Slot {
         id: id,
         kind: kind,
-        term: Term { lines: Vec.new<str>(), cwd: "/", prog: bloodos.basic.Basic.new() },
-        files: Files {},
-        editor: Editor { path: "/x", buf: bloodos.edit.Buffer.from_text("ab") },
+        term: bloodos.term_app.Term { lines: Vec.new<str>(), cwd: "/", prog: bloodos.basic.Basic.new() },
+        files: bloodos.files_app.Files {},
+        editor: bloodos.editor_app.Editor { path: "/x", buf: bloodos.edit.Buffer.from_text("ab") },
         browser: bloodos.browser.Browser.new(),
         mines: bloodos.mines.Game.new(0),
         calc: bloodos.calc.Calc.new(),
@@ -571,7 +571,7 @@ test "desktop: escape closes the innermost thing before the menu" {
     assert escape_inner(slots, w)
     slots[0].editor.find.mode = 0
     slots[0].editor.buf = bloodos.edit.Buffer.from_text("")
-    // A name input in Files: escape closes it first.
+    // A name input in bloodos.files_app.Files: escape closes it first.
     slots[0].kind = .Files
     slots[0].files.mode = 1
     assert escape_inner(slots, w)
@@ -579,7 +579,7 @@ test "desktop: escape closes the innermost thing before the menu" {
     assert !escape_inner(slots, w)
     // A terminal selection: escape clears it first.
     slots[0].kind = .Terminal
-    slots[0].term.sel = .Some(TSel { a_line: 0, a_col: 0, b_line: 0, b_col: 2 })
+    slots[0].term.sel = .Some(bloodos.term_app.TSel { a_line: 0, a_col: 0, b_line: 0, b_col: 2 })
     assert escape_inner(slots, w)
     slots[0].term.sel = .None
     assert !escape_inner(slots, w)
@@ -596,10 +596,10 @@ test "desktop: escape closes the innermost thing before the menu" {
 test "desktop: the replace bar's two fields fit beside the buttons" {
     for bw in [646i64, 328, 1012] {
         let b = bloodos.gfx.Rect { x: 8, y: 40, w: bw, h: 414 }
-        let bar = editor_bar(b)
-        let (f1, f2) = bar_fields(bar, 3)
+        let bar = bloodos.editor_app.editor_bar(b)
+        let (f1, f2) = bloodos.editor_app.bar_fields(bar, 3)
         assert f1.x >= bar.x
-        assert f2.x + f2.w <= editor_bar_button(b, 0, 3).x
+        assert f2.x + f2.w <= bloodos.editor_app.editor_bar_button(b, 0, 3).x
         assert f1.w >= 8
         assert f2.w >= 8
     }

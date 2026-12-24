@@ -1,0 +1,162 @@
+namespace userterm
+
+// The Terminal window as a program: the state, keys and draw of
+// kernel/term_app.blood — the one file the kernel's window rides too — over
+// the library's window. The commands that read the machine answer from
+// user/lib/machine.blood. Starting another program and showing its output
+// through a pipe needs the machine's exec and pipe calls, which the contract
+// does not have yet: NOTES-apps.md asks for the smallest interface.
+pub const W: u64 = 640
+pub const H: u64 = 360
+
+pub fn frame(mut h: bloodos.user.Host, t: bloodos.term_app.Term, win: bloodos.wm.Window) {
+    let tm = bloodos.user.face_of(mut h, bloodos.user.FONT_MONO)
+    let b = bloodos.user.body_rect(win)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.term_app.draw_term(mut h.back, mut tm, b, t)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+pub fn blank_plane() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let v = v
+    let i = 0u64
+    while i < 4096u64 {
+        v.push(0)
+        i += 1
+    }
+    v
+}
+
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) -> bloodos.term_app.Term {
+    let _w = bloodos.user.open_win(mut h, "Terminal", W, H)
+    let fs = bloodos.user.seed_fs(mut h)
+    let fs = fs
+    let fs = fs
+    let lines: Vec<str> = Vec.new()
+    let lines = lines
+    lines.push("BloodOS terminal: help, ls, cd, cat, echo, basic, clear".clone())
+    let t = bloodos.term_app.Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
+    let win = bloodos.wm.Window { id: 1, title: "Terminal", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let tick = 0u64
+    while tick < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.KEY {
+                term_key(mut h, mut t, mut fs, bloodos.user.key_of(ev), win)
+            }
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, t, win)
+        tick += 1
+        if h.exited { break }
+    }
+    t
+}
+
+/// One key, as the desktop's terminal arm answers it, minus the selection drag.
+fn term_key(mut h: bloodos.user.Host, mut t: bloodos.term_app.Term, mut fs: bloodos.fs.Fs, k: bloodos.keyboard.Key, win: bloodos.wm.Window) {
+    let cols = bloodos.term_app.term_cols(win.rect.w)
+    if t.basic {
+        match k {
+            .Char(c) => t.input = "${t.input}${bloodos.utf8.byte_str(c)}",
+            .Backspace => t.input = bloodos.utf8.cut_last(t.input),
+            .CtrlC => {
+                if bloodos.term_app.term_has_sel(t) {
+                    let clip = bloodos.clip.Clip.new()
+                    let clip = clip
+                    bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t))
+                    bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip))
+                }
+                else { t.basic = false; t.prog.stop(); bloodos.term_app.push_text(mut t, "interrupted", cols) }
+            }
+            .Escape => {
+                if bloodos.basic.Basic.is_running(t.prog) { t.prog.stop(); bloodos.term_app.push_text(mut t, "stopped", cols) }
+            }
+            .Enter => {
+                let line = t.input.trim().clone()
+                if line == "bye" || line == "BYE" { t.basic = false; t.prog.stop(); bloodos.term_app.push_text(mut t, "left BASIC", cols) }
+                else if !bloodos.basic.Basic.is_running(t.prog) {
+                    let out = t.prog.enter(t.input.clone())
+                    bloodos.term_app.push_text(mut t, out, cols)
+                }
+                t.input = ""
+            }
+            _ => {}
+        }
+        return
+    }
+    let clip = bloodos.clip.Clip.new()
+    let clip = clip
+    bloodos.clip.copy(mut clip, bloodos.user.sys_clip_get(h))
+    match k {
+        .Char(c) => t.input = "${t.input}${bloodos.utf8.byte_str(c)}",
+        .Backspace => t.input = bloodos.utf8.cut_last(t.input),
+        .Enter => {
+            let line = t.input.clone()
+            let (cmd, rest) = bloodos.shell.split(line)
+            if cmd == "run" {
+                // The Terminal's own command: start a program and show what it
+                // writes through its pipe. The machine's pipes answer this in
+                // the kernel build; the stand-in answers with a script.
+                let name = rest.trim().clone()
+                if name.len() == 0 { bloodos.term_app.push_text(mut t, "run: which program?", cols) }
+                else {
+                    let pid = bloodos.user.spawn(mut h, name.clone())
+                    bloodos.term_app.push_text(mut t, "started $name", cols)
+                    let more = true
+                    let more = more
+                    while more {
+                        if bloodos.user.pipe_read(mut h, pid) is .Some(l) { bloodos.term_app.push_text(mut t, l, cols) }
+                        else { more = false }
+                    }
+                }
+            } else {
+                let mem = bloodos.user.mem(h)
+                bloodos.term_app.term_cmd(mut fs, mut t, line, cols, "now", up_line(h), mem_line(mem), "BloodOS")
+            }
+            t.input = ""
+        }
+        .Up => {
+            if t.hist_at < t.hist.len().to_i64() { t.hist_at += 1 }
+            if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
+        }
+        .Down => {
+            if t.hist_at > 0 { t.hist_at -= 1 }
+            if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
+        }
+        .Escape => t.sel = .None,
+        .CtrlA => bloodos.term_app.term_select_all(mut t),
+        .CtrlC => { if bloodos.term_app.term_has_sel(t) { bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t)); bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip)) } }
+        .CtrlX => { if bloodos.term_app.term_has_sel(t) { bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t)); bloodos.term_app.term_cut_output(mut t); bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip)) } }
+        .CtrlV => {
+            let p = bloodos.clip.paste(clip)
+            if p.len() > 0 && t.input.len() + p.len() <= 200 { t.input = "${t.input}${p}" }
+        }
+        _ => {}
+    }
+    if t.touched { t.touched = false; bloodos.user.sync_fs(mut h, fs) }
+}
+
+/// The uptime line, as the terminal's uptime command shows it.
+fn up_line(h: bloodos.user.Host) -> str {
+    let s = bloodos.user.uptime(h)
+    "up ${s / 3600}:${s / 60 % 60}:${s % 60}"
+}
+
+/// The mem line, as the terminal's mem command shows it.
+fn mem_line(mem: (u64, u64, u64, u64)) -> str {
+    "mem: ${mem.1 / 1024} KiB total, ${(mem.1 - mem.0) / 1024} KiB used, peak ${mem.2 / 1024} KiB, ${mem.3} live blocks"
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new())
+    0
+}

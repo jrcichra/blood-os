@@ -1,0 +1,38 @@
+namespace bloodos.user
+
+// The fonts of every program: one read-only copy for all of them, the same
+// bytes the kernel bundles. A kernel build will take them from the shared
+// mapping (`font_map(index) -> address`, proposed to iso and listed in
+// NOTES-apps.md); the stand-in reads the same files from the host's map, so a
+// test seeds `h.files` and the program draws with the desktop's face.
+
+pub const FONT_SANS: u64 = 0
+pub const FONT_BOLD: u64 = 1
+pub const FONT_OBLIQUE: u64 = 2
+pub const FONT_MONO: u64 = 3
+
+/// The bytes of one bundled font: the stand-in takes them from the host's
+/// files; a kernel build will ride font_map(index) once the contract has it.
+pub fn font_bytes(mut h: Host, index: u64) -> Vec<u8> {
+    let name = match index {
+        FONT_SANS => "fonts/sans-regular.ttf",
+        FONT_BOLD => "fonts/sans-bold.ttf",
+        FONT_OBLIQUE => "fonts/sans-oblique.ttf",
+        FONT_MONO => "fonts/mono-regular.ttf",
+        _ => "fonts/sans-regular.ttf",
+    }
+    read(mut h, name)
+}
+
+/// The face of one bundled font, empty when the bytes are not there. The
+/// parsed face is kept on the host, so a program parses each font once and
+/// not once a turn.
+pub fn face_of(mut h: Host, index: u64) -> bloodos.type.Face {
+    let got = h.faces.get_cloned(index)
+    if got is .Some(f) { return f }
+    let b = font_bytes(mut h, index)
+    let f = face(b.view_of())
+    while h.faces.len() <= index { h.faces.push(bloodos.type.Face {}) }
+    h.faces[index] = f.clone()
+    f
+}

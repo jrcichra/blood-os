@@ -1,0 +1,65 @@
+namespace usermines
+
+// Mines as a program: the same logic and the same draw as the window it
+// replaces, over the library's window instead of the desktop's slot.
+pub const W: u64 = 420
+pub const H: u64 = 340
+
+fn turn(mut h: bloodos.user.Host, mut g: bloodos.mines.Game) -> bloodos.mines.Game {
+    let e = bloodos.user.step(mut h)
+    if e is .Some(ev) {
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+        if ev.kind == bloodos.user.KEY { g.key(bloodos.user.key_of(ev)) }
+        if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, 0) }
+        if ev.kind == bloodos.user.TIMER { let _ = g.tick() }
+        if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+    }
+    frame(mut h, g)
+    g.clone()
+}
+
+/// One frame: the shared draw over the buffer the program draws into.
+pub fn frame(mut h: bloodos.user.Host, g: bloodos.mines.Game) {
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let f = bloodos.user.font(blank_plane())
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.mines.draw(mut h.back, f, mut tf, r, g)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+/// The glyph plane the stand-in draws text with: until fonts ride shared pages
+/// the programs draw with the blank plane of the kernel's own tests.
+pub fn blank_plane() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < 4096u64 {
+        v.push(0)
+        i += 1
+    }
+    v
+}
+
+/// The program: open the window and run until it is told to go.
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>, seed: u64) {
+    let _w = bloodos.user.open_win(mut h, "Mines", W, H)
+    let g = bloodos.mines.Game.new(seed)
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        g = turn(mut h, mut g)
+        t += 1
+        if h.exited { return }
+    }
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new(), 7)
+    0
+}

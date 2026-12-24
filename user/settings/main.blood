@@ -1,0 +1,52 @@
+namespace usersettings
+
+// The Settings window as a program: the settings logic of kernel/settings.blood
+// — the one file the kernel's window rides too — over the library's window,
+// loaded from and saved into the program's files.
+pub const W: u64 = 420
+pub const H: u64 = 260
+
+pub fn frame(mut h: bloodos.user.Host, s: bloodos.settings.Settings, win: bloodos.wm.Window) {
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    let b = bloodos.user.body_rect(win)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.settings.draw(mut h.back, mut tf, b, s)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
+    let _w = bloodos.user.open_win(mut h, "Settings", W, H)
+    let s = bloodos.user.settings_load(mut h)
+    let s = s
+    let win = bloodos.wm.Window { id: 1, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.PRESS {
+                let b = bloodos.user.body_rect(win)
+                if bloodos.settings.click(b, s, ev.a, ev.b) is .Some(n) {
+                    s = n
+                    h.saves += 1
+                    let _ = bloodos.user.settings_save(mut h, s)
+                }
+            }
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, s, win)
+        t += 1
+        if h.exited { break }
+    }
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new())
+    0
+}

@@ -1,0 +1,189 @@
+namespace bloodos.user
+
+// The one contract file. The call numbers, the argument order and the error
+// numbers are kernel/abi.blood's — iso owns that file — and this file has
+// none of its own: every function names the call it answers, mirrors its
+// argument order as far as pure Blood allows, and answers failures with the
+// errnos from there. A kernel build rides the real calls; the stand-in below
+// answers the same names in memory. Calls the contract does not have yet
+// (tcp, dns, a file dialog, font_map, more file calls) are listed for iso in
+// NOTES-apps.md and are not invented here.
+
+/// One event from the window, 32 bytes as the interface lays them out.
+pub struct Event { pub kind: u32, pub a: i64, pub b: i64, pub c: i64, pub time: u64 }
+pub const KEY: u32 = 1
+pub const MOVE: u32 = 2
+pub const PRESS: u32 = 3
+pub const RELEASE: u32 = 4
+pub const WHEEL: u32 = 5
+pub const RESIZE: u32 = 6
+pub const FOCUS: u32 = 7
+pub const CLOSE: u32 = 8
+pub const TIMER: u32 = 9
+
+/// The stand-in's state: the host build of this library keeps the window in
+/// memory, the events in a list and the files in a map, all here so a test can
+/// fill it. The kernel build ignores it and rides the system calls.
+pub struct Host {
+    pub id: u64 = 0,
+    pub title: str = "",
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub front: bloodos.gfx.Canvas = bloodos.gfx.Canvas.new(0, 0),
+    pub back: bloodos.gfx.Canvas = bloodos.gfx.Canvas.new(0, 0),
+    pub shown: bool = false,
+    pub shown_w: u64 = 0,
+    pub shown_h: u64 = 0,
+    pub events: Vec<Event> = Vec.new(),
+    pub files: Vec<(str, Vec<u8>)> = Vec.new(),
+    pub last: Vec<u8> = Vec.new(),
+    pub clip: str = "",
+    pub exited: bool = false,
+    pub exit_code: u64 = 0,
+    pub line: str = "",
+    pub sleep_ms: u64 = 0,
+    pub now_ns: u64 = 0,
+    /// The heap the stand-in answers memory questions with.
+    pub heap_free: u64 = 67108864,
+    pub heap_max: u64 = 67108864,
+    pub heap_total: u64 = 134217728,
+    pub heap_peak: u64 = 67108864,
+    pub heap_live: u64 = 128,
+    pub ticks: u64 = 0,
+    pub procs: Vec<str> = Vec.new(),
+    /// The parsed faces, one per font index, so a program parses once.
+    pub faces: Vec<bloodos.type.Face> = Vec.new(),
+    pub saves: u64 = 0,
+    /// The processes the stand-in started and their pipes.
+    pub pipes: Vec<Proc> = Vec.new(),
+}
+
+/// A fresh stand-in: an empty window, an empty list of events, an empty map
+/// of files and an empty clipboard.
+pub fn Host.new() -> Host { Host { } }
+
+/// SYS_EXIT (code in rbx): the program is done.
+pub fn sys_exit(mut h: Host, code: u64) { h.exited = true; h.exit_code = code }
+
+/// SYS_WRITE (fd, ptr, len): a debug line to the serial.
+pub fn sys_write(mut h: Host, fd: u64, line: str) { h.line = line.clone() }
+
+/// SYS_MORE_HEAP (pages): grow the heap, 0 or a negative errno.
+pub fn sys_more_heap(mut h: Host, pages: u64) -> u64 { 0 }
+
+/// SYS_TIME () -> ticks.
+pub fn sys_time(h: Host) -> u64 { h.now_ns }
+
+/// SYS_YIELD () -> 0: hand the slice back.
+pub fn sys_yield(mut h: Host) -> u64 { 0 }
+
+/// SYS_SLEEP (ms): the program waits, the desktop does not.
+pub fn sys_sleep(mut h: Host, ms: u64) { h.sleep_ms = ms }
+
+/// SYS_WIN_OPEN (title ptr, title len, w, h): the one window of the program.
+pub fn sys_win_open(mut h: Host, title: str, w: u64, h_: u64) -> u64 {
+    h.id = 1
+    h.title = title.clone()
+    h.w = w
+    h.h = h_
+    h.front = bloodos.gfx.Canvas.new(w, h_)
+    h.back = bloodos.gfx.Canvas.new(w, h_)
+    h.id
+}
+
+/// SYS_WIN_BUFFER (id): the buffer to draw into. The stand-in hands out its
+/// back canvas; a kernel build gets the slot's shared page.
+pub fn sys_win_buffer(h: Host) -> bloodos.gfx.Canvas { h.back.clone() }
+
+/// SYS_WIN_PRESENT (id, x, y, w, h): show what was drawn, hand back the other
+/// buffer. The stand-in swaps the two canvases it keeps in the host state.
+pub fn sys_win_present(mut h: Host, id: u64, x: i64, y: i64, w: u64, h_: u64) {
+    h.shown = true
+    h.shown_w = w
+    h.shown_h = h_
+    let drawn = h.back.clone()
+    h.back = h.front.clone()
+    h.front = drawn
+}
+
+/// SYS_WIN_EVENT (out ptr, wait ms): the next event, or none. The stand-in
+/// takes them from the list the test filled; the wait belongs to point 6.
+pub fn sys_win_event(mut h: Host, wait_ms: u64) -> Option<Event> {
+    if h.events.len() == 0 { return .None }
+    let e = h.events[0].clone()
+    h.events = h.events.slice(1, h.events.len())
+    .Some(e)
+}
+
+/// SYS_WIN_TITLE (title ptr, len): the window's title.
+pub fn sys_win_title(mut h: Host, title: str) { h.title = title.clone() }
+
+/// SYS_WIN_TIMER (ms): the timer a program asks for between events.
+pub fn sys_win_timer(mut h: Host, ms: u64) { h.sleep_ms = ms }
+
+/// SYS_CLIP_GET () -> text, and SYS_CLIP_PUT (text): the clipboard both ways.
+pub fn sys_clip_get(h: Host) -> str { h.clip.clone() }
+pub fn sys_clip_put(mut h: Host, text: str) { h.clip = text.clone() }
+
+/// SYS_OPEN (path ptr, len) -> handle or a negative errno.
+pub fn sys_open(mut h: Host, path: str) -> u64 {
+    let i = 0u64
+    while i < h.files.len() {
+        if h.files[i].0 == path { return i }
+        i += 1
+    }
+    bloodos.abi.ENOENT
+}
+
+/// SYS_READ (handle, ptr, len) -> bytes read or an errno. The stand-in keeps
+/// the bytes it read in `last` and answers their length here, so a kernel
+/// build and the stand-in agree on what a read means.
+pub fn sys_read(mut h: Host, handle: u64) -> u64 {
+    if handle >= h.files.len() { return bloodos.abi.EBADF }
+    h.last = h.files[handle].1.clone()
+    h.last.len()
+}
+
+/// SYS_WRITE_FILE (handle, ptr, len) -> bytes written or an errno. A path the
+/// map does not hold is appended, until the contract has a create flag.
+pub fn sys_write_file(mut h: Host, path: str, body: Vec<u8>) -> u64 {
+    let handle = sys_open(mut h, path)
+    if handle < bloodos.abi.ENOENT {
+        h.files[handle] = (h.files[handle].0.clone(), body.clone())
+        return body.len()
+    }
+    h.files.push((path.clone(), body.clone()))
+    body.len()
+}
+
+/// SYS_CLOSE (handle) -> 0 or an errno.
+pub fn sys_close(mut h: Host, handle: u64) -> u64 {
+    if handle >= h.files.len() { return bloodos.abi.EBADF }
+    0
+}
+
+/// SYS_LIST (dir ptr, len, ptr, len) -> bytes of names. The stand-in answers
+/// the names whole; a kernel build fills the caller's buffer.
+pub fn sys_list(h: Host, dir: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < h.files.len() {
+        out.push(h.files[i].0.clone())
+        i += 1
+    }
+    out
+}
+/// The programs running, by title: the stand-in keeps the list the test or
+/// the host filled; a kernel build asks the machine for it.
+pub fn sys_procs(h: Host) -> Vec<str> { h.procs.clone() }
+
+/// The memory: free, total, peak and live blocks, as the monitor shows them.
+pub fn sys_mem(h: Host) -> (u64, u64, u64, u64) { (h.heap_free, h.heap_total, h.heap_peak, h.heap_live) }
+
+/// The clock in ticks, as the monitor's uptime counts it.
+pub fn sys_ticks(h: Host) -> u64 { h.ticks }
+
+/// Turns the machine off or restarts it: the stand-in notes it and ends the
+/// program, the way the desktop ends a shutdown.
+pub fn sys_power(mut h: Host, off: bool) { h.exited = true; h.exit_code = if off { 0 } else { 1 } }
+

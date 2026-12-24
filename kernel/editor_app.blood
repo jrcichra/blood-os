@@ -1,0 +1,601 @@
+namespace bloodos.editor_app
+
+// The Editor's state, keys and draw, moved out of kernel/desktop.blood in
+// whole blocks so the program (user/editor) and the kernel's window ride the
+// one file. The blocks are the desktop's, unchanged but for the wiring the
+// move needs: the state is its own struct now, the file tree comes in as a
+// bloodos.fs.Fs, and the disk write (touch_and_save) stays with the desktop,
+// so a save answers with whether the tree was written and the desktop saves.
+// The small UI helpers and colours the editor draws with (ui_text, ui_base,
+// ui_mid, num_str, digits and the eight constants) are the desktop's own
+// copies here until the desktop's UI helpers move to a shared file; the
+// geometry, keys and logic are single copies.
+
+pub struct Editor {
+    pub path: str,
+    pub buf: bloodos.edit.Buffer,
+    pub msg: str = "",
+    /// The ask-before-closing dialog is up.
+    pub confirm: bool = false,
+    /// The file could be read, so Save is allowed to write it.
+    pub loaded: bool = true,
+    /// The find and replace bar: 0 closed, 1 find, 2 replace.
+    pub find: bloodos.edit.Find = bloodos.edit.Find.new(),
+    /// What an ask is under way: 0 nothing, 1 open, 2 save as, 3 go to line.
+    pub pending: u64 = 0,
+    /// The name or number being typed for the ask, or the bar's text.
+    pub input: str = "",
+    /// Which field the replace bar types in: 0 the query, 1 the replacement.
+    pub field: u64 = 0,
+    /// The ask-before-replacing question is up: "All" with an empty
+    /// replacement would take every match out without a word.
+    pub ask_replace: bool = false,
+}
+
+// ---- the desktop's colours and small UI helpers, the editor's own copies ----
+
+const BAR: u32 = 0x1a141d
+const BAR_LINE: u32 = 0x4a2330
+const BAR_BTN: u32 = 0x241c28
+const ACCENT: u32 = 0x8c2334
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+const POP: u32 = 0x241d29
+const SEL_BG: u32 = 0x3d5a80
+/// Interface text size in pixels; the desktop speaks at 15, inside the 14..16 band.
+const UI: u64 = 15
+/// The size of the text rows of the Terminal and Editor windows.
+const TS: u64 = 13
+
+/// Draws `text` with the TrueType face at (x, baseline), inside the canvas's
+/// clip.
+priv fn ui_text(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, x: i64, y: i64, text: str, color: u32) {
+    let cl = c.clip
+    let _ = bloodos.type.draw(mut c, mut tf, x, y, text, UI, color, cl)
+}
+
+/// The baseline that centres interface text of height `h` pixels at `y`.
+priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64() - 3 }
+
+/// The x that centres `text` between x0 and x1.
+priv fn ui_mid(tf: bloodos.type.Face, x0: i64, x1: i64, text: str) -> i64 {
+    x0 + (x1 - x0 - bloodos.type.width(tf, text, UI).to_i64()) / 2
+}
+
+/// A number as text.
+priv fn num_str(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = b
+    b.push_u64(n)
+    b.to_str() ?? ""
+}
+
+/// One byte as text, the way the terminal and the bars type it.
+priv fn ch(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = b
+    b.push_byte(c)
+    b.to_str() ?? ""
+}
+
+// ---- the geometry ----
+
+/// The Editor's toolbar buttons: Save, Open, Save as, Undo, Redo, Close. They
+/// share the body's width, so a narrow window shrinks them instead of pushing
+/// them off the edge.
+pub fn editor_button(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let n: i64 = 6
+    let gap: i64 = 6
+    let room = b.w - 12 - (n - 1) * gap
+    let bw = std.num.clamp(if room > 0 { room / n } else { 0 }, 16, 80)
+    bloodos.gfx.Rect { x: b.x + 6 + i.to_i64() * (bw + gap), y: b.y + 4, w: bw, h: 20 }
+}
+
+/// The bar under the toolbar: the find, replace or go-to-line input.
+pub fn editor_bar(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 6, y: b.y + 30, w: b.w - 12, h: 22 }
+}
+
+/// A button at the right end of the bar: number `i` of `n`, left to right.
+pub fn editor_bar_button(b: bloodos.gfx.Rect, i: u64, n: u64) -> bloodos.gfx.Rect {
+    let bw: i64 = 64
+    let gap: i64 = 6
+    let total = n.to_i64() * (bw + gap) - gap
+    bloodos.gfx.Rect { x: b.x + b.w - 6 - total + i.to_i64() * (bw + gap), y: b.y + 30, w: bw, h: 22 }
+}
+
+/// The replace bar's two fields: the find box and the with box, sharing what
+/// the buttons and the labels leave.
+pub fn bar_fields(b: bloodos.gfx.Rect, nbtn: u64) -> (bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let total = nbtn.to_i64() * 70 - 6
+    let avail = b.w - 6 - total - 46 - 6 - 42 - 8
+    let bw = std.num.clamp(avail / 2, 8, 400)
+    (
+        bloodos.gfx.Rect { x: b.x + 46, y: b.y + 2, w: bw, h: b.h - 4 },
+        bloodos.gfx.Rect { x: b.x + 94 + bw, y: b.y + 2, w: bw, h: b.h - 4 },
+    )
+}
+
+/// The ask-before-replacing dialog: its box and its Replace and Cancel buttons.
+pub fn repl_dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bw = if win.rect.w - 40 < 340 { win.rect.w - 40 } else { 340 }
+    let bw = if bw < 160 { 160 } else { bw }
+    let bh: i64 = 110
+    let bx = win.rect.x + (win.rect.w - bw) / 2
+    let by = win.rect.y + bloodos.wm.TITLE_H + (win.rect.h - bloodos.wm.TITLE_H - bh) / 2
+    if by < win.rect.y + bloodos.wm.TITLE_H + 4 { by = win.rect.y + bloodos.wm.TITLE_H + 4 }
+    let y = by + bh - 36
+    let bwd = (bw - 36) / 2
+    (
+        bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh },
+        bloodos.gfx.Rect { x: bx + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 24 + bwd, y: y, w: bwd, h: 24 },
+    )
+}
+
+/// How many digits the largest line number has.
+pub fn digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let m = n / 10
+    while m > 0 { d += 1; m = m / 10 }
+    d
+}
+
+/// The line-number gutter's width: room for the last line's number.
+pub fn gutter_w(ed: Editor) -> i64 {
+    let d = digits(ed.buf.lines.len())
+    (d * 8 + 12).to_i64()
+}
+
+/// The text rows and columns an editor body shows: below the toolbar and the
+/// bar when one is up, above the status line, beside the line-number gutter.
+pub fn editor_view(b: bloodos.gfx.Rect, ed: Editor) -> (u64, u64) {
+    let bar_up = ed.find.mode != 0 || ed.pending == 3
+    let top = b.y + if bar_up { 56 } else { 32 }
+    let room = b.y + b.h - 18 - top
+    let rows = if room > 16 { (room / 16).to_u64() } else { 0 }
+    let cw = b.w - 16 - gutter_w(ed)
+    let chars = if cw > 0 { (cw / 8).to_u64() } else { 0 }
+    (rows, chars)
+}
+
+/// The ask-before-closing dialog's Save, Discard and Cancel buttons.
+pub fn dialog_buttons(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let (_, sv, dd, cc) = dialog(win)
+    (sv, dd, cc)
+}
+
+/// The ask-before-closing dialog: its box and its three buttons.
+pub fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bw = if win.rect.w - 40 < 360 { win.rect.w - 40 } else { 360 }
+    let bw = if bw < 120 { 120 } else { bw }
+    let bh: i64 = 110
+    let bx = win.rect.x + (win.rect.w - bw) / 2
+    let by = win.rect.y + bloodos.wm.TITLE_H + (win.rect.h - bloodos.wm.TITLE_H - bh) / 2
+    if by < win.rect.y + bloodos.wm.TITLE_H + 4 { by = win.rect.y + bloodos.wm.TITLE_H + 4 }
+    let bwd = (bw - 24) / 3
+    let y = by + bh - 32
+    (
+        bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh },
+        bloodos.gfx.Rect { x: bx + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 20 + bwd, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 28 + 2 * bwd, y: y, w: bwd, h: 24 },
+    )
+}
+
+// ---- the state's moves ----
+
+/// Puts the bar's typed text into the field it is being typed in.
+pub fn sync_field(mut ed: Editor) {
+    if ed.field == 0 { ed.find.query = ed.input.clone() } else { ed.find.repl = ed.input.clone() }
+}
+
+/// Replaces every match with the typed replacement: one undo step, and the
+/// count goes to the status line.
+pub fn replace_all_now(mut ed: Editor) {
+    sync_field(mut ed)
+    let n = ed.buf.replace_all(ed.find.query.clone(), ed.find.repl.clone())
+    ed.msg = "replaced $n"
+}
+
+/// The path a typed editor name names: absolute as typed, else under /demo
+/// first and then under the root, as Paint resolves its names.
+pub fn editor_path(name: str, fs: bloodos.fs.Fs) -> str {
+    if name.starts_with("/") { return name.clone() }
+    let in_demo = "/demo/${name}"
+    let r: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(in_demo)?) } catch { e => .Err(e) }
+    if r.is_ok() || fs.is_dir(in_demo) { return in_demo }
+    "/${name}"
+}
+
+/// Opens the typed name into the editor window: the file replaces the buffer.
+pub fn editor_open(mut ed: Editor, mut fs: bloodos.fs.Fs) {
+    let name = ed.input.trim().clone()
+    ed.pending = 0
+    ed.input = ""
+    if name.len() == 0 { ed.msg = "nothing typed"; return }
+    let path = editor_path(name, fs)
+    let r: Result<str, str> = try { .Ok(fs.read(path)?) } catch { e => .Err(bloodos.shell.explain(e)) }
+    match r {
+        .Err(e) => ed.msg = "cannot open: $e",
+        .Ok(text) => {
+            if bloodos.edit.too_big(text) { ed.msg = "too big: ${bloodos.edit.MAX_TEXT} bytes at most"; return }
+            ed.path = path.clone()
+            ed.buf = bloodos.edit.Buffer.from_text(text)
+            ed.loaded = true
+            ed.msg = "opened $path"
+        }
+    }
+}
+
+/// Writes the editor's buffer to its file, unless it was never loaded. True
+/// when the tree was written, so the desktop can save it to the disk; the
+/// status line says which.
+pub fn save_editor(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
+    if !ed.loaded {
+        ed.msg = "save refused: ${ed.path} was not loaded"
+        return false
+    }
+    let path = ed.path.clone()
+    let text = ed.buf.to_text()
+    try {
+        fs.write(path, text)?
+        ed.buf.modified = false
+        ed.msg = "saved $path"
+    } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
+    true
+}
+
+/// Saves the buffer under the typed name: a new path, written and remembered.
+/// True when the tree was written, as save_editor answers.
+pub fn editor_save_as(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
+    let name = ed.input.trim().clone()
+    ed.pending = 0
+    ed.input = ""
+    if name.len() == 0 { ed.msg = "nothing typed"; return false }
+    let path = editor_path(name, fs)
+    let text = ed.buf.to_text()
+    try {
+        fs.write(path, text)?
+        ed.path = path.clone()
+        ed.buf.modified = false
+        ed.msg = "saved $path"
+    } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
+    true
+}
+
+/// Goes to the typed line number, counted from one.
+pub fn editor_goto(mut ed: Editor) {
+    let t = ed.input.trim().clone()
+    ed.pending = 0
+    ed.input = ""
+    let n = std.num.parse_u64(t) ?? 0
+    if n == 0 { ed.msg = "not a line number"; return }
+    ed.buf.goto_line(n)
+}
+
+// ---- the keys ----
+
+/// The Editor's keys: the dialogs, the bars, and the buffer underneath. True
+/// when a save wrote the tree, so the desktop can save it to the disk.
+pub fn editor_key(mut ed: Editor, k: bloodos.keyboard.Key, shift: bool, mut clip: bloodos.clip.Clip, mut fs: bloodos.fs.Fs, free: u64, max_block: u64) -> bool {
+    let wrote = false
+    let wrote = wrote
+    if ed.confirm {
+        // The ask-before-closing dialog: Escape cancels it.
+        if k == .Escape { ed.confirm = false }
+    } else if ed.ask_replace {
+        // The ask-before-replacing dialog: Enter goes ahead, Escape cancels.
+        match k {
+            .Escape => ed.ask_replace = false,
+            .Enter => {
+                sync_field(mut ed)
+                replace_all_now(mut ed)
+                ed.ask_replace = false
+            }
+            _ => {}
+        }
+    } else if ed.pending != 0 || ed.find.mode != 0 {
+        // A bar or an ask is up: the keys edit its text.
+        match k {
+            .Char(c) => { if ed.input.len() < 60 { ed.input = "${ed.input}${ch(c)}" } }
+            .Backspace => ed.input = bloodos.utf8.cut_last(ed.input),
+            .Tab => {
+                if ed.find.mode == 2 {
+                    // The replace bar types one field at a time.
+                    sync_field(mut ed)
+                    ed.field = if ed.field == 0 { 1 } else { 0 }
+                    ed.input = if ed.field == 0 { ed.find.query.clone() } else { ed.find.repl.clone() }
+                }
+            }
+            .Enter => {
+                if ed.pending == 1 { editor_open(mut ed, mut fs) }
+                else if ed.pending == 2 { wrote = editor_save_as(mut ed, mut fs) }
+                else if ed.pending == 3 { editor_goto(mut ed) }
+                else if ed.find.mode == 1 {
+                    ed.find.query = ed.input.clone()
+                    let _ = ed.buf.find_next(ed.find.query.clone())
+                } else if ed.find.mode == 2 {
+                    sync_field(mut ed)
+                    if ed.find.repl.len() == 0 {
+                        // An empty replacement is a question, not a deletion.
+                        ed.ask_replace = true
+                    } else {
+                        let _ = ed.buf.replace_selection(ed.find.repl.clone())
+                        let _ = ed.buf.find_next(ed.find.query.clone())
+                    }
+                }
+            }
+            .Escape => { ed.pending = 0; ed.input = ""; ed.find.mode = 0; ed.field = 0 }
+            _ => {}
+        }
+    } else {
+        match k {
+            .CtrlA => ed.buf.select_all(),
+            .CtrlC => { if ed.buf.has_selection() { bloodos.clip.copy(mut clip, ed.buf.selected_text()) } }
+            .CtrlX => {
+                if ed.buf.has_selection() {
+                    bloodos.clip.copy(mut clip, ed.buf.selected_text())
+                    ed.buf.delete_selection()
+                }
+            }
+            .CtrlV => {
+                let t = bloodos.clip.paste(clip)
+                if t.len() > 0 { if t.len() * 8 <= bloodos.mem.room_of(free, max_block) { ed.buf.insert_text(t) } else { ed.msg = bloodos.mem.sorry("typing") } }
+            }
+            .CtrlZ => { let _ = ed.buf.undo() }
+            .CtrlY => { let _ = ed.buf.redo() }
+            .CtrlF => { ed.find.mode = 1; ed.field = 0; ed.input = ed.find.query.clone() }
+            .CtrlH => { ed.find.mode = 2; ed.field = 0; ed.input = ed.find.query.clone() }
+            .CtrlL => { ed.pending = 3; ed.input = ""; ed.msg = "go to line: type a number, Enter" }
+            _ => ed.buf.key_sel(k, shift)
+        }
+    }
+    wrote
+}
+
+// ---- the clicks ----
+
+/// What a click inside an editor window means for the Editor. True when the
+/// tree was written (the desktop saves it), false when the window asks to
+/// close; the desktop refreshes the title after.
+pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect, x: i64, y: i64, mut fs: bloodos.fs.Fs) -> (bool, bool) {
+    let want_close = false
+    let want_close = want_close
+    let wrote = false
+    let wrote = wrote
+    if ed.confirm {
+        let (sv, dd, cc) = dialog_buttons(win)
+        if sv.contains(x, y) {
+            wrote = save_editor(mut ed, mut fs)
+            ed.confirm = false
+            want_close = true
+        } else if dd.contains(x, y) {
+            want_close = true
+        } else if cc.contains(x, y) {
+            ed.confirm = false
+        }
+        return (want_close, wrote)
+    }
+    if ed.ask_replace {
+        let (box, rb, cb) = repl_dialog(win)
+        if rb.contains(x, y) {
+            replace_all_now(mut ed)
+            ed.ask_replace = false
+        } else if cb.contains(x, y) {
+            ed.ask_replace = false
+        }
+        return (want_close, wrote)
+    }
+    if editor_button(b, 0).contains(x, y) {
+        wrote = save_editor(mut ed, mut fs)
+    } else if editor_button(b, 1).contains(x, y) {
+        ed.pending = 1
+        ed.input = ""
+        ed.msg = "open: type a name, Enter"
+    } else if editor_button(b, 2).contains(x, y) {
+        ed.pending = 2
+        ed.input = ""
+        ed.msg = "save as: type a name, Enter"
+    } else if editor_button(b, 3).contains(x, y) {
+        let _ = ed.buf.undo()
+    } else if editor_button(b, 4).contains(x, y) {
+        let _ = ed.buf.redo()
+    } else if editor_button(b, 5).contains(x, y) {
+        if ed.buf.modified { ed.confirm = true } else { want_close = true }
+    } else if ed.find.mode == 1 {
+        // The find bar: Next and Close.
+        if editor_bar_button(b, 0, 2).contains(x, y) {
+            ed.find.query = ed.input.clone()
+            let _ = ed.buf.find_next(ed.find.query.clone())
+        } else if editor_bar_button(b, 1, 2).contains(x, y) {
+            ed.find.mode = 0
+            ed.input = ""
+        }
+    } else if ed.find.mode == 2 {
+        // The replace bar: a click on a field types in it, and the
+        // buttons replace this one, replace all, or close.
+        let (f1, f2) = bar_fields(editor_bar(b), 3)
+        if f1.contains(x, y) {
+            if ed.field != 0 {
+                sync_field(mut ed)
+                ed.field = 0
+                ed.input = ed.find.query.clone()
+            }
+        } else if f2.contains(x, y) {
+            if ed.field != 1 {
+                sync_field(mut ed)
+                ed.field = 1
+                ed.input = ed.find.repl.clone()
+            }
+        } else if editor_bar_button(b, 0, 3).contains(x, y) {
+            sync_field(mut ed)
+            if ed.find.repl.len() == 0 { ed.ask_replace = true }
+            else {
+                let _ = ed.buf.replace_selection(ed.find.repl.clone())
+                let _ = ed.buf.find_next(ed.find.query.clone())
+            }
+        } else if editor_bar_button(b, 1, 3).contains(x, y) {
+            sync_field(mut ed)
+            if ed.find.repl.len() == 0 { ed.ask_replace = true } else { replace_all_now(mut ed) }
+        } else if editor_bar_button(b, 2, 3).contains(x, y) {
+            ed.find.mode = 0
+            ed.input = ""
+        }
+    } else if ed.pending == 3 && editor_bar_button(b, 0, 1).contains(x, y) {
+        editor_goto(mut ed)
+    }
+    (want_close, wrote)
+}
+
+// ---- the draw ----
+
+/// The editor: toolbar, the find, replace or go-to bar when one is up, the
+/// text with its line numbers and selection, and the status line.
+pub fn draw_editor(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, body: bloodos.gfx.Rect, ed: Editor) {
+    // The toolbar: Save, Open, Save as, Undo, Redo, Close.
+    let labels: [str; 6] = ["Save", "Open", "Save as", "Undo", "Redo", "Close"]
+    for i in 0..6u64 {
+        let r = editor_button(body, i)
+        let face = if i == 0 { ACCENT } else { BAR_BTN }
+        c.round(r, 4, face)
+        let lab = bloodos.type.fit(tf, labels[i], 13, r.w - 8)
+        let col = if i == 3 && !ed.buf.can_undo() { DIM } else if i == 4 && !ed.buf.can_redo() { DIM } else { TEXT }
+        let _ = ui_text(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(r.y, r.h), lab, col)
+    }
+    // The bar: find, replace or go to line. The buttons wear a border of
+    // their own, and the replace bar shows both fields at once.
+    let bar = editor_bar(body)
+    let bar_up = ed.find.mode != 0 || ed.pending == 3
+    if bar_up {
+        c.round(bar, 3, BAR)
+        let nbtn: u64 = if ed.pending == 3 { 1 } else if ed.find.mode == 1 { 2 } else { 3 }
+        let blabs: [str; 3] = if ed.pending == 3 { ["Go", "", ""] } else if ed.find.mode == 1 { ["Next", "Close", ""] } else { ["Replace", "All", "Close"] }
+        if ed.find.mode == 2 {
+            // Both fields at once: the one being typed in wears the accent.
+            let (f1, f2) = bar_fields(bar, 3)
+            let _ = ui_text(mut c, mut tf, bar.x + 6, ui_base(bar.y, bar.h), "find:", DIM)
+            let _ = ui_text(mut c, mut tf, f2.x - 40, ui_base(bar.y, bar.h), "with:", DIM)
+            let q = if ed.field == 0 { ed.input.clone() } else { ed.find.query.clone() }
+            let r = if ed.field == 1 { ed.input.clone() } else { ed.find.repl.clone() }
+            c.round(f1, 3, BAR)
+            c.frame(f1, if ed.field == 0 { ACCENT } else { BAR_LINE })
+            c.round(f2, 3, BAR)
+            c.frame(f2, if ed.field == 1 { ACCENT } else { BAR_LINE })
+            let qf = bloodos.type.fit(tf, q, 13, f1.w - 8)
+            let _ = ui_text(mut c, mut tf, f1.x + 4, ui_base(f1.y, f1.h), qf, TEXT)
+            let rf = bloodos.type.fit(tf, r, 13, f2.w - 8)
+            let _ = ui_text(mut c, mut tf, f2.x + 4, ui_base(f2.y, f2.h), rf, if ed.field == 1 && r.len() == 0 { DIM } else { TEXT })
+        } else {
+            let prompt = if ed.pending == 3 { "go to line: " } else { "find: " }
+            let shown = if ed.input.len() == 0 { prompt } else { "${prompt}${ed.input}" }
+            let total = nbtn.to_i64() * 70 - 6
+            let fit = bloodos.type.fit(tf, shown, 13, bar.w - total - 20)
+            let _ = ui_text(mut c, mut tf, bar.x + 8, ui_base(bar.y, bar.h), fit, TEXT)
+        }
+        for i in 0..nbtn {
+            let br = editor_bar_button(body, i, nbtn)
+            c.round(br, 3, BAR_BTN)
+            c.frame(br, BAR_LINE)
+            let lab = bloodos.type.fit(tf, blabs[i], 13, br.w - 8)
+            let _ = ui_text(mut c, mut tf, br.x + (br.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(br.y, br.h), lab, TEXT)
+        }
+    }
+    // The text rows, with their line numbers in the gutter and the selection
+    // as a band behind the text it covers. The face draws them, so UTF-8 shows
+    // as it is and the band and the caret sit at the widths it gives.
+    let (rows, _) = editor_view(body, ed)
+    let ty = body.y + if bar_up { 56 } else { 32 }
+    let gw = gutter_w(ed)
+    let span = ed.buf.sel_span()
+    let row: i64 = 16
+    let cl = c.clip
+    let cw = body.w - 16 - gw
+    for i in 0..rows {
+        let li = ed.buf.top + i
+        if li >= ed.buf.lines.len() { break }
+        let line = ed.buf.lines[li]
+        let y = ty + i.to_i64() * row
+        let base = y + 12
+        // The line number, right-aligned in the gutter.
+        let num = num_str(li + 1)
+        let nx = body.x + 8 + gw - 8 - bloodos.type.width(tm, num, TS).to_i64()
+        let _ = bloodos.type.draw(mut c, mut tm, nx, base, num, TS, DIM, cl)
+        // The text, from the scroll's left column, as much as fits the width.
+        let from = line.floor_char_boundary(ed.buf.left)
+        let to = from
+        let acc = 0i64
+        let k = from
+        while k < line.len() {
+            let (cp, nb) = bloodos.type.decode(line, k)
+            let w = bloodos.type.advance_cp(tm, cp, TS).to_i64()
+            if acc + w > cw { break }
+            acc += w
+            k += if nb == 0 { 1 } else { nb }
+        }
+        let to = k
+        let tx = body.x + 8 + gw
+        let wfrom = bloodos.type.width(tm, line[0..from].clone(), TS).to_i64()
+        if from < to {
+            // The selection's band over this line, when it covers part of it.
+            if span is .Some(sp) {
+                let (sl0, sc0, sl1, sc1) = sp
+                if li >= sl0 && li <= sl1 {
+                    let sfrom = if li == sl0 { sc0 } else { 0 }
+                    let sto = if li == sl1 { sc1 } else { line.len() }
+                    let a = line.floor_char_boundary(if sfrom > ed.buf.left { sfrom } else { ed.buf.left })
+                    let b = line.floor_char_boundary(if sto < line.len() { sto } else { line.len() })
+                    if b > a {
+                        let x0 = tx + bloodos.type.width(tm, line[0..a].clone(), TS).to_i64() - wfrom
+                        let x1 = tx + bloodos.type.width(tm, line[0..b].clone(), TS).to_i64() - wfrom
+                        c.fill(bloodos.gfx.Rect { x: x0, y: y, w: x1 - x0, h: row - 2 }, SEL_BG)
+                    }
+                }
+            }
+            let _ = bloodos.type.draw(mut c, mut tm, tx, base, line[from..to].clone(), TS, TEXT, cl)
+        }
+        // The caret, where the next character would be typed.
+        if li == ed.buf.cy && ed.buf.cx >= ed.buf.left {
+            let cx = tx + bloodos.type.width(tm, line[0..ed.buf.cx].clone(), TS).to_i64() - wfrom
+            c.fill(bloodos.gfx.Rect { x: cx, y: y + 1, w: 2, h: 13 }, ACCENT)
+        }
+    }
+    // The status line: the row and column, whether the buffer changed, and the
+    // last message.
+    let st = ed.buf.status()
+    let sb = body.y + body.h - 4
+    let _ = bloodos.type.draw(mut c, mut tm, body.x + 8, sb, st, TS, DIM, cl)
+    if ed.msg.len() > 0 {
+        let mx = body.x + 8 + bloodos.type.width(tm, st, TS).to_i64() + 16
+        if mx < body.x + body.w - 8 {
+            let room = body.x + body.w - 8 - mx
+            let m = bloodos.type.fit(tm, ed.msg, TS, room)
+            let _ = bloodos.type.draw(mut c, mut tm, mx, sb, m, TS, DIM, cl)
+        }
+    }
+    if ed.confirm {
+        c.blend(body, 0x000000u32, 130)
+        let (box, sv, dd, cc) = dialog(win)
+        c.round(box, 6, POP)
+        let q = bloodos.type.fit(tf, "Discard unsaved changes?", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q), box.y + 24, q, TEXT)
+        c.round(sv, 4, ACCENT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, sv.x, sv.x + sv.w, "Save"), ui_base(sv.y, sv.h), "Save", TEXT)
+        c.round(dd, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, dd.x, dd.x + dd.w, "Discard"), ui_base(dd.y, dd.h), "Discard", TEXT)
+        c.round(cc, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, cc.x, cc.x + cc.w, "Cancel"), ui_base(cc.y, cc.h), "Cancel", TEXT)
+    }
+    if ed.ask_replace {
+        // "All" with an empty replacement asks first, in so many words.
+        c.blend(body, 0x000000u32, 130)
+        let (box, rb, cb) = repl_dialog(win)
+        c.round(box, 6, POP)
+        let q = bloodos.type.fit(tf, "Replace every match with nothing?", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q), box.y + 24, q, TEXT)
+        c.round(rb, 4, ACCENT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, rb.x, rb.x + rb.w, "Replace"), ui_base(rb.y, rb.h), "Replace", TEXT)
+        c.round(cb, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, cb.x, cb.x + cb.w, "Cancel"), ui_base(cb.y, cb.h), "Cancel", TEXT)
+    }
+}

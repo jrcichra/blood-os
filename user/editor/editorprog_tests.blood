@@ -1,0 +1,62 @@
+namespace usereditor
+
+/// The desktop's face, from the file the kernel bundles.
+fn face_bytes() -> bloodos.type.Face needs { std.sys.Fs } {
+    let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+    let f = bloodos.user.face(fb.view_of())
+    f
+}
+
+/// The program and the window it replaces, pixel for pixel after the same
+/// clicks and keys: the shared state, keys and draw, one over the library's
+/// window and one over a canvas.
+test "editor program: same clicks and keys as today's window, pixel for pixel" {
+    provide { std.sys.Host } {
+        let tf = face_bytes()
+        let win = bloodos.wm.Window { id: 1, title: "Editor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: 660, h: 440 } }
+        let b = bloodos.user.body_rect(win)
+        let ed = bloodos.editor_app.Editor { path: "/untitled", buf: bloodos.edit.Buffer.from_text("") }
+        let ed = ed
+        let ed2 = ed.clone()
+        let evs: Vec<bloodos.user.Event> = Vec.new()
+        let clip = bloodos.clip.Clip.new()
+        let clip = clip
+        let fs0 = bloodos.fs.Fs.new()
+        let fs0 = fs0
+        // Type a character, move, select all, copy.
+        let e = bloodos.user.Event { kind: bloodos.user.KEY, a: 30, b: 0, c: 0, time: 0 }
+        evs.push(e.clone())
+        bloodos.editor_app.editor_key(mut ed, bloodos.user.key_of(e), false, mut clip, mut fs0, 67108864, 67108864)
+        let e = bloodos.user.Event { kind: bloodos.user.KEY, a: 1, b: 0, c: 1, time: 1 }
+        evs.push(e.clone())
+        bloodos.editor_app.editor_key(mut ed, bloodos.user.key_of(e), true, mut clip, mut fs0, 67108864, 67108864)
+        let e = bloodos.user.Event { kind: bloodos.user.PRESS, a: b.x + 20, b: b.y + 60, c: 1, time: 2 }
+        evs.push(e.clone())
+        let _ = bloodos.editor_app.editor_click(mut ed, win, b, e.a, e.b, mut fs0)
+        let h = bloodos.user.Host.new()
+        let h = h
+        let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+        h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+        let fb2 = try { std.sys.Fs.read("vendor/fonts/mono-regular.ttf")? } catch { _ => Vec.new() }
+        h.files.push(("fonts/mono-regular.ttf".clone(), fb2.clone()))
+        run(mut h, evs)
+        let fb2 = try { std.sys.Fs.read("vendor/fonts/mono-regular.ttf")? } catch { _ => Vec.new() }
+        let tm = bloodos.user.face(fb2.view_of())
+        let cv = bloodos.gfx.Canvas.new(660, 440)
+        let cv = cv
+        cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 660, h: 440 }, bloodos.user.WIN_BG)
+        bloodos.editor_app.draw_editor(mut cv, mut tf, mut tm, win, b, ed)
+        let bad = 0u64
+        let bad = bad
+        let y = 0i64
+        while y < 440i64 {
+            let x = 0i64
+            while x < 660i64 {
+                if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+                x += 1
+            }
+            y += 1
+        }
+        assert bad == 0
+    }
+}

@@ -1,0 +1,39 @@
+namespace usersettings
+
+/// The program and the window it replaces, pixel for pixel after the same
+/// clicks over the same settings.
+test "settings program: pixel for pixel with today's window" {
+    provide { std.sys.Host } {
+        let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+        let win = bloodos.wm.Window { id: 1, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 260 } }
+        let b = bloodos.user.body_rect(win)
+        let s = bloodos.settings.Settings.default()
+        let s = s
+        let evs: Vec<bloodos.user.Event> = Vec.new()
+        let press = bloodos.user.Event { kind: bloodos.user.PRESS, a: b.x + 110, b: b.y + 40, c: 1, time: 0 }
+        evs.push(press.clone())
+        let s2 = s
+        if bloodos.settings.click(b, s, press.a, press.b) is .Some(n) { s2 = n }
+        let h = bloodos.user.Host.new()
+        let h = h
+        h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+        run(mut h, evs)
+        let tf = bloodos.user.face(fb.view_of())
+        let cv = bloodos.gfx.Canvas.new(420, 260)
+        let cv = cv
+        cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 260 }, bloodos.user.WIN_BG)
+        bloodos.settings.draw(mut cv, mut tf, b, s2)
+        let bad = 0u64
+        let bad = bad
+        let y = 0i64
+        while y < 260i64 {
+            let x = 0i64
+            while x < 420i64 {
+                if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+                x += 1
+            }
+            y += 1
+        }
+        assert bad == 0
+    }
+}

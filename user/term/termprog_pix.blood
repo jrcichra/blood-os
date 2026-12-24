@@ -1,0 +1,61 @@
+namespace userterm
+
+/// The program and the window it replaces, pixel for pixel after the same
+/// keys: the shared state, keys and draw, one over the library's window and
+/// one over a canvas.
+test "term program: pixel for pixel with today's window" {
+    provide { std.sys.Host } {
+        let fb = try { std.sys.Fs.read("vendor/fonts/mono-regular.ttf")? } catch { _ => Vec.new() }
+        let win = bloodos.wm.Window { id: 1, title: "Terminal", rect: bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 360 } }
+        let b = bloodos.user.body_rect(win)
+        let lines: Vec<str> = Vec.new()
+        let lines = lines
+        lines.push("BloodOS terminal: help, ls, cd, cat, echo, basic, clear".clone())
+        let t = bloodos.term_app.Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
+        let t = t
+        let fs = bloodos.fs.Fs.new()
+        let fs = fs
+        let evs: Vec<bloodos.user.Event> = Vec.new()
+        let codes: Vec<u8> = Vec.new()
+        let codes = codes
+        codes.push(0x13u8)
+        codes.push(0x16u8)
+        codes.push(0x31u8)
+        codes.push(0x39u8)
+        codes.push(0x2Eu8)
+        codes.push(0x1Eu8)
+        codes.push(0x26u8)
+        codes.push(0x2Eu8)
+        codes.push(0x1Cu8)
+        let i = 0u64
+        while i < codes.len() {
+            let e = bloodos.user.Event { kind: bloodos.user.KEY, a: codes[i].to_i64(), b: 0, c: 0, time: i }
+            evs.push(e.clone())
+            let h0 = bloodos.user.Host.new()
+            let h0 = h0
+            term_key(mut h0, mut t, mut fs, bloodos.user.key_of(e), win)
+            i += 1
+        }
+        let h = bloodos.user.Host.new()
+        let h = h
+        h.files.push(("fonts/mono-regular.ttf".clone(), fb.clone()))
+        run(mut h, evs)
+        let tm = bloodos.user.face(fb.view_of())
+        let cv = bloodos.gfx.Canvas.new(640, 360)
+        let cv = cv
+        cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 360 }, bloodos.user.WIN_BG)
+        bloodos.term_app.draw_term(mut cv, mut tm, b, t)
+        let bad = 0u64
+        let bad = bad
+        let y = 0i64
+        while y < 360i64 {
+            let x = 0i64
+            while x < 640i64 {
+                if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+                x += 1
+            }
+            y += 1
+        }
+        assert bad == 0
+    }
+}

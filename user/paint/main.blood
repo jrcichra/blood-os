@@ -1,0 +1,50 @@
+namespace userpaint
+
+// Paint as a program: the shared logic and draw over the library's window,
+// and the shared file tree seeded from the program's files.
+pub const W: u64 = 560
+pub const H: u64 = 520
+
+pub fn frame(mut h: bloodos.user.Host, p: bloodos.paint.Paint) {
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.paint.draw(mut h.back, mut tf, bloodos.paint.body(r), p)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
+    let _w = bloodos.user.open_win(mut h, "Paint", W, H)
+    let p = bloodos.paint.Paint.new()
+    let p = p
+    let fs = bloodos.user.seed_fs(mut h)
+    let fs = fs
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+            if ev.kind == bloodos.user.KEY {
+                let _ = bloodos.paint.key(mut p, bloodos.user.key_of(ev), mut fs)
+            }
+            if ev.kind == bloodos.user.PRESS { let _ = bloodos.paint.click(mut p, bloodos.paint.body(r), ev.a, ev.b) }
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, p)
+        t += 1
+        if h.exited { break }
+    }
+    if bloodos.paint.take_saved(mut p) { bloodos.user.sync_fs(mut h, fs) }
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new())
+    0
+}

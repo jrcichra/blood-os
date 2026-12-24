@@ -1,0 +1,692 @@
+namespace bloodos.files_app
+
+// The Files window's state, keys and draw, moved out of kernel/desktop.blood
+// in whole blocks so the program (user/files) and the kernel's window ride
+// the one file. The blocks are the desktop's, unchanged but for the wiring
+// the move needs: the state is its own struct, the tree arrives as a
+// bloodos.fs.Fs, the window's body rect comes in as a parameter, and the
+// typed byte becomes text through bloodos.utf8.byte_str.
+
+/// What a file is, for the Files window's kind column and for opening it.
+pub const KIND_TEXT: u64 = 0
+pub const KIND_PICTURE: u64 = 1
+pub const KIND_PAGE: u64 = 2
+pub const KIND_PROGRAM: u64 = 3
+pub const KIND_BINARY: u64 = 4
+pub const KIND_FOLDER: u64 = 5
+pub const KIND_SOUND: u64 = 6
+
+/// What opening a file in the Files window asked for: go into a directory,
+/// open an app with a path, show a message, or go up a directory.
+pub enum FileOpen {
+    Dir(str),
+    App(str, str),
+    Say(str),
+    Sound(str),
+    Up,
+}
+
+
+pub struct Files {
+    pub dir: str = "/",
+    pub sel: u64 = 0,
+    /// First row shown when there are more rows than fit.
+    pub top: u64 = 0,
+    pub entries: Vec<bloodos.fs.Entry> = [],
+    /// What each entry is, parallel to entries: the KIND_ constants.
+    pub kinds: Vec<u64> = [],
+    pub msg: str = "",
+    /// The toolbar job under way: 0 rows, 1 new folder, 2 rename, 3 copy,
+    /// 4 move, 5 the delete question.
+    pub mode: u64 = 0,
+    /// The name being typed for the job.
+    pub input: str = "",
+    /// How many files the selected folder holds, for the delete question.
+    pub del_count: u64 = 0,
+    /// The last clicked row, when, and whether a row was clicked at all,
+    /// for the double click: row 0 at tick 0 must not look like a second
+    /// click on a row that was never clicked.
+    pub last_row: u64 = 0,
+    pub last_tick: u64 = 0,
+    pub last_seen: bool = false,
+    /// Set when a job changed the tree; the desktop saves it afterwards.
+    pub touched: bool = false,
+}
+
+
+/// The children of `dir` with their kinds, and what went wrong if anything did.
+pub fn read_dir(fs: bloodos.fs.Fs, dir: str) -> (Vec<bloodos.fs.Entry>, Vec<u64>, str) {
+    let r: Result<Vec<bloodos.fs.Entry>, str> = try { .Ok(fs.list(dir)?) } catch { e => .Err(bloodos.shell.explain(e)) }
+    match r {
+        .Err(e) => (Vec.new(), Vec.new(), e)
+        .Ok(entries) => {
+            let kinds: Vec<u64> = Vec.new()
+            for en in entries {
+                if en.dir { kinds.push(KIND_FOLDER) }
+                else { kinds.push(file_kind(fs, join(dir, en.name.clone()))) }
+            }
+            (entries, kinds, "")
+        }
+    }
+}
+
+
+/// The last segment of an absolute path.
+pub fn base_of(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+
+/// What a file is, by its bytes and its name: the picture formats are judged
+/// by their magic bytes whatever the name says, a page by its .html name, a
+/// BASIC program by its .bas name, and anything with control characters in
+/// it is an unknown binary.
+pub fn file_kind(fs: bloodos.fs.Fs, path: str) -> u64 {
+    // Only the head of the file is read: the magic bytes and the control
+    // characters live there, and a folder of whole pictures must not cost a
+    // folder of whole reads.
+    let got: (str, bool) = try { (fs.head(path, 512)?, true) } catch { _ => ("", false) }
+    if !got.1 { return KIND_BINARY }
+    let data = bloodos.fsbin.decode(got.0)
+    if bloodos.viewer.is_picture(data.view_of()) { return KIND_PICTURE }
+    let low = lower(path)
+    if low.ends_with(".html") || low.ends_with(".htm") { return KIND_PAGE }
+    if low.ends_with(".bas") { return KIND_PROGRAM }
+    if low.ends_with(".wav") { return KIND_SOUND }
+    for b in data.view_of() {
+        if b < 32 && b != 9 && b != 10 && b != 13 { return KIND_BINARY }
+    }
+    KIND_TEXT
+}
+
+
+/// The path in lower case, for the suffix checks.
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+
+/// `dir` and `name` as one absolute path.
+pub fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+
+/// The directory holding `dir`, as fs.blood does but here on our own strings.
+pub fn parent_of(dir: str) -> str {
+    if dir.len() <= 1 { return "/" }
+    let cut: u64 = 0
+    for i in 0..dir.len() {
+        if dir.byte(i) == '/' { cut = i }
+    }
+    if cut == 0 { "/" } else { dir[0..cut].clone() }
+}
+
+
+/// Moves a Files window to `dir`.
+pub fn cd(mut fi: Files, mut fs: bloodos.fs.Fs, dir: str) {
+    if !fs.is_dir(dir) { fi.msg = "cd: no such directory"; return }
+    let (entries, kinds, msg) = read_dir(fs, dir)
+    fi.dir = dir.clone()
+    fi.entries = entries
+    fi.kinds = kinds
+    fi.msg = msg
+    fi.sel = 0
+    fi.top = 0
+    fi.mode = 0
+    fi.input = ""
+}
+
+
+/// Lists the window's directory again after a job changed it, keeping the
+/// selection on the screen.
+pub fn relist_self(mut fi: Files, fs: bloodos.fs.Fs) {
+    let (entries, kinds, msg) = read_dir(fs, fi.dir.clone())
+    fi.entries = entries
+    fi.kinds = kinds
+    if msg.len() > 0 { fi.msg = msg }
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    let n = up + fi.entries.len()
+    if fi.sel >= n && fi.sel > 0 { fi.sel = n - 1 }
+    fi.top = 0
+}
+
+
+/// How many Files rows fit in a window's body.
+pub fn files_fit_win(b: bloodos.gfx.Rect, fi: Files) -> u64 {
+    files_rows_fit(b, fi)
+}
+
+
+/// Scrolls a Files window so the selection is visible.
+pub fn files_scroll(mut fi: Files, fit: u64) {
+    if fi.sel < fi.top { fi.top = fi.sel }
+    if fi.sel >= fi.top + fit { fi.top = fi.sel + 1 - fit }
+}
+
+
+/// The toolbar strip of a Files window's body.
+pub fn files_toolbar(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 4, y: b.y + 3, w: b.w - 8, h: 24 }
+}
+
+
+/// Toolbar button `i` of five: New folder, Rename, Copy, Move, Delete.
+pub fn files_button(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let t = files_toolbar(b)
+    let w = (t.w - 16) / 5
+    bloodos.gfx.Rect { x: t.x + 4 + i.to_i64() * w, y: t.y + 2, w: w - 4, h: t.h - 4 }
+}
+
+
+/// The name input line, shown while a toolbar job is up.
+pub fn files_input(b: bloodos.gfx.Rect, fi: Files) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: b.x + 6, y: b.y + 30, w: b.w - 12, h: 20 }
+}
+
+
+/// Where row `i` of the listing starts: below the toolbar, and below the
+/// input line when one is up.
+pub fn files_row_y(b: bloodos.gfx.Rect, fi: Files) -> i64 {
+    b.y + 30 + (if fi.mode == 0 || fi.mode == 5 { 0 } else { 22 })
+}
+
+
+/// How many rows fit below the toolbar and the input line.
+pub fn files_rows_fit(b: bloodos.gfx.Rect, fi: Files) -> u64 {
+    let h = b.y + b.h - 20 - files_row_y(b, fi)
+    let n = h / 18
+    if n < 1 { 1 } else { n.to_u64() }
+}
+
+
+/// How many files (not directories) `dir` holds, whole tree and all.
+pub fn count_files(fs: bloodos.fs.Fs, dir: str) -> u64 {
+    // A loop with its own stack of directories: a folder tree as deep as a
+    // crafted disk can name must not grow the kernel stack.
+    let stack: Vec<str> = Vec.new()
+    stack.push(dir.clone())
+    let n: u64 = 0
+    while stack.len() > 0 {
+        let d = stack.pop() ?? ""
+        let entries: Vec<bloodos.fs.Entry> = try { fs.list(d)? } catch { _ => Vec.new() }
+        for e in entries {
+            let p = join(d, e.name.clone())
+            if e.dir { stack.push(p) } else { n += 1 }
+        }
+    }
+    n
+}
+
+
+/// Removes `path`: a file, or a directory with everything under it.
+pub fn remove_tree(mut fs: bloodos.fs.Fs, path: str) fails { bloodos.fs.FsError } {
+    if path == "/" { fail .BadName }
+    // Post-order loop: a directory is visited once to push its children and a
+    // second time, seen, to take it out, so nothing is removed before what is
+    // under it.
+    let stack: Vec<(str, bool)> = Vec.new()
+    stack.push((path.clone(), false))
+    while stack.len() > 0 {
+        let (p, seen) = stack.pop() ?? ("", false)
+        if fs.is_dir(p) && !seen {
+            let kids: Vec<bloodos.fs.Entry> = try { fs.list(p)? } catch { _ => Vec.new() }
+            stack.push((p.clone(), true))
+            for e in kids { stack.push((join(p, e.name.clone()), false)) }
+        } else {
+            if seen || !fs.is_dir(p) { try { fs.remove(p)? } catch { e => fail e } }
+        }
+    }
+}
+
+/// The selected row's name, or "" when the selection is ".." or nothing.
+pub fn selected_name(fi: Files) -> str {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if fi.sel < up { return "" }
+    match fi.entries.get_cloned(fi.sel - up) { .Some(e) => e.name.clone(), .None => "" }
+}
+
+
+/// Does the toolbar job whose name has been typed.
+pub fn run_job(mut fi: Files, mut fs: bloodos.fs.Fs) -> Option<FileOpen> {
+    let mode = fi.mode
+    let typed = fi.input.trim().clone()
+    fi.mode = 0
+    fi.input = ""
+    if typed.len() == 0 { fi.msg = "nothing typed"; return .None }
+    if (mode == 1 || mode == 2) && !good_name(typed) {
+        fi.msg = "bad name: no slashes, no dots, 60 letters at most"
+        return .None
+    }
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if mode == 1 {
+        // New folder.
+        let p = join(fi.dir.clone(), typed)
+        let ok: bool = try { fs.mkdir(p)?; true } catch { e => { fi.msg = bloodos.shell.explain(e); false } }
+        if ok { fi.msg = "made $typed"; fi.touched = true; relist_self(mut fi, fs) }
+        return .None
+    }
+    if mode == 2 {
+        // Rename the selection.
+        if fi.sel < up { fi.msg = "choose a row to rename"; return .None }
+        match fi.entries.get_cloned(fi.sel - up) {
+            .None => {}
+            .Some(e) => {
+                let old = join(fi.dir.clone(), e.name.clone())
+                let new = join(fi.dir.clone(), typed)
+                let ok: bool = try { rename_tree(mut fs, old, new)?; true } catch { err => { fi.msg = bloodos.shell.explain(err); false } }
+                if ok { fi.msg = "renamed ${e.name} to $typed"; fi.touched = true; relist_self(mut fi, fs) }
+            }
+        }
+        return .None
+    }
+    // Copy or move: the typed name is a directory, a name here or a path.
+    if fi.sel < up { fi.msg = "choose a row to ${if mode == 3 { "copy" } else { "move" }}"; return .None }
+    let entry = match fi.entries.get_cloned(fi.sel - up) { .Some(e) => e, .None => return .None }
+    let src = join(fi.dir.clone(), entry.name.clone())
+    let target = bloodos.fs.resolve(fi.dir.clone(), typed)
+    if !fs.is_dir(target) { fi.msg = "$typed is not a directory"; return .None }
+    let dst = join(target, base_of(src))
+    let ok: bool = try {
+        copy_tree(mut fs, src, dst)?
+        if mode == 4 { remove_tree(mut fs, src)? }
+        true
+    } catch { e => { fi.msg = bloodos.shell.explain(e); false } }
+    if ok {
+        fi.msg = if mode == 3 { "copied ${entry.name} to $target" } else { "moved ${entry.name} to $target" }
+        fi.touched = true
+        relist_self(mut fi, fs)
+    }
+    .None
+}
+
+
+/// Answers the delete question with Yes: the row goes, whole tree and all.
+pub fn del_yes(mut fi: Files, mut fs: bloodos.fs.Fs) {
+    fi.mode = 0
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if fi.sel < up { fi.msg = "nothing to delete"; return }
+    match fi.entries.get_cloned(fi.sel - up) {
+        .None => {}
+        .Some(e) => {
+            let p = join(fi.dir.clone(), e.name.clone())
+            let ok: bool = try { remove_tree(mut fs, p)?; true } catch { err => { fi.msg = bloodos.shell.explain(err); false } }
+            if ok {
+                fi.msg = "deleted ${e.name}"
+                fi.touched = true
+                relist_self(mut fi, fs)
+            }
+        }
+    }
+}
+
+
+/// What opening row `row` asks for: a directory to go into, or a file whose
+/// program its kind picks.
+pub fn open_row_at(fi: Files, fs: bloodos.fs.Fs, row: u64) -> Option<FileOpen> {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if row < up { return .Some(.Up) }
+    match fi.entries.get_cloned(row - up) {
+        .None => .None
+        .Some(e) => {
+            let np = join(fi.dir.clone(), e.name.clone())
+            if e.dir { return .Some(.Dir(np)) }
+            let kind = fi.kinds.get_cloned(row - up).unwrap_or(file_kind(fs, np))
+            if kind == KIND_PICTURE { return .Some(.App("Pictures", np)) }
+            if kind == KIND_PAGE { return .Some(.App("Browser", np)) }
+            if kind == KIND_SOUND { return .Some(.Sound(np)) }
+            if kind == KIND_BINARY { return .Some(.Say("${e.name} is a binary file; nothing here opens it")) }
+            .Some(.App("Editor", np))
+        }
+    }
+}
+
+
+/// What opening the selected row asks for.
+pub fn open_row(fi: Files, fs: bloodos.fs.Fs) -> Option<FileOpen> {
+    open_row_at(fi, fs, fi.sel)
+}
+
+
+/// One key in a Files window. With a toolbar job up the keys edit its name;
+/// Enter does the job and Escape gives up. Otherwise Up and Down walk the
+/// rows, Enter opens, Backspace goes up, and the delete question answers Y
+/// and N. Returns what the key asked for.
+pub fn files_key(mut fi: Files, mut fs: bloodos.fs.Fs, k: bloodos.keyboard.Key) -> Option<FileOpen> {
+    if fi.mode == 5 {
+        match k {
+            .Char('y') | .Char('Y') => { del_yes(mut fi, mut fs); .None }
+            .Char('n') | .Char('N') | .Escape | .Enter => { fi.mode = 0; .None }
+            _ => .None
+        }
+    } else if fi.mode != 0 {
+        match k {
+            .Char(c) => { if fi.input.len() < 60 { fi.input = "${fi.input}${bloodos.utf8.byte_str(c)}" }; .None }
+            .Backspace => { fi.input = bloodos.utf8.cut_last(fi.input); .None }
+            .Escape => { fi.mode = 0; fi.input = ""; .None }
+            .Enter => run_job(mut fi, mut fs),
+            _ => .None
+        }
+    } else {
+        let up = if fi.dir != "/" { 1 } else { 0 }
+        let n = up + fi.entries.len()
+        match k {
+            .Up => { if fi.sel > 0 { fi.sel -= 1 }; .None }
+            .Down => { if fi.sel + 1 < n { fi.sel += 1 }; .None }
+            .Backspace => { if fi.dir != "/" { .Some(.Up) } else { .None } }
+            .Enter => open_row(fi, fs),
+            _ => .None
+        }
+    }
+}
+
+
+/// A press inside a Files window's body: the toolbar, the delete question's
+/// buttons, or a row. The first press on a row selects it; a second press on
+/// the same row within a few ticks opens it. Returns what the press asked
+/// for.
+pub fn files_click(mut fi: Files, mut fs: bloodos.fs.Fs, b: bloodos.gfx.Rect, x: i64, y: i64, now: u64) -> Option<FileOpen> {
+    // The toolbar: the whole cell of a button counts as a hit, so the four
+    // pixels between two labels are not a dead zone.
+    for i in 0..5u64 {
+        let t = files_toolbar(b)
+        let cell = bloodos.gfx.Rect { x: t.x + 4 + i.to_i64() * ((t.w - 16) / 5), y: t.y + 2, w: (t.w - 16) / 5, h: t.h - 4 }
+        if cell.contains(x, y) {
+            fi.input = if i == 1 { selected_name(fi) } else { "" }
+            if i == 4 {
+                // Delete asks first, and says how many files a folder holds.
+                let up = if fi.dir != "/" { 1 } else { 0 }
+                fi.del_count = 0
+                if fi.sel >= up {
+                    match fi.entries.get_cloned(fi.sel - up) {
+                        .Some(e) => {
+                            if e.dir { fi.del_count = count_files(fs, join(fi.dir.clone(), e.name.clone())) }
+                            else { fi.del_count = 1 }
+                        }
+                        .None => {}
+                    }
+                }
+                fi.mode = 5
+            } else {
+                fi.mode = i + 1
+            }
+            return .None
+        }
+    }
+    if fi.mode == 5 {
+        let (yes, keep) = delete_buttons(b)
+        if yes.contains(x, y) { del_yes(mut fi, mut fs); return .None }
+        if keep.contains(x, y) { fi.mode = 0; return .None }
+        return .None
+    }
+    if fi.mode != 0 {
+        // A click outside the input line gives the job up.
+        if !files_input(b, fi).contains(x, y) { fi.mode = 0; fi.input = "" }
+        return .None
+    }
+    // A row.
+    let ry = files_row_y(b, fi)
+    if y < ry { return .None }
+    let rel = y - ry
+    let row = fi.top.to_i64() + rel / 18
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    let n = up + fi.entries.len().to_i64()
+    if row >= n { return .None }
+    // The double click: the same row again, soon after the last press.
+    if fi.last_seen && row == fi.last_row.to_i64() && now < fi.last_tick + 60 {
+        fi.last_seen = false
+        fi.last_row = 0
+        return open_row_at(fi, fs, row.to_u64())
+    }
+    fi.last_row = row.to_u64()
+    fi.last_tick = now
+    fi.last_seen = true
+    fi.sel = row.to_u64()
+    if row < up { return .Some(.Up) }
+    .None
+}
+
+
+pub fn delete_buttons(b: bloodos.gfx.Rect) -> (bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bx = delete_box(b)
+    let bwd = (bx.w - 36) / 2
+    let y = bx.y + bx.h - 36
+    (
+        bloodos.gfx.Rect { x: bx.x + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx.x + 24 + bwd, y: y, w: bwd, h: 24 },
+    )
+}
+
+
+/// The delete question's box, and its Delete and Keep buttons.
+pub fn delete_box(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let bw = if b.w - 40 < 320 { b.w - 40 } else { 320 }
+    let bw = if bw < 120 { 120 } else { bw }
+    let bh: i64 = 110
+    let bx = b.x + (b.w - bw) / 2
+    let by = b.y + (b.h - bh) / 2
+    if by < b.y + 4 { by = b.y + 4 }
+    if bx < b.x + 4 { bx = b.x + 4 }
+    bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh }
+}
+
+
+/// The delete question for the selection.
+pub fn delete_question(fi: Files) -> str {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if fi.sel < up { return "Choose a row to delete." }
+    match fi.entries.get_cloned(fi.sel - up) {
+        .Some(e) => {
+            if e.dir { "Delete ${e.name}? It holds ${fi.del_count} files." }
+            else { "Delete ${e.name}?" }
+        }
+        .None => "Delete?"
+    }
+}
+
+
+/// The prompt before the typed name, per job.
+pub fn file_prompt(mode: u64) -> str {
+    if mode == 1 { "new folder: " }
+    else if mode == 2 { "rename to: " }
+    else if mode == 3 { "copy to: " }
+    else if mode == 4 { "move to: " }
+    else { "" }
+}
+
+
+/// One Files row: its name, size and kind, and its colour.
+pub fn files_cells(fi: Files, i: u64) -> (str, str, str, u32) {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if i < up { return ("..", "", "", DIR_COL) }
+    if i - up < fi.entries.len() {
+        let e = fi.entries[i - up]
+        let kind = fi.kinds.get_cloned(i - up).unwrap_or(KIND_TEXT)
+        if e.dir { return ("${e.name}/", "", "folder", DIR_COL) }
+        return ("${e.name}", num_str(e.size), kind_word(kind), TEXT)
+    }
+    ("?", "", "", DIM)
+}
+
+
+/// The file browser: a toolbar, the name input when a job is up, the rows in
+/// their columns, and the delete question over everything.
+pub fn draw_files(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, body: bloodos.gfx.Rect, fi: Files) {
+    // The toolbar.
+    let labels: [str; 5] = ["New", "Rename", "Copy", "Move", "Delete"]
+    for i in 0..5u64 {
+        let r = files_button(body, i)
+        c.round(r, 4, if fi.mode == i + 1 { ACCENT } else { BAR_BTN })
+        let lab = bloodos.type.fit(tf, labels[i], 13, r.w - 8)
+        let _ = ui_text(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, 13).to_i64()) / 2, ui_base(r.y, r.h), lab, TEXT)
+    }
+    // The name input.
+    if fi.mode >= 1 && fi.mode <= 4 {
+        let ir = files_input(body, fi)
+        c.round(ir, 3, BAR)
+        c.frame(ir, ACCENT)
+        let shown = if fi.input.len() == 0 { file_prompt(fi.mode) } else { "${file_prompt(fi.mode)}${fi.input}" }
+        let _ = ui_text(mut c, mut tf, ir.x + 6, ui_base(ir.y, ir.h), shown, TEXT)
+    }
+    // The rows: name, size and kind in their columns.
+    let row: i64 = 18
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    let n = up + fi.entries.len().to_i64()
+    let ry = files_row_y(body, fi)
+    let fit = (body.y + body.h - 20 - ry) / row
+    let shown = if n - fi.top.to_i64() < fit { n - fi.top.to_i64() } else { fit }
+    for i in 0..shown {
+        let at = fi.top.to_i64() + i
+        let rr = bloodos.gfx.Rect { x: body.x + 2, y: ry + i * row, w: body.w - 4, h: row - 2 }
+        if at == fi.sel.to_i64() { c.round(rr, 3, ACCENT_DARK) }
+        let (name, size, kind, col) = files_cells(fi, at.to_u64())
+        let nm = bloodos.type.fit(tf, name, UI, rr.w - 190)
+        let _ = ui_text(mut c, mut tf, rr.x + 6, ui_base(rr.y, rr.h), nm, col)
+        if size.len() > 0 {
+            let sw = bloodos.type.width(tf, size, UI).to_i64()
+            let _ = ui_text(mut c, mut tf, rr.x + rr.w - 170 - sw, ui_base(rr.y, rr.h), size, DIM)
+        }
+        if kind.len() > 0 {
+            let kw = bloodos.type.width(tf, kind, UI).to_i64()
+            let _ = ui_text(mut c, mut tf, rr.x + rr.w - 8 - kw, ui_base(rr.y, rr.h), kind, DIM)
+        }
+    }
+    if fi.msg.len() > 0 {
+        let msg = bloodos.type.fit(tf, fi.msg, UI, body.w - 16)
+        let _ = ui_text(mut c, mut tf, body.x + 8, ui_base(body.y + body.h - 18, 18), msg, DIM)
+    }
+    // The delete question.
+    if fi.mode == 5 {
+        c.blend(body, 0x000000u32, 130)
+        let bx = delete_box(body)
+        c.round(bx, 6, POP)
+        let q = bloodos.type.fit(tf, delete_question(fi), UI, bx.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, bx.x + 12, bx.x + bx.w - 12, q), bx.y + 26, q, TEXT)
+        let (yes, keep) = delete_buttons(body)
+        c.round(yes, 4, ACCENT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, yes.x, yes.x + yes.w, "Delete"), ui_base(yes.y, yes.h), "Delete", TEXT)
+        c.round(keep, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, keep.x, keep.x + keep.w, "Keep"), ui_base(keep.y, keep.h), "Keep", TEXT)
+    }
+}
+
+
+// ---- the desktop's colours and small UI helpers, the Files window's own copies ----
+
+const ACCENT: u32 = 0x8c2334
+const ACCENT_DARK: u32 = 0x5e1620
+const BAR: u32 = 0x1a141d
+const BAR_BTN: u32 = 0x241c28
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+const POP: u32 = 0x241d29
+/// Interface text size in pixels; the desktop speaks at 15, inside the 14..16 band.
+const UI: u64 = 15
+const DIR_COL: u32 = 0x9db8d9
+
+/// The name rules fs.blood applies, kept here for the input line: not empty,
+/// not "." or "..", no slashes, and short enough to type.
+/// Renames a tree: copy it under the new name, then take the old one out.
+pub fn rename_tree(mut fs: bloodos.fs.Fs, old: str, new: str) fails { bloodos.fs.FsError } {
+    copy_tree(mut fs, old, new)?
+    remove_tree(mut fs, old)?
+}
+
+/// The kind column's word.
+pub fn kind_word(k: u64) -> str {
+    if k == KIND_PICTURE { "picture" }
+    else if k == KIND_PAGE { "page" }
+    else if k == KIND_PROGRAM { "program" }
+    else if k == KIND_SOUND { "sound" }
+    else if k == KIND_BINARY { "binary" }
+    else if k == KIND_FOLDER { "folder" }
+    else { "text" }
+}
+
+/// A number as text.
+pub fn num_str(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = b
+    b.push_u64(n)
+    b.to_str() ?? ""
+}
+
+/// The name rules fs.blood applies, kept here for the input line: not empty,
+/// not "." or "..", no slashes, and short enough to type.
+fn good_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 60 { return false }
+    if s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { return false }
+    }
+    true
+}
+
+/// Draws `text` with the TrueType face at (x, baseline), inside the canvas's clip.
+priv fn ui_text(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, x: i64, y: i64, text: str, color: u32) {
+    let cl = c.clip
+    let _ = bloodos.type.draw(mut c, mut tf, x, y, text, UI, color, cl)
+}
+
+/// The baseline that centres interface text of height `h` pixels at `y`.
+priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64() - 3 }
+
+/// The x that centres `text` between x0 and x1.
+priv fn ui_mid(tf: bloodos.type.Face, x0: i64, x1: i64, text: str) -> i64 {
+    x0 + (x1 - x0 - bloodos.type.width(tf, text, UI).to_i64()) / 2
+}
+
+/// Copies a tree: the directories and files under `src` into `dst`, and when
+/// one write fails, everything this made is taken back out and the error goes
+/// up. The move's half of a job rides this too.
+pub fn copy_tree(mut fs: bloodos.fs.Fs, src: str, dst: str) fails { bloodos.fs.FsError } {
+    if src == dst { fail .BadName }
+    if fs.is_dir(src) && dst.starts_with("${src}/") { fail .BadName }
+    let exists: bool = try { let _t = fs.read(dst)?; true } catch { e => e == .IsDir }
+    if exists { fail .Exists }
+    // A loop with a work list instead of recursion, and `made` holding every
+    // path this copy has created: when a step fails half way -- a full disk,
+    // a name that will not fit -- everything the copy made comes back out
+    // again, so the file system is left exactly as it was.
+    let work: Vec<(str, str)> = Vec.new()
+    let made: Vec<str> = Vec.new()
+    work.push((src.clone(), dst.clone()))
+    let bad: Option<bloodos.fs.FsError> = .None
+    while work.len() > 0 && bad is .None {
+        let (s, d) = work.pop() ?? ("", "")
+        let r: Result<(), bloodos.fs.FsError> = try {
+            if fs.is_dir(s) {
+                fs.mkdir(d)?
+                made.push(d.clone())
+                let kids: Vec<bloodos.fs.Entry> = try { fs.list(s)? } catch { _ => Vec.new() }
+                for e in kids { work.push((join(s, e.name.clone()), join(d, e.name.clone()))) }
+            } else {
+                let text = fs.read(s)?
+                fs.write(d, text)?
+                made.push(d.clone())
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        if r is .Err(e) { bad = .Some(e) }
+    }
+    match bad {
+        .Some(e) => {
+            let i: u64 = 0
+            while i < made.len() {
+                let _ = try { remove_tree(mut fs, made[i].clone())? } catch { _ => () }
+                i += 1
+            }
+            fail e
+        }
+        .None => ()
+    }
+}

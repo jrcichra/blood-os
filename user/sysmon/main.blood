@@ -1,0 +1,63 @@
+namespace usersysmon
+
+// The System monitor as a program: the drawing of kernel/sysmon.blood — the
+// one file the kernel's window rides too — over the library's window, with
+// the machine's numbers from user/lib/machine.blood: the programs running,
+// the memory and the clock.
+pub const W: u64 = 440
+pub const H: u64 = 360
+
+pub fn sample(h: bloodos.user.Host) -> bloodos.sysmon.Mon {
+    let m = bloodos.sysmon.Mon.new()
+    let mem = bloodos.user.mem(h)
+    m.mem_free = mem.0
+    m.mem_total = mem.1
+    m.up = bloodos.user.uptime(h)
+    m.net = "no card"
+    m.disk = "no disk"
+    let procs = bloodos.user.processes(h)
+    let i = 0u64
+    while i < procs.len() {
+        m.wins.push(bloodos.sysmon.Row { title: procs[i].clone(), part: 0 })
+        i += 1
+    }
+    m
+}
+
+pub fn frame(mut h: bloodos.user.Host, win: bloodos.wm.Window) {
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    let b = bloodos.user.body_rect(win)
+    let m = sample(h)
+    h.back.reset_clip()
+    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    bloodos.sysmon.draw(mut h.back, mut tf, b, m)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
+    let _w = bloodos.user.open_win(mut h, "System monitor", W, H)
+    let win = bloodos.wm.Window { id: 1, title: "System monitor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, win)
+        t += 1
+        if h.exited { break }
+    }
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    h.procs.push("Files".clone())
+    h.procs.push("Terminal".clone())
+    run(mut h, Vec.new())
+    0
+}
