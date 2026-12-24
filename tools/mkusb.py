@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble build/bloodos-usb.img: an MBR with the stage-1 loader, the stage-2
 loader, the kernel, and one partition holding the BloodOS disk (the 16 MiB
-image the shell saves files to). The partition starts at sector 8192 and the
+image the shell saves files to). The partition starts at sector 131072 and the
 kernel at sector 63, so nothing overlaps whatever size the disk is.
 
   mkusb.py <stage1-mbr.bin> <loader.bin> <bloodos.bin> <disk.img> <out.img>
@@ -9,7 +9,7 @@ kernel at sector 63, so nothing overlaps whatever size the disk is.
 import struct
 import sys
 
-PART_LBA = 8192
+PART_LBA = 131072  # 64 MiB: room for the kernel and the programs packed in it
 KERNEL_LBA = 63
 
 
