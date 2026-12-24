@@ -410,3 +410,72 @@ test "the document never passes the node and depth caps" {
     assert d2.depth_of(cur) <= bloodos.dom.MAX_DEPTH
     let _ = deep
 }
+
+test "a held node is not reused and stands put back into the page" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let g = d.gen_of(a)
+    assert d.valid(a, g)
+    assert !d.valid(a, g + 1)
+    assert d.hold(a, g)
+    assert !d.hold(a, g + 1)
+    d.remove(a)
+    // The number stands held: a creation takes another one, not this.
+    let b = d.create_element("b")
+    assert b != a
+    // The held node stands put back into the page, as in a real browser.
+    let host = d.create_element("host")
+    d.append(0, host)
+    d.append(host, a)
+    assert d.parent_of(a) == host.to_i64()
+    assert d.child(host, 0) == a
+    // The last reference goes: now the number waits for a creation.
+    assert d.release(a, g)
+    assert !d.release(a, g)
+    d.remove(a)
+    let c = d.create_element("c")
+    assert c == a
+    // And the number stands reused with a generation of its own.
+    assert d.gen_of(a) == g + 1
+    assert !d.valid(a, g)
+    assert d.valid(a, g + 1)
+    assert d.tag_of(c) == "c"
+}
+
+test "a held subtree is not reused, and the unheld parts are" {
+    let d = Doc.new()
+    let p = d.create_element("p")
+    let kid = d.create_element("kid")
+    d.append(p, kid)
+    let gt = d.create_element("gt")
+    d.append(kid, gt)
+    let g = d.gen_of(p)
+    d.hold(p, g)
+    d.remove(p)
+    let x = d.create_element("x")
+    assert x != p && x != kid && x != gt
+    // The whole subtree stands held: a release of the top frees them all.
+    d.release(p, g)
+    d.remove(kid)
+    let y = d.create_element("y")
+    assert y == kid || y == gt
+}
+
+test "a million holds, removals and releases need no more memory" {
+    let d = Doc.new()
+    let host = d.create_element("host")
+    d.append(0, host)
+    let peak: u64 = 0
+    for i in 0..1000000u64 {
+        let n = d.create_element("span")
+        if n == 0 { continue }
+        let g = d.gen_of(n)
+        d.hold(n, g)
+        d.remove(n)
+        d.release(n, g)
+        peak = std.num.max(peak, d.count())
+        if i % 100000 == 0 { let _ = d.create_text("t") }
+    }
+    assert peak <= bloodos.dom.MAX_NODES
+    assert d.count() <= bloodos.dom.MAX_NODES
+}

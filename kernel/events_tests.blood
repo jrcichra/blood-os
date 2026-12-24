@@ -1,0 +1,288 @@
+/// Tests for the event dispatch: the path stands fixed, the stops cut where
+/// the standard cuts them, once-listeners stand taken, and the machine goes
+/// on when asked -- one listener at a time.
+namespace bloodos.events
+
+/// A document of html > body > div > p, with the node numbers the tests read.
+priv fn tree() -> bloodos.dom.Doc {
+    let d = bloodos.dom.Doc.new()
+    let html = bloodos.dom.Doc.create_element(mut d, "html")
+    bloodos.dom.Doc.append(mut d, 0, html)
+    let body = bloodos.dom.Doc.create_element(mut d, "body")
+    bloodos.dom.Doc.append(mut d, html, body)
+    let div = bloodos.dom.Doc.create_element(mut d, "div")
+    bloodos.dom.Doc.append(mut d, body, div)
+    let p = bloodos.dom.Doc.create_element(mut d, "p")
+    bloodos.dom.Doc.append(mut d, div, p)
+    d
+}
+
+test "events: the path stands capture, target, bubble, in that order" {
+    let d = tree()
+    let html = 1u64
+    let body = bloodos.dom.Doc.child(d, html, 0)
+    let div = bloodos.dom.Doc.child(d, body, 0)
+    let p = bloodos.dom.Doc.child(d, div, 0)
+    let r = Reg.new()
+    // One listener per node, marked by its number.
+    let a = r.add("click", html, 0, 10, true, false, false)
+    let _ = a
+    let b = r.add("click", body, 0, 20, true, false, false)
+    let c = r.add("click", div, 0, 30, true, false, false)
+    let t1 = r.add("click", p, 0, 40, true, false, false)
+    let t2 = r.add("click", p, 0, 41, false, false, false)
+    let e = r.add("click", div, 0, 50, false, false, false)
+    let f = r.add("click", body, 0, 60, false, false, false)
+    let g = r.add("click", html, 0, 70, false, false, false)
+    let dsc = begin(r, d, "click", p, 0, 0, "", "", 0)
+    let order: Vec<u64> = Vec.new()
+    loop {
+        match Disp.step(mut dsc) {
+            .Some(id) => order.push(id),
+            .None => break,
+        }
+    }
+    // Capture down the ancestors, the target's own in order added, then the
+    // bubble back up: 20 30 40 41 50 60.
+    assert order.len() == 8
+    assert order[0] == 10
+    assert order[1] == 20
+    assert order[2] == 30
+    assert order[3] == 40
+    assert order[4] == 41
+    assert order[5] == 50
+    assert order[6] == 60
+    assert order[7] == 70
+    let _ = (b, c, t1, t2, e, f, g)
+}
+
+test "events: stopPropagation and stopImmediatePropagation cut as the standard cuts" {
+    let d = tree()
+    let body = bloodos.dom.Doc.child(d, 1, 0)
+    let div = bloodos.dom.Doc.child(d, body, 0)
+    let p = bloodos.dom.Doc.child(d, div, 0)
+    // stopPropagation: the listeners of the node it stands on still come,
+    // the ones below it do not.
+    let r = Reg.new()
+    r.add("click", div, 0, 1, false, false, false)
+    r.add("click", div, 0, 2, false, false, false)
+    r.add("click", body, 0, 3, false, false, false)
+    let dsc = begin(r, d, "click", p, 0, 0, "", "", 0)
+    match Disp.step(mut dsc) {
+        .Some(id) => assert id == 1,
+        .None => assert false,
+    }
+    Disp.stop_propagation(mut dsc)
+    match Disp.step(mut dsc) {
+        .Some(id) => assert id == 2,
+        .None => assert false,
+    }
+    match Disp.step(mut dsc) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    // stopImmediatePropagation: the dispatch stands done after this listener.
+    let r2 = Reg.new()
+    r2.add("click", div, 0, 1, false, false, false)
+    r2.add("click", div, 0, 2, false, false, false)
+    r2.add("click", body, 0, 3, false, false, false)
+    let d2 = begin(r2, d, "click", p, 0, 0, "", "", 0)
+    match Disp.step(mut d2) {
+        .Some(id) => assert id == 1,
+        .None => assert false,
+    }
+    Disp.stop_immediate(mut d2)
+    match Disp.step(mut d2) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+}
+
+test "events: a once-listener stands taken, and preventDefault stands refused" {
+    let d = tree()
+    let p = bloodos.dom.Doc.child(d, 1, 0)
+    let r = Reg.new()
+    r.add("click", p, 0, 1, false, true, false)
+    assert r.count() == 1
+    let d1 = begin(r.clone(), d, "click", p, 0, 0, "", "", 0)
+    match Disp.step(mut d1) {
+        .Some(id) => assert id == 1,
+        .None => assert false,
+    }
+    match Disp.step(mut d1) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    // The second dispatch stands none: the listener was taken as it was
+    // handed, and the page stands it taken.
+    Reg.sync_from(mut r, Disp.reg(d1))
+    let d2 = begin(r, d, "click", p, 0, 0, "", "", 0)
+    match Disp.step(mut d2) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    // preventDefault stands the default action refused.
+    let r2 = Reg.new()
+    r2.add("click", p, 0, 1, false, false, false)
+    let d3 = begin(r2, d, "click", p, 0, 0, "", "", 0)
+    match Disp.step(mut d3) {
+        .Some(_) => {},
+        .None => assert false,
+    }
+    assert !Disp.canceled(d3)
+    Disp.prevent_default(mut d3)
+    assert Disp.canceled(d3)
+}
+
+test "events: a listener added on the way stands none of this dispatch" {
+    let d = tree()
+    let p = bloodos.dom.Doc.child(d, 1, 0)
+    let r = Reg.new()
+    r.add("click", p, 0, 1, false, false, false)
+    let dsc = begin(r.clone(), d, "click", p, 0, 0, "", "", 0)
+    // A listener added while the dispatch is on its way: the path and the
+    // listeners of each node stand fixed, so this dispatch stands none.
+    r.add("click", p, 0, 2, false, false, false)
+    let n = 0u64
+    loop {
+        match Disp.step(mut dsc) {
+            .Some(id) => { n += 1; assert id == 1 },
+            .None => break,
+        }
+    }
+    assert n == 1
+    // The next dispatch stands both: the add stands, and nothing was taken.
+    Reg.sync_from(mut r, Disp.reg(dsc))
+    let d2 = begin(r, d, "click", p, 0, 0, "", "", 0)
+    let n2 = 0u64
+    loop {
+        match Disp.step(mut d2) {
+            .Some(_) => n2 += 1,
+            .None => break,
+        }
+    }
+    assert n2 == 2
+}
+
+test "events: a page without listeners dispatches at no cost" {
+    let d = tree()
+    let r = Reg.new()
+    let dsc = begin(r, d, "click", 1, 0, 0, "", "", 0)
+    match Disp.step(mut dsc) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    assert Disp.done(dsc)
+}
+
+test "events: the event stands its fields and its node" {
+    let d = tree()
+    let p = bloodos.dom.Doc.child(d, 1, 0)
+    let r = Reg.new()
+    let dsc = begin(r, d, "keydown", p, 12, 34, "a", "KeyA", 3)
+    let ev = Disp.event(dsc)
+    assert ev.typ == "keydown"
+    assert ev.target == p
+    assert ev.x == 12
+    assert ev.y == 34
+    assert ev.key == "a"
+    assert ev.code == "KeyA"
+    assert ev.mods == 3
+}
+/// One step of the random: the next of `n`, never past it.
+priv fn rnd(mut s: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    next0(mut s, n)
+}
+
+priv fn next0(mut s: u64, n: u64) -> u64 {
+    // A small splitmix step: every bit moves, none stands still.
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s % n
+}
+
+priv fn rnd_pick(mut s: u64, l: Vec<str>) -> str { l[rnd(mut s, l.len())].clone() }
+
+/// A random tree: random tags and nesting, from a small set of tags.
+priv fn rand_tree(mut s: u64) -> bloodos.dom.Doc {
+    let d = bloodos.dom.Doc.new()
+    let tags = "div p span b ul li table tr td form input a".split(" ")
+    let n = rnd(mut s, 40) + 5
+    let hosts: Vec<u64> = Vec.new()
+    hosts.push(0)
+    for _ in 0..n {
+        let par = hosts[rnd(mut s, hosts.len())]
+        let t = d.create_element(rnd_pick(mut s, tags))
+        if t > 0 { d.append(par, t); hosts.push(t) }
+    }
+    d
+}
+
+/// One round: a random tree, random listeners, and changes while the event
+/// is on its way -- nodes removed, listeners added, stops and refusals
+/// called, holds taken and released. The machine goes on and ends.
+priv fn ev_round(mut s: u64) {
+    let d = rand_tree(mut s)
+    let cnt = d.count()
+    let r = Reg.new()
+    let typs = "click mousedown mouseup keydown input change focus blur scroll".split(" ")
+    let nl = rnd(mut s, 8) + 1
+    let k: u64 = 0
+    while k < nl {
+        let n = if cnt > 1 { rnd(mut s, cnt - 1) + 1 } else { 0 }
+        if n > 0 {
+            let g = bloodos.dom.Doc.gen_of(d, n)
+            r.add(rnd_pick(mut s, typs), n, g, k + 1, rnd(mut s, 2) == 0, rnd(mut s, 3) == 0, rnd(mut s, 2) == 0)
+        }
+        k += 1
+    }
+    let target = if cnt > 1 { rnd(mut s, cnt - 1) + 1 } else { 0 }
+    let dsc = begin(r.clone(), d, "click", target, 0, 0, "", "", 0)
+    let steps: u64 = 0
+    loop {
+        // The cap stands: no dispatch walks for ever, whatever the tree.
+        if steps > 300 { break }
+        match Disp.step(mut dsc) {
+            .Some(id) => {
+                steps += 1
+                match rnd(mut s, 7) {
+                    0 => { let n = rnd(mut s, d.count()); if n > 0 { let _ = bloodos.dom.Doc.remove(mut d, n) } },
+                    1 => { let g = rnd(mut s, d.count()); if g > 0 { let gg = bloodos.dom.Doc.gen_of(d, g); let _ = bloodos.dom.Doc.hold(mut d, g, gg) } },
+                    2 => Disp.stop_propagation(mut dsc),
+                    3 => Disp.stop_immediate(mut dsc),
+                    4 => Disp.prevent_default(mut dsc),
+                    5 => {
+                        let n = if d.count() > 1 { rnd(mut s, d.count() - 1) + 1 } else { 0 }
+                        if n > 0 {
+                            let g = bloodos.dom.Doc.gen_of(d, n)
+                            let _id = r.add("click", n, g, id + 100, false, false, false)
+                        }
+                    },
+                    _ => { let g = rnd(mut s, d.count()); if g > 0 { let gg = bloodos.dom.Doc.gen_of(d, g); let _ = bloodos.dom.Doc.release(mut d, g, gg) } },
+                }
+            },
+            .None => break,
+        }
+    }
+    assert steps <= 300
+    Reg.sync_from(mut r, Disp.reg(dsc))
+    // The tree stands walked after the changes: no trap, no cycle.
+    let _ = bloodos.dom.Doc.text_of(d, 0)
+}
+
+test "events fuzz: random trees and listeners, changes on the way, first part" {
+    let s = 0xE7037ED1A0B428DB
+    for _ in 0..1000u64 { ev_round(mut s) }
+}
+
+test "events fuzz: random trees and listeners, changes on the way, second part" {
+    let s = 0x9E3779B97F4A7C15
+    for _ in 0..1000u64 { ev_round(mut s) }
+}
+
+test "events fuzz: random trees and listeners, changes on the way, third part" {
+    let s = 0xD1342543DE82EF95
+    for _ in 0..1000u64 { ev_round(mut s) }
+}

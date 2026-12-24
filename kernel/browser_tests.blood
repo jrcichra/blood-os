@@ -2782,3 +2782,256 @@ test "browser: changes lay out once per redraw and the state stays by its node" 
         assert b.laid == laid0 + 1
     }
 }
+
+test "browser: a document built to full depth lays out and draws" {
+    provide { std.sys.Host } {
+        // A chain of boxes through the DOM alone, to the depth cap and no
+        // further: one deeper append, innerHTML and clone are refused.
+        let d = bloodos.dom.Doc.new()
+        let host = bloodos.dom.Doc.create_element(mut d, "div")
+        bloodos.dom.Doc.append(mut d, 0, host)
+        let cur = host
+        let depth: u64 = 1
+        while depth < bloodos.dom.MAX_DEPTH {
+            let n = bloodos.dom.Doc.create_element(mut d, "div")
+            bloodos.dom.Doc.append(mut d, cur, n)
+            cur = n
+            depth += 1
+        }
+        assert bloodos.dom.Doc.depth_of(d, cur) == bloodos.dom.MAX_DEPTH
+        let over = bloodos.dom.Doc.create_element(mut d, "div")
+        bloodos.dom.Doc.append(mut d, cur, over)
+        assert bloodos.dom.Doc.parent_of(d, over) == -1
+        bloodos.dom.Doc.set_inner_html(mut d, cur, "<div>deep</div>")
+        assert bloodos.dom.Doc.child_count(d, cur) == 0
+        let cl = bloodos.dom.Doc.clone_node(mut d, cur, true)
+        bloodos.dom.Doc.append(mut d, cur, cl)
+        assert bloodos.dom.Doc.parent_of(d, cl) == -1
+        // The whole chain lays out and draws without a trap.
+        let fonts = bloodos.html.Fonts { sans: .None, mono: .None }
+        let (p, _erecs) = bloodos.html.render_doc(d, 320, 0, Vec.new(), true, fonts, Vec.new())
+        assert p.height > 0
+        let r = win()
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        let f = bloodos.gfx.Font.new(glyphs)
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        let b = Browser.new()
+        b.page = p
+        bloodos.browser.draw(mut c, f, r, mut b)
+    }
+}
+
+/// A page of a link, a check box and a field, for the events to stand on.
+priv fn ev_page() -> str {
+    "<!doctype html><body><a href=\"/next.txt\" id=lnk>go</a><br><form><input type=checkbox name=c><input name=t value=v></form><div style=\"height:2000px\">tall</div>"
+}
+
+test "browser: a click stands the mouse events on their way and the default after" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        try { fs.write("/next.txt", "the next page")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///ev.html", r)
+        let p0 = page_rect(r)
+        // The check box stands at document 8,35 in a 14x14 box: a click on it
+        // ticks it, and the tick stands the default action after the
+        // listeners, which do not stand taken away.
+        let cb = b.page.fields[0].clone()
+        let lnk = cb.node
+        let g = bloodos.dom.Doc.gen_of(b.pd.doc, lnk)
+        add_listener(mut b, "mousedown", lnk, g, 1, false, false, false)
+        add_listener(mut b, "mouseup", lnk, g, 2, false, false, false)
+        add_listener(mut b, "click", lnk, g, 3, false, false, false)
+        let p = page_rect(r)
+        click(mut b, r, p.x + 4 + cb.x + 5, p.y + cb.y + 6, fs)
+        // The box stands ticked: the default action came after the
+        // listeners, and nobody refused it.
+        assert b.ticks[0]
+        assert bloodos.events.Reg.active_count(b.ev) == 3
+    }
+}
+
+test "browser: a refused click stands the default refused, and only that one" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        try { fs.write("/next.txt", "the next page")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///ev.html", r)
+        let p0 = page_rect(r)
+        let lnk = bloodos.html.Page.node_at(b.page, 10, 12, 0)
+        assert lnk == 4
+        // A listener stands on the link, so the events stand dispatched; the
+        // refusal stands for the click and for no other event.
+        let g = bloodos.dom.Doc.gen_of(b.pd.doc, lnk)
+        // The refusing listener stands taken after the one click it refused.
+        add_listener(mut b, "click", lnk, g, bloodos.events.REFUSE, false, true, false)
+        let p = page_rect(r)
+        click(mut b, r, p.x + 4 + 10, p.y + 12, fs)
+        assert b.url == "file:///ev.html"
+        // The next click stands followed: the refusal was for one event.
+        click(mut b, r, p.x + 4 + 10, p.y + 12, fs)
+        assert b.url == "file:///next.txt"
+    }
+}
+
+test "browser: a refused keydown stands the page unmoved" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///ev.html", r)
+        let body = bloodos.dom.Doc.find_tags(b.pd.doc, "body")
+        assert body.len() == 1
+        let g = bloodos.dom.Doc.gen_of(b.pd.doc, body[0])
+        add_listener(mut b, "keydown", body[0], g, 1, false, false, false)
+        add_listener(mut b, "keyup", body[0], g, 2, false, false, false)
+        prevent_next(mut b)
+        key(mut b, bloodos.keyboard.Key.PageDown, r, fs)
+        assert b.scroll == 0
+        // The keydown stands refused once: the next one moves the page.
+        key(mut b, bloodos.keyboard.Key.PageDown, r, fs)
+        assert b.scroll > 0
+    }
+}
+
+test "browser: the page stands its input, change, focus, blur, scroll, resize and load" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        let body0 = 0u64
+        let _ = body0
+        open(mut b, fs, "file:///ev.html", r)
+        // The document stood ready, and then the page: both taken.
+        assert bloodos.events.Reg.count(b.ev) == 0
+        let docn = 0u64
+        let g0 = bloodos.dom.Doc.gen_of(b.pd.doc, docn)
+        // Listeners added after the load still stand taken by later events.
+        let fld = b.page.fields[1].clone()
+        let g = bloodos.dom.Doc.gen_of(b.pd.doc, fld.node)
+        add_listener(mut b, "input", fld.node, g, 1, false, true, false)
+        add_listener(mut b, "change", fld.node, g, 2, false, true, false)
+        add_listener(mut b, "focus", fld.node, g, 3, false, true, false)
+        let p = page_rect(r)
+        click(mut b, r, p.x + 4 + fld.x + 5, p.y + fld.y + 8, fs)
+        // The cursor in the field stood a focus event, and it stands taken.
+        assert bloodos.events.Reg.active_count(b.ev) == 2
+        key(mut b, bloodos.keyboard.Key.Char('q'), r, fs)
+        // The typed letter stood an input event.
+        assert bloodos.events.Reg.active_count(b.ev) == 1
+        // Going out stands the change and the blur of the field.
+        let other = b.page.fields[0].clone()
+        add_listener(mut b, "blur", fld.node, g, 5, false, true, false)
+        click(mut b, r, p.x + 4 + other.x + 5, p.y + other.y + 6, fs)
+        assert bloodos.events.Reg.active_count(b.ev) == 0
+        // The scroll stands told, and the resize.
+        let bn = body_node_of(b)
+        add_listener(mut b, "scroll", bn, bloodos.dom.Doc.gen_of(b.pd.doc, bn), 6, false, true, false)
+        add_listener(mut b, "resize", bn, bloodos.dom.Doc.gen_of(b.pd.doc, bn), 7, false, true, false)
+        // Out of the field, so the page scrolls: the scroll stands told.
+        key(mut b, bloodos.keyboard.Key.Escape, r, fs)
+        key(mut b, bloodos.keyboard.Key.PageDown, r, fs)
+        assert bloodos.events.Reg.active_count(b.ev) == 1
+        resize(mut b, bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 })
+        assert bloodos.events.Reg.active_count(b.ev) == 0
+    }
+}
+
+priv fn body_node_of(b: Browser) -> u64 {
+    let t = bloodos.dom.Doc.find_tags(b.pd.doc, "body")
+    if t.len() > 0 { return t[0] }
+    0
+}
+
+@tag("speed")
+test "browser: a page without listeners pays nothing for the events" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///ev.html", r)
+        let p = page_rect(r)
+        // Three hundred clicks on a page without a listener: the machine
+        // stands built for none of them, and the clicks cost as they cost.
+        let t0 = std.sys.Clock.now()
+        for i in 0..300u64 {
+            click(mut b, r, p.x + 4 + 10 + (i % 3).to_i64(), p.y + 12, fs)
+        }
+        let took = std.sys.Clock.now() - t0
+        assert bloodos.events.Reg.active_count(b.ev) == 0
+        // The whole run stands under the bound a page of script would take.
+        assert took < 3000000000
+        let out = std.bytes.Bytes.new()
+        out.push_str("clicks us each: ")
+        out.push_u64(took / 300000)
+        out.push_str("\n")
+        try { std.sys.Fs.write("build/perf-events.txt", out.into_vec())? } catch { _ => {} }
+    }
+}
+
+test "browser: scripts stand listed in order and fetched only when they stand on" {
+    provide { std.sys.Host } {
+        let page = std.bytes.Bytes.new()
+        page.push_str("<!doctype html><body><p>text</p><script>var a = 1;</script><script src=\"a.js\"></script><script type=\"module\" src=\"b.js\" async></script><script type=\"weird\" src=\"c.js\"></script><script nomodule src=\"d.js\"></script>")
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/sc.html", page.to_str() ?? "")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///sc.html", r)
+        // Five scripts, in document order, with their kinds and flags.
+        assert b.scripts.len() == 5
+        assert b.scripts[0].kind == 0 && b.scripts[0].src.len() == 0
+        assert b.scripts[1].kind == 0 && b.scripts[1].src == "a.js"
+        assert b.scripts[2].kind == 1 && b.scripts[2].async
+        assert b.scripts[3].kind == 2
+        assert b.scripts[4].nomodule
+        // They stand off: nothing is fetched, and the page stands shown.
+        assert b.scripts_todo.len() == 0
+        assert take_script(mut b) == ""
+        assert b.page.items.len() > 0 || b.page.fields.len() > 0
+        // They stand on: the classic and the module come, and no other.
+        b.scripts_on = true
+        b.scripts_todo = scripts_todo(b)
+        assert b.scripts_todo.len() == 2
+        let first = take_script(mut b)
+        assert first.len() > 0
+        // The answer stands taken in: at most 64 files and 4 MB together.
+        let a = bloodos.online.Answer { ok: true, status: 200, ctype: "text/javascript", body: Vec.new(), url: first.clone(), certified: false }
+        for _ in 0..1024u64 { a.body.push(120) }
+        pic_answer(mut b, a, r)
+        assert b.script_bodies.len() == 1
+        assert b.script_srcs.len() == 1
+    }
+}
+
+@tag("speed")
+test "browser: a script in the way never keeps the page from showing" {
+    provide { std.sys.Host } {
+        let page = std.bytes.Bytes.new()
+        page.push_str("<!doctype html><body><form><input name=t value=v></form><div style=\"height:900px\">x</div>")
+        for i in 0..64u64 {
+            page.push_str("<script src=\"s${i}.js\"></script>")
+        }
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/slow.html", page.to_str() ?? "")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        b.scripts_on = true
+        let t0 = std.sys.Clock.now()
+        open(mut b, fs, "file:///slow.html", r)
+        let took = std.sys.Clock.now() - t0
+        // The page stands shown while the scripts are still on their way.
+        assert b.page.fields.len() == 1
+        assert b.scripts_todo.len() == 64
+        assert bloodos.browser.is_busy(b)
+        assert took < 3000000000
+    }
+}

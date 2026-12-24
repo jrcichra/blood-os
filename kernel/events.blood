@@ -1,0 +1,275 @@
+/// The events of a page, as the DOM standard puts them: a listener is a plain
+/// number the caller hands in (later: a script function), with type, capture,
+/// once and passive. The path -- capture, target, bubble -- stands fixed
+/// before the first listener runs, and the dispatch is a state machine that
+/// gives back "call listener N with this event" one at a time and goes on
+/// when asked, so the script may take long, remove nodes or add listeners in
+/// between. Nothing here traps and nothing here loops for ever.
+namespace bloodos.events
+
+/// The listener number that stands for refusing: a listener of it prevents
+/// the default action of its event, as a script that calls preventDefault
+/// would, until the engine, once joined, stands its own.
+pub const REFUSE: u64 = 18446744073709551615
+
+/// The phases of a dispatch: the capture comes down, the target stands, the
+/// bubble comes up.
+pub const CAP: u64 = 0
+pub const TGT: u64 = 1
+pub const BUB: u64 = 2
+
+/// One event on its way: its type, the node it stands for, the node the
+/// listener stands on now, the phase, and the fields the window fills in.
+pub struct Ev {
+    typ: str,
+    /// The node the event stands for: what the listener was added to.
+    target: u64,
+    /// The node the listener stands on now: the target itself in the target
+    /// phase, an ancestor in the two others.
+    current: u64,
+    phase: u64,
+    /// The point in the window, in pixels.
+    x: i64,
+    y: i64,
+    /// The key of a key event, its code, and the modifiers held: 1 shift,
+    /// 2 control, 4 alt, 8 meta.
+    key: str,
+    code: str,
+    mods: u64,
+    /// preventDefault was called: the default action stands refused.
+    canceled: bool,
+}
+
+/// One listener of the page: its type, the node it stands on with the
+/// generation of that node, the number the caller handed in, and the flags.
+pub struct Lis {
+    typ: str,
+    node: u64,
+    gen: u64,
+    listener: u64,
+    capture: bool,
+    once: bool,
+    passive: bool,
+    /// False when the listener was taken away: the number stands taken, not
+    /// given to another.
+    active: bool = true,
+}
+
+/// The listeners of a page, in the order they were added.
+pub struct Reg {
+    lis: Vec<Lis>,
+}
+
+pub fn Reg.new() -> Reg { Reg { lis: Vec.new() } }
+
+/// How many listeners the page holds.
+pub fn Reg.count(r: Reg) -> u64 { r.lis.len() }
+
+/// How many of them stand active: the taken-away ones stand out of the count.
+pub fn Reg.active_count(r: Reg) -> u64 {
+    let n = 0u64
+    for l in r.lis { if l.active { n += 1 } }
+    n
+}
+
+/// Adds a listener of type `typ` on the node `gen`-standing, with the number
+/// `listener` the caller hands in, and gives back its number. A listener past
+/// a bound is not added.
+pub const MAX_LIS: u64 = 4096
+pub fn Reg.add(mut r: Reg, typ: str, node: u64, gen: u64, listener: u64, capture: bool, once: bool, passive: bool) -> u64 {
+    if r.lis.len() >= MAX_LIS { return 0 }
+    // A taken-away number stands reused by a later add, so the numbers the
+    // dispatches snapshot keep naming the listener they were taken for.
+    let k = r.lis.len()
+    let i: u64 = 0
+    while i < k {
+        if !r.lis[i].active {
+            r.lis[i] = Lis { typ: typ.clone(), node, gen, listener, capture, once, passive }
+            return i
+        }
+        i += 1
+    }
+    r.lis.push(Lis { typ: typ.clone(), node, gen, listener, capture, once, passive })
+    r.lis.len() - 1
+}
+
+/// Takes a listener away by its number; a number already taken stands taken.
+pub fn Reg.remove(mut r: Reg, id: u64) {
+    if id >= r.lis.len() { return }
+    r.lis[id].active = false
+}
+
+/// The path of a dispatch: the ancestors of the target from the root down,
+/// the target itself, then the ancestors from the target up, and the
+/// listeners of each, snapshot as they stand now.
+pub struct Disp {
+    /// One entry per node on the path: the node and its phase.
+    path: Vec<(u64, u64)>,
+    /// The listeners of each entry, in the order they were added.
+    lis: Vec<Vec<u64>>,
+    /// The event on its way.
+    ev: Ev,
+    /// The entry being run, and the listener within it; -1 and 0 when the
+    /// dispatch stands done.
+    at: i64,
+    cur: i64,
+    li: u64,
+    /// The listeners of the page, read as the path was built.
+    reg: Reg,
+    /// stopPropagation and stopImmediatePropagation were called.
+    stopped: bool,
+    immediate: bool,
+    handed: bool,
+}
+
+/// Begins a dispatch of `typ` at the node `target`, whose ancestors walk up
+/// to the root: the path stands fixed here, before the first listener runs.
+pub fn begin(move r: Reg, doc: bloodos.dom.Doc, typ: str, target: u64, x: i64, y: i64, key: str, code: str, mods: u64) -> Disp {
+    let path: Vec<(u64, u64)> = Vec.new()
+    let lis: Vec<Vec<u64>> = Vec.new()
+    // The capture comes down: the ancestors from the root to the target.
+    let up: Vec<u64> = Vec.new()
+    let cur: i64 = doc.parent_of(target)
+    while cur > 0 {
+        let u = cur.to_u64()
+        up.push(u)
+        cur = doc.parent_of(u)
+    }
+    let k = up.len()
+    let j = k
+    while j > 0 {
+        j -= 1
+        path.push((up[j], CAP))
+        lis.push(capture_of(r, up[j], typ))
+    }
+    // The target stands, and the bubble comes up.
+    path.push((target, TGT))
+    lis.push(all_of(r, target, typ))
+    let j2: u64 = 0
+    while j2 < k {
+        path.push((up[j2], BUB))
+        lis.push(bubble_of(r, up[j2], typ))
+        j2 += 1
+    }
+    Disp {
+        path,
+        lis,
+        ev: Ev { typ: typ.clone(), target, current: target, phase: TGT, x, y, key: key.clone(), code: code.clone(), mods, canceled: false },
+        at: 0,
+        cur: -1,
+        li: 0,
+        reg: r,
+        stopped: false,
+        immediate: false,
+        handed: false,
+    }
+}
+
+/// The capture listeners of `n` for `typ`, in the order they were added.
+priv fn capture_of(r: Reg, n: u64, typ: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..r.lis.len() {
+        let l = r.lis[i]
+        if l.active && l.typ == typ && l.node == n && l.capture { out.push(i) }
+    }
+    out
+}
+
+/// Every listener of `n` for `typ`, in the order they were added.
+priv fn all_of(r: Reg, n: u64, typ: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..r.lis.len() {
+        let l = r.lis[i]
+        if l.active && l.typ == typ && l.node == n { out.push(i) }
+    }
+    out
+}
+
+/// The listeners of `n` for `typ` that do not capture, in order.
+priv fn bubble_of(r: Reg, n: u64, typ: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..r.lis.len() {
+        let l = r.lis[i]
+        if l.active && l.typ == typ && l.node == n && !l.capture { out.push(i) }
+    }
+    out
+}
+
+/// The listeners as the dispatch left them: a once-listener stands taken
+/// here, and the caller stands it taken in its own list with `sync_from`.
+pub fn Disp.reg(d: Disp) -> Reg { d.reg.clone() }
+
+/// Stands the taken-away listeners taken in `t`: a number the dispatch took
+/// out is out in `t` too, and the ones added on the way stand added.
+pub fn Reg.sync_from(mut t: Reg, from: Reg) {
+    // The list stands the same length: a listener added on the way is in
+    // `from` too, and the taken ones stand taken in both.
+    let n = std.num.max(t.lis.len(), from.lis.len())
+    let i: u64 = 0
+    while i < n {
+        if i >= t.lis.len() { break }
+        if i >= from.lis.len() { break }
+        if !from.lis[i].active { t.lis[i].active = false }
+        i += 1
+    }
+}
+
+/// True when the dispatch stands done: the path stood walked to the end.
+pub fn Disp.done(d: Disp) -> bool { d.at < 0 && d.cur < 0 }
+
+/// The event on its way, as it stands now.
+pub fn Disp.event(d: Disp) -> Ev { d.ev.clone() }
+
+/// Gives back the next listener to call with the event, one at a time, and
+/// goes on when asked: the machine skips the entries a stopPropagation
+/// cut away and the listeners a stopImmediatePropagation left, takes the
+/// once-listeners out as it hands them, and answers none when it stands
+/// done. The numbers it gives back are the numbers of the listeners.
+pub fn Disp.step(mut d: Disp) -> Option<u64> {
+    // An immediate stop stands the dispatch done after the listener it was
+    // called in, and none of the ones below it.
+    if d.immediate && d.handed { d.cur = -1; return .None }
+    loop {
+        // The entry being run: picked up from the path when none stands.
+        if d.cur < 0 {
+            if d.at < 0 { return .None }
+            if d.at.to_u64() >= d.path.len() { d.at = -1; return .None }
+            d.cur = d.at
+            d.at += 1
+            d.li = 0
+            let e = d.path[d.cur.to_u64()]
+            d.ev.current = e.0
+            d.ev.phase = e.1
+        }
+        // The listener within the entry, walking to the next one that stands.
+        let e = d.cur.to_u64()
+        let ls = d.lis[e]
+        if d.li >= ls.len() {
+            // The entry stands walked: a stop ends the dispatch here, and
+            // otherwise on to the next entry.
+            if d.immediate || d.stopped { d.cur = -1; return .None }
+            d.cur = -1
+            continue
+        }
+        let id = ls[d.li]
+        d.li += 1
+        if id >= d.reg.lis.len() { continue }
+        if !d.reg.lis[id].active { continue }
+        if d.reg.lis[id].once { d.reg.lis[id].active = false }
+        d.handed = true
+        return .Some(d.reg.lis[id].listener)
+    }
+}
+
+/// stopPropagation: the event stands no further, though the listeners of the
+/// node it stands on still come.
+pub fn Disp.stop_propagation(mut d: Disp) { d.stopped = true }
+
+/// stopImmediatePropagation: the dispatch stands done after this listener.
+pub fn Disp.stop_immediate(mut d: Disp) { d.immediate = true }
+
+/// preventDefault: the default action of the event stands refused.
+pub fn Disp.prevent_default(mut d: Disp) { d.ev.canceled = true }
+
+/// True when preventDefault was called.
+pub fn Disp.canceled(d: Disp) -> bool { d.ev.canceled }

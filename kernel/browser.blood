@@ -789,6 +789,30 @@ pub struct Browser {
     /// True when the page's document changed since the last layout: the next
     /// redraw lays it out once, and only then.
     dirty: bool = false,
+    /// The listeners of the page, by type and node.
+    ev: bloodos.events.Reg = bloodos.events.Reg.new(),
+    /// The node the cursor stands over, and the last one clicked: hover and
+    /// the double click stand judged by them.
+    hover: u64 = 0,
+    last_tgt: u64 = 0,
+    clicks: u64 = 0,
+    /// What the focused field held when the cursor went into it: a change
+    /// stands told when the value stands different at the going out.
+    fval0: str = "",
+    /// True when the page's scripts stand fetched and read: off for now.
+    scripts_on: bool = false,
+    /// The script elements of the page, in document order.
+    scripts: Vec<bloodos.html.ScriptRec> = Vec.new(),
+    /// The addresses of the external scripts fetched, and their text.
+    script_srcs: Vec<str> = Vec.new(),
+    script_bodies: Vec<str> = Vec.new(),
+    /// The addresses of the external scripts the page still needs.
+    scripts_todo: Vec<str> = Vec.new(),
+    /// True when what is on its way in is a script of the page.
+    script_fetch: bool = false,
+    /// True when the next event stands its default refused, as a script that
+    /// calls preventDefault would.
+    prevent_flag: bool = false,
     /// How many layouts the page has had, for the tests to count.
     laid: u64 = 0,
     /// Which option of each `<select>` the reader has chosen, by index into the
@@ -1094,6 +1118,20 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     reset_fields(mut b)
     b.focus = -1
     b.fcaret = 0
+    // The listeners and the cursor of the old page go with it, and the new
+    // page's scripts stand listed in document order.
+    b.ev = bloodos.events.Reg.new()
+    b.hover = 0
+    b.last_tgt = 0
+    b.clicks = 0
+    b.fval0 = ""
+    b.scripts = bloodos.html.scripts_of(b.pd.doc)
+    b.script_srcs = Vec.new()
+    b.script_bodies = Vec.new()
+    b.scripts_todo = scripts_todo(b)
+    // The page stands loaded: the document is ready, and then the page.
+    let _ = fire(mut b, "DOMContentLoaded", 0, 0, 0, "", "", 0)
+    let _ = fire(mut b, "load", 0, 0, 0, "", "", 0)
 }
 
 // ---------------------------------------------------------------- the scroll
@@ -1353,7 +1391,7 @@ pub fn is_pic(b: Browser) -> bool { b.pic }
 
 /// True when the window is waiting for something: a page, a picture, or one of
 /// either on its way in.
-pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 || b.stodo.len() > 0 }
+pub fn is_busy(b: Browser) -> bool { b.want.len() > 0 || b.todo.len() > 0 || b.stodo.len() > 0 || b.scripts_todo.len() > 0 }
 
 /// The address of the next style sheet the page needs, "" when it has them
 /// all. They come before the pictures: they say where everything stands. Their
@@ -1385,6 +1423,8 @@ pub fn take_sheet(mut b: Browser) -> str {
 pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     let sheet = take_sheet(mut b)
     if sheet.len() > 0 { return sheet }
+    let script = take_script(mut b)
+    if script.len() > 0 { return script }
     while b.todo.len() > 0 {
         let src = b.todo[0].clone()
         b.todo = b.todo.slice(1, b.todo.len())
@@ -1539,11 +1579,14 @@ pub fn pic_answer(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect)
     if b.sheet_fetch {
         b.sheet_fetch = false
         store_sheet(mut b, a, r)
+    } else if b.script_fetch {
+        b.script_fetch = false
+        store_script(mut b, a)
     } else {
         store_picture(mut b, a, r)
     }
     // The last fetch in: the status line goes back to what the page earned.
-    if b.todo.len() == 0 && b.stodo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
+    if b.todo.len() == 0 && b.stodo.len() == 0 && b.scripts_todo.len() == 0 && !b.loading { b.status = b.page_status.clone() }
 }
 
 /// Takes in one external style sheet: its text joins the page's, and the page
@@ -1564,6 +1607,67 @@ priv fn store_sheet(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rec
     b.scroll = scroll_for_mark(b, mark, r)
     // The sheet's own @imports may have shown up in the new layout.
     b.stodo = sheets_todo(b)
+}
+
+/// How many scripts a page fetches at most, and how many bytes together: the
+/// same bounds the style sheets keep, at four times their bytes.
+const SCRIPTS_MAX: u64 = 64
+const SCRIPT_BYTES_MAX: u64 = 4 * 1024 * 1024
+
+/// The addresses of the external scripts the page still needs, in document
+/// order: the classic and the module ones, and no nomodule, and only when
+/// scripts stand on.
+priv fn scripts_todo(b: Browser) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !b.scripts_on { return out }
+    for sc in b.scripts {
+        if out.len() >= SCRIPTS_MAX { break }
+        if sc.kind == 2 || sc.nomodule || sc.src.len() == 0 { continue }
+        let known = false
+        for s in b.script_srcs { if s == sc.src { known = true } }
+        if known { continue }
+        out.push(sc.src.clone())
+    }
+    out
+}
+
+/// The address of the next script the page needs, "" when it has them all.
+/// They come after the style sheets and before the pictures: they change what
+/// the page stands, not where.
+pub fn take_script(mut b: Browser) -> str {
+    while b.scripts_todo.len() > 0 {
+        let src = b.scripts_todo[0].clone()
+        b.scripts_todo = b.scripts_todo.slice(1, b.scripts_todo.len())
+        if src.trim().starts_with("data:") { continue }
+        let url = picture_url(b.url, src)
+        if url.len() == 0 { b.picskip.push(src.clone()); continue }
+        let known = false
+        for s in b.script_srcs { if s == url { known = true } }
+        if known { continue }
+        b.want = url.clone()
+        b.want_from = page_host_of(b)
+        b.pic = true
+        b.script_fetch = true
+        b.loading = true
+        b.status = "fetching a script"
+        return url
+    }
+    ""
+}
+
+/// Takes in one external script: its text stands for the engine to read once
+/// it is joined, and nothing runs yet. At most SCRIPTS_MAX files and
+/// SCRIPT_BYTES_MAX bytes for the whole page.
+priv fn store_script(mut b: Browser, a: bloodos.online.Answer) {
+    if !a.ok { return }
+    if b.script_srcs.len() >= SCRIPTS_MAX { return }
+    let text = std.text.from_utf8_slice(a.body) ?? ""
+    let total: u64 = 0
+    for t in b.script_bodies { total += t.len() }
+    if total + text.len() > SCRIPT_BYTES_MAX { return }
+    b.script_srcs.push(a.url.clone())
+    b.script_bodies.push(text)
+    // The text of the script stands read; the engine runs it once joined.
 }
 
 /// The work behind `pic_answer` and `inline_picture`: the bytes in, the pixels
@@ -1725,7 +1829,10 @@ pub fn open(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
 
 /// Lays the page out again for `r`, as a resize does, and keeps the scroll in
 /// range. The window's refit calls this once the faces have arrived.
-pub fn resize(mut b: Browser, r: bloodos.gfx.Rect) { relayout(mut b, r) }
+pub fn resize(mut b: Browser, r: bloodos.gfx.Rect) {
+    relayout(mut b, r)
+    let _ = fire(mut b, "resize", body_node(b), 0, 0, "", "", 0)
+}
 
 /// Re-lays the page out when the window's width changed, and keeps the scroll
 /// in range. The desktop calls this after a resize.
@@ -1733,18 +1840,36 @@ pub fn refit(mut b: Browser, r: bloodos.gfx.Rect) needs { bloodos.hw.Hw } {
     // The desktop refits every mapped window every frame, so this is where
     // the TrueType faces come in, once, and the page is laid out again.
     load_fonts(mut b)
-    if page_width(r) != b.laid_width { relayout(mut b, r) }
-    else { b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r)) }
+    if page_width(r) != b.laid_width {
+        relayout(mut b, r)
+        let _ = fire(mut b, "resize", body_node(b), 0, 0, "", "", 0)
+    } else { b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r)) }
 }
 
 /// Moves the scroll by `dy`, keeping it inside the page.
 priv fn scroll_step(mut b: Browser, r: bloodos.gfx.Rect, dy: i64) {
+    let was = b.scroll
     b.scroll = clamp_scroll(b.scroll + dy, b.page.height, view_height(r))
+    if b.scroll != was { let _ = fire(mut b, "scroll", body_node(b), 0, 0, "", "", 0) }
 }
 
 /// One key press. In the address bar: typing, backspace, Enter to go, Escape
 /// to cancel. Otherwise: the arrow keys and the page keys scroll the page.
 pub fn key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
+    // The key stands down before the page takes it and up after: a keydown
+    // the listeners refused stands nothing done, and still stands up.
+    let kt = if has_focus(b) { b.page.fields[b.focus.to_u64()].node } else { body_node(b) }
+    let (kk, kc) = key_names(k)
+    if !fire(mut b, "keydown", kt, 0, 0, kk, kc, 0) {
+        let _ = fire(mut b, "keyup", kt, 0, 0, kk, kc, 0)
+        return
+    }
+    key_default(mut b, k, r, fs)
+    let _ = fire(mut b, "keyup", kt, 0, 0, kk, kc, 0)
+}
+
+/// The keys as the page takes them, as it always did.
+priv fn key_default(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
     // A field of the page takes the keys while the cursor is in it.
     if has_focus(b) {
         field_key(mut b, k, r, fs)
@@ -1872,6 +1997,70 @@ priv fn scheme_of(url: str) -> str {
 
 /// One click at (x, y) in a window of rect `r`: the buttons, the address bar,
 /// a link under the pointer, or the scroll bar, which starts a drag.
+/// The node the body stands at, or the root: what the page events stand for
+/// when they have no node of their own.
+priv fn body_node(b: Browser) -> u64 {
+    let t = bloodos.dom.Doc.find_tags(b.pd.doc, "body")
+    if t.len() > 0 { return t[0] }
+    0
+}
+
+/// Runs one event on its way -- the machine to the end, for there is no
+/// script yet to pause it -- and answers whether the default action stands:
+/// a page without listeners stands answered true at no cost.
+priv fn fire(mut b: Browser, typ: str, target: u64, x: i64, y: i64, key: str, code: str, mods: u64) -> bool {
+    if bloodos.events.Reg.count(b.ev) == 0 { return true }
+    let d = bloodos.events.begin(b.ev.clone(), b.pd.doc, typ, target, x, y, key, code, mods)
+    loop {
+        match bloodos.events.Disp.step(mut d) {
+            // The number stands for a script function once the engine is
+            // joined; until then it stands for nothing at all, save the
+            // number that refuses the default action.
+            .Some(id) => { if id == bloodos.events.REFUSE { bloodos.events.Disp.prevent_default(mut d) } },
+            .None => break,
+        }
+    }
+    // A once-listener the dispatch took out stands taken in the page too.
+    bloodos.events.Reg.sync_from(mut b.ev, bloodos.events.Disp.reg(d))
+    // The simulation of a script that refuses: the next event stands its
+    // default refused, and only that one.
+    if b.prevent_flag { b.prevent_flag = false; return false }
+    !bloodos.events.Disp.canceled(d)
+}
+
+/// Stands the next event refused, as a script that calls preventDefault
+/// would: the engine, once joined, stands the refusal itself.
+pub fn prevent_next(mut b: Browser) { b.prevent_flag = true }
+
+/// Adds a listener of `typ` on the node (number, generation), with the number
+/// `listener` the caller hands in; a reference of the wrong generation adds
+/// nothing.
+pub fn add_listener(mut b: Browser, typ: str, node: u64, gen: u64, listener: u64, capture: bool, once: bool, passive: bool) -> u64 {
+    if !bloodos.dom.Doc.valid(b.pd.doc, node, gen) { return 0 }
+    bloodos.events.Reg.add(mut b.ev, typ, node, gen, listener, capture, once, passive)
+}
+
+/// The key and the code of a key press, as the event stands them.
+priv fn key_names(k: bloodos.keyboard.Key) -> (str, str) {
+    match k {
+        .Char(c) => { let t = std.bytes.Bytes.new(); t.push_byte(c); let s = t.to_str() ?? ""; (s.clone(), s) },
+        .Enter => ("Enter".clone(), "Enter".clone()),
+        .Backspace => ("Backspace".clone(), "Backspace".clone()),
+        .Tab => ("Tab".clone(), "Tab".clone()),
+        .Escape => ("Escape".clone(), "Escape".clone()),
+        .Down => ("ArrowDown".clone(), "ArrowDown".clone()),
+        .Up => ("ArrowUp".clone(), "ArrowUp".clone()),
+        .Left => ("ArrowLeft".clone(), "ArrowLeft".clone()),
+        .Right => ("ArrowRight".clone(), "ArrowRight".clone()),
+        .Home => ("Home".clone(), "Home".clone()),
+        .End => ("End".clone(), "End".clone()),
+        .PageDown => ("PageDown".clone(), "PageDown".clone()),
+        .PageUp => ("PageUp".clone(), "PageUp".clone()),
+        .Delete => ("Delete".clone(), "Delete".clone()),
+        _ => ("", ""),
+    }
+}
+
 pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs.Fs) {
     let h = hit(r, x, y)
     // Anything but the page takes the cursor out of a field of the page.
@@ -1918,6 +2107,23 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             let p = page_rect(r)
             let lx = x - (p.x + PAGE_PAD)
             let ly = y - p.y + b.scroll
+            // The mouse events on their way, and the default action after
+            // them, only when nobody refused it.
+            let tgt = bloodos.html.Page.node_at(b.page, lx, y - p.y, b.scroll)
+            if tgt != b.hover {
+                let old = b.hover
+                b.hover = tgt
+                if old > 0 { fire(mut b, "mouseout", old, lx, y - p.y, "", "", 0) }
+                if tgt > 0 { fire(mut b, "mouseover", tgt, lx, y - p.y, "", "", 0) }
+            }
+            fire(mut b, "mousedown", tgt, lx, y - p.y, "", "", 0)
+            fire(mut b, "mouseup", tgt, lx, y - p.y, "", "", 0)
+            let clicks = if tgt == b.last_tgt { b.clicks + 1 } else { 1 }
+            b.last_tgt = tgt
+            b.clicks = clicks
+            let ok = fire(mut b, "click", tgt, lx, y - p.y, "", "", 0)
+            if clicks == 2 { fire(mut b, "dblclick", tgt, lx, y - p.y, "", "", 0) }
+            if !ok { return }
             // A field of the page takes the cursor, a check box is ticked and a
             // button sends the form.
             let at = field_at(b.page, lx, ly, b.scroll)
@@ -2120,10 +2326,18 @@ priv fn focus_field(mut b: Browser, at: i64) {
     let fd = b.page.fields[at.to_u64()]
     if !fd.usable { b.focus = -1; b.focus_node = 18446744073709551615; b.fcaret = 0; return }
     let node = fd.node
+    let old = b.focus
+    if old >= 0 && old != at {
+        let on = b.page.fields[old.to_u64()].node
+        if b.vals[old.to_u64()] != b.fval0 { let _ = fire(mut b, "change", on, 0, 0, "", "", 0) }
+        let _ = fire(mut b, "blur", on, 0, 0, "", "", 0)
+    }
     b.focus = at
     b.focus_node = node
     b.fcaret = b.vals[at.to_u64()].len()
     note_field(mut b)
+    b.fval0 = b.vals[at.to_u64()].clone()
+    let _ = fire(mut b, "focus", node, 0, 0, "", "", 0)
 }
 
 /// The value of the focused field, or "".
@@ -2145,6 +2359,7 @@ priv fn type_in_field(mut b: Browser, c: u8) {
     b.vals[i] = out.to_str() ?? v
     b.fcaret += 1
     note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
 }
 
 /// Drops the character before the caret of the focused field, all of it when it
@@ -2161,6 +2376,7 @@ priv fn backspace_field(mut b: Browser) {
     b.vals[i] = out.to_str() ?? v
     b.fcaret = start
     note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
 }
 
 /// Drops the character under the caret of the focused field.
@@ -2176,6 +2392,7 @@ priv fn delete_field(mut b: Browser) {
     out.push_str(v[cut..v.len()].clone())
     b.vals[i] = out.to_str() ?? v
     note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
 }
 
 /// Moves the caret of the focused field one character, or to an end.
@@ -2274,6 +2491,12 @@ pub fn submit_form(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs) {
     submit_field(mut b, r, fs, -1)
 }
 
+/// The node the form `want` stands at, or the root.
+priv fn form_node(b: Browser, want: i64) -> u64 {
+    if want >= 0 && want.to_u64() < b.page.forms.len() { return b.page.forms[want.to_u64()].node }
+    0
+}
+
 /// Sends the form of the field `at`, which is the one a click on a button knew
 /// about; -1 means the form of the field the cursor is in, or the page's first.
 priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at: i64) {
@@ -2287,6 +2510,8 @@ priv fn submit_field(mut b: Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, at:
     }
     let url = form_url_of(b, want)
     if url.len() == 0 { b.status = "this form has nowhere to send"; return }
+    // The form stands sent only when nobody refused it.
+    if !fire(mut b, "submit", form_node(b, want.to_i64()), 0, 0, "", "", 0) { return }
     if form_has_password(b, want) && scheme_of(url) == "http" {
         b.status = "a password is only sent over https"
         return
@@ -2391,6 +2616,8 @@ priv fn tick_field(mut b: Browser, at: u64) {
         }
     }
     note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[at].node, 0, 0, "", "", 0)
+    let _ = fire(mut b, "change", b.page.fields[at].node, 0, 0, "", "", 0)
 }
 
 /// Moves the choice of the `<select>` at `at` by `step` options.
@@ -2403,6 +2630,7 @@ priv fn choose_option(mut b: Browser, at: u64, step: i64) {
     let where = if at_i < 0 { at_i + n.to_i64() } else { at_i }
     b.choice[at] = where.to_u64()
     note_field(mut b)
+    let _ = fire(mut b, "change", b.page.fields[at].node, 0, 0, "", "", 0)
 }
 
 /// Chooses the first option of the `<select>` at `at` that starts with `c`.
@@ -2413,6 +2641,7 @@ priv fn choose_letter(mut b: Browser, at: u64, c: u8) {
         if opts[i].0.len() > 0 && lower_byte(opts[i].0.byte(0)) == lower_byte(c) {
             b.choice[at] = i
             note_field(mut b)
+            let _ = fire(mut b, "change", b.page.fields[at].node, 0, 0, "", "", 0)
             return
         }
     }

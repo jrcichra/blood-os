@@ -317,7 +317,52 @@ pub struct Field {
 }
 
 /// One `<form>` of the page: where it sends and how.
-pub struct Form { action: str, method: str }
+pub struct Form { action: str, method: str, node: u64 = 0 }
+
+/// One script element of a page, in the order the page holds it.
+pub struct ScriptRec {
+    node: u64,
+    /// The text that stands inline, "" when the script stands at an address.
+    text: str,
+    /// The address of an external script, "" when it stands inline.
+    src: str,
+    /// 0 classic, 1 module, 2 other: ignored.
+    kind: u64,
+    async: bool,
+    defer: bool,
+    nomodule: bool,
+}
+
+/// The script elements of the document, in document order: the inline text or
+/// the address, the type, and the flags the standard reads.
+pub fn scripts_of(d: bloodos.dom.Doc) -> Vec<ScriptRec> {
+    let out: Vec<ScriptRec> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    while stack.len() > 0 && out.len() < 1024 {
+        let last = stack.len() - 1
+        let v = stack[last]
+        stack.truncate(last)
+        if v >= d.count() { continue }
+        if d.tag_of(v) == "script" {
+            let typ = d.attr(v, "type")
+            let kind = if typ == "module" { 1u64 } else if typ.len() == 0 || typ == "text/javascript" || typ == "classic" { 0 } else { 2 }
+            out.push(ScriptRec {
+                node: v,
+                text: if d.attr(v, "src").len() > 0 { "" } else { d.text_of(v) },
+                src: d.attr(v, "src"),
+                kind,
+                async: d.has_attr(v, "async"),
+                defer: d.has_attr(v, "defer"),
+                nomodule: d.has_attr(v, "nomodule"),
+            })
+        }
+        let ch = d.children_of(v)
+        let k = ch.len()
+        while k > 0 { k -= 1; stack.push(ch[k]) }
+    }
+    out
+}
 
 // Limits. Every loop and counter in this file stays under these, so nothing
 // runs away and every allocation is bounded by the input size.

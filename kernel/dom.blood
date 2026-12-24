@@ -8,8 +8,13 @@ namespace bloodos.dom
 /// How many nodes one document may hold, how deep they may nest, how many
 /// attributes one element may carry, and how long one text node may be.
 pub const MAX_NODES: u64 = 131000
-pub const MAX_DEPTH: u64 = 5000
+/// How deep nodes may nest: the parser stops at the same number, because
+/// layout and drawing recurse on a small kernel stack. One shared constant.
+pub const MAX_DEPTH: u64 = 512
 pub const MAX_ATTRS: u64 = 24
+/// How many detached numbers the free list holds: enough for the churn of a
+/// busy page, and no more, so removals never grow the document.
+pub const FREE_CAP: u64 = 65536
 pub const MAX_TEXT: u64 = 1048576
 
 /// What a node is.
@@ -31,6 +36,13 @@ pub struct Node {
     /// later creation to reuse its number, so a million additions and
     /// removals need no more memory.
     dead: bool = false,
+    /// The generation of the number: a number stands reused with a generation
+    /// of its own, so a reference of (number, generation) names the node it
+    /// was taken from and no other.
+    gen: u64 = 0,
+    /// How many references from outside hold the node: a held node and its
+    /// subtree are not reused, and can be put back into the page.
+    holds: u64 = 0,
 }
 
 /// A document: node 0 is the root element every top-level node hangs from.
@@ -175,8 +187,10 @@ pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
         let last = d.free.len() - 1
         let v = d.free[last]
         d.free.truncate(last)
-        if v >= d.nodes.len() || !d.nodes[v].dead { continue }
-        d.nodes[v] = Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "", dead: false }
+        // A number a reference holds stands reused for nothing else.
+        if v >= d.nodes.len() || !d.nodes[v].dead || d.nodes[v].holds > 0 { continue }
+        let gen = d.nodes[v].gen + 1
+        d.nodes[v] = Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "", dead: false, gen, holds: 0 }
         return v
     }
     if d.nodes.len() >= MAX_NODES { return 0 }
@@ -190,15 +204,71 @@ pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
         let last = d.free.len() - 1
         let v = d.free[last]
         d.free.truncate(last)
-        if v >= d.nodes.len() || !d.nodes[v].dead { continue }
+        if v >= d.nodes.len() || !d.nodes[v].dead || d.nodes[v].holds > 0 { continue }
+        let gen = d.nodes[v].gen + 1
         let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
-        d.nodes[v] = Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t, dead: false }
+        d.nodes[v] = Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t, dead: false, gen, holds: 0 }
         return v
     }
     if d.nodes.len() >= MAX_NODES { return 0 }
     let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
     d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t })
     d.nodes.len() - 1
+}
+
+/// The generation of the number `n`: 0 for a number never reused, and one
+/// more each time the number stands reused for another node.
+pub fn Doc.gen_of(d: Doc, n: u64) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    d.nodes[n].gen
+}
+
+/// True when (n, gen) stands a reference to a node of this document: the
+/// number stands in it and its generation stands the same.
+pub fn Doc.valid(d: Doc, n: u64, gen: u64) -> bool {
+    n < d.nodes.len() && d.nodes[n].gen == gen
+}
+
+/// Counts one more reference from outside on `n` and its whole subtree: a
+/// held node is not reused when it is removed, and can be put back into the
+/// page. A reference of the wrong generation holds nothing.
+pub fn Doc.hold(mut d: Doc, n: u64, gen: u64) -> bool {
+    if n >= d.nodes.len() || d.nodes[n].gen != gen { return false }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(n)
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let v = stack[last]
+        stack.truncate(last)
+        if v >= d.nodes.len() { continue }
+        d.nodes[v].holds += 1
+        let ch = d.nodes[v].children.view_of()
+        let k: u64 = 0
+        while k < ch.len() { stack.push(ch[k]); k += 1 }
+    }
+    true
+}
+
+/// Counts one reference from outside fewer: a node whose last reference goes
+/// and that stands detached waits in the free list for a creation to reuse.
+pub fn Doc.release(mut d: Doc, n: u64, gen: u64) -> bool {
+    if n >= d.nodes.len() || d.nodes[n].gen != gen { return false }
+    // A reference that was never held stands released already.
+    if d.nodes[n].holds == 0 { return false }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(n)
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let v = stack[last]
+        stack.truncate(last)
+        if v >= d.nodes.len() { continue }
+        if d.nodes[v].holds > 0 { d.nodes[v].holds -= 1 }
+        if d.nodes[v].dead && d.nodes[v].holds == 0 && d.free.len() < FREE_CAP { d.free.push(v) }
+        let ch = d.nodes[v].children.view_of()
+        let k: u64 = 0
+        while k < ch.len() { stack.push(ch[k]); k += 1 }
+    }
+    true
 }
 
 /// Detaches `n` and its whole subtree: they stand in the free list for a
@@ -222,7 +292,9 @@ priv fn detach(mut d: Doc, n: u64) {
         if v >= d.nodes.len() { continue }
         if d.nodes[v].dead { continue }
         d.nodes[v].dead = true
-        d.free.push(v)
+        // A number a reference holds is not for reuse; the list is capped
+        // so removals never grow the document.
+        if d.nodes[v].holds == 0 && d.free.len() < FREE_CAP { d.free.push(v) }
         let ch = d.nodes[v].children.view_of()
         let k: u64 = 0
         while k < ch.len() { stack.push(ch[k]); k += 1 }
