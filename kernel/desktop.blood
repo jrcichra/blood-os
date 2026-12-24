@@ -53,6 +53,7 @@ const KIND_PAGE: u64 = 2
 const KIND_PROGRAM: u64 = 3
 const KIND_BINARY: u64 = 4
 const KIND_FOLDER: u64 = 5
+const KIND_SOUND: u64 = 6
 
 /// What opening a file in the Files window asked for: go into a directory,
 /// open an app with a path, show a message, or go up a directory.
@@ -60,6 +61,7 @@ enum FileOpen {
     Dir(str),
     App(str, str),
     Say(str),
+    Sound(str),
     Up,
 }
 
@@ -265,6 +267,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         // follows the settings too.
         mouse.speed = bloodos.settings.SPEEDS[if sys.settings.mouse > 2 { 2 } else { sys.settings.mouse }]
         let (top_col, bot_col) = bloodos.settings.wallpaper_at(sys.settings.wallpaper)
+        bloodos.sound.tick(mut sys.snd)
         // Every packet in the ring counts: a press and a release that arrive
         // between two frames must still be a click.
         let moved = false
@@ -1098,7 +1101,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
         "Browser" => ("Browser", 720i64, 480i64),
         "Mines" => ("Mines", 680i64, 440i64),
         "Calculator" => ("Calculator", 300i64, 410i64),
-        "Settings" => ("Settings", 420i64, 220i64),
+        "Settings" => ("Settings", 420i64, 260i64),
         "System monitor" => ("System monitor", 440i64, 360i64),
         _ => ("About", 420i64, 260i64),
     }
@@ -1259,6 +1262,7 @@ priv fn file_kind(fs: bloodos.fs.Fs, path: str) -> u64 {
     let low = lower(path)
     if low.ends_with(".html") || low.ends_with(".htm") { return KIND_PAGE }
     if low.ends_with(".bas") { return KIND_PROGRAM }
+    if low.ends_with(".wav") { return KIND_SOUND }
     for b in data.view_of() {
         if b < 32 && b != 9 && b != 10 && b != 13 { return KIND_BINARY }
     }
@@ -1416,7 +1420,8 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                     match r {
                         .Some(.Dir(d)) => cd(mut s, mut sys, d),
                         .Some(.Up) => { if s.files.dir != "/" { cd(mut s, mut sys, parent_of(s.files.dir.clone())) } }
-                        .Some(.Say(m)) => s.files.msg = m,
+                        .Some(.Say(m)) => { s.files.msg = m; sys.err_sound() },
+                        .Some(.Sound(p)) => { if play_file_sound(mut sys, p) is .Some(t) { s.files.msg = t; sys.err_sound() } },
                         .Some(.App(app, p)) => { return .Some((app, p)) }
                         .None => {}
                     }
@@ -1577,7 +1582,7 @@ priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i6
                 t.prog = bloodos.basic.Basic.new_sliced()
                 push_text(mut t, "BASIC. BYE to leave.", cols)
             } else {
-                try { push_text(mut t, bloodos.shell.run_basic(sys.files.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+                try { push_text(mut t, sys.run_basic_file(sys.files.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
             }
         }
         "date" => push_text(mut t, bloodos.hw.now(), cols),
@@ -1838,7 +1843,7 @@ priv fn refresh_title(mut wm: bloodos.wm.WM, s: Slot) {
 
 /// What a click inside a window means for its app: the Editor's buttons, a Files
 /// row. Returns an app to open, if the click asked for one.
-priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64, x: i64, y: i64, tm: bloodos.type.Face) -> (Option<(str, str)>, bool) needs { bloodos.hw.Hw } {
+priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64, x: i64, y: i64, tm: bloodos.type.Face) -> (Option<(str, str)>, bool) needs { bloodos.hw.Hw, std.Unsafe } {
     let win = if bloodos.wm.WM.window(wm, id) is .Some(w) { w } else { return (.None, false) }
     let want_close = false
     let open: Option<(str, str)> = .None
@@ -1949,7 +1954,8 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             match r {
                 .Some(.Dir(d)) => cd(mut s, mut sys, d),
                 .Some(.Up) => { if s.files.dir != "/" { cd(mut s, mut sys, parent_of(s.files.dir.clone())) } }
-                .Some(.Say(m)) => s.files.msg = m,
+                .Some(.Say(m)) => { s.files.msg = m; sys.err_sound() },
+                .Some(.Sound(p)) => { if play_file_sound(mut sys, p) is .Some(t) { s.files.msg = t; sys.err_sound() } },
                 .Some(.App(app, p)) => open = .Some((app, p))
                 .None => {}
             }
@@ -1964,6 +1970,8 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             if bloodos.settings.click(b, s.set, x, y) is .Some(n) {
                 s.set = n
                 sys.settings = n
+                sys.snd.vol = n.volume
+                bloodos.sound.set_volume(mut sys.snd)
                 if bloodos.settings.Settings.save(mut sys.files, n) { let _ = touch_and_save(mut sys) }
             }
             break
@@ -2558,6 +2566,17 @@ priv fn del_yes(mut fi: Files, mut fs: bloodos.fs.Fs) {
     }
 }
 
+/// Plays a WAV from the Files window; the message it could not play, or none.
+priv fn play_file_sound(mut sys: bloodos.shell.System, path: str) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let got: (str, bool) = try { (sys.files.read(path)?, true) } catch { _ => ("", false) }
+    if !got.1 { return .Some("cannot read that file") }
+    let data = bloodos.fsbin.decode(got.0)
+    let w = match bloodos.sound.wav_parse(data.view_of()) { .Some(w) => w, .None => return .Some("not a playable WAV file") }
+    if !sys.sound_ready() { return .Some("no sound card") }
+    bloodos.sound.play(mut sys.snd, bloodos.sound.to_48k(w))
+    .None
+}
+
 /// What opening the selected row asks for.
 priv fn open_row(fi: Files, fs: bloodos.fs.Fs) -> Option<FileOpen> {
     open_row_at(fi, fs, fi.sel)
@@ -2576,6 +2595,7 @@ priv fn open_row_at(fi: Files, fs: bloodos.fs.Fs, row: u64) -> Option<FileOpen> 
             let kind = fi.kinds.get_cloned(row - up).unwrap_or(file_kind(fs, np))
             if kind == KIND_PICTURE { return .Some(.App("Pictures", np)) }
             if kind == KIND_PAGE { return .Some(.App("Browser", np)) }
+            if kind == KIND_SOUND { return .Some(.Sound(np)) }
             if kind == KIND_BINARY { return .Some(.Say("${e.name} is a binary file; nothing here opens it")) }
             .Some(.App("Editor", np))
         }
@@ -2741,6 +2761,7 @@ priv fn kind_word(k: u64) -> str {
     if k == KIND_PICTURE { "picture" }
     else if k == KIND_PAGE { "page" }
     else if k == KIND_PROGRAM { "program" }
+    else if k == KIND_SOUND { "sound" }
     else if k == KIND_BINARY { "binary" }
     else if k == KIND_FOLDER { "folder" }
     else { "text" }

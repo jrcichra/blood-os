@@ -51,6 +51,11 @@ pub struct Basic {
     slice_stmts: u64 = 0
     /// The length of `out` where the slice under way began.
     slice_out: u64 = 0
+    /// What a SOUND statement asked for: frequency in hertz and length in
+    /// milliseconds, zero when nothing was asked. BASIC never touches the
+    /// card; the caller of `enter` or `slice` makes the sound.
+    pub snd_freq: u64 = 0
+    pub snd_ms: u64 = 0
 }
 
 pub fn Basic.new() -> Basic {
@@ -227,6 +232,7 @@ fn Basic.direct(mut b: Basic, t: str) -> () {
     match kw {
         "PRINT" => b.print_stmt(rest, 0),
         "LET" => b.assign(rest, 0),
+        "SOUND" => b.sound_stmt(rest, 0),
         "IF" => b.if_stmt(rest, 0, true),
         "GOTO" => b.do_goto(rest, 0, true),
         "REM" => {},
@@ -267,6 +273,7 @@ fn kw_len(up: str) -> u64 {
     if has_kw(up, "GOSUB") { return 5 }
     if has_kw(up, "RETURN") { return 6 }
     if has_kw(up, "PRINT") { return 5 }
+    if has_kw(up, "SOUND") { return 5 }
     if has_kw(up, "NEXT") { return 4 }
     if has_kw(up, "GOTO") { return 4 }
     if has_kw(up, "LET") { return 3 }
@@ -318,6 +325,7 @@ fn Basic.exec_stmt(mut b: Basic, text: str, ln: u64) -> () {
     match kw {
         "PRINT" => b.print_stmt(rest, ln),
         "LET" => b.assign(rest, ln),
+        "SOUND" => b.sound_stmt(rest, ln),
         "IF" => b.if_stmt(rest, ln, false),
         "GOTO" => b.do_goto(rest, ln, false),
         "GOSUB" => b.gosub_stmt(rest, ln),
@@ -645,6 +653,34 @@ fn add_ovf(a: i64, b: i64) -> bool {
 }
 
 // ---- expression evaluation ----
+
+/// SOUND frequency, duration: remembers the request for the caller to play.
+fn Basic.sound_stmt(mut b: Basic, rest: str, ln: u64) -> () {
+    let cut = 0u64
+    let found = false
+    while cut < rest.len() {
+        if rest.byte(cut) == ',' { found = true; break }
+        cut += 1
+    }
+    if !found { b.err("SYNTAX ERROR", ln); return }
+    let freq = rest[0..cut].clone()
+    let ms = rest[cut + 1..rest.len()].clone()
+    let _ = try {
+        b.ex.s = freq
+        b.ex.i = 0
+        b.ex.d = 0
+        b.ex.skip()
+        let fv = b.eval_expr()?
+        b.ex.s = ms
+        b.ex.i = 0
+        b.ex.d = 0
+        b.ex.skip()
+        let dv = b.eval_expr()?
+        if fv < 20 || fv > 20000 || dv < 1 || dv > 10000 { fail BasicErr.Bad }
+        b.snd_freq = fv.to_u64()
+        b.snd_ms = dv.to_u64()
+    } catch { _ => b.err("SYNTAX ERROR", ln) }
+}
 
 fn Basic.eval_expr(mut b: Basic) -> i64 fails { BasicErr } {
     let v = b.eval_term()?

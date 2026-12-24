@@ -1,0 +1,518 @@
+/// Sound: an AC'97 card found by PCI, a WAV reader and a resampler, and the
+/// little state the shell and the desktop drive it with.
+///
+/// The card plays 48 kHz stereo 16-bit little endian, so every sound is
+/// resampled to that first: `wav_parse` reads a WAV file (8 or 16 bit, mono or
+/// stereo, 8 to 48 kHz) and refuses anything damaged, `to_48k` linearly
+/// interpolates to 48 kHz stereo, and `tone` makes a sine for `beep`.
+///
+/// The card moves sound through a ring of 32 buffer descriptors at the fixed
+/// address 0x60000, each pointing at a 3072-byte buffer: 512 ms of sound, so
+/// even a slow desktop frame cannot gap it. The driver only fills descriptors
+/// and moves the last-valid-index register; the card fetches the next
+/// descriptor when it has played the one before, so the ring is refilled from
+/// the main loop (`tick`) and nothing here ever waits: every wait loop below
+/// has a limit, and a card that does not answer leaves `present` false and
+/// every caller says so in one line and goes on.
+namespace bloodos.sound
+
+/// What the card plays at, and what every source is resampled to.
+pub const RATE: u64 = 48000
+
+// The ring: 32 descriptors of 8 bytes, then 32 buffers of 3072 bytes, at one
+// fixed address in conventional memory. Behind the end of the RAM there is no
+// memory at all - our stores vanish and the card's DMA reads nothing - so the
+// ring must be RAM this kernel owns, fixed and low the way nic.blood's rings
+// and the disk driver's buffer are. NOTES-sound.md lists every fixed low
+// address in use; 0x60000 to 0x80000 is the window nobody claims.
+const RING: u64 = 0x60000
+const NBD: u64 = 32
+const BD_BYTES: u64 = 3072
+const RING_SIZE: u64 = NBD * 8 + NBD * BD_BYTES
+
+// The codec (mixer) registers, reached as 16-bit words at the first I/O bar.
+const MIX_RESET: u64 = 0x00
+const MIX_MASTER: u64 = 0x02
+const MIX_PCM_OUT: u64 = 0x18
+const MIX_VENDOR1: u64 = 0x7C
+
+// The playback stream's bus-master registers inside the second I/O bar: the
+// streams sit 16 bytes apart, playback is the second one.
+const PO_BASE: u64 = 16
+const PO_BDBAR: u64 = PO_BASE + 0           // 32-bit: where the descriptors are
+const PO_CIV: u64 = PO_BASE + 4             // 8-bit: descriptor being played
+const PO_LVI: u64 = PO_BASE + 5             // 8-bit: last valid descriptor
+const PO_SR: u64 = PO_BASE + 6              // 16-bit: status, bit 0 = disabled
+const PO_PICB: u64 = PO_BASE + 8
+const PO_PIV: u64 = PO_BASE + 10             // 8-bit: next descriptor fetched
+const PO_CR: u64 = PO_BASE + 11             // 8-bit: control
+const GLOB_CNT: u64 = 0x2C                  // 32-bit: global control
+const GLOB_STA: u64 = 0x30                  // 32-bit: global status
+const GLOB_COLD: u64 = 2                    // bit 1: link out of cold reset
+const GS_S0CR: u64 = 0x100                  // bit 8: codec in slot 0 ready
+const CR_RR: u64 = 2                        // run reset
+const CR_RPBM: u64 = 1                      // run with the ring
+const SR_DCH: u64 = 1                       // status bit: the card is idle
+
+/// Everything the sound side remembers between calls. Pure data.
+pub struct State {
+    /// True once a card was found and programmed.
+    pub present: bool = false
+    /// The mixer's I/O base and the bus master's.
+    nam: u64 = 0
+    nabm: u64 = 0
+    /// True while a source is being played.
+    pub playing: bool = false
+    /// The sound being played: 48 kHz stereo 16-bit little endian.
+    src: Vec<u8> = Vec.new()
+    /// How far into `src` the ring has been filled.
+    pos: u64 = 0
+    /// The next descriptor to fill.
+    prod: u64 = 0
+    /// The volume in per cent, 0 to 100.
+    pub vol: u64 = 70
+    /// Where the ring lives in memory; init sets it to the fixed address.
+    ring: u64 = 0
+    /// The last time the card's pointer moved, in clock ticks: a starved
+    /// audio backend must not wedge the shell, so a second of no movement
+    /// ends the run.
+    last_move: u64 = 0
+    last_civ: u64 = 0
+    /// The tick the source ran out, 0 while sound is still being filled: a
+    /// dry run that never goes idle ends after three seconds too.
+    dry_from: u64 = 0
+}
+
+/// A parsed WAV file: the source samples as they were, still in their own
+/// rate, width and channel count.
+pub struct Wav {
+    pub rate: u64
+    pub channels: u64
+    pub bits: u64
+    pub frames: u64
+    pub data: Vec<u8>
+}
+
+// ---- the WAV reader ----------------------------------------------------------
+// Nothing in the file is trusted: every length is checked against what is left
+// before it is used, and anything odd ends in `.None` rather than a trap.
+
+priv fn u16_at(b: [u8], off: u64) -> Option<u64> {
+    if off + 2 > b.len() { .None } else { .Some(b[off].to_u64() | (b[off + 1].to_u64() << 8)) }
+}
+
+priv fn u32_at(b: [u8], off: u64) -> Option<u64> {
+    if off + 4 > b.len() { .None }
+    else { .Some(b[off].to_u64() | (b[off + 1].to_u64() << 8) | (b[off + 2].to_u64() << 16) | (b[off + 3].to_u64() << 24)) }
+}
+
+priv fn four(b: [u8], off: u64, s: str) -> bool {
+    if off + 4 > b.len() { return false }
+    for i in 0..4u64 { if b[off + i] != s.byte(i) { return false } }
+    true
+}
+
+/// Reads a WAV file: PCM only, 8 or 16 bits, one or two channels, 8 to 48 kHz.
+/// A damaged file - a short one, a wrong format, a chunk that runs past the
+/// end - is refused with `.None`.
+pub fn wav_parse(b: [u8]) -> Option<Wav> {
+    if b.len() < 12 { return .None }
+    if !four(b, 0, "RIFF") || !four(b, 8, "WAVE") { return .None }
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let bits: u64 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    let have_fmt = false
+    let have_data = false
+    let off = 12u64
+    let mut_off = off
+    while mut_off + 8 <= b.len() {
+        let size = match u32_at(b, mut_off + 4) { .Some(s) => s, .None => return .None }
+        // The chunk must fit in what is left of the file, or it is damaged.
+        if mut_off + 8 + size > b.len() { return .None }
+        let body = mut_off + 8
+        if four(b, mut_off, "fmt ") {
+            if size < 16 { return .None }
+            let fmt = match u16_at(b, body) { .Some(f) => f, .None => return .None }
+            if fmt != 1 { return .None }                       // PCM only
+            let ch = match u16_at(b, body + 2) { .Some(c) => c, .None => return .None }
+            if ch != 1 && ch != 2 { return .None }
+            let r = match u32_at(b, body + 4) { .Some(x) => x, .None => return .None }
+            if r < 8000 || r > 48000 { return .None }
+            let w = match u16_at(b, body + 14) { .Some(x) => x, .None => return .None }
+            if w != 8 && w != 16 { return .None }
+            rate = r
+            channels = ch
+            bits = w
+            have_fmt = true
+        }
+        if four(b, mut_off, "data") {
+            if size == 0 { return .None }
+            data_off = body
+            data_len = size
+            have_data = true
+        }
+        // Chunk data is padded to an even size; the padding is not part of it.
+        mut_off = body + size + (size & 1)
+    }
+    if !have_fmt || !have_data { return .None }
+    let per_frame = channels * (bits / 8)
+    let frames = data_len / per_frame
+    if frames == 0 { return .None }
+    let out = Vec.with_capacity<u8>(frames * per_frame)
+    for i in 0..(frames * per_frame) { out.push(b[data_off + i]) }
+    .Some(Wav { rate: rate, channels: channels, bits: bits, frames: frames, data: out })
+}
+
+/// One source sample as a signed 16-bit value.
+priv fn sample(w: Wav, frame: u64, chan: u64) -> i64 {
+    let per = w.channels * (w.bits / 8)
+    let at = frame * per + chan * (w.bits / 8)
+    if w.bits == 8 {
+        let v = if at < w.data.len() { w.data[at].to_i64() } else { 128 }
+        (v - 128) * 256
+    } else {
+        let lo = if at < w.data.len() { w.data[at].to_i64() } else { 0 }
+        let hi = if at + 1 < w.data.len() { w.data[at + 1].to_i64() } else { 0 }
+        let v = lo | (hi << 8)
+        if v >= 32768 { v - 65536 } else { v }
+    }
+}
+
+/// Resamples to 48 kHz stereo 16-bit little endian by linear interpolation.
+pub fn to_48k(w: Wav) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(0)
+    if w.frames == 0 || w.rate == 0 { return out }
+    let n_out = (w.frames * RATE) / w.rate
+    for o in 0..n_out {
+        let p = (o * w.rate) / RATE
+        let frac = ((o * w.rate) % RATE) * 32768 / RATE
+        for c in 0..w.channels {
+            let a = sample(w, p, c)
+            let b = if p + 1 < w.frames { sample(w, p + 1, c) } else { a }
+            let v = a + ((b - a) * frac.to_i64()) / 32768
+            let cl = std.num.clamp(v, -32768, 32767)
+            let u = if cl < 0 { cl + 65536 } else { cl }
+            out.push(u.to_u8())
+            out.push(((u >> 8) & 255).to_u8())
+        }
+        // Mono plays on both speakers.
+        if w.channels == 1 {
+            let lo = out.len() - 2
+            out.push(out[lo])
+            out.push(out[lo + 1])
+        }
+    }
+    out
+}
+
+// ---- the tone -------------------------------------------------------------------
+// A sine from the series around zero, in double precision: the tone needs no
+// table at boot and no maths the language does not have.
+
+/// sin(x) for x in [0, 2 pi), reduced to [-pi, pi] first.
+priv fn sin_f(x: f64) -> f64 {
+    let r = if x > 3.141592653589793 { x - 6.283185307179586 } else { x }
+    let x2 = r * r
+    r * (1.0 + x2 * (-0.16666666666666666 + x2 * (0.008333333333333333
+        + x2 * (-0.0001984126984126984 + x2 * 0.0000026077159471166))))
+}
+
+/// `ms` milliseconds of `freq` hertz as 48 kHz stereo 16-bit little endian.
+pub fn tone(freq: u64, ms: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(0)
+    if freq == 0 || ms == 0 { return out }
+    let n = (ms * RATE) / 1000
+    let two_pi = 6.283185307179586
+    let rate_f = RATE.to_f64()
+    for i in 0..n {
+        let t = (i * freq) % RATE
+        let s = sin_f((t.to_f64() * two_pi) / rate_f) * 0.75 * 32767.0
+        let v = s.to_i64()
+        let w16 = if v < 0 { v + 65536 } else { v }
+        out.push(w16.to_u8())
+        out.push(((w16 >> 8) & 255).to_u8())
+        out.push(w16.to_u8())
+        out.push(((w16 >> 8) & 255).to_u8())
+    }
+    out
+}
+
+/// `ms` milliseconds sweeping from `f0` to `f1` hertz, phase continuous: a
+/// rising sweep, so a lap played twice shows up as the rise happening twice.
+pub fn sweep(f0: u64, f1: u64, ms: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(0)
+    if ms == 0 || f0 == 0 { return out }
+    let n = (ms * RATE) / 1000
+    let two_pi = 6.283185307179586
+    let rate_f = RATE.to_f64()
+    let n_f = n.to_f64()
+    let f0f = f0.to_f64()
+    let f1f = f1.to_f64()
+    let ph = 0.0f64
+    let i = 0u64
+    while i < n {
+        let fr = f0f + (f1f - f0f) * ((i.to_f64() / n_f))
+        ph += (fr * two_pi) / rate_f
+        if ph >= two_pi { ph -= two_pi }
+        let v = (sin_f(ph) * 0.75 * 32767.0).to_i64()
+        let w16 = if v < 0 { v + 65536 } else { v }
+        out.push(w16.to_u8())
+        out.push(((w16 >> 8) & 255).to_u8())
+        out.push(w16.to_u8())
+        out.push(((w16 >> 8) & 255).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// The demo file the shell and the test play: 1.5 seconds of 440 Hz as an
+/// 8-bit mono 8 kHz WAV, so the reader and the resampler both get worked.
+pub fn demo_wav() -> Vec<u8> { demo_enc(tone(440, 1500)) }
+
+/// The 3-second demo file: a rising sweep, so a repeated lap shows in the
+/// recording as the rise happening twice.
+pub fn demo_rise() -> Vec<u8> { demo_enc(sweep(220, 880, 3000)) }
+
+/// Packs 48 kHz stereo 16-bit PCM into the demo shape: 8 kHz mono 8-bit.
+priv fn demo_enc(pcm: Vec<u8>) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(0)
+    // 8 kHz mono 8-bit: every sixth frame of the 48 kHz tone as one byte.
+    for i in 0..(pcm.len() / 24) {
+        let at = i * 24
+        if at + 1 >= pcm.len() { break }
+        let lo = pcm[at].to_i64()
+        let hi = pcm[at + 1].to_i64()
+        let v = if lo | (hi << 8) >= 32768 { lo | (hi << 8) - 65536 } else { lo | (hi << 8) }
+        data.push(std.num.clamp(128 + (v >> 8), 0, 255).to_u8())
+    }
+    let h = std.bytes.Bytes.with_capacity(44 + data.len())
+    h.push_byte('R'); h.push_byte('I'); h.push_byte('F'); h.push_byte('F')
+    h.push_u32_le((36 + data.len()).to_u32())
+    h.push_byte('W'); h.push_byte('A'); h.push_byte('V'); h.push_byte('E')
+    h.push_byte('f'); h.push_byte('m'); h.push_byte('t'); h.push_byte(' ')
+    h.push_u32_le(16)
+    h.push_u16_le(1)              // PCM
+    h.push_u16_le(1)              // mono
+    h.push_u32_le(8000)
+    h.push_u32_le(8000)           // byte rate
+    h.push_u16_le(1)              // block align
+    h.push_u16_le(8)              // bits
+    h.push_byte('d'); h.push_byte('a'); h.push_byte('t'); h.push_byte('a')
+    h.push_u32_le(data.len().to_u32())
+    h.push_bytes(data.view_of())
+    h.into_vec()
+}
+
+// ---- the card ------------------------------------------------------------------
+
+/// The mixer's port for a register offset.
+priv fn pmix(st: State, off: u64) -> u16 { (st.nam + off).to_u16() }
+/// The bus master's port for a register offset.
+priv fn pbm(st: State, off: u64) -> u16 { (st.nabm + off).to_u16() }
+
+/// Finds the card, resets the codec and programs the volumes. True when a card
+/// answers; false leaves every caller to say so and go on.
+pub fn init(mut st: State) -> bool needs { bloodos.hw.Hw } {
+    st.present = false
+    st.playing = false
+    // The ring is fixed conventional memory nobody else claims, below the
+    // network card's buffers' neighbours and the disk's; never behind the end
+    // of the RAM, never in the ACPI area or the BIOS extended data area.
+    st.ring = RING
+    let slot = bloodos.hw.pci_find(0x24158086)
+    if slot is .None { return false }
+    let s = slot.unwrap_or(0)
+    let nam = (bloodos.hw.pci_read(s, 0x10) & 0xFFFFFFFC).to_u64()
+    let nabm = (bloodos.hw.pci_read(s, 0x14) & 0xFFFFFFFC).to_u64()
+    if nam == 0 || nabm == 0 { return false }
+    st.nam = nam
+    st.nabm = nabm
+    // The command register's I/O bit (the card lives on ports) and bus master
+    // bit (without it the card's DMA reads come back empty).
+    bloodos.hw.pci_write(s, 4, bloodos.hw.pci_read(s, 4) | 5)
+    // Reset the codec, take the link out of cold reset, and wait for the
+    // codec-ready bit in the global status register - not for a vendor number
+    // that only one card answers with. At most a thousand polls.
+    bloodos.hw.Hw.outw(pmix(st, MIX_RESET), 0)
+    let gc = bloodos.hw.Hw.inl((st.nabm + GLOB_CNT).to_u16())
+    bloodos.hw.Hw.outl((st.nabm + GLOB_CNT).to_u16(), gc | GLOB_COLD.to_u32())
+    let tries = 0u64
+    loop {
+        if bloodos.hw.Hw.inl((st.nabm + GLOB_STA).to_u16()) & GS_S0CR.to_u32() != 0 { break }
+        tries += 1
+        if tries > 1000 { return false }
+        bloodos.hw.sleep(1)
+    }
+    // Volumes up, and the ring handed to the card.
+    st.vol = std.num.clamp(st.vol, 0, 100)
+    // Present first: set_volume does nothing without a card, and the card
+    // comes out of its reset muted.
+    st.present = true
+    set_volume(mut st)
+    true
+}
+
+/// Writes the volume into the mixer's two registers: bit 15 mutes, and the
+/// volume fields count down, so a fuller volume is a smaller field.
+pub fn set_volume(mut st: State) -> () needs { bloodos.hw.Hw } {
+    if !st.present { return }
+    let v = std.num.clamp(st.vol, 0, 100)
+    let m = 63 - (v * 63) / 100
+    let p = 31 - (v * 31) / 100
+    bloodos.hw.Hw.outw(pmix(st, MIX_MASTER), ((m << 8) | m).to_u16())
+    bloodos.hw.Hw.outw(pmix(st, MIX_PCM_OUT), ((p << 8) | p).to_u16())
+}
+
+/// Starts `src` playing: the ring is filled as a batch and handed over.
+pub fn play(mut st: State, move src: Vec<u8>) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    stop(mut st)
+    if !st.present || src.len() == 0 { return }
+    st.src = src
+    st.pos = 0
+    st.prod = 0
+    st.last_civ = 0
+    st.last_move = bloodos.hw.Hw.ticks()
+    st.dry_from = 0
+    // Stop any old run, then start the ring: descriptors and buffers are fixed
+    // memory, so the card only needs their addresses.
+    bloodos.hw.Hw.outb(pbm(st, PO_CR), CR_RR.to_u8())
+    bloodos.hw.Hw.outl((st.nabm + PO_BDBAR).to_u16(), st.ring.to_u32())
+    // The card is not running yet, so nothing is in flight: fill the whole
+    // ring now. The safe window of fill_ring is for a running card only; a
+    // descriptor the card fetches before it is filled is an empty descriptor,
+    // and an empty one ends the run early.
+    fill_all(mut st)
+    if st.prod == 0 { return }
+    set_lvi(mut st)
+    bloodos.hw.Hw.outb(pbm(st, PO_CR), CR_RPBM.to_u8())
+    st.playing = true
+}
+
+/// Fills descriptors until the source is out or the ring is full, with no
+/// window: only for a card that is not running, so nothing is in flight.
+priv fn fill_all(mut st: State) -> () needs { bloodos.hw.Hw } {
+    let guard = 0u64
+    while guard < NBD {
+        if st.pos >= st.src.len() { break }
+        let _ = fill_one(mut st)
+        guard += 1
+    }
+}
+
+/// Writes the last valid index: the end of the ring while a lap remains, the
+/// last filled descriptor once the source is out.
+priv fn set_lvi(mut st: State) -> () needs { bloodos.hw.Hw } {
+    let lvi = if st.pos >= st.src.len() {
+        (st.prod - 1) % NBD
+    } else if st.prod >= NBD {
+        NBD - 1
+    } else {
+        st.prod - 1
+    }
+    bloodos.hw.Hw.outb(pbm(st, PO_LVI), lvi.to_u8())
+}
+
+/// Stops the card and forgets the source.
+pub fn stop(mut st: State) -> () needs { bloodos.hw.Hw } {
+    if st.present { bloodos.hw.Hw.outb(pbm(st, PO_CR), 0) }
+    st.playing = false
+    st.src = Vec.new()
+    st.pos = 0
+    st.prod = 0
+}
+
+/// Fills one descriptor and moves the source cursor on.
+priv fn fill_one(mut st: State) -> u64 needs { bloodos.hw.Hw } {
+    let bd = st.prod % NBD
+    let at = bd * BD_BYTES
+    let left = st.src.len() - st.pos
+    // Whole 4-byte groups go into the buffer. A tail of one to three bytes
+    // cannot, so it is counted as played and dropped: `pos` must still reach
+    // the end or the run would never finish.
+    let take = std.num.min(left, BD_BYTES) & 0xFFFF_FFFC
+    if take == 0 {
+        st.pos = st.src.len()
+        return 0
+    }
+    // The descriptor and the buffer are reached with the machine's own 32-bit
+    // accesses, the same ones every driver in this kernel uses.
+    bloodos.hw.Hw.store(st.ring + bd * 8, (st.ring + NBD * 8 + at).to_u32())
+    bloodos.hw.Hw.store(st.ring + bd * 8 + 4, (take / 2).to_u32())
+    for g in 0..(take / 4) {
+        let at4 = (st.pos + g * 4)
+        let word = st.src[at4].to_u64() | (st.src[at4 + 1].to_u64() << 8)
+            | (st.src[at4 + 2].to_u64() << 16) | (st.src[at4 + 3].to_u64() << 24)
+        bloodos.hw.Hw.store(st.ring + NBD * 8 + at + g * 4, word.to_u32())
+    }
+    st.pos += take
+    if left < BD_BYTES { st.pos = st.src.len() }
+    st.prod += 1
+    take
+}
+
+/// Fills the ring ahead of the card, never touching the two descriptors it is
+/// working on: the one being played and the one already fetched. The last
+/// valid index stays at the end of the ring while there is source left.
+priv fn fill_ring(mut st: State) -> () needs { bloodos.hw.Hw } {
+    let civ = bloodos.hw.Hw.inb(pbm(st, PO_CIV)).to_u64()
+    let guard = 0u64
+    while guard < NBD {
+        if st.pos >= st.src.len() { break }
+        // Only the descriptor being played is off limits: the one the card
+        // fetches next holds the previous lap, already played, so filling it
+        // with the next lap's descriptor is both safe and required.
+        let off = (st.prod + NBD - civ) % NBD
+        if off == 0 { break }
+        let take = fill_one(mut st)
+        if take == 0 { break }
+        guard += 1
+    }
+    // The source is out: the card plays what is filled and then goes idle.
+    if st.pos >= st.src.len() { set_lvi(mut st) }
+}
+
+/// Refills the ring from the main loop, never waiting, and ends the run when
+/// the card has played everything and gone idle.
+pub fn tick(mut st: State) -> () needs { bloodos.hw.Hw } {
+    if !st.playing { return }
+    // The idle bit is looked at before anything is filled: writing the last
+    // valid index while the card is idle takes it out of idle, so the refill
+    // must not write the index before this check has run.
+    if bloodos.hw.Hw.inw(pbm(st, PO_SR)).to_u64() & SR_DCH != 0 {
+        // The stream ends when the card reaches the last valid index, so a
+        // source longer than the ring is played one lap at a time. Filling
+        // the next lap and writing the index again takes the card out of
+        // idle and on to it, and the sound goes on without a hole; once the
+        // source is out the card is stopped and stays silent.
+        if st.pos < st.src.len() {
+            // The card sits idle at the end of a lap: the descriptors of the
+            // next lap are already in the ring, the ones the card has not
+            // reached, so taking it out of idle now goes on without a hole.
+            set_lvi(mut st)
+            return
+        }
+        stop(mut st)
+        return
+    }
+    fill_ring(mut st)
+    let civ = bloodos.hw.Hw.inb(pbm(st, PO_CIV)).to_u64()
+    let now = bloodos.hw.Hw.ticks()
+    if civ != st.last_civ { st.last_civ = civ; st.last_move = now }
+    // A card whose pointer has stood still for a second is not going to play:
+    // end the run rather than wedge the shell behind it.
+    if now - st.last_move > 100 { stop(mut st); return }
+    if st.pos >= st.src.len() {
+        if st.dry_from == 0 { st.dry_from = now }
+        if now - st.dry_from > 300 { stop(mut st) }
+    } else {
+        st.dry_from = 0
+    }
+}
+
+/// One short low beep for errors, when the desktop asks for one.
+pub fn err_beep(mut st: State) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if !st.present { return }
+    play(mut st, tone(220, 120))
+}

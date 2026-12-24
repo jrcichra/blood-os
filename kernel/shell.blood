@@ -23,6 +23,9 @@ pub struct System {
     /// clears both.
     force: bool = false
     force_cmd: str = ""
+    /// The sound card, and whether it has already been looked for.
+    snd: bloodos.sound.State = bloodos.sound.State {}
+    snd_tried: bool = false
 }
 
 const HELP: str = """
@@ -34,6 +37,8 @@ const HELP: str = """
   desktop                                windowed desktop, mouse and menu
   net  ping HOST  get URL [FILE]         network: addresses, ping, fetch
   echo TEXT  clear  date  uptime  mem  cpu
+  beep                                 one 440 Hz tone
+  play FILE.wav                        play a WAV file (Escape stops)
   sync                                   write the files to disk now
   format                                 take a foreign or damaged disk over
   crash  reboot  off
@@ -133,6 +138,12 @@ pub fn demo_files() -> bloodos.fs.Fs {
         f.mkdir("/demo")?
         f.write("/demo/primes.bas", PRIMES)?
         f.write("/demo/unicode.html", UNICODE_PAGE)?
+        // A short tone and a 3-second rising sweep as 8-bit mono 8 kHz WAVs,
+        // for `play` and the test.
+        f.write("/tone.wav", bloodos.fsbin.encode(bloodos.sound.demo_wav().view_of()))?
+        f.write("/rise.wav", bloodos.fsbin.encode(bloodos.sound.demo_rise().view_of()))?
+        // A three-second tone as a BASIC program, for the desktop test.
+        f.write("/snd.bas", "SOUND 440,3000")?
         // A small landscape drawn by code, for the Pictures window to open.
         let pic = demo_picture()
         f.write("/demo/view.png", bloodos.fsbin.encode(bloodos.png_out.encode(160, 120, pic.view_of()).view_of()))?
@@ -245,6 +256,34 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
         line = next
     }
     line
+}
+
+/// The sound card, looked for once: true when there is one to play through.
+pub fn System.sound_ready(mut sys: System) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    if sys.snd_tried { return sys.snd.present }
+    sys.snd_tried = true
+    bloodos.sound.init(mut sys.snd)
+}
+
+/// The short error beep, when the settings ask for one.
+pub fn System.err_sound(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if !sys.settings.err_sound { return }
+    let _ = sound_ready(mut sys)
+    bloodos.sound.err_beep(mut sys.snd)
+}
+
+/// Plays `src` to the end, or until Escape: the ring is refilled while waiting.
+pub fn System.play_sound(mut sys: System, move src: Vec<u8>) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if !sound_ready(mut sys) {
+        sys.screen.color(.Yellow, "no sound card\n")
+        return
+    }
+    bloodos.sound.play(mut sys.snd, src)
+    while sys.snd.playing {
+        if bloodos.keyboard.Keyboard.cancel_wait(mut sys.keys) { bloodos.sound.stop(mut sys.snd); return }
+        bloodos.sound.tick(mut sys.snd)
+        bloodos.hw.sleep(10)
+    }
 }
 
 /// Opens the card on first use; false when the machine has no e1000.
@@ -396,6 +435,32 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             }
             if bloodos.edit.edit(mut sys, path, old) is .Some(text) { sys.files.write(path, text)?; sys.dirty = true }
         }
+        "beep" => {
+            let f = 440u64
+            let d = 500u64
+            if rest.trim().len() > 0 {
+                let n: Option<u64> = try { .Some(std.num.parse_u64(rest.trim())?) } catch { _ => .None }
+                if n is .Some(x) && x >= 20 && x <= 20000 { f = x }
+            }
+            sys.play_sound(bloodos.sound.tone(f, d))
+        }
+        "vol" => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(rest.trim())?) } catch { _ => .None }
+            if n is .Some(x) && x <= 100 {
+                sys.snd.vol = x
+                bloodos.sound.set_volume(mut sys.snd)
+                sys.screen.color(.LightGreen, "volume ${x}\n")
+            } else {
+                sys.screen.color(.LightRed, "vol: want a number from 0 to 100\n")
+            }
+        }
+        "play" => {
+            let got: (str, bool) = try { (sys.files.read(path)?, true) } catch { _ => ("", false) }
+            if !got.1 { sys.screen.color(.LightRed, "play: no such file: $path\n"); return }
+            let data = bloodos.fsbin.decode(got.0)
+            let w = match bloodos.sound.wav_parse(data.view_of()) { .Some(w) => w, .None => { sys.screen.color(.LightRed, "play: not a playable WAV file\n"); return } }
+            sys.play_sound(bloodos.sound.to_48k(w))
+        }
         "sync" => {
             match sys.disk.status {
                 .NoDisk => sys.screen.color(.Yellow, "sync: no disk\n")
@@ -422,7 +487,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                 sys.screen.color(.Yellow, "format: cancelled\n")
             }
         }
-        "basic" => if rest.len() == 0 { sys.basic() } else { let t = sys.files.read(path)?; sys.screen.print(run_basic(t)) }
+        "basic" => if rest.len() == 0 { sys.basic() } else { let t = sys.files.read(path)?; sys.screen.print(sys.run_basic_file(t)) }
         "snake" => { let n = bloodos.snake.play(mut sys); sys.screen.println("You scored $n.") }
         "desktop" => bloodos.desktop.desktop(mut sys),
         "net" => {
@@ -530,6 +595,24 @@ pub fn run_basic(text: str) -> str {
     b.enter("RUN")
 }
 
+/// Runs a BASIC program and makes the sound its SOUND statement asked for:
+/// run_basic only remembers the request, someone has to play it.
+pub fn System.run_basic_file(mut sys: System, text: str) -> str needs { bloodos.hw.Hw, std.Unsafe } {
+    let b = bloodos.basic.Basic.new()
+    for line in text.lines() { if line.trim().len() > 0 { let _ = b.enter(line) } }
+    let out = b.enter("RUN")
+    if b.snd_freq != 0 {
+        let f = b.snd_freq
+        let d = b.snd_ms
+        b.snd_freq = 0
+        b.snd_ms = 0
+        if !sys.sound_ready() { return "$out\nno sound card" }
+        sys.play_sound(bloodos.sound.tone(f, d))
+        return out
+    }
+    out
+}
+
 priv fn System.basic(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     sys.screen.println("BASIC. RUN, LIST, NEW, or BYE to leave.")
     let b = bloodos.basic.Basic.new()
@@ -538,6 +621,21 @@ priv fn System.basic(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } 
         let line = sys.read_line()
         if line.trim() == "bye" || line.trim() == "BYE" { return }
         sys.screen.print(b.enter(line))
+        // A SOUND statement only asks; the shell makes the sound, and waits
+        // for it unless Escape stops it.
+        while b.snd_freq != 0 {
+            let f = b.snd_freq
+            let d = b.snd_ms
+            b.snd_freq = 0
+            b.snd_ms = 0
+            if !sys.sound_ready() { sys.screen.color(.Yellow, "no sound card\n"); break }
+            bloodos.sound.play(mut sys.snd, bloodos.sound.tone(f, d))
+            while sys.snd.playing {
+                if bloodos.keyboard.Keyboard.cancel_wait(mut sys.keys) { bloodos.sound.stop(mut sys.snd); break }
+                bloodos.sound.tick(mut sys.snd)
+                bloodos.hw.sleep(10)
+            }
+        }
     }
 }
 

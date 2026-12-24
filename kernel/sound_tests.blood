@@ -1,0 +1,167 @@
+/// Tests for the WAV reader, the resampler and the tone generator: the good
+/// files, the damaged ones, and five thousand damaged ones.
+namespace bloodos.sound
+
+/// A small valid WAV: `rate` hertz, `channels` channels, `bits` bits per
+/// sample, `frames` frames of a ramp, so the bytes are not all zero.
+priv fn make_wav(rate: u64, channels: u64, bits: u64, frames: u64) -> Vec<u8> {
+    let per = channels * (bits / 8)
+    let data = Vec.with_capacity<u8>(frames * per)
+    for i in 0..(frames * per) { data.push((i % 251).to_u8()) }
+    let h = std.bytes.Bytes.with_capacity(44 + data.len())
+    h.push_byte('R'); h.push_byte('I'); h.push_byte('F'); h.push_byte('F')
+    h.push_u32_le((36 + data.len()).to_u32())
+    h.push_byte('W'); h.push_byte('A'); h.push_byte('V'); h.push_byte('E')
+    h.push_byte('f'); h.push_byte('m'); h.push_byte('t'); h.push_byte(' ')
+    h.push_u32_le(16)
+    h.push_u16_le(1)
+    h.push_u16_le(channels.to_u16())
+    h.push_u32_le(rate.to_u32())
+    h.push_u32_le((rate * per).to_u32())
+    h.push_u16_le(per.to_u16())
+    h.push_u16_le(bits.to_u16())
+    h.push_byte('d'); h.push_byte('a'); h.push_byte('t'); h.push_byte('a')
+    h.push_u32_le(data.len().to_u32())
+    h.push_bytes(data.view_of())
+    h.into_vec()
+}
+
+/// The same file with four bytes of `tag` where the identifier should be.
+priv fn swap_id(good: Vec<u8>, at: u64, tag: str) -> Vec<u8> {
+    let h = std.bytes.Bytes.with_capacity(good.len())
+    h.push_bytes(good[0..at])
+    h.push_str(tag)
+    h.push_bytes(good[at + 4..good.len()])
+    h.into_vec()
+}
+
+/// The file or a sentinel, so a refused file fails the assertions that follow.
+priv fn ok_wav(move o: Option<Wav>) -> Wav {
+    o.unwrap_or(Wav { rate: 0, channels: 0, bits: 0, frames: 0, data: Vec.new() })
+}
+
+/// One xorshift step, for the fuzz below.
+priv fn step(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+test "a good 16-bit mono file reads back" {
+    let w = ok_wav(wav_parse(make_wav(44100, 1, 16, 100)))
+    assert w.rate == 44100
+    assert w.channels == 1
+    assert w.bits == 16
+    assert w.frames == 100
+    assert w.data.len() == 200
+}
+
+test "a good 8-bit stereo file reads back" {
+    let w = ok_wav(wav_parse(make_wav(8000, 2, 8, 50)))
+    assert w.rate == 8000
+    assert w.channels == 2
+    assert w.bits == 8
+    assert w.frames == 50
+}
+
+test "damaged files are refused" {
+    assert wav_parse(Vec.new<u8>()).is_none()
+    let good = make_wav(44100, 1, 16, 100)
+    assert wav_parse(good.slice(0, 11)).is_none()                    // header cut short
+    assert wav_parse(swap_id(good.clone(), 0, "XXXX").view_of()).is_none()   // not RIFF
+    assert wav_parse(swap_id(good.clone(), 8, "NOISE").view_of()).is_none()  // not WAVE
+    let b = good.clone()
+    b[20] = 7                                                        // format 7, not PCM
+    assert wav_parse(b.view_of()).is_none()
+    let b = good.clone()
+    b[22] = 3                                                        // three channels
+    assert wav_parse(b.view_of()).is_none()
+    let b = good.clone()
+    b[24] = 0xD0; b[25] = 0x07                                       // 2000 hertz
+    assert wav_parse(b.view_of()).is_none()
+    let b = good.clone()
+    b[34] = 24                                                       // 24 bits
+    assert wav_parse(b.view_of()).is_none()
+    let b = good.clone()
+    for i in 0..b.len() { b[i] = 0 }                                 // all zero: no chunks
+    assert wav_parse(b.view_of()).is_none()
+    let b = good.clone()
+    b[40] = 0; b[41] = 0                                              // data chunk size zero
+    assert wav_parse(b.view_of()).is_none()
+}
+
+test "the resampler keeps the rate and the shape" {
+    // 1000 frames at 8000 hertz mono: 6000 stereo frames out at 48000.
+    let w = ok_wav(wav_parse(make_wav(8000, 1, 16, 1000)))
+    let out = to_48k(w)
+    assert out.len() == 6000 * 4
+    // The ramp is not silence: some byte of the result is not zero.
+    let live = false
+    for i in 0..out.len() { if out[i] != 0 { live = true } }
+    assert live
+    // A 44100 hertz stereo file also resamples, to the right length.
+    let w = ok_wav(wav_parse(make_wav(44100, 2, 16, 441)))
+    assert to_48k(w).len() == 480 * 4
+}
+
+test "the tone has the right length" {
+    assert tone(440, 500).len() == 24000 * 4
+    assert tone(440, 1000).len() == 48000 * 4
+    assert tone(0, 100).len() == 0
+    assert tone(440, 0).len() == 0
+    // And the samples stay inside 16 bits, and are not silence.
+    let t = tone(440, 100)
+    let live = false
+    for i in 0..(t.len() / 2) {
+        let lo = t[i * 2].to_i64()
+        let hi = t[i * 2 + 1].to_i64()
+        let v = if lo | (hi << 8) >= 32768 { lo | (hi << 8) - 65536 } else { lo | (hi << 8) }
+        assert v >= -32768 && v <= 32767
+        if v != 0 { live = true }
+    }
+    assert live
+}
+
+test "the demo file parses and resamples" {
+    let w = ok_wav(wav_parse(demo_wav().view_of()))
+    assert w.rate == 8000
+    assert w.channels == 1
+    assert w.bits == 8
+    assert w.frames == 12000
+    assert to_48k(w).len() == 72000 * 4
+}
+
+test "five thousand damaged files neither trap nor invent" {
+    let seed = 0x123456789abcdef
+    let good = make_wav(22050, 2, 16, 2000)
+    let n = good.len()
+    for i in 0..5000u64 {
+        let b = good.clone()
+        let mut_state = seed
+        let hits: u64 = 1 + (mut_state / 7) % 8
+        for _ in 0..hits {
+            let at = (mut_state / 13) % n
+            b[at] = ((mut_state / 31) % 256).to_u8()
+            mut_state = step(mut_state)
+        }
+        let r = wav_parse(b.view_of())
+        if r is .Some(w) {
+            assert w.rate >= 8000 && w.rate <= 48000
+            assert w.channels == 1 || w.channels == 2
+            assert w.bits == 8 || w.bits == 16
+            assert w.frames > 0
+            let out = to_48k(w)
+            assert out.len() % 4 == 0
+        }
+        seed = step(seed)
+    }
+}
+test "a BASIC SOUND line remembers the request for the caller to play" {
+    let b = bloodos.basic.Basic.new()
+    let _ = b.enter("SOUND 440,3000")
+    assert b.snd_freq == 440
+    assert b.snd_ms == 3000
+    let b2 = bloodos.basic.Basic.new()
+    let _ = b2.enter("SOUND 1,3000")
+    assert b2.snd_freq == 0
+}

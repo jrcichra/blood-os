@@ -32,6 +32,10 @@ pub struct Settings {
     pub clock24: bool = true,
     /// The time zone offset in hours, -12 to 14.
     pub tz: i64 = 0,
+    /// The sound volume in per cent, 0 to 100.
+    pub volume: u64 = 70,
+    /// True for the short error beep; off unless chosen.
+    pub err_sound: bool = false,
 }
 
 /// The defaults: what a missing or damaged file means.
@@ -78,6 +82,11 @@ pub fn Settings.from_text(text: str) -> Settings {
         let n = parse_i64_ok(v)
         if n is .Some(x) { s.tz = std.num.clamp(x, -12, 14) }
     }
+    if field(text, "volume") is .Some(v) {
+        let n = parse_u64_ok(v)
+        if n is .Some(x) { s.volume = std.num.clamp(x, 0, 100) }
+    }
+    if field(text, "errsound") is .Some(v) { s.err_sound = v == "1" }
     s
 }
 
@@ -97,7 +106,8 @@ priv fn parse_i64_ok(s: str) -> Option<i64> {
 /// The settings as text: one `key=value` line each.
 pub fn Settings.to_text(s: Settings) -> str {
     let clock = if s.clock24 { "24" } else { "12" }
-    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\n"
+    let errs = if s.err_sound { "1" } else { "0" }
+    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\n"
 }
 
 /// Reads the settings from the file system: a missing or unreadable file means
@@ -123,6 +133,23 @@ const UI: u64 = 14
 
 /// The height of one control row.
 pub const ROW: i64 = 36
+
+/// The volume's minus and plus keys in row 4.
+pub fn vol_minus_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 4)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + 90, y: r.y + 1, w: 32, h: r.h - 2 }
+}
+
+pub fn vol_plus_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 4)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + 126, y: r.y + 1, w: 32, h: r.h - 2 }
+}
+
+/// The error-sound Off and On buttons in row 5.
+pub fn err_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 5)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 64, y: r.y + 1, w: 60, h: r.h - 2 }
+}
 
 /// The control row `i`: 0 wallpaper, 1 mouse speed, 2 clock, 3 time zone.
 pub fn row_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
@@ -175,6 +202,10 @@ pub fn click(b: bloodos.gfx.Rect, s: Settings, x: i64, y: i64) -> Option<Setting
     if clock_rect(b, 1).contains(x, y) { return .Some(Settings { clock24: true, ..s }) }
     if tz_minus_rect(b).contains(x, y) { return .Some(Settings { tz: std.num.clamp(s.tz - 1, -12, 14), ..s }) }
     if tz_plus_rect(b).contains(x, y) { return .Some(Settings { tz: std.num.clamp(s.tz + 1, -12, 14), ..s }) }
+    if vol_minus_rect(b).contains(x, y) { return .Some(Settings { volume: std.num.clamp(s.volume - 10, 0, 100), ..s }) }
+    if vol_plus_rect(b).contains(x, y) { return .Some(Settings { volume: std.num.clamp(s.volume + 10, 0, 100), ..s }) }
+    if err_rect(b, 0).contains(x, y) { return .Some(Settings { err_sound: false, ..s }) }
+    if err_rect(b, 1).contains(x, y) { return .Some(Settings { err_sound: true, ..s }) }
     .None
 }
 
@@ -183,8 +214,8 @@ priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64()
 
 /// The settings window: the four rows of controls, the chosen one marked.
 pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, s: Settings) {
-    let labels: [str; 4] = ["Wallpaper", "Mouse speed", "Clock", "Time zone"]
-    for i in 0..4u64 {
+    let labels: [str; 6] = ["Wallpaper", "Mouse speed", "Clock", "Time zone", "Volume", "Error sound"]
+    for i in 0..6u64 {
         let r = row_rect(b, i)
         let _ = bloodos.type.draw(mut c, mut tf, r.x, ui_base(r.y, r.h), labels[i], UI, 0x97909Fu32, b)
     }
@@ -222,4 +253,22 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
     let off = if s.tz == 0 { "UTC" } else if s.tz > 0 { "UTC+${s.tz}" } else { "UTC${s.tz}" }
     let r = row_rect(b, 3)
     let _ = bloodos.type.draw(mut c, mut tf, r.x + LABEL_W + 44, ui_base(r.y, r.h), off, UI, 0xDCD6E2u32, b)
+    // The volume: minus, the per cent, plus.
+    let vminus = vol_minus_rect(b)
+    c.round(vminus, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, vminus.x + 12, ui_base(vminus.y, vminus.h), "-", UI, 0xDCD6E2u32, b)
+    let vplus = vol_plus_rect(b)
+    c.round(vplus, 3, 0x241C28u32)
+    let _ = bloodos.type.draw(mut c, mut tf, vplus.x + 11, ui_base(vplus.y, vplus.h), "+", UI, 0xDCD6E2u32, b)
+    let r4 = row_rect(b, 4)
+    let _ = bloodos.type.draw(mut c, mut tf, r4.x + LABEL_W + 8, ui_base(r4.y, r4.h), "${s.volume}%", UI, 0xDCD6E2u32, b)
+    // The error sound: Off and On, the chosen one lit.
+    let elabels: [str; 2] = ["Off", "On"]
+    for i in 0..2u64 {
+        let r = err_rect(b, i)
+        let on = (i == 0 && !s.err_sound) || (i == 1 && s.err_sound)
+        c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = bloodos.type.fit(tf, elabels[i], UI, r.w - 8)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, UI).to_i64()) / 2, ui_base(r.y, r.h), lab, UI, 0xDCD6E2u32, b)
+    }
 }
