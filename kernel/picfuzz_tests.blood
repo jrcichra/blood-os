@@ -93,8 +93,8 @@ priv fn gif_solid() -> Vec<u8> {
     b
 }
 
-/// One damaged copy of `src`: bits flipped, cut short, or spliced with random
-/// bytes, by `kind`.
+/// One damaged copy of `src`: bits flipped, cut short, spliced with random
+/// bytes, or lightly altered (1 to 4 bytes), by `kind`.
 priv fn damage(mut s: u64, src: [u8], kind: u64) -> Vec<u8> {
     let n = src.len()
     let v: Vec<u8> = Vec.new()
@@ -121,7 +121,7 @@ priv fn damage(mut s: u64, src: [u8], kind: u64) -> Vec<u8> {
         let cut = next(mut s, n + 1)
         let i: u64 = 0
         while i < cut { v.push(src[i]); i += 1 }
-    } else {
+    } else if kind == 2 {
         // spliced: a prefix, random bytes, then a suffix of the original
         let cut = next(mut s, n + 1)
         let i: u64 = 0
@@ -132,6 +132,18 @@ priv fn damage(mut s: u64, src: [u8], kind: u64) -> Vec<u8> {
         let from = next(mut s, n + 1)
         i = from
         while i < n { v.push(src[i]); i += 1 }
+    } else {
+        // light: a full copy of src with 1 to 4 of its bytes altered
+        let i: u64 = 0
+        while i < n { v.push(src[i]); i += 1 }
+        let flips = 1 + next(mut s, 4)
+        let k: u64 = 0
+        while k < flips && n > 0 {
+            let pos = next(mut s, n)
+            let bit = 1u64 << next(mut s, 8)
+            v[pos] = v[pos] ^ bit.to_u8()
+            k += 1
+        }
     }
     v
 }
@@ -140,10 +152,13 @@ priv fn damage(mut s: u64, src: [u8], kind: u64) -> Vec<u8> {
 priv fn fuzz_webp(mut s: u64, rounds: u64) {
     let a = webp_sample()
     let b = pal_sample()
+    let c = ps_lossy()
+    let e = ps_alpha()
     let i: u64 = 0
     while i < rounds {
-        let src = if next(mut s, 2) == 0 { a.view_of() } else { b.view_of() }
-        let kind = next(mut s, 3)
+        let which = next(mut s, 4)
+        let src = if which == 0 { a.view_of() } else if which == 1 { b.view_of() } else if which == 2 { c.view_of() } else { e.view_of() }
+        let kind = next(mut s, 4)
         let d = damage(mut s, src, kind)
         let _need = bloodos.webp.need_of(d.view_of())
         match bloodos.webp.decode(d) {

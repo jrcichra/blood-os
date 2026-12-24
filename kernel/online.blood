@@ -70,12 +70,13 @@ priv enum PicStage {
     Failed
 }
 
-/// A batch of picture GETs pipelined over one connection: up to
-/// PICS_IN_FLIGHT requests are on the wire at once and the answers come back in
-/// order, so a page with twenty small pictures does not wait for twenty round
-/// trips. A server that cannot pipeline is noticed after one batch and the
-/// later ones go one at a time over the kept connection, which is still far
-/// quicker than twenty handshakes.
+/// A batch of picture GETs over one connection: PICS_IN_FLIGHT of them at a
+/// time on the wire, so that a far server costs fewer round trips (one at a time
+/// is only quicker with a server next door), the answers coming back in order over
+/// the kept connection, so a page with twenty small pictures does not pay for
+/// twenty handshakes. A server that closes after every answer is noticed when
+/// the connection dies and the batch goes on over a fresh one, one GET at a
+/// time, which is still quicker than twenty handshakes.
 priv struct Pics {
     active: bool = false
     stage: PicStage = .Idle
@@ -1040,6 +1041,7 @@ pub fn Online.begin_pics(mut o: Online, move urls: Vec<str>) -> Vec<str> needs {
     o.pics.last_reusable = false
     o.pics.tls12_tried = false
     o.pics.restarts = 0
+    o.pics.no_pipeline = false
     o.pics.reason = ""
     o.pics.https = thttps
     o.pics.host = thost.clone()
@@ -1131,18 +1133,31 @@ priv fn Online.pics_end(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe }
     o.pics.stage = .Done
 }
 
-/// A connection that died before any answer came is retried once, one request
-/// at a time over a fresh connection; after that the batch fails and its
-/// pictures come back as failures.
+/// A connection that died with pictures still wanting answers is retried over
+/// a fresh connection, one request at a time: a server that closes after every
+/// answer (HTTP/1.0) still gets them all, a batch at a time. The answers that
+/// did arrive stand; what was not answered goes back in its order. After many
+/// restarts the batch fails and its pictures come back as failures.
 priv fn Online.pics_dead_retry(mut o: Online, reason: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if o.pics.raw.len() == 0 && o.pics.next_ans == 0 && o.pics.restarts < 1 && o.pics.todo.len() + o.pics.inflight.len() > 0 {
+    let left = o.pics.todo.len() + (o.pics.inflight.len() - o.pics.next_ans)
+    if left > 0 && o.pics.restarts < 32 {
         o.pics.restarts = o.pics.restarts + 1
         o.pics.no_pipeline = true
-        // Nothing was answered: all of them again, in their order.
-        let again = std.mem.replace<Vec<str>>(mut o.pics.inflight, Vec.new())
+        // what was not answered goes back, in its order, after the rest
+        let again: Vec<str> = Vec.new()
+        let k = o.pics.next_ans
+        while k < o.pics.inflight.len() {
+            let u: str = o.pics.inflight[k].clone()
+            again.push(u)
+            k += 1
+        }
         for u in o.pics.todo { again.push(u.clone()) }
         o.pics.todo = again
+        o.pics.inflight = Vec.new()
         o.pics.next_ans = 0
+        // half of an answer that never came whole is not worth keeping
+        o.pics.raw = Vec.new()
+        o.pics.parser = bloodos.http.Parser.new()
         let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
         wipe(move old)
         if o.pics.id != 0 { o.net.forget(o.pics.id) }
@@ -1292,6 +1307,7 @@ priv fn Online.pics_unseal(mut o: Online, bytes: [u8], mut plain: std.bytes.Byte
 /// that is whole is delivered in order.
 priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let cap = if o.pics.no_pipeline { 1u64 } else { PICS_IN_FLIGHT }
+    let plain: Vec<u8> = Vec.new()
     while o.pics.inflight.len() - o.pics.next_ans < cap && o.pics.todo.len() > 0 {
         let url: str = o.pics.todo[0].clone()
         o.pics.todo = o.pics.todo.slice(1, o.pics.todo.len())
@@ -1313,10 +1329,15 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
                 .None => {},
             }
         } else {
-            o.net.send(o.pics.id, req.view_of(), o.now_ms())
+            // the GETs of one turn ride a single segment: the card and the
+            // machine's path answer one burst faster than four
+            let batch = std.bytes.Bytes.new()
+            batch.push_bytes(req.view_of())
+            plain.push_bytes(batch.view_of())
         }
         o.pics.inflight.push(url)
     }
+    if plain.len() > 0 { o.net.send(o.pics.id, plain.view_of(), o.now_ms()) }
     let got = o.net.recv(o.pics.id)
     let dead = o.net.state(o.pics.id) is .PeerClosed | .Closed | .Failed
     let data = std.bytes.Bytes.new()

@@ -756,6 +756,9 @@ pub struct Browser {
     sizes: Vec<(str, u64, u64)> = Vec.new(),
     /// The pixels decoded for this page, so its budget is kept.
     decoded: u64 = 0,
+    /// The bytes the page's moving pictures keep between frames; the page's
+    /// animations share one budget and one that does not fit stands still.
+    anim_bytes: u64 = 0,
     /// The longest pause a picture has taken, in microseconds, and the source
     /// that took it.
     pause_us: u64 = 0,
@@ -872,10 +875,14 @@ priv fn load_fonts(mut b: Browser) -> () needs { bloodos.hw.Hw } {
     }
 }
 
-/// One picture of the page on screen: where it came from and what it is.
+/// One picture of the page on screen: where it came from and what it is. A
+/// GIF that moves keeps its animation, so the page can run it frame by frame.
 pub struct Pic {
     src: str,
     img: bloodos.image.Image,
+    anim: bloodos.gif.Anim = bloodos.gif.anim_empty(),
+    anim_on: bool = false,
+    anim_at: u64 = 0,
 }
 
 /// A browser with nothing loaded yet.
@@ -901,9 +908,13 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd) }
     b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone())
     // The budget stands over what the page rasterized itself and over the
-    // pictures the window holds, counted together.
+    // pictures the window holds, counted together: a picture the layout shows
+    // small costs the box it is shown at, not the size it was decoded at.
     let used = b.page.px
-    for p in b.pics { used += p.img.width * p.img.height }
+    for p in b.pics {
+        let (bw, bh) = picture_box(b, p.src)
+        used += if bw > 0 && bh > 0 { bw * bh } else { p.img.width * p.img.height }
+    }
     b.decoded = used
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
@@ -1108,6 +1119,7 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.sheet_srcs = Vec.new()
     b.stodo = Vec.new()
     b.decoded = 0
+    b.anim_bytes = 0
     b.pause_us = 0
     b.pause_src = ""
     b.reported = false
@@ -1195,6 +1207,10 @@ const PIC_BYTES_MAX: u64 = 4 * 1024 * 1024
 /// The most pixels one page keeps rasterized or decoded: 8 MiB of them at
 /// four bytes each, the inline svgs and masks of the page included.
 const PIC_PIXELS_MAX: u64 = bloodos.html.PX_BUDGET
+/// What every moving picture of a page may keep together: canvases, the frame
+/// each disposes back to, and their bytes. One that does not fit stays on its
+/// first frame, so a page of big GIFs cannot eat the machine.
+const ANIM_BYTES_MAX: u64 = 24 * 1024 * 1024
 
 /// Decodes picture bytes. The format is found in the bytes and never in the
 /// name: PNG and JPEG are decoded, and anything else is refused, so the page
@@ -1347,7 +1363,9 @@ priv fn sheets_todo(b: Browser) -> Vec<str> {
 priv fn picture_box(b: Browser, src: str) -> (u64, u64) {
     for im in b.page.images {
         if im.mode == 1 { continue }
-        if same_picture(im.src, src) { return (im.w.to_u64(), im.h.to_u64()) }
+        // the longer address first, as same_picture wants it: the page lists
+        // sources as written and the window keeps the resolved ones
+        if same_picture(src, im.src) { return (im.w.to_u64(), im.h.to_u64()) }
     }
     (0, 0)
 }
@@ -1682,18 +1700,41 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
     }
     if img.width == 0 || img.height == 0 { return }
     let px = img.width * img.height
-    if px > PIC_PIXELS_MAX || px > PIC_PIXELS_MAX - b.decoded { return }
-    b.decoded += px
+    // The pixels that stay are the ones the layout shows: a picture scaled to
+    // a small box costs the box, not the full size it was decoded at, so a
+    // page of big GIFs shown small still fits the page's budget.
+    let (bw, bh) = picture_box(b, src)
+    let held = if bw > 0 && bh > 0 { bw * bh } else { px }
+    if px > 16 * 1024 * 1024 || b.decoded >= PIC_PIXELS_MAX || held > PIC_PIXELS_MAX - b.decoded { return }
+    b.decoded += held
     let iw = img.width
     let ih = img.height
-    b.pics.push(Pic { src: src.clone(), img: img })
+    // A GIF of more than one frame keeps its animation, so the page moves it,
+    // as long as the page's share of the animation budget has room for the
+    // whole canvas and the frame it disposes back to.
+    let anim0 = bloodos.gif.anim_empty()
+    let anim_on0 = false
+    let est = px * 8 + a.body.len()
+    if bloodos.gif.is_gif(a.body.view_of()) && est <= ANIM_BYTES_MAX - b.anim_bytes {
+        match bloodos.gif.anim_new(a.body.clone()) {
+            .Ok(an) => {
+                if bloodos.gif.anim_frames(an) > 1 { anim0 = an; anim_on0 = true; b.anim_bytes += est }
+            }
+            .Err(_) => ()
+        }
+    }
+    b.pics.push(Pic { src: src.clone(), img: img, anim: anim0, anim_on: anim_on0, anim_at: 0 })
     b.sizes.push((src.clone(), iw, ih))
     // The page is laid out again with the real size, and the scroll stays on
-    // the text the reader was looking at.
-    let mark = top_mark(b, r)
-    relayout(mut b, r)
+    // the text the reader was looking at. A picture the layout already gave a
+    // box of its own (the width and height the page asked for) needs no new
+    // layout: its box stands as it is, and the batch stays quick.
+    if picture_box(b, src).0 == 0 {
+        let mark = top_mark(b, r)
+        relayout(mut b, r)
+        b.scroll = scroll_for_mark(b, mark, r)
+    }
     scale_pictures(mut b, r)
-    b.scroll = scroll_for_mark(b, mark, r)
 }
 
 /// Scales every picture that arrived to the size the layout gave it, so the
@@ -1714,6 +1755,55 @@ priv fn scale_pictures(mut b: Browser, r: bloodos.gfx.Rect) {
 /// An empty picture, to leave in place of one that is moved out.
 priv fn empty_picture() -> bloodos.image.Image {
     bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() }
+}
+
+/// Advances the page's moving GIFs whose frame is due and whose picture is on
+/// screen; one scrolled out of view waits for its turn. `now` is the tick count
+/// and `view_h` the viewport's height in pixels. True when a picture changed,
+/// so the window must be redrawn. Each frame is decoded on its own and scaled
+/// to the box the layout gave it; none of them are all kept.
+pub fn tick_anim(mut b: Browser, now: u64, view_h: i64, shown: bool) -> bool {
+    // A minimised window stands still: no frame is decoded for it at all.
+    if !shown { return false }
+    let top = b.scroll
+    let changed = false
+    let t0 = std.perf.now_ns()
+    let i = 0u64
+    while i < b.pics.len() {
+        if b.pics[i].anim_on && now >= b.pics[i].anim_at {
+            let src = b.pics[i].src.clone()
+            let vis = false
+            let k = 0u64
+            while k < b.page.images.len() {
+                let im = b.page.images[k]
+                if im.mode != 1 && same_picture(src, im.src) {
+                    if im.y + im.h > top && im.y < top + view_h { vis = true }
+                    break
+                }
+                k += 1
+            }
+            if vis {
+                let cont = bloodos.gif.anim_next(mut b.pics[i].anim)
+                let canvas = bloodos.gif.anim_image(b.pics[i].anim)
+                let bw = b.pics[i].img.width
+                let bh = b.pics[i].img.height
+                let scaled = bloodos.image.scale(canvas, bw, bh)
+                match scaled {
+                    .Ok(s) => b.pics[i].img = s,
+                    .Err(_) => b.pics[i].img = canvas,
+                }
+                let d = bloodos.gif.anim_delay(b.pics[i].anim)
+                b.pics[i].anim_at = now + d / 10
+                if !cont { b.pics[i].anim_on = false }
+                changed = true
+                // At most four milliseconds of decoding one turn of the desktop
+                // loop; the pictures still due wait for the next turn.
+                if std.perf.now_ns() > t0 + 4000000 { break }
+            }
+        }
+        i += 1
+    }
+    changed
 }
 
 /// What the reader sees at the top of the page: the text of the first line and
@@ -3334,7 +3424,6 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
     c.round(th, 3, THUMB)
 }
 
-/// The status line.
 priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
     let s = status_rect(r)
     if s.h <= 0 || b.status.len() == 0 { return }

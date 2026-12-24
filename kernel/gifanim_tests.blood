@@ -1,0 +1,77 @@
+namespace bloodos.gif
+
+/// The driver half of test/gifanim.sh: for every animated GIF in build/gifanim
+/// it decodes the picture one frame at a time and compares each coalesced frame
+/// with the RGBA ImageMagick wrote for it. It passes when the corpus is not
+/// there, so it never fails a machine that has not run the script.
+priv fn cmp_frame(img: bloodos.image.Image, rgba: [u8]) -> u64 {
+    let npix = img.width * img.height
+    if npix * 4 != rgba.len() { return 1 }
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < npix {
+        let r = rgba[(i * 4)].to_u64()
+        let g = rgba[(i * 4 + 1)].to_u64()
+        let b = rgba[(i * 4 + 2)].to_u64()
+        let a = rgba[(i * 4 + 3)].to_u64()
+        let want = ((a << 24) | (r << 16) | (g << 8) | b).to_u32()
+        if img.pixels[i] != want { bad += 1 }
+        i += 1
+    }
+    bad
+}
+
+/// `n` as the two digits magick's %02d writes.
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { return "0$n" }
+    "$n"
+}
+
+/// Decodes every frame of `data` and returns how many pixels differ from the
+/// coalesced references in `dir` under the stem `stem`, or 1 when it will not
+/// decode or a reference is missing.
+priv fn check_anim(move data: Vec<u8>, dir: str, stem: str) -> u64 needs { std.sys.Fs } {
+    let anim = anim_new(data)
+    match anim {
+        .Ok(a) => {
+            let nf = anim_frames(a)
+            let bad: u64 = 0
+            let fi: u64 = 0
+            while fi < nf {
+                let img = anim_image(a)
+                let fnum = two_digits(fi)
+                let rgba = try { std.sys.Fs.read("$dir/$stem.co.$fnum.rgba")? } catch { _ => Vec.new() }
+                if rgba.len() == 0 { return bad + 1 }
+                bad += cmp_frame(img, rgba.view_of())
+                fi += 1
+                if fi < nf { anim_next(mut a) }
+            }
+            return bad
+        }
+        .Err(_) => return 1
+    }
+    0
+}
+
+test "gifanim: every frame coalesces like ImageMagick" {
+    provide { std.sys.Host } {
+        let dir = "build/gifanim"
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+        let bad_total: u64 = 0
+        let checked: u64 = 0
+        for e in entries {
+            let name = e.name.clone()
+            if !name.ends_with(".gif") { continue }
+            if name == "base.gif" { continue }
+            let data = try { std.sys.Fs.read("$dir/$name")? } catch { _ => Vec.new() }
+            if data.len() == 0 { continue }
+            let stem = name[..name.len() - 4].clone()
+            let bad = check_anim(data, dir, stem)
+            if bad > 0 { std.sys.Stdio.eprintln("$name: $bad differ") }
+            bad_total += bad
+            checked += 1
+        }
+        std.sys.Stdio.eprintln("gifanim checked=$checked bad=$bad_total")
+        assert bad_total == 0
+    }
+}

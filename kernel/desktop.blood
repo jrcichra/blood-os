@@ -627,6 +627,34 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             }
         }
         let t = bloodos.hw.Hw.ticks()
+        // Moving GIFs: advance the frames that are due in windows on screen.
+        // A minimised window, or a picture scrolled out of view, waits its turn.
+        // A turn that only moved pictures redraws just their rectangles.
+        let anim_draw = false
+        // While a batch of pictures is on the wire the loop's whole turn goes
+        // to it: a moving picture that is still arriving would only slow the
+        // answers down, and its first frame is due the moment it stands.
+        if pics_slot == 0 {
+        for s in mut slots {
+            if s.kind == .Pictures || s.kind == .Browser {
+                let vis = false
+                let vh: i64 = 0
+                match bloodos.wm.WM.window(wm, s.id) {
+                    .Some(win) => {
+                        if !win.minimized { vis = true }
+                        vh = body_rect(win).h
+                    }
+                    .None => {}
+                }
+                if s.kind == .Pictures {
+                    if bloodos.viewer.tick_anim(mut s.viewer, t, vis) { event = true }
+                }
+                if s.kind == .Browser {
+                    if bloodos.browser.tick_anim(mut s.browser, t, vh, vis) { anim_draw = true }
+                }
+            }
+        }
+        }
         if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ {
             let next = clock_str(sys.settings)
             if next != clock { clock = next; event = true }
@@ -642,11 +670,13 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             tick_acc.clear()
             clock_at = t
         }
-        if event {
+        if event || anim_draw {
             draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
             let _ = flush(mut canvas, mut prev, g)
         }
-        if !event && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
+        // A turn with nothing to draw waits for the next tick; a picture batch
+        // keeps the machine polling, so its answers do not wait on the clock.
+        if !event && !anim_draw && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
     }
     // The loop above never ends; the machine holds any session, and cancel()
     // wipes it, so nothing is left over here.

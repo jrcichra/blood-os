@@ -1,0 +1,67 @@
+namespace bloodos.browser
+
+// The browser must actually move a GIF on the page: its tick advances the
+// frame when the frame's time is due and the picture is on screen, and waits
+// while the delay has not passed. This drives tick_anim by hand.
+
+/// A two-frame GIF, 32 by 32, red then blue, each frame 100 ms.
+priv fn anim_gif() -> Vec<u8> {
+    let b: Vec<u8> = [
+    0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0x20u8, 0x00u8, 0x20u8, 0x00u8, 0xf0u8, 0x00u8,
+    0x00u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x21u8, 0xffu8, 0x0bu8, 0x4eu8, 0x45u8,
+    0x54u8, 0x53u8, 0x43u8, 0x41u8, 0x50u8, 0x45u8, 0x32u8, 0x2eu8, 0x30u8, 0x03u8, 0x01u8, 0x00u8,
+    0x00u8, 0x00u8, 0x21u8, 0xf9u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x2cu8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, 0x02u8, 0x1eu8, 0x84u8, 0x8fu8,
+    0xa9u8, 0xcbu8, 0xedu8, 0x0fu8, 0xa3u8, 0x9cu8, 0xb4u8, 0xdau8, 0x8bu8, 0xb3u8, 0xdeu8, 0xbcu8,
+    0xfbu8, 0x0fu8, 0x86u8, 0xe2u8, 0x48u8, 0x96u8, 0xe6u8, 0x89u8, 0xa6u8, 0xeau8, 0xcau8, 0xb6u8,
+    0xeeu8, 0x0bu8, 0x9bu8, 0x05u8, 0x00u8, 0x21u8, 0xf9u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x2cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x80u8, 0x00u8,
+    0x00u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x1eu8, 0x84u8, 0x8fu8, 0xa9u8, 0xcbu8, 0xedu8,
+    0x0fu8, 0xa3u8, 0x9cu8, 0xb4u8, 0xdau8, 0x8bu8, 0xb3u8, 0xdeu8, 0xbcu8, 0xfbu8, 0x0fu8, 0x86u8,
+    0xe2u8, 0x48u8, 0x96u8, 0xe6u8, 0x89u8, 0xa6u8, 0xeau8, 0xcau8, 0xb6u8, 0xeeu8, 0x0bu8, 0x9bu8,
+    0x05u8, 0x00u8, 0x3bu8,
+    ]
+    b
+}
+
+test "a browser moves a GIF picture on the page" {
+    let fs = bloodos.fs.Fs.new()
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    // a page with one GIF picture near the top
+    let body = std.bytes.Bytes.new()
+    body.push_str("<html><body><p>hi</p><img src=\"https://test/g.gif\" width=\"32\" height=\"32\"></body></html>")
+    let page = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "text/html",
+        body: body.into_vec(),
+        url: "https://test/",
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    finish(mut b, page, r)
+    // the picture arrives and is kept as an animation
+    let gif_ans = bloodos.online.Answer {
+        ok: true,
+        status: 200,
+        ctype: "image/gif",
+        body: anim_gif(),
+        url: "https://test/g.gif",
+        certified: false,
+        reason: "",
+        blocked: false,
+    }
+    pic_answer(mut b, gif_ans, r)
+    assert picture_count(b) == 1
+    // its first frame is due at tick 0 and it is on screen, so it moves
+    assert tick_anim(mut b, 0, 480, true)
+    // not again before the 100 ms (10 tick) delay has passed
+    assert !tick_anim(mut b, 1, 480, true)
+    // and it moves once well past the delay
+    assert tick_anim(mut b, 1000, 480, true)
+    // a minimised window does not move at all
+    assert !tick_anim(mut b, 2000, 480, false)
+}

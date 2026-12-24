@@ -38,6 +38,10 @@ pub struct Viewer {
     wjob: bloodos.webp.Job = bloodos.webp.job_empty(),
     gjob_on: bool = false,
     gjob: bloodos.gif.Job = bloodos.gif.job_empty(),
+    /// A moving GIF: its frames, when the next one is due, and whether it runs.
+    ganim_on: bool = false,
+    ganim: bloodos.gif.Anim = bloodos.gif.anim_empty(),
+    anim_at: u64 = 0,
     pic: bloodos.image.Image = bloodos.image.image_empty(),
     /// The zoom as screen pixels per image pixel, a fraction z_num/z_den;
     /// z_den == 0 means "fit the window".
@@ -123,6 +127,7 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
     v.wjob = bloodos.webp.job_empty()
     v.gjob_on = false
     v.gjob = bloodos.gif.job_empty()
+    v.ganim_on = false
     v.pic = bloodos.image.image_empty()
     v.z_num = 0
     v.z_den = 0
@@ -176,8 +181,14 @@ priv fn show(mut v: Viewer, fs: bloodos.fs.Fs) {
             .Err(e) => v.msg = "cannot show ${name(v)}: $e"
         }
     } else if bloodos.gif.is_gif(data.view_of()) {
-        match bloodos.gif.job_begin(data) {
-            .Ok(j) => { v.gjob = j; v.gjob_on = true }
+        match bloodos.gif.anim_new(data) {
+            .Ok(a) => {
+                let n = bloodos.gif.anim_frames(a)
+                v.pic = bloodos.gif.anim_image(a)
+                v.ganim_on = n > 1
+                v.anim_at = 0
+                v.ganim = a
+            }
             .Err(e) => v.msg = "cannot show ${name(v)}: $e"
         }
     } else {
@@ -266,6 +277,20 @@ pub fn step(mut v: Viewer, budget: u64) -> bool {
         }
     }
     changed
+}
+
+/// Advances a moving GIF when its frame is due. `now` is the machine's tick
+/// count and `visible` false (the window is hidden) pauses it. True when the
+/// picture changed, so the window must be redrawn.
+pub fn tick_anim(mut v: Viewer, now: u64, visible: bool) -> bool {
+    if !v.ganim_on || !visible { return false }
+    if now < v.anim_at { return false }
+    let cont = bloodos.gif.anim_next(mut v.ganim)
+    v.pic = bloodos.gif.anim_image(v.ganim)
+    let d = bloodos.gif.anim_delay(v.ganim)
+    v.anim_at = now + d / 10
+    if !cont { v.ganim_on = false }
+    true
 }
 
 /// One key. `r` is the window's body, needed to zoom away from the fit. True

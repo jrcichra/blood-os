@@ -44,6 +44,7 @@ qemu-image:
 	  printf 'FROM alpine:3\nRUN apk add --no-cache qemu-system-x86_64 qemu-ui-curses\n' | docker build -t bloodos-qemu -
 
 test: all
+	sh test/gifanim.sh
 	BLOOD_CPU=generic $(BLOOD) test --skip-tag speed
 	BLOOD=$(BLOOD) sh test/brotlicheck.sh
 	BLOOD=$(BLOOD) sh test/speed.sh
@@ -56,6 +57,7 @@ test: all
 	sh test/brotnet.sh
 	sh test/bootiso.sh
 	BLOOD=$(BLOOD) sh test/webpcheck.sh
+	sh test/gifpage.sh
 	sh test/sound.sh
 	sh test/persist.sh
 
