@@ -1,0 +1,93 @@
+/// Tests for the pictures the page's own words pick: `srcset` and `sizes`
+/// chosen the way Chromium chooses at 1x, `<picture><source>` by type and
+/// media, and `loading="lazy"` waiting for the view.
+namespace bloodos.browser
+
+/// A window rectangle to lay tests out in.
+priv fn selwin() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 } }
+
+/// The source the page lays out for the `<img>` at `at`.
+priv fn chosen(mut fs: bloodos.fs.Fs, html: str, at: u64) -> str {
+    try { fs.write("/doc.html", html)? } catch { _ => return "" }
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", selwin())
+    if at >= b.page.images.len() { return "" }
+    b.page.images[at].src.clone()
+}
+
+test "srcset and sizes pick the candidate as chromium does at 1x" {
+    let fs = bloodos.fs.Fs.new()
+    // 50vw of 720 is 360: the smallest candidate at or over it is 400.
+    let a = chosen(mut fs, "<img src=\"small.png\" srcset=\"small.png 100w, mid.png 400w, big.png 1200w\" sizes=\"50vw\">", 0)
+    assert a == "mid.png"
+    // No sizes: the view itself is the width, and no candidate reaches it, so
+    // the largest stands.
+    let b2 = chosen(mut fs, "<img src=\"s.png\" srcset=\"a.png 100w, b.png 400w\">", 0)
+    assert b2 == "b.png"
+    // A width the candidates do reach takes the smallest at or over it.
+    let c = chosen(mut fs, "<img src=\"s.png\" srcset=\"a.png 100w, b.png 400w\" sizes=\"120px\">", 0)
+    assert c == "b.png"
+    let d = chosen(mut fs, "<img src=\"s.png\" srcset=\"a.png 100w, b.png 400w\" sizes=\"90px\">", 0)
+    assert d == "a.png"
+    // Density descriptors at 1x: the 1x one when there is one.
+    let e = chosen(mut fs, "<img src=\"s.png\" srcset=\"a.png 1x, b.png 2x\">", 0)
+    assert e == "a.png"
+    let f = chosen(mut fs, "<img src=\"s.png\" srcset=\"a.png 0.5x, b.png 2x\">", 0)
+    assert f == "b.png"
+    // No srcset at all: the src stands.
+    let g = chosen(mut fs, "<img src=\"only.png\">", 0)
+    assert g == "only.png"
+}
+
+test "picture and source stand by type and media" {
+    let fs = bloodos.fs.Fs.new()
+    // A type the browser reads takes the source; one it does not is passed by.
+    let a = chosen(mut fs, "<picture><source type=\"image/webp\" srcset=\"x.webp\"><source type=\"image/gif\" srcset=\"g.gif\"><img src=\"d.png\"></picture>", 0)
+    assert a == "x.webp"
+    let b2 = chosen(mut fs, "<picture><source type=\"image/avif\" srcset=\"a.avif\"><source type=\"image/png\" srcset=\"p.png\"><img src=\"d.png\"></picture>", 0)
+    assert b2 == "p.png"
+    // A media that does not stand is passed by; one that does takes it.
+    let c = chosen(mut fs, "<picture><source media=\"(min-width: 2000px)\" srcset=\"w.png\"><source srcset=\"n.png\"><img src=\"d.png\"></picture>", 0)
+    assert c == "n.png"
+    let d = chosen(mut fs, "<picture><source media=\"(max-width: 2000px)\" srcset=\"w.png\"><source srcset=\"n.png\"><img src=\"d.png\"></picture>", 0)
+    assert d == "w.png"
+    // A source with a srcset of its own picks its candidate too.
+    let e = chosen(mut fs, "<picture><source type=\"image/png\" srcset=\"s.png 100w, b.png 400w\"><img src=\"d.png\" sizes=\"90px\"></picture>", 0)
+    assert e == "s.png"
+    // Outside a picture the img's own srcset stands.
+    let f = chosen(mut fs, "<img src=\"d.png\" srcset=\"s.png 100w, b.png 400w\" sizes=\"90px\">", 0)
+    assert f == "s.png"
+}
+
+test "a lazy picture waits for the view and wakes when it comes near" {
+    let fs = bloodos.fs.Fs.new()
+    let html = std.bytes.Bytes.new()
+    html.push_str("<body>")
+    for i in 0..80u64 {
+        html.push_str("<p>")
+        html.push_str("a long enough line of text to push the lazy picture far below the view")
+        html.push_str("</p>")
+    }
+    html.push_str("<img src=\"late.png\" loading=\"lazy\"><img src=\"now.png\">")
+    html.push_str("</body>")
+    try { fs.write("/doc.html", html.to_str() ?? "")? } catch { _ => {} }
+    let r = selwin()
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    // The eager one is asked for at once; the lazy one stays out of the list.
+    let eager = false
+    let lazy = false
+    for z in b.todo {
+        if z == "now.png" { eager = true }
+        if z == "late.png" { lazy = true }
+    }
+    assert eager
+    assert !lazy
+    // The scroll brings it near: it wakes.
+    b.scroll = 2400
+    let woke = wake_pics(mut b)
+    assert woke
+    let back = false
+    for z in b.todo { if z == "late.png" { back = true } }
+    assert back
+}

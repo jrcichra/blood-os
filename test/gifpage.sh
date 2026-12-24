@@ -5,7 +5,7 @@
 # (nothing moved), when the longest picture pause is over 100 ms, or when the
 # whole run takes a minute.
 cd "$(dirname "$0")/.." || exit 1
-port=8981
+port=${GIFPAGE_PORT:-8981}
 dir=build/gifpage
 rm -rf -- "${dir:?}"
 mkdir -p "${dir:?}"

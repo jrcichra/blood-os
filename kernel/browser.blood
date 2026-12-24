@@ -713,6 +713,11 @@ pub struct Browser {
     page: bloodos.html.Page,
     laid_width: i64 = 0,
     scroll: i64 = 0,
+    /// The height of the page's window in pixels: the pictures near it come
+    /// first, and the lazy ones wake when they stand near it.
+    view_h: i64 = 0,
+    /// The scroll the fetch list was last ordered by.
+    wake_scroll: i64 = 0,
     status: str = "",
     dragging: bool = false,
     drag_off: i64 = 0,
@@ -759,6 +764,8 @@ pub struct Browser {
     /// The bytes the page's moving pictures keep between frames; the page's
     /// animations share one budget and one that does not fit stands still.
     anim_bytes: u64 = 0,
+    /// The places in the page of the pictures in `todo`, in its own order.
+    todo_ids: Vec<i64> = Vec.new(),
     /// The longest pause a picture has taken, in microseconds, and the source
     /// that took it.
     pause_us: u64 = 0,
@@ -884,9 +891,29 @@ priv fn load_fonts(mut b: Browser) -> () needs { bloodos.hw.Hw } {
 pub struct Pic {
     src: str,
     img: bloodos.image.Image,
+    /// True when `img` is not the picture at its own size but a proxy scaled
+    /// to the largest box the page gave it: the original would not have fit.
+    scaled: bool = false,
+    /// What it cost the page's pixel budget, and of the animation budget.
+    held: u64 = 0,
+    anim_est: u64 = 0,
+    /// True when the page let it go to make room for a nearer picture: its
+    /// pixels are gone and the source may be fetched again.
+    gone: bool = false,
     anim: bloodos.gif.Anim = bloodos.gif.anim_empty(),
     anim_on: bool = false,
     anim_at: u64 = 0,
+    /// The moving picture's last frame at the box it was drawn in, so a redraw
+    /// scales each frame once and not once a turn.
+    anim_img: bloodos.image.Image = bloodos.image.image_empty(),
+    anim_key: u64 = 0,
+    anim_sw: i64 = -1,
+    anim_sh: i64 = -1,
+    anim_cpx: u64 = 0,
+    /// The picture in the page this one stands for: its place among the
+    /// page's pictures, so the fetch list can order itself by numbers and not
+    /// by comparing every address with every other.
+    src_id: i64 = -1,
 }
 
 /// A browser with nothing loaded yet.
@@ -900,6 +927,7 @@ pub fn Browser.new() -> Browser {
 /// Lays the page out for the window's width, with the sizes of the pictures
 /// that have arrived, and keeps the scroll in range.
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
+    b.view_h = body_rect(r).h
     b.last_rect = r
     let w = page_width(r)
     // Text that changed since the last parse: parse it once, here.
@@ -912,13 +940,10 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd) }
     b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone())
     // The budget stands over what the page rasterized itself and over the
-    // pictures the window holds, counted together: a picture the layout shows
-    // small costs the box it is shown at, not the size it was decoded at.
+    // pictures the window holds, counted together: each at exactly what it
+    // holds, the pixels it stands at plus the scaled copy of its last frame.
     let used = b.page.px
-    for p in b.pics {
-        let (bw, bh) = picture_box(b, p.src)
-        used += if bw > 0 && bh > 0 { bw * bh } else { p.img.width * p.img.height }
-    }
+    for p in b.pics { if !p.gone { used += held_of(p) } }
     b.decoded = used
     b.laid_width = w
     b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r))
@@ -1099,6 +1124,7 @@ pub fn take_force(mut b: Browser) -> bool {
 /// screen that are still to come. The old page stays and the status line says so.
 pub fn stop(mut b: Browser) {
     b.todo = Vec.new()
+    b.todo_ids = Vec.new()
     b.picskip = Vec.new()
     b.stodo = Vec.new()
     b.sheet_fetch = false
@@ -1128,7 +1154,9 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.pause_src = ""
     b.reported = false
     relayout(mut b, r)
-    b.todo = pictures_todo(b)
+    let (tdo, tdi) = pictures_todo(b)
+    b.todo = tdo
+    b.todo_ids = tdi
     b.stodo = sheets_todo(b)
     // A new page starts with nothing typed and no cursor in a field.
     reset_fields(mut b)
@@ -1200,8 +1228,9 @@ priv fn start_scroll(b: Browser, url: str) -> i64 {
 
 // ---------------------------------------------------------------- pictures
 
-/// The most pictures one page fetches.
-const PICS_MAX: u64 = 40
+/// The most pictures one page fetches: real sites carry hundreds, and the
+/// far ones may be thrown away and fetched again.
+const PICS_MAX: u64 = 300
 const SHEETS_MAX: u64 = 8
 const SHEET_BYTES_MAX: u64 = 1048576
 /// The most bytes one field may hold, and the most one form may send.
@@ -1308,7 +1337,7 @@ priv fn local_picture(page: str, src: str) -> str {
 
 /// True when the window has this picture already.
 priv fn have_picture(b: Browser, src: str) -> bool {
-    for p in b.pics { if same_picture(p.src, src) { return true } }
+    for p in b.pics { if !p.gone && same_picture(p.src, src) { return true } }
     false
 }
 
@@ -1319,16 +1348,71 @@ priv fn in_picskip(b: Browser, src: str) -> bool {
     false
 }
 
-/// The sources of the pictures the page shows and the window has not, in the
-/// order the page shows them, and no more than PICS_MAX of them.
-priv fn pictures_todo(b: Browser) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    for im in b.page.images {
-        if out.len() >= PICS_MAX { break }
-        if have_picture(b, im.src) || in_picskip(b, im.src) { continue }
+/// True when the picture stands near the view: the lazy ones wait for this,
+/// and the far ones are the ones a full budget lets go of.
+/// A sum that stands at the ends of i64 instead of trapping over them.
+priv fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 0x7FFFFFFFFFFFFFFF - b { 0x7FFFFFFFFFFFFFFF } else { if b < 0 && a < -0x8000000000000000 - b { -0x8000000000000000 } else { a + b } }
+}
+
+/// A difference that stands at the ends of i64 instead of trapping over them.
+priv fn sat_sub(a: i64, b: i64) -> i64 {
+    if b < 0 && a > 0x7FFFFFFFFFFFFFFF + b { 0x7FFFFFFFFFFFFFFF } else { if b > 0 && a < -0x8000000000000000 + b { -0x8000000000000000 } else { a - b } }
+}
+
+priv fn near_view(b: Browser, im: bloodos.html.Picture) -> bool {
+    let top = sat_sub(b.scroll, b.view_h)
+    sat_add(im.y, im.h) > top && im.y < sat_add(b.scroll, sat_add(b.view_h, b.view_h))
+}
+
+/// How far the picture stands from the middle of the view: the near ones come
+/// first of the things the page still wants.
+priv fn pic_dist(b: Browser, im: bloodos.html.Picture) -> i64 {
+    let mid = sat_add(im.y, im.h / 2)
+    let view_mid = sat_add(b.scroll, b.view_h / 2)
+    let d = sat_sub(mid, view_mid)
+    if d < 0 { sat_sub(0, d) } else { d }
+}
+
+/// The sources of the pictures the page shows and the window has not, the
+/// nearest to the view first, and no more than PICS_MAX of them. A lazy one
+/// far from the view waits for the scroll to bring it near.
+priv fn pictures_todo(b: Browser) -> (Vec<str>, Vec<i64>) {
+    // Which pictures the page holds already: once a turn, by number.
+    let have = turn_have(b)
+    let want: Vec<(i64, i64, u64, str)> = Vec.new()
+    let want_ids: Vec<i64> = Vec.new()
+    let i = 0u64
+    while i < b.page.images.len() {
+        let im = b.page.images[i]
+        let id = i.to_i64()
+        i += 1
+        if have[id.to_u64()] || in_picskip(b, im.src) { continue }
+        if im.lazy && !near_view(b, im) { continue }
+        // The same address twice stands once: the hash is compared by number
+        // and the strings only where the hash says the two may be the same.
+        let h = str_key(im.src)
         let dup = false
-        for s in out { if same_picture(s, im.src) { dup = true } }
-        if !dup { out.push(im.src.clone()) }
+        for z in want { if z.2 == h && same_picture(z.3, im.src) { dup = true } }
+        if dup { continue }
+        let d = pic_dist(b, im)
+        // Insertion by distance, document order keeping the ties.
+        want.push((d, id, h, im.src.clone()))
+        want_ids.push(id)
+        let k = want.len() - 1
+        while k > 0 && want[k - 1].0 > want[k].0 {
+            let t = want[k - 1].clone()
+            want[k - 1] = want[k].clone()
+            want[k] = t
+            k -= 1
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    let ids: Vec<i64> = Vec.new()
+    for z in want {
+        if out.len() >= PICS_MAX { break }
+        out.push(z.3.clone())
+        ids.push(z.1)
     }
     // A mask of a url() is fetched like any other picture.
     for m in b.page.masks {
@@ -1337,9 +1421,182 @@ priv fn pictures_todo(b: Browser) -> Vec<str> {
         if have_picture(b, m.src) || in_picskip(b, m.src) { continue }
         let dup = false
         for s in out { if same_picture(s, m.src) { dup = true } }
-        if !dup { out.push(m.src.clone()) }
+        if !dup { out.push(m.src.clone()); ids.push(-1) }
     }
-    out
+    (out, ids)
+}
+
+/// Which pictures of the page the page holds already, by the place each one
+/// stands in the list of the page's pictures.
+priv fn turn_have(b: Browser) -> Vec<bool> {
+    let n = b.page.images.len()
+    let have: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { have.push(false) }
+    // The pictures of the page grouped by the number their address stands by,
+    // so a picture fetched once stands for every place the page shows it.
+    let cls: Vec<(u64, i64)> = Vec.new()
+    let img_cls: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { img_cls.push(-1) }
+    let i = 0u64
+    while i < n {
+        let h = str_key(b.page.images[i].src)
+        let c = -1i64
+        for z in cls { if z.0 == h { c = z.1 } }
+        if c < 0 {
+            c = i.to_i64()
+            cls.push((h, i.to_i64()))
+        }
+        img_cls[i] = c
+        i += 1
+    }
+    for p in b.pics {
+        if p.gone || p.src_id < 0 || p.src_id.to_u64() >= n { continue }
+        let c = img_cls[p.src_id.to_u64()]
+        let k = 0u64
+        while k < n {
+            if img_cls[k] == c && same_picture(p.src, b.page.images[k].src) { have[k] = true }
+            k += 1
+        }
+    }
+    have
+}
+
+/// A number a string stands by, so equal addresses are seen to be equal by
+/// numbers and the strings themselves are compared only where the numbers
+/// agree and the question is still open.
+priv fn str_key(s: str) -> u64 {
+    let h: u64 = 7
+    let i = 0u64
+    while i < s.len() {
+        // Seven, not more: the number must stay inside u64 whatever the
+        // address, and a collision only costs a comparison of the strings.
+        h = (h * 7 + s.byte(i).to_u64()) & 0x01FFFFFFFFFFFFFF
+        i += 1
+    }
+    h
+}
+
+/// The place the picture with this address stands among the page's pictures,
+/// or -1 when the page has none.
+priv fn img_id_of(b: Browser, src: str) -> i64 {
+    let i = 0u64
+    while i < b.page.images.len() {
+        let im = b.page.images[i]
+        // The picture's own address is the longer one; same_picture wants the
+        // longer first.
+        if same_picture(src, im.src) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// What the fetch list owes to the view: the lazy pictures the view has come
+/// near join it, and once the scroll has moved a picture's worth the whole
+/// list stands in the order the view asks for, nearest first.
+pub fn wake_pics(mut b: Browser) -> bool {
+    let woke = false
+    let have = turn_have(b)
+    // The lazy pictures the view has come near join the list, by number and
+    // not by comparing every address with every other.
+    let front: Vec<str> = Vec.new()
+    let front_ids: Vec<i64> = Vec.new()
+    let i = 0u64
+    while i < b.page.images.len() {
+        let im = b.page.images[i]
+        let id = i.to_i64()
+        i += 1
+        if !im.lazy || have[id.to_u64()] || in_picskip(b, im.src) { continue }
+        if !near_view(b, im) { continue }
+        let known = false
+        for z in b.todo_ids { if z == id { known = true } }
+        if known { continue }
+        front.push(im.src.clone())
+        front_ids.push(id)
+    }
+    if front.len() > 0 {
+        let all: Vec<str> = Vec.new()
+        let all_ids: Vec<i64> = Vec.new()
+        for z in front { all.push(z.clone()) }
+        for z in front_ids { all_ids.push(z) }
+        let k = 0u64
+        while k < b.todo.len() {
+            all.push(b.todo[k].clone())
+            all_ids.push(b.todo_ids[k])
+            k += 1
+        }
+        b.todo = all
+        b.todo_ids = all_ids
+        woke = true
+    }
+    let moved = b.scroll - b.wake_scroll
+    let far = if moved < 0 { 0 - moved } else { moved }
+    if b.scroll != b.wake_scroll && far >= 32 {
+        b.wake_scroll = b.scroll
+        let by: Vec<(i64, str, i64)> = Vec.new()
+        let j = 0u64
+        while j < b.todo.len() {
+            let id = b.todo_ids[j]
+            let d = 0i64
+            if id >= 0 && id.to_u64() < b.page.images.len() { d = pic_dist(b, b.page.images[id.to_u64()]) }
+            by.push((d, b.todo[j].clone(), id))
+            j += 1
+        }
+        let k = by.len()
+        let q = 1u64
+        while q < k {
+            let t = by[q].clone()
+            let w = q
+            while w > 0 && by[w - 1].0 > t.0 { by[w] = by[w - 1].clone(); w -= 1 }
+            by[w] = t
+            q += 1
+        }
+        let ordered: Vec<str> = Vec.new()
+        let ordered_ids: Vec<i64> = Vec.new()
+        for z in by { ordered.push(z.1.clone()); ordered_ids.push(z.2) }
+        b.todo = ordered
+        b.todo_ids = ordered_ids
+    }
+    woke
+}
+
+/// Lets go of the pictures far from the view until `need` pixels fit the
+/// page's budget: what is far away may be fetched again when the scroll
+/// brings it near. A picture never lets go of one nearer than itself, so a
+/// store does not throw away what it just came for. Their pixels go with
+/// them, so the room is real.
+priv fn evict_for(mut b: Browser, need: u64, incoming: i64) -> u64 {
+    while b.decoded + need > PIC_PIXELS_MAX {
+        let worst = -1i64
+        let wd = incoming
+        for i in 0..b.pics.len() {
+            if b.pics[i].gone { continue }
+            let d = 0i64
+            let near = false
+            let sid = b.pics[i].src_id
+            if sid >= 0 && sid.to_u64() < b.page.images.len() {
+                let im = b.page.images[sid.to_u64()]
+                d = pic_dist(b, im)
+                near = near_view(b, im)
+            }
+            if near || d < incoming { continue }
+            if d > wd { wd = d; worst = i.to_i64() }
+        }
+        if worst < 0 { break }
+        let at = worst.to_u64()
+        b.decoded -= b.pics[at].held
+        b.anim_bytes -= b.pics[at].anim_est
+        b.pics[at].img = empty_picture()
+        b.pics[at].anim = bloodos.gif.anim_empty()
+        b.pics[at].anim_on = false
+        b.pics[at].anim_img = bloodos.image.image_empty()
+        b.pics[at].anim_cpx = 0
+        b.pics[at].anim_sw = -1
+        b.pics[at].anim_sh = -1
+        b.pics[at].anim_key = 0
+        b.pics[at].gone = true
+    }
+    let over = b.decoded + need
+    if over > PIC_PIXELS_MAX { over - PIC_PIXELS_MAX } else { 0 }
 }
 
 /// The sources of the style sheets the page asks for and the window has not,
@@ -1374,9 +1631,104 @@ priv fn picture_box(b: Browser, src: str) -> (u64, u64) {
     (0, 0)
 }
 
+/// The largest box any place in the page gives a picture, or (0, 0) when the
+/// page shows it nowhere: one picture at any number of sizes scales from this.
+priv fn picture_largest_box(b: Browser, src: str) -> (u64, u64) {
+    let (lw, lh): (u64, u64) = (0, 0)
+    for im in b.page.images {
+        if im.mode == 1 { continue }
+        if same_picture(src, im.src) {
+            let aw = if im.w > 0 { if im.w > 0x7FFFFFFF { 0x7FFFFFFF } else { im.w.to_u64() } } else { 0 }
+            let ah = if im.h > 0 { if im.h > 0x7FFFFFFF { 0x7FFFFFFF } else { im.h.to_u64() } } else { 0 }
+            if aw * ah > lw * lh { lw = aw; lh = ah }
+        }
+    }
+    (lw, lh)
+}
+
+/// The largest box any place in the page gives a picture, with the fit and
+/// position of that place, so the kept size keeps the proportions of the box
+/// the picture stands in most.
+priv fn picture_largest_place(b: Browser, src: str) -> (u64, u64, u64, str) {
+    let (lw, lh, lf): (u64, u64, u64) = (0, 0, 4)
+    let lp = ""
+    for im in b.page.images {
+        if im.mode == 1 { continue }
+        if same_picture(src, im.src) {
+            let aw = if im.w > 0 { if im.w > 0x7FFFFFFF { 0x7FFFFFFF } else { im.w.to_u64() } } else { 0 }
+            let ah = if im.h > 0 { if im.h > 0x7FFFFFFF { 0x7FFFFFFF } else { im.h.to_u64() } } else { 0 }
+            if aw * ah > lw * lh { lw = aw; lh = ah; lf = im.fit; lp = im.pos.clone() }
+        }
+    }
+    (lw, lh, lf, lp)
+}
+
+/// The size a picture is kept at: the fitted size of the largest box the page
+/// gives it, never more than its own pixels. A page that gave no box stands at
+/// its own size until the layout gives it one.
+priv fn picture_keep_size(b: Browser, src: str, iw: i64, ih: i64) -> (u64, u64) {
+    let (bw, bh, bf, bp) = picture_largest_place(b, src)
+    if bw == 0 || bh == 0 { return (iw.to_u64(), ih.to_u64()) }
+    let (fx, fy, fw, fh) = fit_rect(bw.to_i64(), bh.to_i64(), iw, ih, bf, bp)
+    let kw = std.num.min(fw, iw)
+    let kh = std.num.min(fh, ih)
+    (if kw > 0 { kw.to_u64() } else { 1 }, if kh > 0 { kh.to_u64() } else { 1 })
+}
+
+/// What a picture holds, exactly: the pixels it stands at plus the scaled copy
+/// of its last frame. Every place that changes a picture changes these two.
+priv fn held_of(p: Pic) -> u64 {
+    let apx = if p.anim_img.width > 0 && p.anim_img.height > 0 { p.anim_img.width * p.anim_img.height } else { 0 }
+    p.img.width * p.img.height + apx
+}
+
+/// Halves a picture: a coarse one stands in view rather than an empty place,
+/// and the pixels it gives up go back to the page's budget.
+priv fn halve_picture(mut b: Browser, at: u64) {
+    let old = b.pics[at].held
+    let w = if b.pics[at].img.width > 1 { b.pics[at].img.width / 2 } else { 1 }
+    let h = if b.pics[at].img.height > 1 { b.pics[at].img.height / 2 } else { 1 }
+    if w == b.pics[at].img.width && h == b.pics[at].img.height { return }
+    match bloodos.image.scale(b.pics[at].img.clone(), w, h) {
+        .Ok(v) => b.pics[at].img = v,
+        .Err(_) => return
+    }
+    b.pics[at].scaled = true
+    let new = held_of(b.pics[at])
+    if new < old { b.decoded -= old - new; b.pics[at].held = new }
+}
+
+/// Halves the pictures in view, the biggest first, until `need` more pixels
+/// fit the budget; a picture that will not halve further stands in the way.
+priv fn halve_in_view(mut b: Browser, need: u64) {
+    while b.decoded + need > PIC_PIXELS_MAX {
+        let worst = -1i64
+        let wpx = 0u64
+        for i in 0..b.pics.len() {
+            if b.pics[i].gone { continue }
+            let sid = b.pics[i].src_id
+            if sid < 0 || sid.to_u64() >= b.page.images.len() { continue }
+            if !near_view(b, b.page.images[sid.to_u64()]) { continue }
+            // A picture already at the size its box needs gives up nothing
+            // more; halving it further would leave a speck where a thumbnail
+            // belonged. The ones bigger than their box give up first.
+            let iw = b.pics[i].img.width
+            let ih = b.pics[i].img.height
+            if iw == 0 || ih == 0 { continue }
+            let (kw, kh) = picture_keep_size(b, b.pics[i].src, iw.to_i64(), ih.to_i64())
+            if kw >= iw && kh >= ih { continue }
+            if b.pics[i].held > wpx { wpx = b.pics[i].held; worst = i.to_i64() }
+        }
+        if worst < 0 { break }
+        let before = b.decoded
+        halve_picture(mut b, worst.to_u64())
+        if b.decoded == before { break }
+    }
+}
+
 /// Where the picture with this source is, or -1 when there is none.
 priv fn picture_index(b: Browser, src: str) -> i64 {
-    for i in 0..b.pics.len() { if same_picture(b.pics[i].src, src) { return i.to_i64() } }
+    for i in 0..b.pics.len() { if !b.pics[i].gone && same_picture(b.pics[i].src, src) { return i.to_i64() } }
     -1
 }
 
@@ -1384,16 +1736,22 @@ priv fn picture_index(b: Browser, src: str) -> i64 {
 /// With `scale` the pixels are nearest-neighbour stretched to the box, as a
 /// background tile is; without it a picture never grows past its own pixels
 /// and a see-through one shows the paper.
-priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, w: i64, h: i64, img: bloodos.image.Image, al: u64, scale: bool) {
+priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, w: i64, h: i64, img: bloodos.image.Image, al: u64, scale: bool, vis: (i64, i64, i64, i64)) {
     let iw = img.width
     let ih = img.height
     if iw == 0 || ih == 0 { return }
     let ww: i64 = if scale { w } else { if w.to_u64() < iw { w } else { iw.to_i64() } }
     let hh: i64 = if scale { h } else { if h.to_u64() < ih { h } else { ih.to_i64() } }
     if ww <= 0 || hh <= 0 { return }
-    for y in 0..hh {
+    // Only the rows and columns the window can see are walked.
+    let vx0 = std.num.max(std.num.max(x0, vis.0), 0) - x0
+    let vx1 = std.num.min(x0 + ww, vis.2) - x0
+    let vy0 = std.num.max(std.num.max(y0, vis.1), 0) - y0
+    let vy1 = std.num.min(y0 + hh, vis.3) - y0
+    if vx1 <= vx0 || vy1 <= vy0 { return }
+    for y in vy0..vy1 {
         let sy = if scale { y * ih.to_i64() / hh } else { y }
-        for x in 0..ww {
+        for x in vx0..vx1 {
             let sx = if scale { x * iw.to_i64() / ww } else { x }
             let col = img.pixels[((sy * iw.to_i64() + sx)).to_u64()]
             let a = ((col >> 24) & 0xFF).to_u64() * al / 255
@@ -1406,6 +1764,144 @@ priv fn draw_pixels(mut c: bloodos.gfx.Canvas, x0: i64, y0: i64, w: i64, h: i64,
             c.blend(bloodos.gfx.Rect { x: x0 + x, y: y0 + y, w: 1, h: 1 }, col & 0xFFFFFF, a)
         }
     }
+}
+
+/// The picture drawn straight to the canvas where the window can see it: the
+/// box's pixels weighed one by one, so a redraw walks the visible band and not
+/// the whole picture, and no scaled picture is made in between.
+priv fn draw_scaled_pixels(mut c: bloodos.gfx.Canvas, dx: i64, dy: i64, fw: i64, fh: i64, img: bloodos.image.Image, mode: bloodos.image.ScaleMode, al: u64, vis: (i64, i64, i64, i64)) {
+    if fw <= 0 || fh <= 0 || img.width == 0 || img.height == 0 { return }
+    let fx0 = std.num.max(std.num.max(dx, vis.0), 0)
+    let fx1 = std.num.min(dx + fw, vis.2)
+    let fy0 = std.num.max(std.num.max(dy, vis.1), 0)
+    let fy1 = std.num.min(dy + fh, vis.3)
+    if fx1 <= fx0 || fy1 <= fy0 { return }
+    for y in fy0..fy1 {
+        for x in fx0..fx1 {
+            let col = bloodos.image.sample_px(img, x - dx, y - dy, fw, fh, mode)
+            let a = ((col >> 24) & 0xFF).to_u64() * al / 255
+            if a == 0 { continue }
+            if a == 255 {
+                c.pixel(x, y, col)
+                continue
+            }
+            c.blend(bloodos.gfx.Rect { x: x, y: y, w: 1, h: 1 }, col & 0xFFFFFF, a)
+        }
+    }
+}
+
+/// Where a picture's pixels stand inside the box the page gave it, as
+/// `object-fit` and `object-position` say: fill, contain, cover, none or
+/// scale-down, the position a fraction or a length of the room left over.
+/// A size the page handed over, held to what a box or a picture can be.
+priv fn clamp_box(v: i64) -> i64 {
+    if v < 0 { 0 } else { if v > 0x7FFFFFFF { 0x7FFFFFFF } else { v } }
+}
+
+priv fn fit_rect(bw: i64, bh: i64, iw: i64, ih: i64, fit: u64, pos: str) -> (i64, i64, i64, i64) {
+    // The page may hand over any sizes at all; hold them to what a box or a
+    // picture can be so the products below cannot overflow.
+    let bw = clamp_box(bw)
+    let bh = clamp_box(bh)
+    let iw = clamp_box(iw)
+    let ih = clamp_box(ih)
+    let dw = bw
+    let dh = bh
+    if fit == 1 || fit == 4 {
+        // contain: the whole picture inside the box, proportions kept.
+        if (bw.to_u64() * ih.to_u64()) <= (bh.to_u64() * iw.to_u64()) {
+            dw = bw
+            dh = if iw > 0 { ih * bw / iw } else { 0 }
+        } else {
+            dw = if ih > 0 { iw * bh / ih } else { 0 }
+            dh = bh
+        }
+        if fit == 4 {
+            dw = std.num.min(dw, iw)
+            dh = std.num.min(dh, ih)
+        }
+    } else if fit == 2 {
+        // cover: the box full, the picture cropped where it must be.
+        if (bw.to_u64() * ih.to_u64()) >= (bh.to_u64() * iw.to_u64()) {
+            dw = bw
+            dh = if iw > 0 { bw * ih / iw } else { 0 }
+        } else {
+            dw = if ih > 0 { bh * iw / ih } else { 0 }
+            dh = bh
+        }
+    } else if fit == 3 {
+        dw = iw
+        dh = ih
+    }
+    let (px, py) = fit_pos(pos, bw - dw, bh - dh)
+    (px, py, dw, dh)
+}
+
+/// One part of `object-position`: a fraction of the room left over, a keyword,
+/// or a length; the middle when the page said nothing. The page may say any
+/// number it likes, so the digits are read with a cap and a sign: a huge or a
+/// negative or a decimal one must not trap the machine, it only stands where
+/// it was asked for or at the room.
+priv fn fit_pos_one(tok: str, room: i64) -> i64 {
+    // Every way out stands inside the room, and the room itself inside a
+    // number the draw can add to a page's coordinates without trapping.
+    let room = if room > 0x4000000 { 0x4000000 } else { if room < -0x4000000 { -0x4000000 } else { room } }
+    if tok == "left" || tok == "top" { return 0 }
+    if tok == "right" || tok == "bottom" { return room }
+    if tok == "center" || tok.len() == 0 { return room / 2 }
+    let neg = tok.len() > 0 && tok.byte(0) == '-'
+    let body = if neg { tok[1..tok.len()].clone() } else { tok.clone() }
+    let body = if tok.ends_with("%") { body[0..body.len() - 1].clone() } else { body }
+    // The digits, with the first of the fraction counted and the rest passed
+    // by, capped so that room * v below cannot overflow.
+    let v = 0u64
+    let div = 1u64
+    let seen_dot = false
+    let used = 0u64
+    while used < body.len() {
+        let ch = body.byte(used)
+        used += 1
+        if ch == '.' { seen_dot = true; continue }
+        if ch < '0' || ch > '9' { continue }
+        if v <= 0xFFFFFF {
+            v = v * 10 + (ch - '0').to_u64()
+            if seen_dot { div *= 10 }
+        }
+    }
+    if tok.ends_with("%") {
+        // A percentage of the room: the cap keeps the product inside i64, and
+        // a room the picture stands over takes the sign of the room.
+        let per = 100u64 * div
+        let mag = if room >= 0 { room.to_u64() * v } else { (0 - room).to_u64() * v }
+        let out = if mag == 0 { 0 } else { mag / per }
+        let out = if out > 0x40000000 { 0x40000000 } else { out.to_i64() }
+        return if neg != (room < 0) { 0 - out } else { out }
+    }
+    let out = v.to_i64() / div.to_i64()
+    let out = if neg { 0 - out } else { out }
+    if out > room { room } else { if out < -0x40000000 { -0x40000000 } else { out } }
+}
+
+/// The two parts of `object-position`, each a fraction of the room left over
+/// on its axis; one token stands for both, and the middle when none was given.
+priv fn fit_pos(pos: str, rx: i64, ry: i64) -> (i64, i64) {
+    let toks: Vec<str> = Vec.new()
+    let n = pos.trim()
+    let i = 0u64
+    while i < n.len() && toks.len() < 2 {
+        let ch = n.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n.len() && n.byte(j) != ' ' && n.byte(j) != '\t' && n.byte(j) != '\n' && n.byte(j) != '\r' { j += 1 }
+        toks.push(n[i..j].clone())
+        i = j
+    }
+    let tx = if toks.len() > 0 { toks[0].clone() } else { "50%" }
+    let ty = if toks.len() > 1 { toks[1].clone() } else { tx.clone() }
+    (fit_pos_one(tx, rx), fit_pos_one(ty, ry))
 }
 
 /// True when what is on its way in is a picture of the page on screen.
@@ -1443,6 +1939,7 @@ pub fn take_sheet(mut b: Browser) -> str {
 /// which starts that picture's load. A `data:` picture is decoded on the spot
 /// and the next one is taken; "" when the window wants no picture.
 pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
+    b.view_h = body_rect(r).h
     let sheet = take_sheet(mut b)
     if sheet.len() > 0 { return sheet }
     let script = take_script(mut b)
@@ -1450,6 +1947,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     while b.todo.len() > 0 {
         let src = b.todo[0].clone()
         b.todo = b.todo.slice(1, b.todo.len())
+        b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
         if have_picture(b, src) { continue }
         if src.trim().starts_with("data:") {
             inline_picture(mut b, src, r)
@@ -1468,7 +1966,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
     }
     // Nothing left in the list: ask the page once more what it wants, a mask
     // of a url() being one of the things it may want late.
-    if b.todo.len() == 0 { b.todo = pictures_todo(b) }
+    if b.todo.len() == 0 { let (tdo, tdi) = pictures_todo(b); b.todo = tdo; b.todo_ids = tdi }
     if b.todo.len() > 0 { return take_picture(mut b, r) }
     // Nothing left to fetch: the status line goes back to what the page earned.
     b.status = b.page_status.clone()
@@ -1480,6 +1978,7 @@ pub fn take_picture(mut b: Browser, r: bloodos.gfx.Rect) -> str {
 /// the batch rides one connection and the pictures load side by side. `data:`
 /// pictures are decoded on the spot, as before.
 pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
+    b.view_h = body_rect(r).h
     let out: Vec<str> = Vec.new()
     let (thost, tport, thttps): (str, u16, bool) = ("", 0, false)
     while b.todo.len() > 0 && out.len() < n {
@@ -1487,6 +1986,7 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         let trimmed = src.trim()
         if trimmed.starts_with("data:") {
             b.todo = b.todo.slice(1, b.todo.len())
+            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
             inline_picture(mut b, src, r)
             // A picture it refused stands nowhere: the list does not ask twice.
             if !have_picture(b, src) { b.picskip.push(src.clone()) }
@@ -1494,12 +1994,14 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         }
         if have_picture(b, src) {
             b.todo = b.todo.slice(1, b.todo.len())
+            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
             continue
         }
         let url = picture_url(b.url, src)
         if url.len() == 0 {
             b.picskip.push(src.clone())
             b.todo = b.todo.slice(1, b.todo.len())
+            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
             continue
         }
         let parsed = bloodos.http.parse_url(url)
@@ -1509,6 +2011,7 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
         }
         if uh.len() == 0 {
             b.todo = b.todo.slice(1, b.todo.len())
+            b.todo_ids = b.todo_ids.slice(1, b.todo_ids.len())
             continue
         }
         if out.len() == 0 {
@@ -1525,7 +2028,9 @@ pub fn take_pics(mut b: Browser, r: bloodos.gfx.Rect, n: u64) -> Vec<str> {
     if out.len() == 0 && b.todo.len() == 0 {
         // The list ran dry: ask the page once more what it wants, a mask of a
         // url() being one of the things it may want late.
-        b.todo = pictures_todo(b)
+        let (tdo, tdi) = pictures_todo(b)
+        b.todo = tdo
+        b.todo_ids = tdi
         if b.todo.len() > 0 { return take_pics(mut b, r, n) }
     }
     if out.len() > 0 {
@@ -1704,15 +2209,58 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
     }
     if img.width == 0 || img.height == 0 { return }
     let px = img.width * img.height
-    // The pixels that stay are the ones the layout shows: a picture scaled to
-    // a small box costs the box, not the full size it was decoded at, so a
-    // page of big GIFs shown small still fits the page's budget.
-    let (bw, bh) = picture_box(b, src)
-    let held = if bw > 0 && bh > 0 { bw * bh } else { px }
-    if px > 16 * 1024 * 1024 || b.decoded >= PIC_PIXELS_MAX || held > PIC_PIXELS_MAX - b.decoded { return }
+    let ow = img.width
+    let oh = img.height
+    if px > 16 * 1024 * 1024 { return }
+    // Each picture stands at the fitted size of the largest box the page gives
+    // it, never more than its own pixels: twelve photos of 1200x800 shown at
+    // 150x100 stand at 150x100 each, and all twelve stand. A page that gave no
+    // box stands at its own size until the layout gives it one and the room it
+    // gives up comes back to the budget.
+    let (kw, kh) = picture_keep_size(b, src, ow.to_i64(), oh.to_i64())
+    let scaled0 = kw != ow || kh != oh
+    let held_img = img
+    if scaled0 {
+        match bloodos.image.scale(held_img.clone(), kw, kh) {
+            .Ok(v) => held_img = v,
+            .Err(_) => ()
+        }
+    }
+    let inbox = 0i64
+    let found = false
+    let inview = false
+    for im in b.page.images {
+        if im.mode == 1 { continue }
+        if same_picture(src, im.src) {
+            if !found { inbox = pic_dist(b, im); found = true }
+            if near_view(b, im) { inview = true }
+        }
+    }
+    let need = held_img.width * held_img.height
+    if evict_for(mut b, need, inbox) > 0 {
+        // Only what stands out of view is refused: in view a coarse picture is
+        // always better than an empty place, so the ones in view halve until
+        // the room is there, and this one last of all.
+        if !inview { return }
+        // This one halves first, until it stands with what is already there;
+        // only when it will not halve further do the ones in view give up.
+        while b.decoded + held_img.width * held_img.height > PIC_PIXELS_MAX && held_img.width > 1 && held_img.height > 1 {
+            let hw = held_img.width / 2
+            let hh = held_img.height / 2
+            match bloodos.image.scale(held_img.clone(), hw, hh) {
+                .Ok(v) => held_img = v,
+                .Err(_) => break
+            }
+        }
+        if b.decoded + held_img.width * held_img.height > PIC_PIXELS_MAX {
+            halve_in_view(mut b, held_img.width * held_img.height)
+            if b.decoded + held_img.width * held_img.height > PIC_PIXELS_MAX { return }
+        }
+    }
+    let held = held_img.width * held_img.height
     b.decoded += held
-    let iw = img.width
-    let ih = img.height
+    let iw = held_img.width
+    let ih = held_img.height
     // A GIF of more than one frame keeps its animation, so the page moves it,
     // as long as the page's share of the animation budget has room for the
     // whole canvas and the frame it disposes back to.
@@ -1727,8 +2275,9 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
             .Err(_) => ()
         }
     }
-    b.pics.push(Pic { src: src.clone(), img: img, anim: anim0, anim_on: anim_on0, anim_at: 0 })
-    b.sizes.push((src.clone(), iw, ih))
+    b.pics.push(Pic { src: src.clone(), img: held_img, scaled: scaled0, held, anim_est: if anim_on0 { est } else { 0 }, anim: anim0, anim_on: anim_on0, anim_at: 0, src_id: img_id_of(b, src) })
+    // The layout's natural size stays the original's, never the kept copy's.
+    b.sizes.push((src.clone(), ow, oh))
     // The page is laid out again with the real size, and the scroll stays on
     // the text the reader was looking at. A picture the layout already gave a
     // box of its own (the width and height the page asked for) needs no new
@@ -1745,14 +2294,23 @@ priv fn store_picture(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.R
 /// page draws them without stretching.
 priv fn scale_pictures(mut b: Browser, r: bloodos.gfx.Rect) {
     for i in 0..b.pics.len() {
-        let (w, h) = picture_box(b, b.pics[i].src)
-        if w == 0 || h == 0 { continue }
-        if b.pics[i].img.width == w && b.pics[i].img.height == h { continue }
-        let held = std.mem.replace<bloodos.image.Image>(mut b.pics[i].img, empty_picture())
-        match bloodos.image.scale(held, w, h) {
-            .Ok(scaled) => b.pics[i].img = scaled,
-            .Err(_) => b.pics[i].img = held,
+        if b.pics[i].gone { continue }
+        let iw = b.pics[i].img.width
+        let ih = b.pics[i].img.height
+        if iw == 0 || ih == 0 { continue }
+        // The box the layout gave it now: stand at the fitted size, and give
+        // the difference back to the budget. A box larger later is drawn from
+        // this one scaled, as every browser draws a thumbnail.
+        let (w, h) = picture_keep_size(b, b.pics[i].src, iw.to_i64(), ih.to_i64())
+        if w >= iw && h >= ih { continue }
+        let old = b.pics[i].held
+        match bloodos.image.scale(b.pics[i].img.clone(), w, h) {
+            .Ok(v) => b.pics[i].img = v,
+            .Err(_) => continue
         }
+        b.pics[i].scaled = true
+        let new = held_of(b.pics[i])
+        if new < old { b.decoded -= old - new; b.pics[i].held = new }
     }
 }
 
@@ -1774,7 +2332,7 @@ pub fn tick_anim(mut b: Browser, now: u64, view_h: i64, shown: bool) -> bool {
     let t0 = std.perf.now_ns()
     let i = 0u64
     while i < b.pics.len() {
-        if b.pics[i].anim_on && now >= b.pics[i].anim_at {
+        if !b.pics[i].gone && b.pics[i].anim_on && now >= b.pics[i].anim_at {
             let src = b.pics[i].src.clone()
             let vis = false
             let k = 0u64
@@ -1789,13 +2347,13 @@ pub fn tick_anim(mut b: Browser, now: u64, view_h: i64, shown: bool) -> bool {
             if vis {
                 let cont = bloodos.gif.anim_next(mut b.pics[i].anim)
                 let canvas = bloodos.gif.anim_image(b.pics[i].anim)
-                let bw = b.pics[i].img.width
-                let bh = b.pics[i].img.height
-                let scaled = bloodos.image.scale(canvas, bw, bh)
-                match scaled {
-                    .Ok(s) => b.pics[i].img = s,
-                    .Err(_) => b.pics[i].img = canvas,
+                // A frame stands at the size the picture stands at, however
+                // small the budget made it.
+                if canvas.width != b.pics[i].img.width || canvas.height != b.pics[i].img.height {
+                    let small = bloodos.image.scale(canvas, b.pics[i].img.width, b.pics[i].img.height)
+                    if small is .Ok(v) { canvas = v }
                 }
+                b.pics[i].img = canvas
                 let d = bloodos.gif.anim_delay(b.pics[i].anim)
                 b.pics[i].anim_at = now + d / 10
                 if !cont { b.pics[i].anim_on = false }
@@ -2853,6 +3411,7 @@ priv fn caret_line_col(text: str, room: i64, caret: u64) -> (i64, i64) {
 /// Draws the window: toolbar, page, scroll bar and status line. Only the items
 /// inside the viewport are drawn, so a huge page stays smooth.
 pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, mut b: Browser) {
+    b.view_h = body_rect(r).h
     // The page changed since the last frame: lay it out once, and only then.
     if b.dirty { relayout(mut b, r); b.dirty = false }
     // The one mousemove of the frame, at the newest place the pointer reached;
@@ -2876,7 +3435,7 @@ pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect,
     let body = body_rect(r)
     c.fill(body, PAPER)
     draw_toolbar(mut c, f, r, b)
-    draw_page(mut c, f, r, b)
+    draw_page(mut c, f, r, mut b)
     draw_status(mut c, f, r, b)
 }
 
@@ -3075,7 +3634,7 @@ priv fn draw_toolbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.
 /// The page area: the CSS boxes of the page, the form fields, the pictures,
 /// the rules, then the text items crossing the viewport, and the scroll bar
 /// over them.
-priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
+priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, mut b: Browser) {
     let p = page_rect(r)
     if p.w <= 0 || p.h <= 0 { return }
     c.fill(p, PAPER)
@@ -3244,7 +3803,17 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
             b.page.svgs[im.local.to_u64()]
         } else {
             let idx = picture_index(b, im.src)
-            if idx < 0 { continue }
+            if idx < 0 {
+                // A picture that failed stands nowhere: its alt text stands
+                // in its box, as every browser shows it.
+                if im.alt.len() > 0 && im.w > 0 && im.h > 0 {
+                    let boxr = bloodos.gfx.Rect { x: p.x + PAGE_PAD + im.x, y: p.y + im.y - top + dyi, w: im.w, h: im.h }
+                    c.set_clip(bloodos.gfx.Rect.intersect(boxr, p))
+                    let _ = ui_text(mut c, f, b.fonts.clone(), p.x + PAGE_PAD + im.x, p.y + im.y - top + dyi + 12, im.alt.clone(), 12, true, INK, boxr)
+                    c.set_clip(p)
+                }
+                continue
+            }
             b.pics[idx.to_u64()].img
         }
         // A masked picture stands through its mask, one pixel at a time.
@@ -3253,7 +3822,7 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         let mimg = if masked { mask_image(b, b.page.masks[im.mask.to_u64()]) } else { bloodos.image.image_empty() }
         let mrect = if masked {
             let m = b.page.masks[im.mask.to_u64()]
-            bloodos.gfx.Rect { x: (if im.mode == 1 { p.x + PAGE_PAD } else { p.x }) + m.x, y: p.y + m.y - top + dyi, w: m.w, h: m.h }
+            bloodos.gfx.Rect { x: p.x + PAGE_PAD + m.x, y: p.y + m.y - top + dyi, w: m.w, h: m.h }
         } else { bloodos.gfx.Rect { x: 0, y: 0, w: 0, h: 0 } }
         if im.mode == 1 {
             let tw = if im.tw > 0 { im.tw } else { 1 }
@@ -3275,7 +3844,7 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
                 let tx = sx + kx * tw
                 let ky = ky0
                 while ky < ky1 && tiles < 4000 {
-                    if masked { draw_masked_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, mimg, mrect) } else { draw_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, true) }
+                    if masked { draw_masked_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, mimg, mrect) } else { draw_pixels(mut c, tx, sy + ky * th, tw, th, img, im.alpha, true, (0, 0, 0x7FFFFFFF, 0x7FFFFFFF)) }
                     tiles += 1
                     ky += 1
                 }
@@ -3284,7 +3853,58 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
             c.set_clip(p)
             continue
         }
-        if masked { draw_masked_pixels(mut c, p.x + im.x, p.y + im.y - top + dyi, im.w, im.h, img, im.alpha, mimg, mrect) } else { draw_pixels(mut c, p.x + im.x, p.y + im.y - top + dyi, im.w, im.h, img, im.alpha, false) }
+        if masked {
+            draw_masked_pixels(mut c, p.x + PAGE_PAD + im.x, p.y + im.y - top + dyi, im.w, im.h, img, im.alpha, mimg, mrect)
+        } else {
+            // The box the page gave the picture, and the rectangle its pixels
+            // stand in inside it, as object-fit and object-position say.
+            let (fx, fy, fw, fh) = fit_rect(im.w, im.h, img.width.to_i64(), img.height.to_i64(), im.fit, im.pos)
+            if fw > 0 && fh > 0 {
+                let dx = p.x + PAGE_PAD + im.x + fx
+                let dy = p.y + im.y - top + dyi + fy
+                let boxr = bloodos.gfx.Rect { x: p.x + PAGE_PAD + im.x, y: p.y + im.y - top + dyi, w: im.w, h: im.h }
+                let visr = bloodos.gfx.Rect.intersect(boxr, p)
+                let vis = (visr.x, visr.y, visr.x + visr.w, visr.y + visr.h)
+                c.set_clip(visr)
+                let mode = if im.pixelated { bloodos.image.ScaleMode.Pixelated } else { bloodos.image.ScaleMode.Smooth }
+                // A picture keeps the pixels it was last scaled to, at the box
+                // they stand in and no other: a redraw of the page draws what
+                // it holds, and a moving picture scales each frame once and not
+                // once a turn. The scaled pixels count in the page's budget.
+                let img2 = img.clone()
+                let aidx = picture_index(b, im.src)
+                if aidx >= 0 {
+                    let pp = b.pics[aidx.to_u64()]
+                    let aold_sw = pp.anim_sw
+                    let aold_sh = pp.anim_sh
+                    let aold_key = pp.anim_key
+                    let aold_cpx = pp.anim_cpx
+                    let aat = if pp.anim_on { pp.anim_at } else { 0 }
+                    if aold_sw == fw && aold_sh == fh && aold_key == aat && pp.anim_img.width > 0 {
+                        img2 = pp.anim_img.clone()
+                    } else if fw > 0 && fh > 0 && fw.to_u64() * fh.to_u64() <= PIC_PIXELS_MAX {
+                        let sc = bloodos.image.scale_mode(img, fw.to_u64(), fh.to_u64(), mode)
+                        if sc is .Ok(v) {
+                            let cpx = fw.to_u64() * fh.to_u64()
+                            let v = v.clone()
+                            if cpx > aold_cpx { b.decoded += cpx - aold_cpx; b.pics[aidx.to_u64()].held += cpx - aold_cpx } else { b.decoded -= aold_cpx - cpx; b.pics[aidx.to_u64()].held -= aold_cpx - cpx }
+                            b.pics[aidx.to_u64()].anim_cpx = cpx
+                            b.pics[aidx.to_u64()].anim_sw = fw
+                            b.pics[aidx.to_u64()].anim_sh = fh
+                            b.pics[aidx.to_u64()].anim_key = aat
+                            b.pics[aidx.to_u64()].anim_img = v.clone()
+                            img2 = v
+                        }
+                    }
+                }
+                if img2.width.to_i64() == fw && img2.height.to_i64() == fh {
+                    draw_pixels(mut c, dx, dy, fw, fh, img2, im.alpha, false, vis)
+                } else {
+                    draw_scaled_pixels(mut c, dx, dy, fw, fh, img2, mode, im.alpha, vis)
+                }
+                c.set_clip(p)
+            }
+        }
     }
     for ru in b.page.rules {
         let dyr = if ru.fixed { top } else { bloodos.html.stick_shift(b.page, ru.stick, top) }

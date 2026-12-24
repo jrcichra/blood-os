@@ -235,6 +235,15 @@ pub struct Picture {
     /// The index into `Page.svgs` of an inline `<svg>`: -1 for a picture the
     /// window fetches.
     local: i64 = -1,
+    /// True when the page asked for `image-rendering: pixelated`: the pixels
+    /// stay hard when the picture is stretched to its box.
+    pixelated: bool = false,
+    /// `object-fit`: 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down.
+    fit: u64 = 0,
+    /// `object-position` as the page wrote it, "" for the middle of the box.
+    pos: str = "",
+    /// True for a `loading="lazy"` picture: fetched when nearly in view.
+    lazy: bool = false,
     th: i64 = 0,
     rep: u64 = 0,
 }
@@ -1716,11 +1725,13 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     for l in p2.links { links.push(l.clone()) }
     let images: Vec<Picture> = Vec.new()
     for im in p1.images {
-        images.push(Picture { src: im.src.clone(), alt: im.alt.clone(), x: im.x, y: im.y, w: im.w, h: im.h, link: im.link })
+        images.push(Picture { src: im.src.clone(), alt: im.alt.clone(), x: im.x, y: im.y, w: im.w, h: im.h, link: im.link,
+            pixelated: im.pixelated, fit: im.fit, pos: im.pos.clone(), lazy: im.lazy })
     }
     for im in p2.images {
         let lk = if im.link >= 0 { im.link + nl } else { -1 }
-        images.push(Picture { src: im.src.clone(), alt: im.alt.clone(), x: im.x, y: im.y + off, w: im.w, h: im.h, link: lk })
+        images.push(Picture { src: im.src.clone(), alt: im.alt.clone(), x: im.x, y: im.y + off, w: im.w, h: im.h, link: lk,
+            pixelated: im.pixelated, fit: im.fit, pos: im.pos.clone(), lazy: im.lazy })
     }
     let anchors: Vec<(str, i64)> = Vec.new()
     for an in p1.anchors { anchors.push((an.0.clone(), an.1)) }

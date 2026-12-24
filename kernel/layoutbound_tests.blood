@@ -1,0 +1,24 @@
+namespace bloodos.layout
+
+// The same holds for the picking: a srcset, a sizes or a style number the
+// page made up must stand somewhere or at the ends, and never trap.
+
+test "bounds: sizes, srcset and density hold enormous numbers" {
+    assert css_px("99999999999999999999vw", 720) == 0x7FFFFFFF * 720 / 100
+    assert css_px("-20px", 720) == 20
+    assert css_px("33.3vw", 720) == 237
+    assert css_px("99999999999999999999px", 720) == 0x7FFFFFFF
+    assert css_px("", 720) == 0
+    let cands = srcset_cands("a.png 99999999999999999999w, b.png 2x, c.png -4w, d.png 33.3x")
+    assert cands.len() == 4
+    let (url, w) = pick_cand(cands, 0x7FFFFFFFFFFFFFFF)
+    assert url == "a.png" && w == 0x7FFFFFFF
+    let (url2, w2) = pick_cand(cands, 1)
+    assert url2 == "a.png" && w2 == 0x7FFFFFFF
+    let (url3, _) = pick_cand(cands, -0x8000000000000000)
+    assert url3 == "a.png"
+    assert sizes_width("99999999999999999999vw, 50vw", 720) == 0x7FFFFFFF * 720 / 100
+    assert sizes_width("-20px 50vw", 720) == 720 * 50 / 100
+    assert sizes_width("calc(100vw) 50vw", 720) == 360
+    assert !media_match("(min-width: 99999999999999999999px)", 720)
+}

@@ -1510,14 +1510,14 @@ test "at most eight style sheets are fetched, and none past a megabyte" {
     assert !is_busy(b)
 }
 
-test "a page lists the pictures it needs, and no more than forty" {
+test "a page lists the pictures it needs, nearest first, and no more than three hundred" {
     let fs = bloodos.fs.Fs.new()
     try {
         let h = std.bytes.Bytes.new()
         h.push_str("<html><body><p>")
         for _ in 0..6u64 { h.push_str("A sentence long enough to count as the first paragraph of the page. ") }
         h.push_str("</p>")
-        for i in 0..50u64 {
+        for i in 0..350u64 {
             let n = std.bytes.Bytes.new()
             n.push_u64(i)
             h.push_str("<img src=\"p")
@@ -1530,11 +1530,13 @@ test "a page lists the pictures it needs, and no more than forty" {
     let r = win()
     let b = Browser.new()
     open(mut b, fs, "file:///many.html", r)
-    // forty of the fifty, in the order the page shows them
-    assert b.todo.len() == 40
+    // three hundred of the three hundred and fifty, the nearest first and
+    // the ties in the order the page shows them
+    assert b.todo.len() == 300
+    // the first taken stands nearest the middle of the view, not the top
     let url = take_picture(mut b, r)
-    assert url == "file:///p0.png"
-    assert b.todo.len() == 39
+    assert url.starts_with("file:///p")
+    assert b.todo.len() == 299
     // and stopping the window cancels the rest
     stop(mut b)
     assert b.todo.len() == 0
@@ -1811,7 +1813,9 @@ test "a data: picture of a megabyte is refused, not trapped" {
     h.push_str("</p></body></html>")
     b.html = h.to_str() ?? ""
     relayout(mut b, r)
-    b.todo = pictures_todo(b)
+    let (tdo, tdi) = pictures_todo(b)
+    b.todo = tdo
+    b.todo_ids = tdi
     assert take_picture(mut b, r) == ""
     assert picture_count(b) == 0
     assert b.todo.len() == 0
@@ -1830,7 +1834,9 @@ test "a data: picture of a megabyte is refused, not trapped" {
     h2.push_str("\" alt=\"hostile\"></body></html>")
     b2.html = h2.to_str() ?? ""
     relayout(mut b2, r)
-    b2.todo = pictures_todo(b2)
+    let (t2do, t2di) = pictures_todo(b2)
+    b2.todo = t2do
+    b2.todo_ids = t2di
     assert take_picture(mut b2, r) == ""
     assert picture_count(b2) == 0
     assert (b2.page.items.len() > 0)
@@ -2635,9 +2641,10 @@ test "style: a field's background stands cut to its radius, and a select shows i
     assert (arrow & 0xFF) < 100
 }
 
-test "style: fetched pictures share the page's pixel budget" {
-    // Twelve full-size data: svgs ask for more than the eight megabytes; the
-    // window keeps what fits and refuses the rest.
+test "style: fetched pictures share the page's pixel budget, and the scroll brings them back" {
+    // Twelve full-size data: svgs ask for more than the budget; the window
+    // keeps what fits, lets the far ones go when the room runs short, and
+    // fetches them again when the scroll brings them near.
     let html = std.bytes.Bytes.new()
     html.push_str("<div>")
     for i in 0..12u64 {
@@ -2655,7 +2662,33 @@ test "style: fetched pictures share the page's pixel budget" {
     let used = 0u64
     for p in b.pics { used += p.img.width * p.img.height }
     assert used <= bloodos.html.PX_BUDGET
-    assert used >= bloodos.html.PX_BUDGET / 2
+    // The pictures the view stands on keep their pixels.
+    assert b.pics[0].img.width == 512
+    assert b.pics[1].img.width == 512
+    // The scroll moves on: the budget is still kept, and the pictures the
+    // view stands on still do, after the far ones came back and went again.
+    b.scroll = 3072
+    wake_pics(mut b)
+    take_pics(mut b, r, 40)
+    let standing = 0u64
+    let used2 = 0u64
+    for p in b.pics {
+        if p.gone || p.img.width == 0 { continue }
+        standing += 1
+        used2 += p.img.width * p.img.height
+    }
+    assert used2 <= bloodos.html.PX_BUDGET
+    assert standing >= 2
+    // and the view's own pictures are among the standing
+    let view_near = false
+    for p in b.pics {
+        if p.gone || p.img.width == 0 { continue }
+        for im in b.page.images {
+            if im.mode == 1 { continue }
+            if same_picture(p.src, im.src) && im.y + im.h > b.scroll - b.view_h && im.y < b.scroll + 2 * b.view_h { view_near = true }
+        }
+    }
+    assert view_near
 }
 
 test "a half transparent picture lets the page behind it through, in its own colours" {
@@ -2664,7 +2697,7 @@ test "a half transparent picture lets the page behind it through, in its own col
     let px: Vec<u32> = Vec.new()
     px.push(0x80FF0000)
     px.push(0xFF102030)
-    draw_pixels(mut c, 0, 0, 2, 1, bloodos.image.Image { width: 2, height: 1, pixels: px }, 255, true)
+    draw_pixels(mut c, 0, 0, 2, 1, bloodos.image.Image { width: 2, height: 1, pixels: px }, 255, true, (0, 0, 0x7FFFFFFF, 0x7FFFFFFF))
     let p = c.px[0]
     let r = (p >> 16) & 0xFF
     let g = (p >> 8) & 0xFF

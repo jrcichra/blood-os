@@ -1,0 +1,24 @@
+namespace bloodos.browser
+
+// A scrolled page must not paint over the toolbar or over anything outside the
+// window: the picture's clip is the window, not the picture's box.
+
+test "clip: a scrolled picture stops at the window and leaves the toolbar plain" {
+    let (b, fs, _) = opened("<img src=a.svg style=\"width:40px;height:40px\">", fit_pic())
+    let r = bloodos.gfx.Rect { x: 60, y: 40, w: 600, h: 400 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let corner = c.get(10, 10)
+    b.scroll = 20
+    draw(mut c, f, r, mut b)
+    let p = page_rect(r)
+    // The picture stands across the top of the page, so some of it is above
+    // the page and over the toolbar: none of it may stand there.
+    assert c.get(p.x + 20, p.y - 10) != 0xFFFF0000
+    assert c.get(p.x + 20, p.y + 10) == 0xFFFF0000
+    // And nothing at all outside the window.
+    assert c.get(10, 10) == corner
+    assert c.get(700, 470) == corner
+}

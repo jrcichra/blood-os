@@ -1,0 +1,79 @@
+namespace bloodos.browser
+
+// The page may hand the picture machinery any number at all: enormous,
+// negative, or halfway between. None of them may trap the machine; they may
+// only stand where they were asked for, or at the ends of what a box can be.
+
+test "bounds: fit_rect holds every size and position a page can hand over" {
+    let sizes: Vec<i64> = Vec.new()
+    sizes.push(0)
+    sizes.push(1)
+    sizes.push(-1)
+    sizes.push(720)
+    sizes.push(4096)
+    sizes.push(0x7FFFFFFF)
+    sizes.push(0x7FFFFFFFFFFFFFFF)
+    sizes.push(-0x8000000000000000)
+    let poss: Vec<str> = Vec.new()
+    poss.push("")
+    poss.push("9223372036854775807%")
+    poss.push("-20px")
+    poss.push("33.3%")
+    poss.push("-33.3%")
+    poss.push("50%")
+    poss.push("1000000000000000000000px")
+    poss.push("left top")
+    poss.push("center")
+    poss.push("right bottom")
+    let n = 0u64
+    for bw in sizes {
+        for bh in sizes {
+            for iw in sizes {
+                for ih in sizes {
+                    for fit in 0..5 {
+                        for ps in poss {
+                            let (px, py, dw, dh) = fit_rect(bw, bh, iw, ih, fit, ps)
+                            assert px >= -0x7FFFFFFF && px <= 0x7FFFFFFF
+                            assert py >= -0x7FFFFFFF && py <= 0x7FFFFFFF
+                            assert dw >= 0 && dh >= 0
+                            n += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert n == 204800
+}
+
+test "bounds: the view and the distance hold enormous boxes" {
+    let b = Browser.new()
+    b.scroll = 0x7FFFFFFFFFFFFFFF
+    b.view_h = 0x7FFFFFFFFFFFFFFF
+    let far = bloodos.html.Picture { src: "a", alt: "", x: -0x8000000000000000, y: -0x8000000000000000, w: 0x7FFFFFFF, h: 0x7FFFFFFF, link: 0, alpha: 0, local: -1, mask: -1, stick: 0, fixed: false }
+    let d1 = pic_dist(b, far)
+    assert d1 >= 0
+    let near = near_view(b, far)
+    assert !near
+    b.scroll = -0x8000000000000000
+    b.view_h = -0x8000000000000000
+    let d2 = pic_dist(b, far)
+    assert d2 >= 0
+    assert !near_view(b, far)
+}
+
+test "bounds: evicting and the largest box hold enormous numbers" {
+    let b = Browser.new()
+    b.decoded = 0
+    // A need no budget can ever hold: it stands at the overage, nothing traps.
+    assert evict_for(mut b, 0x7FFFFFFFFFFFFFFF, -1) > 0
+    let empty = bloodos.image.Image { width: 0, height: 0, pixels: Vec.new() }
+    b.pics.push(Pic { src: "a", img: empty.clone() })
+    assert evict_for(mut b, 0x7FFFFFFFFFFFFFFF, -1) > 0
+    b.page.images.push(bloodos.html.Picture { src: "a", alt: "", x: 0x7FFFFFFF, y: 0x7FFFFFFF, w: 0x7FFFFFFF, h: 0x7FFFFFFF, link: 0, alpha: 0, local: -1, mask: -1, stick: 0, fixed: false })
+    let (lw, lh) = picture_largest_box(b, "a")
+    assert lw == 0x7FFFFFFF && lh == 0x7FFFFFFF
+    b.page.images.push(bloodos.html.Picture { src: "b", alt: "", x: -0x8000000000000000, y: 0, w: -0x8000000000000000, h: 1, link: 0, alpha: 0, local: -1, mask: -1, stick: 0, fixed: false })
+    let (mw, mh) = picture_largest_box(b, "b")
+    assert mw == 0 && mh == 0
+}

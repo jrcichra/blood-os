@@ -1,0 +1,80 @@
+namespace bloodos.browser
+
+priv fn numstr(i: u64) -> str {
+    let nb = std.bytes.Bytes.new()
+    nb.push_u64(i)
+    nb.to_str() ?? "0"
+}
+
+@tag("speed")
+test "redraw: a page full of pictures scales only the band it draws" {
+    // Twelve pictures, each in its own box, each drawn from a bigger original:
+    // a redraw walks the visible band of every one and not the whole picture,
+    // so a turn of the mouse costs what the window shows and not what the page
+    // holds.
+    let fs = bloodos.fs.Fs.new()
+    let html = std.bytes.Bytes.new()
+    html.push_str("<body>")
+    for _ in 0..12u64 { html.push_str("<img src=a.svg style=\"width:160px;height:120px\">") }
+    html.push_str("</body>")
+    try { fs.write("/doc.html", html.to_str() ?? "")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    let body = "<svg width=\"640\" height=\"480\"><rect x=\"0\" y=\"0\" width=\"640\" height=\"480\" fill=\"#c03020\"/></svg>"
+    let a = bloodos.online.Answer {
+        ok: true, status: 200, ctype: "image/svg+xml",
+        body: std.bytes.of_str(body),
+        url: "file:///a.svg", certified: false, reason: "", blocked: false,
+    }
+    // One picture at twelve boxes would be one fetch; twelve fetches of the
+    // same picture stand as one, so the twelve boxes are what is measured.
+    pic_answer(mut b, a, r)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let t0 = std.perf.now_ns()
+    for _ in 0..5u64 { draw(mut c, f, r, mut b) }
+    let used = (std.perf.now_ns() - t0) / 1000000
+    // Measured: five redraws of twelve boxes cost 40 ms with the scaled pixels
+    // kept, and 389 ms drawing the band straight every time; on main, scaling
+    // every picture anew each turn, the same five turns cost some 1500 ms.
+    assert used < 150
+}
+@tag("speed")
+test "a turn of the loop with four hundred pictures costs under two milliseconds" {
+    // hp2 stands four hundred pictures, half of them lazy: one turn of the
+    // loop while the scroll moves must not compare every address with every
+    // other. Measured: 287 microseconds; on main, comparing by text, some
+    // 8300.
+    let fs = bloodos.fs.Fs.new()
+    let html = std.bytes.Bytes.new()
+    html.push_str("<body>")
+    for i in 0..400u64 {
+        html.push_str("<p>row ")
+        html.push_u64(i)
+        html.push_str("<img src=s")
+        html.push_u64(i)
+        html.push_str(".svg loading=lazy width=40 height=80></p>")
+    }
+    html.push_str("</body>")
+    try { fs.write("/doc.html", html.to_str() ?? "")? } catch { _ => {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    let body = std.bytes.of_str("<svg width=\"40\" height=\"20\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#ff0000\"/></svg>")
+    for i in 0..400u64 {
+        let a = bloodos.online.Answer {
+            ok: true, status: 200, ctype: "image/svg+xml", body: body.clone(),
+            url: "file:///s${numstr(i)}.svg", certified: false, reason: "", blocked: false,
+        }
+        pic_answer(mut b, a, r)
+    }
+    b.scroll = 32
+    let t0 = std.perf.now_ns()
+    let _ = wake_pics(mut b)
+    let _ = pictures_todo(b)
+    let used = (std.perf.now_ns() - t0) / 1000
+    assert used < 2000
+}

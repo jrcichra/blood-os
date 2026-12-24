@@ -60,7 +60,7 @@ const MAX_LINKS: u64 = 50000
 // A list of 65536 would double once more, and that is too much memory.
 const MAX_BOXES: u64 = 65000
 const MAX_DECOS: u64 = 50000
-const MAX_PICS: u64 = 200
+const MAX_PICS: u64 = 300
 const MAX_ANCHORS: u64 = 5000
 const MAX_FIELDS: u64 = 200
 const MAX_FORMS: u64 = 64
@@ -1607,7 +1607,8 @@ priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
         return
     }
     if tag == "img" {
-        let src = attr(ctx, node, "src")
+        let src0 = attr(ctx, node, "src")
+        let (src, wdesc) = choose_src(ctx, node, src0)
         let label = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, node, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, node, "alt")) }
         let nw = 0u64
         let nh = 0u64
@@ -1624,9 +1625,19 @@ priv fn set_repl(mut ctx: Ctx, b: u64, node: u64, tag: str, itype: str) {
                 if src_match(z.0, src) { nw = std.num.min(z.1, MAX_DIM); nh = std.num.min(z.2, MAX_DIM); break }
             }
         }
-        if nw == 0 || nh == 0 {
-            nw = aw
-            nh = ah
+        if nw == 0 { nw = aw }
+        if nh == 0 { nh = ah }
+        // A srcset candidate that names its width stands in for the natural
+        // size until the picture is loaded and its own size is known.
+        if nw == 0 && wdesc > 0 { nw = wdesc.to_u64() }
+        // An aspect-ratio reserves the box before the picture arrives, so the
+        // page does not jump when it stands in it.
+        if nw == 0 && nh == 0 {
+            let (arw, arh) = aspect_of(mut ctx, node)
+            if arw > 0 && arh > 0 {
+                nw = arw
+                nh = arh
+            }
         }
         if nw == 1 && nh == 1 {
             // A tracking pixel: nothing at all.
@@ -2047,7 +2058,12 @@ priv fn size_repl(mut ctx: Ctx, b: u64, cw: i64, hx: i64, vx: i64) {
         if img && w > 0 { h = std.num.min(h, BIG) * to / w }
         w = to
     }
-    if img && h > MAX_PIC_H { w = std.num.max(w * MAX_PIC_H / h, 1); h = MAX_PIC_H }
+    // A picture taller than the limit stands at its height's end; the width
+    // stands as the page gave it, so an explicit width is never squeezed.
+    if img && h > MAX_PIC_H {
+        if sw < 0 { w = std.num.max(w * MAX_PIC_H / h, 1) }
+        h = MAX_PIC_H
+    }
     w = std.num.max(w + hx, ctx.boxes[b].min_w)
     h = std.num.max(std.num.min(h, BIG) + vx, ctx.boxes[b].min_h)
     ctx.boxes[b].sw = w
@@ -4399,6 +4415,215 @@ priv fn file_deco(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, clip: Cl
     if br > 0 && cr != none { fill(mut ctx, x + w - br, y, br, h, cr, clip, al, ctx.stick_of[b], fx, mi, ctx.grp_of[b]) }
 }
 
+
+/// True when the browser can read a picture of this type.
+priv fn type_readable(t: str) -> bool {
+    let v = t.trim()
+    // A source without a type names no type: it stands like any other.
+    if v.len() == 0 { return true }
+    v == "image/gif" || v == "image/png" || v == "image/jpeg" || v == "image/webp" || v == "image/svg+xml"
+}
+
+/// A number a length is made of, whole or held at the end of what a length
+/// can be: digits, at most one dot, and the part after the dot passed by.
+priv fn css_num(v: str) -> i64 {
+    let whole = 0u64
+    let dot = false
+    let i = 0u64
+    while i < v.len() {
+        let ch = v.byte(i)
+        i += 1
+        if ch == '.' { dot = true; continue }
+        if ch < '0' || ch > '9' { continue }
+        if dot { continue }
+        if whole <= 0x7FFFFFFF { whole = whole * 10 + (ch - '0').to_u64() }
+    }
+    if whole > 0x7FFFFFFF { 0x7FFFFFFF } else { whole.to_i64() }
+}
+
+/// The number a CSS length names, in pixels: `120px` and a bare number.
+priv fn css_px(v: str, view: i64) -> i64 {
+    let t = v.trim()
+    // A number the page made up must not trap: hold it to what a width can be.
+    if t.ends_with("vw") {
+        let num = css_num(t[0..t.len() - 2].clone())
+        return view * num / 100
+    }
+    let d = if t.ends_with("px") { t[0..t.len() - 2].clone() } else { t.clone() }
+    css_num(d)
+}
+
+/// Whether a media condition stands at the viewport's width: `all`, `screen`,
+/// a width range in pixels, and anything the browser does not know stands.
+priv fn media_match(q: str, view: i64) -> bool {
+    let n = q.trim()
+    if n.len() == 0 { return true }
+    let matched = false
+    for p in n.split(",") {
+        let c = p.trim()
+        if c.len() == 0 { continue }
+        if c == "all" || c == "screen" {
+            matched = true
+            continue
+        }
+        if c.starts_with("(min-width:") {
+            if view >= css_px(c[11..c.len() - 1].clone(), view) { matched = true }
+            continue
+        }
+        if c.starts_with("(max-width:") {
+            if view <= css_px(c[11..c.len() - 1].clone(), view) { matched = true }
+            continue
+        }
+        matched = true
+    }
+    matched
+}
+
+/// The candidates of a `srcset`: the address and its `w` and `x` descriptors.
+priv fn srcset_cands(v: str) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = Vec.new()
+    for p in v.split(",") {
+        let t = p.trim()
+        if t.len() == 0 { continue }
+        let sp = t.find(" ") ?? t.len()
+        let url = t[0..sp].clone()
+        let desc = t[sp..t.len()].trim()
+        let w = 0i64
+        let x = 0i64
+        let dn = desc.len() > 0 && desc.byte(0) != '-'
+        if desc.ends_with("w") && dn {
+            w = css_num(desc[0..desc.len() - 1].clone())
+        }
+        if desc.ends_with("x") && dn {
+            x = css_num(desc[0..desc.len() - 1].clone()) * 100
+        }
+        if url.len() > 0 { out.push((url, w, x)) }
+    }
+    out
+}
+
+/// The width a `sizes` attribute says the picture will stand at, in pixels:
+/// the first condition that stands, and its length; 0 when none stands.
+priv fn sizes_width(v: str, view: i64) -> i64 {
+    for p in v.split(",") {
+        let t = p.trim()
+        if t.len() == 0 { continue }
+        // The last token is the length; whatever stands before it is a
+        // condition, and a piece without one stands always.
+        let cut: i64 = -1
+        for i in 0..t.len() { if t.byte(i) == ' ' { cut = i.to_i64() } }
+        let (cond, len): (str, str) = if cut < 0 { ("", t.clone()) } else { (t[0..(cut.to_u64())].clone(), t[(cut.to_u64() + 1)..t.len()].clone()) }
+        if cond.len() > 0 && !media_match(cond, view) { continue }
+        let w = css_px(len, view)
+        if w > 0 { return w }
+    }
+    0
+}
+
+/// The candidate Chromium would take at 1x: the smallest one at or over the
+/// width the picture stands at, and the largest when none is; with `x`
+/// descriptors, the smallest at or over 1x.
+priv fn pick_cand(cands: Vec<(str, i64, i64)>, eff: i64) -> (str, i64) {
+    let bw = 0i64
+    let bx = 0i64
+    for c in cands {
+        if c.1 > bw { bw = c.1 }
+        if c.2 > bx { bx = c.2 }
+    }
+    if bw > 0 {
+        let pick = ""
+        let pw = 0i64
+        for c in cands {
+            if c.1 <= 0 { continue }
+            if c.1 >= eff && (pick.len() == 0 || c.1 < pw) { pick = c.0.clone(); pw = c.1 }
+        }
+        if pick.len() == 0 {
+            for c in cands { if c.1 > 0 && (pick.len() == 0 || c.1 > pw) { pick = c.0.clone(); pw = c.1 } }
+        }
+        return (pick, pw)
+    }
+    if bx > 0 {
+        let pick = ""
+        let pv = 0i64
+        for c in cands {
+            if c.2 <= 0 { continue }
+            if c.2 >= 100 && (pick.len() == 0 || c.2 < pv) { pick = c.0.clone(); pv = c.2 }
+        }
+        if pick.len() == 0 {
+            for c in cands { if c.2 > 0 && (pick.len() == 0 || c.2 > pv) { pick = c.0.clone(); pv = c.2 } }
+        }
+        return (pick, 0)
+    }
+    (cands[0].0.clone(), 0)
+}
+
+/// The sources of the `<picture>` a node stands in, in document order.
+priv fn picture_sources(ctx: Ctx, n: u64) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = Vec.new()
+    let cur = bloodos.dom.Doc.parent_of(ctx.doc, n)
+    while cur >= 0 {
+        if bloodos.dom.Doc.tag_of(ctx.doc, cur.to_u64()) == "picture" {
+            for c in bloodos.dom.Doc.children_of(ctx.doc, cur.to_u64()) {
+                if bloodos.dom.Doc.tag_of(ctx.doc, c) == "source" {
+                    out.push((bloodos.dom.Doc.attr(ctx.doc, c, "type"),
+                        bloodos.dom.Doc.attr(ctx.doc, c, "media"),
+                        bloodos.dom.Doc.attr(ctx.doc, c, "srcset")))
+                }
+            }
+            return out
+        }
+        cur = bloodos.dom.Doc.parent_of(ctx.doc, cur.to_u64())
+    }
+    out
+}
+
+/// The picture the page's own words pick: the first `<source>` this browser
+/// can read whose media stands, else the `<img>`'s own `srcset`; the candidate
+/// taken the way Chromium takes it at 1x. The second half of the answer is
+/// the width the taken candidate asks for, 0 when it says none.
+priv fn choose_src(ctx: Ctx, n: u64, src0: str) -> (str, i64) {
+    let view = ctx.width
+    let eff = sizes_width(attr(ctx, n, "sizes"), view)
+    let effw = if eff > 0 {
+        eff
+    } else if attr_num(attr(ctx, n, "width")) > 0 {
+        attr_num(attr(ctx, n, "width")).to_i64()
+    } else {
+        view
+    }
+    for s in picture_sources(ctx, n) {
+        if !type_readable(s.0) { continue }
+        if !media_match(s.1, view) { continue }
+        let cands = srcset_cands(s.2)
+        if cands.len() == 0 { continue }
+        return pick_cand(cands, effw)
+    }
+    let own = srcset_cands(attr(ctx, n, "srcset"))
+    if own.len() > 0 { return pick_cand(own, effw) }
+    (src0.clone(), 0)
+}
+
+
+/// The proportions an `aspect-ratio` names, as a width and a height in its
+/// own units: `4 / 3`, `4/3` or `2` (which is 2 to 1); (0, 0) for none.
+/// A number the page made up, held to what a length can be.
+priv fn hold_px(v: u64) -> u64 {
+    if v > 0x7FFFFFFF { 0x7FFFFFFF } else { v }
+}
+
+priv fn aspect_of(mut ctx: Ctx, node: u64) -> (u64, u64) {
+    for dd in decls_of(mut ctx, node, "img") {
+        if dd.prop != "aspect-ratio" { continue }
+        let v = dd.value.trim()
+        let cut = v.find("/") ?? v.len()
+        let left = hold_px(try { std.num.parse_u64(v[0..cut].trim())? } catch { _ => 0 })
+        let right = hold_px(if cut >= v.len() { 1u64 } else { try { std.num.parse_u64(v[(cut + 1)..v.len()].trim())? } catch { _ => 0 } })
+        if left > 0 && right > 0 { return (left, right) }
+        return (0, 0)
+    }
+    (0, 0)
+}
+
 priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, al: u64, mi: i64) {
     if ctx.images.len() >= MAX_PICS { return }
     let n = ctx.boxes[b].node
@@ -4407,10 +4632,28 @@ priv fn file_image(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, al: u64
         ctx.images.push(bloodos.html.Picture { src: "", alt: attr(ctx, n, "alt"), x: x, y: y, w: w, h: h, link: ctx.boxes[b].link, alpha: al, local: loc, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0 })
         return
     }
-    let src = attr(ctx, n, "src")
+    let src0 = attr(ctx, n, "src")
+    let (src, _) = choose_src(ctx, n, src0)
     if src.len() == 0 { return }
     let alt = if ctx.fonts.on() { bloodos.html.show_text_face(attr(ctx, n, "alt"), ctx.fonts, false, 0).0 } else { bloodos.html.show_text(attr(ctx, n, "alt")) }
-    ctx.images.push(bloodos.html.Picture { src: src, alt: alt, x: x, y: y, w: w, h: h, link: ctx.boxes[b].link, alpha: al, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0 })
+    // The picture's own sayings: how its pixels stretch, where its box sits,
+    // and whether the window may wait for the view before fetching it.
+    let ds = decls_of(mut ctx, n, "img")
+    let pixelated = false
+    let fit = 0u64
+    let pos = ""
+    for dd in ds {
+        if dd.prop == "image-rendering" && dd.value.contains("pixelated") { pixelated = true }
+        if dd.prop == "object-fit" {
+            if dd.value == "contain" { fit = 1 }
+            if dd.value == "cover" { fit = 2 }
+            if dd.value == "none" { fit = 3 }
+            if dd.value == "scale-down" { fit = 4 }
+        }
+        if dd.prop == "object-position" { pos = dd.value.clone() }
+    }
+    let lazy = attr(ctx, n, "loading") == "lazy"
+    ctx.images.push(bloodos.html.Picture { src: src, alt: alt, x: x, y: y, w: w, h: h, link: ctx.boxes[b].link, alpha: al, mask: mi, stick: ctx.stick_of[b], fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0, pixelated, fit, pos, lazy })
 }
 
 /// One value of background-size: a share of the box, a length, or the word

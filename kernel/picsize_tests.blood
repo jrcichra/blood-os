@@ -1,0 +1,124 @@
+/// Tests for pictures at more than one size: one decode stands for every box
+/// the page gives it, each box scaled from the original, bilinear or hard as
+/// `image-rendering` says. The picture is an svg of two halves, red on the
+/// left and blue on the right at 40 by 20, so a mix of the two can only come
+/// from between them. Samples stand away from the edges of the picture: the
+/// rasterizer weighs a pixel it covers by half at the edge, as any browser
+/// weighs a shape that starts mid-pixel.
+namespace bloodos.browser
+
+/// A window rectangle to lay tests out in.
+priv fn picwin() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 } }
+
+/// The 40x20 red-and-blue picture, by bytes.
+priv fn two_col_pic() -> Vec<u8> {
+    std.bytes.of_str("<svg width=\"40\" height=\"20\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#ff0000\"/><rect x=\"20\" y=\"0\" width=\"20\" height=\"20\" fill=\"#0000ff\"/></svg>")
+}
+
+test "one picture at any number of sizes scales from the original" {
+    let fs = bloodos.fs.Fs.new()
+    try {
+        fs.write("/doc.html", "<p>x</p><img src=a.svg><img src=a.svg style=\"width:80px;height:40px\"><br><img src=a.svg style=\"width:8px;height:4px;image-rendering:pixelated\">")?
+    } catch { _ => {} }
+    let r = picwin()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs.clone())
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    let a = bloodos.online.Answer {
+        ok: true, status: 200, ctype: "image/svg+xml", body: two_col_pic(),
+        url: "file:///a.svg", certified: false, reason: "", blocked: false,
+    }
+    pic_answer(mut b, a, r)
+    // One fetch, one picture, kept at its own size for every box.
+    assert b.pics.len() == 1
+    assert b.pics[0].img.width == 40
+    assert b.page.images.len() == 3
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    draw(mut c, f, r, mut b)
+    let p = page_rect(r)
+    let big = b.page.images[1]
+    let hard = b.page.images[2]
+    // The 80 box is twice the picture: its middle stands over the border of
+    // the two halves, so bilinear mixes red and blue there.
+    let mid = c.get(p.x + PAGE_PAD + big.x + 40, p.y + big.y + 20)
+    assert mid != 0xFFFF0000
+    assert mid != 0xFF0000FF
+    assert ((mid >> 16) & 0xFF) > 40
+    assert (mid & 0xFF) > 40
+    // The whole row of the big box is the picture scaled to it, pixel for pixel.
+    let own = match bloodos.image.scale(b.pics[0].img, 80, 40) { .Ok(v) => v, .Err(_) => return }
+    let bad = 0u64
+    for x in 0..80 {
+        if c.get(p.x + PAGE_PAD + big.x + x.to_i64(), p.y + big.y + 20) != own.pixels[(20 * 80 + x)] { bad += 1 }
+    }
+    assert bad == 0
+    // The 8 box is pixelated: hard pixels, five source pixels to a destination.
+    assert c.get(p.x + PAGE_PAD + hard.x + 3, p.y + hard.y + 1) == 0xFFFF0000
+    assert c.get(p.x + PAGE_PAD + hard.x + 6, p.y + hard.y + 1) == 0xFF0000FF
+}
+
+test "a picture kept as a proxy still stands at its largest box" {
+    // A picture too big for the page's budget is kept as a proxy at the
+    // largest box the page gives it, and every box scales from that.
+    let fs = bloodos.fs.Fs.new()
+    try {
+        fs.write("/doc.html", "<img src=a.svg style=\"width:2px;height:2px\">")?
+    } catch { _ => {} }
+    let r = picwin()
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs.clone())
+    let b = Browser.new()
+    open(mut b, fs, "file:///doc.html", r)
+    // The budget is filled, so the original cannot stay: a proxy does.
+    b.decoded = bloodos.html.PX_BUDGET - 8
+    let a = bloodos.online.Answer {
+        ok: true, status: 200, ctype: "image/svg+xml", body: two_col_pic(),
+        url: "file:///a.svg", certified: false, reason: "", blocked: false,
+    }
+    pic_answer(mut b, a, r)
+    assert b.pics.len() == 1
+    assert b.pics[0].scaled
+    assert b.pics[0].img.width == 2
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    draw(mut c, f, r, mut b)
+    let p = page_rect(r)
+    let im = b.page.images[0]
+    // The left half of the proxy is the red half; the right is a mix of the
+    // two halves, for the border stands between its two pixels.
+    assert c.get(p.x + PAGE_PAD + im.x + 0, p.y + im.y + 0) == 0xFFFF0000
+    assert c.get(p.x + PAGE_PAD + im.x + 1, p.y + im.y + 0) != 0xFFFF0000
+}
+test "a picture with an explicit width and an enormous height stands at its width" {
+    // hp5: width=640 height=6000. The height is held to what a picture box
+    // stands at, but the width the page gave is the width it stands at: it is
+    // not squeezed to keep the proportions of a box the page never asked for.
+    let (b, fs, r) = opened("<img src=a.svg width=\"640\" height=\"6000\">", fit_pic())
+    let iw = b.page.images[0].w
+    let ih = b.page.images[0].h
+    assert iw == 640
+    assert ih == 2000
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    draw(mut c, f, r, mut b)
+    let p = page_rect(r)
+    // The band it stands in reaches the whole width the page gave it.
+    assert c.get(p.x + 8 + 639, p.y + 8 + 5) != 16777215
+    assert c.get(p.x + 8 + 200, p.y + 8 + 5) != 16777215
+}
+
+
+test "text and a picture at the start of two lines begin at the same x" {
+    // The picture and the text are laid out in the same place and drawn
+    // from the same margin, as in Chromium; a click on a linked picture and
+    // the mask stand on the same box.
+    let (b, fs, r) = opened("<p>ab</p><p><img src=a.svg width=20 height=20></p>", fit_pic())
+    assert b.page.items[0].x == b.page.images[0].x
+    let im = b.page.images[0]
+    assert bloodos.html.Page.image_at(b.page, im.x, im.y, 0) is .Some(0)
+    assert bloodos.html.Page.image_at(b.page, im.x - 1, im.y, 0) is .None
+}

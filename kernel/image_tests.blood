@@ -1331,7 +1331,7 @@ test "a decompression bomb stops at the limit" {
 
 // ---------------------------------------------------------------- scaling
 
-test "scale: box filter when shrinking, nearest when growing" {
+test "scale: bilinear both ways, edges clamped to the picture" {
     let px: Vec<u32> = Vec.new()
     px.push(0xFFFF0000u32)
     px.push(0xFF00FF00u32)
@@ -1359,7 +1359,9 @@ test "scale: box filter when shrinking, nearest when growing" {
     let mixed = must_scale(img, 1, 4)
     assert mixed.width == 1
     assert mixed.height == 4
-    // Rows 0 and 1 sample source row 0 (red + green), rows 2 and 3 row 1.
+    // One axis shrinks past half, so the box weighs: each target row takes
+    // the half of a source row it covers, and the shrinking column weighs its
+    // two source pixels equally.
     assert mixed.pixels[0] == 0xFF7F7F00u32
     assert mixed.pixels[1] == 0xFF7F7F00u32
     assert mixed.pixels[2] == 0xFF7F7FFFu32
@@ -1458,4 +1460,37 @@ test "need_of counts the decode's memory from the header" {
     assert need_of(p.view_of()) > 1000000
     assert need_of([0x89u8, 0x50]) == 0
     assert need_of(Vec.new<u8>().view_of()) == 0
+}
+
+test "image: bilinear weighs alpha and pixelated keeps pixels hard" {
+    // Two halves: black left, white right, both see-through-free.
+    let half = bloodos.image.Image { width: 2, height: 1, pixels: { let v: Vec<u32> = Vec.new()
+        v.push(0xFF000000)
+        v.push(0xFFFFFFFF)
+        v } }
+    let up = match bloodos.image.scale(half, 4, 1) { .Ok(v) => v, .Err(_) => return }
+    assert up.width == 4
+    assert up.height == 1
+    // The middle two pixels mix the two halves: neither stays hard.
+    assert up.pixels[1] != 0xFF000000
+    assert up.pixels[1] != 0xFFFFFFFF
+    assert up.pixels[2] != 0xFF000000
+    assert up.pixels[2] != 0xFFFFFFFF
+    // Pixelated keeps the source pixels: two source pixels, four out.
+    let px = match bloodos.image.scale_mode(half, 4, 1, bloodos.image.ScaleMode.Pixelated) { .Ok(v) => v, .Err(_) => return }
+    assert px.pixels[0] == 0xFF000000
+    assert px.pixels[1] == 0xFF000000
+    assert px.pixels[2] == 0xFFFFFFFF
+    assert px.pixels[3] == 0xFFFFFFFF
+    // A see-through edge stays see-through and does not turn dark.
+    let edge = bloodos.image.Image { width: 2, height: 1, pixels: { let v: Vec<u32> = Vec.new()
+        v.push(0xFF000000)
+        v.push(0x00FFFFFF)
+        v } }
+    let mix = match bloodos.image.scale(edge, 4, 1) { .Ok(v) => v, .Err(_) => return }
+    assert mix.pixels[1] != 0xFF000000
+    // Growing keeps the whole picture, and a too-big target is refused.
+    let big = match bloodos.image.scale(half, 8, 8) { .Ok(v) => v, .Err(_) => return }
+    assert big.width == 8 && big.height == 8
+    assert bloodos.image.scale(half, 4000000, 2).is_err()
 }

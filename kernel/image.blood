@@ -1283,13 +1283,26 @@ priv fn job_rows(mut j: Job, budget: u64) -> Result<(), str> {
 
 // ---------------------------------------------------------------- scaling
 
-/// Rescales `image` to `w` by `h`. Shrinking uses a box filter (the average of
-/// every source pixel that lands in the destination cell, weighted by alpha so
-/// transparent edges do not turn dark); growing uses nearest-neighbour
-/// sampling. Each axis is decided on its own. A zero target dimension gives an
-/// empty image. The target size comes from a web page, so anything over
-/// MAX_PIXELS is refused before allocating and `w * h` never overflows.
+/// How a picture is stretched to the box the page gave it: smoothly, bilinear
+/// both ways, or hard as `image-rendering: pixelated` asks.
+@derive(Copy, Eq, Show)
+pub enum ScaleMode {
+    Smooth,
+    Pixelated
+}
+
+/// Rescales `image` to `w` by `h`, smoothly: bilinear both ways.
 pub fn scale(image: Image, w: u64, h: u64) -> Result<Image, str> {
+    scale_mode(image, w, h, ScaleMode.Smooth)
+}
+
+/// Rescales `image` to `w` by `h`. `Pixelated` keeps the source pixels hard,
+/// nearest-neighbour both ways; `Smooth` bilinear both ways, the colours
+/// weighed by their alpha so a see-through edge does not turn dark. Each axis
+/// is decided on its own. A zero target dimension gives an empty image. The
+/// target size comes from a web page, so anything over MAX_PIXELS is refused
+/// before allocating and `w * h` never overflows.
+pub fn scale_mode(image: Image, w: u64, h: u64, mode: ScaleMode) -> Result<Image, str> {
     if w == 0 || h == 0 || image.width == 0 || image.height == 0 {
         return .Ok(Image { width: 0, height: 0, pixels: Vec.new() })
     }
@@ -1301,60 +1314,149 @@ pub fn scale(image: Image, w: u64, h: u64) -> Result<Image, str> {
     let ih = image.height
     let out: Vec<u32> = Vec.with_capacity(w * h)
     for _ in 0..(w * h) { out.push(0) }
-    for y in 0..h {
-        // Vertical extent: one source row, or the range a box covers.
-        let (y0, y1) = if h <= ih {
-            ((y * ih) / h, ((y + 1) * ih + h - 1) / h)
-        } else {
-            let s = (y * ih) / h
-            (s, s + 1)
-        }
-        for x in 0..w {
-            let (x0, x1) = if w <= iw {
-                ((x * iw) / w, ((x + 1) * iw + w - 1) / w)
-            } else {
-                let s = (x * iw) / w
-                (s, s + 1)
-            }
-            let sr: u64 = 0
-            let sg: u64 = 0
-            let sb: u64 = 0
-            let sa: u64 = 0
-            let sw: u64 = 0
-            let count: u64 = 0
-            for sy in y0..y1 {
-                if sy >= ih { continue }
-                let row_at = sy * iw
-                for sx in x0..x1 {
-                    if sx >= iw { continue }
-                    let p = image.pixels[(row_at + sx)]
-                    let a = ((p >> 24) & 0xFF).to_u64()
-                    sa += a
-                    // Weight every colour by its alpha: a transparent pixel
-                    // must not pull the average towards black.
-                    sr += ((p >> 16) & 0xFF).to_u64() * a
-                    sg += ((p >> 8) & 0xFF).to_u64() * a
-                    sb += (p & 0xFF).to_u64() * a
-                    sw += a
-                    count += 1
+    match mode {
+        ScaleMode.Pixelated => {
+            for y in 0..h {
+                let sy = std.num.min(y * ih / h, ih - 1)
+                for x in 0..w {
+                    let sx = std.num.min(x * iw / w, iw - 1)
+                    out[(y * w + x)] = image.pixels[(sy * iw + sx)]
                 }
             }
-            let px = if count == 0 {
-                // A box that caught nothing: sample the nearest pixel.
-                let sy = if y < ih { y } else { ih - 1 }
-                let sx = if x < iw { x } else { iw - 1 }
-                image.pixels[(sy * iw + sx)]
-            } else {
-                let a_out = sa / count
-                let (r_out, g_out, b_out) = if sw == 0 {
-                    (0u64, 0u64, 0u64)
-                } else {
-                    (sr / sw, sg / sw, sb / sw)
+        },
+        ScaleMode.Smooth => {
+            // Shrinking past half takes in every source pixel the destination
+            // cell covers, weighed by how much of each it covers, so a photo
+            // does not glitter; nearer than that four neighbours weigh it.
+            let shrink = w.to_i64() * 2 <= iw.to_i64() || h.to_i64() * 2 <= ih.to_i64()
+            for y in 0..h {
+                for x in 0..w {
+                    out[(y * w + x)] = if shrink { sample_px(image, x.to_i64(), y.to_i64(), w.to_i64(), h.to_i64(), mode) } else {
+                        // The centre of the destination cell, in 8.8 fixed point, less
+                        // the half pixel the centre sits at.
+                        let (y0, fy) = bilin_axis(((2 * y.to_i64() + 1) * ih.to_i64() - h.to_i64()) * 256, 2 * h.to_i64(), ih)
+                        let (x0, fx) = bilin_axis(((2 * x.to_i64() + 1) * iw.to_i64() - w.to_i64()) * 256, 2 * w.to_i64(), iw)
+                        // Four neighbours, each premultiplied by its own alpha.
+                        let (p00, p10, p01, p11) = bilin_four(image, x0, y0, iw, ih)
+                        let w00 = (256 - fx) * (256 - fy)
+                        let w10 = fx * (256 - fy)
+                        let w01 = (256 - fx) * fy
+                        let w11 = fx * fy
+                        let pr = (pre_mul(p00, 16) * w00 + pre_mul(p10, 16) * w10 + pre_mul(p01, 16) * w01 + pre_mul(p11, 16) * w11) / 65536
+                        let pg = (pre_mul(p00, 8) * w00 + pre_mul(p10, 8) * w10 + pre_mul(p01, 8) * w01 + pre_mul(p11, 8) * w11) / 65536
+                        let pb = (pre_mul(p00, 0) * w00 + pre_mul(p10, 0) * w10 + pre_mul(p01, 0) * w01 + pre_mul(p11, 0) * w11) / 65536
+                        // Alpha weighs itself: premultiplied alpha is alpha.
+                        let pa = (alpha_of(p00) * w00 + alpha_of(p10) * w10 + alpha_of(p01) * w01 + alpha_of(p11) * w11) / 65536
+                        un_premul(pr, pg, pb, pa)
+                    }
                 }
-                (((a_out << 24) | (r_out << 16) | (g_out << 8) | b_out)).to_u32()
             }
-            out[(y * w + x)] = px
-        }
+        },
     }
     .Ok(Image { width: w, height: h, pixels: out })
+}
+
+/// One axis of a bilinear sample: the source pixel below the centre of the
+/// destination cell and the fraction of the next one, both in 8.8 fixed point,
+/// clamped so a cell at the edge samples the edge pixel whole.
+priv fn bilin_axis(num: i64, den: i64, n: u64) -> (u64, u64) {
+    if den <= 0 { return (0, 0) }
+    let c = num / den
+    if c <= 0 { return (0, 0) }
+    let top = (n.to_i64() - 1) * 256
+    if c >= top { return (n - 1, 0) }
+    (c.to_u64() / 256, c.to_u64() % 256)
+}
+
+/// The four source pixels around a bilinear sample, edges repeated.
+priv fn bilin_four(image: Image, x0: u64, y0: u64, iw: u64, ih: u64) -> (u32, u32, u32, u32) {
+    let x1 = std.num.min(x0 + 1, iw - 1)
+    let y1 = std.num.min(y0 + 1, ih - 1)
+    (image.pixels[(y0 * iw + x0)], image.pixels[(y0 * iw + x1)], image.pixels[(y1 * iw + x0)], image.pixels[(y1 * iw + x1)])
+}
+
+/// The channel of a pixel at `shift`, kept in its own place: 255 * 255 fits.
+priv fn pre_mul(p: u32, shift: u32) -> u64 {
+    let v = ((p >> shift) & 0xFF).to_u64()
+    v * ((p >> 24) & 0xFF).to_u64()
+}
+
+/// The alpha of a pixel, on its own.
+priv fn alpha_of(p: u32) -> u64 { ((p >> 24) & 0xFF).to_u64() }
+
+/// Weighed channels back into a pixel: the colour un-weighed by its alpha.
+priv fn un_premul(pr: u64, pg: u64, pb: u64, pa: u64) -> u32 {
+    let a = std.num.min(pa, 255)
+    if a == 0 { return 0 }
+    let r = std.num.min((pr + a / 2) / a, 255)
+    let g = std.num.min((pg + a / 2) / a, 255)
+    let b = std.num.min((pb + a / 2) / a, 255)
+    (((a << 24) | (r << 16) | (g << 8) | b)).to_u32()
+}
+/// The pixel the destination cell `dx`, `dy` of a `w` by `h` picture takes from
+/// `image`: the nearest one when pixels stand hard, else the weighed middle of
+/// every source pixel the cell covers — a box, which is what a shrinking photo
+/// needs so its detail does not glitter.
+pub fn sample_px(image: Image, dx: i64, dy: i64, w: i64, h: i64, mode: ScaleMode) -> u32 {
+    let iw = image.width.to_i64()
+    let ih = image.height.to_i64()
+    if iw <= 0 || ih <= 0 || w <= 0 || h <= 0 { return 0 }
+    match mode {
+        ScaleMode.Pixelated => {
+            let sx = std.num.min(std.num.max(dx * iw / w, 0), iw - 1)
+            let sy = std.num.min(std.num.max(dy * ih / h, 0), ih - 1)
+            image.pixels[(sy * iw + sx).to_u64()]
+        },
+        ScaleMode.Smooth => {
+            if w * 2 > iw && h * 2 > ih {
+                // Nearer than half: four neighbours, edges repeated.
+                let (x0, fx) = bilin_axis(((2 * dx + 1) * iw - w) * 256, 2 * w, image.width)
+                let (y0, fy) = bilin_axis(((2 * dy + 1) * ih - h) * 256, 2 * h, image.height)
+                let (p00, p10, p01, p11) = bilin_four(image, x0, y0, image.width, image.height)
+                let w00 = (256 - fx) * (256 - fy)
+                let w10 = fx * (256 - fy)
+                let w01 = (256 - fx) * fy
+                let w11 = fx * fy
+                let pr = (pre_mul(p00, 16) * w00 + pre_mul(p10, 16) * w10 + pre_mul(p01, 16) * w01 + pre_mul(p11, 16) * w11) / 65536
+                let pg = (pre_mul(p00, 8) * w00 + pre_mul(p10, 8) * w10 + pre_mul(p01, 8) * w01 + pre_mul(p11, 8) * w11) / 65536
+                let pb = (pre_mul(p00, 0) * w00 + pre_mul(p10, 0) * w10 + pre_mul(p01, 0) * w01 + pre_mul(p11, 0) * w11) / 65536
+                let pa = (alpha_of(p00) * w00 + alpha_of(p10) * w10 + alpha_of(p01) * w01 + alpha_of(p11) * w11) / 65536
+                return un_premul(pr, pg, pb, pa)
+            }
+            // A box: every source pixel the cell covers, weighed by how much
+            // of it the cell stands over, in 8.8 fixed point on both axes.
+            let xs = dx * iw * 256 / w
+            let xe = (dx + 1) * iw * 256 / w
+            let ys = dy * ih * 256 / h
+            let ye = (dy + 1) * ih * 256 / h
+            let pr: u64 = 0
+            let pg: u64 = 0
+            let pb: u64 = 0
+            let pa: u64 = 0
+            let tot: u64 = 0
+            let sy0 = std.num.max(ys / 256, 0)
+            let sy1 = std.num.min((ye + 255) / 256, ih)
+            let sy = sy0
+            while sy < sy1 {
+                let wy = (std.num.min(ye, (sy + 1) * 256) - std.num.max(ys, sy * 256)).to_u64()
+                let sx0 = std.num.max(xs / 256, 0)
+                let sx1 = std.num.min((xe + 255) / 256, iw)
+                let sx = sx0
+                while sx < sx1 {
+                    let wx = (std.num.min(xe, (sx + 1) * 256) - std.num.max(xs, sx * 256)).to_u64()
+                    let wt = wx * wy
+                    let col = image.pixels[(sy * iw + sx).to_u64()]
+                    pr += pre_mul(col, 16) * wt
+                    pg += pre_mul(col, 8) * wt
+                    pb += pre_mul(col, 0) * wt
+                    pa += alpha_of(col) * wt
+                    tot += wt
+                    sx += 1
+                }
+                sy += 1
+            }
+            if tot == 0 { return image.pixels[(0)] }
+            un_premul(pr / tot, pg / tot, pb / tot, pa / tot)
+        },
+    }
 }
