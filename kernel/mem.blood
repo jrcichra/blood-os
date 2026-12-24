@@ -1,0 +1,35 @@
+namespace bloodos.mem
+
+/// Bytes the machine keeps for the desktop itself: the menu, a dialog and the
+/// save buffers, measured by test/reserve.py, which took 1368 KiB off an idle
+/// heap of 116903 KiB, with a 1 MiB margin on top of that. A menu, a dialog
+/// and saving a file always work because this much is never given away.
+pub const RESERVE: u64 = 2621440
+
+/// How many bytes may still be taken out of a heap with `free` bytes free, of
+/// which the largest single free block is `max_block`: the heap less the
+/// reserve, and never more than the largest free block, because the
+/// allocator is first fit and cannot join blocks it does not own. Fragmentation
+/// counts: a heap with a hundred free bytes in a thousand blocks has no room
+/// for a picture even though its sum is large.
+pub fn room_of(free: u64, max_block: u64) -> u64 {
+    let f = if free > RESERVE { free - RESERVE } else { 0 }
+    let m = if max_block > 64 { max_block - 64 } else { 0 }
+    if f < m { f } else { m }
+}
+
+/// The room left right now, in bytes.
+pub fn room() -> u64 needs { bloodos.hw.Hw } {
+    room_of(bloodos.hw.Hw.heap_free(), bloodos.hw.Hw.heap_max())
+}
+
+/// True when `n` bytes may still be taken. This is the one place a large
+/// growth asks before it grows: picture pixels, animation, page source,
+/// layout, downloads, the editor, the viewer, sheets and sound all ask it, and
+/// a refusal is a normal result with a line for the user, never a halt.
+pub fn may(n: u64) -> bool needs { bloodos.hw.Hw } {
+    n <= room_of(bloodos.hw.Hw.heap_free(), bloodos.hw.Hw.heap_max())
+}
+
+/// The line a window shows when `what` would not fit.
+pub fn sorry(what: str) -> str { "not enough memory for $what" }

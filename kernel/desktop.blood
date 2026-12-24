@@ -10,6 +10,9 @@ const BG_BOT: u32 = 0x120d13
 const BAR: u32 = 0x1a141d
 const BAR_LINE: u32 = 0x4a2330
 const BAR_BTN: u32 = 0x241c28
+/// Below this much room the background windows give their pictures back, so a
+/// page on screen gets them before the machine runs out.
+const GIVE_TIGHT: u64 = 32 * 1024 * 1024
 const WIN_BG: u32 = 0x211b26
 const WIN_EDGE: u32 = 0x4d4256
 const TITLE_OFF: u32 = 0x322a38
@@ -604,14 +607,14 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         // The Pictures windows step their decode jobs a bite at a time, so a
         // large picture never freezes the desktop for longer than one bite.
         // The room each window may spend is the heap as it stands this pass.
-        let free = bloodos.hw.Hw.heap_free()
+        let free = bloodos.mem.room()
         for s in mut slots {
             if s.kind == .Pictures {
                 bloodos.viewer.set_room(mut s.viewer, free)
                 if bloodos.viewer.step(mut s.viewer, 131072) { event = true }
             }
             if s.kind == .Paint { bloodos.paint.set_room(mut s.paint, free) }
-            if s.kind == .Browser { bloodos.browser.set_room(mut s.browser, free) }
+            if s.kind == .Browser { bloodos.browser.set_room(mut s.browser, free); if free < GIVE_TIGHT && wm.focused != .Some(s.id) && s.browser.pics.len() > 0 { s.browser.pics = Vec.new(); s.browser.decoded = 0; s.browser.anim_bytes = 0 } }
         }
         // A sliced BASIC run takes one slice per pass, so an endless program
         // keeps the desktop moving; Escape in the window stops it, and the
@@ -1030,6 +1033,10 @@ priv fn touch_and_save(mut sys: bloodos.shell.System) -> bool needs { bloodos.hw
 
 /// Powers the machine off or restarts it; never returns.
 priv fn go_now(power: bool) -> () needs { bloodos.hw.Hw } {
+    // the machine leaves for good here: a line on the serial names the way
+    // out, so a run that ends silently can still be told apart from one that
+    // was asked to end
+    ser_hb("go_now power=$power\n")
     if power { bloodos.hw.poweroff() } else { bloodos.hw.reboot() }
 }
 
@@ -1139,6 +1146,7 @@ priv fn ch(c: u8) -> str {
 /// window opens; empty means a scratch file.
 priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, name: str, path: str) -> () needs { bloodos.hw.Hw } {
     if !bloodos.wm.WM.can_open(wm) { return }   // the heap would run out first
+    ser_hb("win $name\n")
     let n = slots.len().to_i64() % 4
     let ep = if path.len() > 0 { path.clone() } else { "/scratch.txt" }
     let (title, w, h) = match name {
@@ -1551,7 +1559,7 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                         }
                         .CtrlV => {
                             let t = bloodos.clip.paste(clip)
-                            if t.len() > 0 { s.editor.buf.insert_text(t) }
+                            if t.len() > 0 { if bloodos.mem.may(t.len() * 8) { s.editor.buf.insert_text(t) } else { s.editor.msg = bloodos.mem.sorry("typing") } }
                         }
                         .CtrlZ => { let _ = s.editor.buf.undo() }
                         .CtrlY => { let _ = s.editor.buf.redo() }
@@ -1641,7 +1649,7 @@ priv fn term_cmd(mut sys: bloodos.shell.System, mut t: Term, line: str, cols: i6
         }
         "mem" => {
             let total = bloodos.hw.Hw.heap_total()
-            let free = bloodos.hw.Hw.heap_free()
+            let free = bloodos.mem.room()
             let line = "mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks"
             push_text(mut t, line, cols)
             term_serial_line(line)
@@ -2284,6 +2292,14 @@ priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.typ
     if asking(going.ask) { draw_shutdown(mut c, f, mut tf, slots, going) }
     pointer(mut c, mx, my)
 }
+
+/// What the task bar says while no more window may open: a click on the menu
+/// then does nothing, and this line is why.
+pub const FULL_MSG: str = "too many windows: close one first"
+
+/// The line the task bar carries for `wins` windows: empty while another
+/// window may still open.
+pub fn full_line(wins: u64) -> str { if wins >= bloodos.wm.MAX_WINS { FULL_MSG.clone() } else { "".clone() } }
 
 /// The shutdown dialog: a dimmed screen, a centred box, the question and its
 /// buttons. The keyboard-selected button is highlighted.
@@ -3091,6 +3107,7 @@ priv fn draw_taskbar(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: blo
     }
     let cw: i64 = bloodos.type.width(tf, clock, UI).to_i64()
     let _ = ui_text(mut c, mut tf, tb.x + tb.w - 12 - cw, ui_base(tb.y, tb.h), clock, TEXT)
+    if !bloodos.wm.WM.can_open(wm) { let fw: i64 = bloodos.type.width(tf, full_line(wm.wins.len()), UI).to_i64(); let _ = ui_text(mut c, mut tf, (tb.x + tb.w) / 2 - fw / 2, ui_base(tb.y, tb.h), full_line(wm.wins.len()), TEXT) }
 }
 
 /// The start menu, above the menu button.

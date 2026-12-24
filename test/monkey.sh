@@ -9,6 +9,11 @@ cd "$(dirname "$0")/.." || exit 1
 if [ "$1" = short ]; then
     exec python3 test/monkey.py --seed 1 --seconds 30
 fi
+HEAVY=""
+if [ "$1" = heavy ]; then
+    HEAVY="--heavy"
+    shift
+fi
 SECS=$1
 shift
 if [ $# -eq 2 ]; then
@@ -31,8 +36,8 @@ for s in $SEEDS; do
     n=$(echo $pair | wc -w)
     if [ $n -ge 2 ]; then
         set -- $pair
-        python3 test/monkey.py --seed $1 --seconds $SECS --quiet > build/monkey-$1.out 2>&1 & p1=$!
-        python3 test/monkey.py --seed $2 --seconds $SECS --quiet > build/monkey-$2.out 2>&1 & p2=$!
+        python3 test/monkey.py --seed $1 --seconds $SECS $HEAVY --quiet > build/monkey-$1.out 2>&1 & p1=$!
+        python3 test/monkey.py --seed $2 --seconds $SECS $HEAVY --quiet > build/monkey-$2.out 2>&1 & p2=$!
         wait $p1; r1=$?
         wait $p2; r2=$?
         tail -1 build/monkey-$1.out
@@ -45,7 +50,7 @@ for s in $SEEDS; do
 done
 if [ -n "$pair" ]; then
     set -- $pair
-    python3 test/monkey.py --seed $1 --seconds $SECS --quiet > build/monkey-$1.out 2>&1 & p1=$!
+    python3 test/monkey.py --seed $1 --seconds $SECS $HEAVY --quiet > build/monkey-$1.out 2>&1 & p1=$!
     wait $p1; r1=$?
     tail -1 build/monkey-$1.out
     [ $r1 -ne 0 ] && rc=1

@@ -81,6 +81,14 @@ static size_t heap_total, heap_free;
 // handed out right now.
 static size_t heap_peak, heap_live;
 uint64_t hw_heap_free(void) { return heap_free; }
+// The largest single free block: a request bigger than this cannot be served
+// even when the sum of the free bytes would fit, because the free list is
+// first fit and never moves a block.
+uint64_t hw_heap_max(void) {
+  size_t best = 0;
+  for (block *b = freelist; b; b = b->next) if (b->size > best) best = b->size;
+  return best;
+}
 uint64_t hw_heap_total(void) { return heap_total; }
 uint64_t hw_heap_peak(void) { return heap_peak; }
 uint64_t hw_heap_live(void) { return heap_live; }

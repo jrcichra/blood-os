@@ -61,7 +61,7 @@ KEY_NAMES = {
     "\n": "ret", " ": "spc", "\t": "tab",
     "`": "grave", "-": "minus", "=": "equal", "[": "bracketleft",
     "]": "bracketright", "\\": "backslash", ";": "semicolon",
-    "'": "quote", ",": "comma", ".": "period", "/": "slash",
+    "'": "quote", ",": "comma", ".": "dot", "/": "slash", ":": "colon",
 }
 for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
     KEY_NAMES[ch] = ch
@@ -71,6 +71,17 @@ for i in range(1, 13):
     KEY_NAMES["f%d" % i] = "f%d" % i
 for i, nm in enumerate(["up", "down", "left", "right"]):
     KEY_NAMES[nm] = nm
+
+def type_str(m, s):
+    """Types `s` through the monitor. QEMU has no colon key: it is shift +
+    semicolon, and every other character is a plain key name."""
+    for ch in s:
+        if ch == ":":
+            m.m("sendkey shift-semicolon 10")
+        elif ch in KEY_NAMES:
+            m.m("sendkey %s 5" % KEY_NAMES[ch])
+        time.sleep(0.02)
+
 
 WORDS = ["hello", "Blood", "x", "1234", "the quick brown fox", "aaaa",
          "test.txt", "/hello.html", "file:///pages/a.html", "calc", "42",
@@ -122,7 +133,11 @@ class Monitor:
 
 
 class Monkey:
-    def __init__(self, seed, seconds, img, log, leaky=False, kvm=False, quiet=False):
+    def __init__(self, seed, seconds, img, log, leaky=False, kvm=False, quiet=False,
+                 heavy=False, port=0, mem=128):
+        self.heavy = heavy
+        self.port = port
+        self.mem = mem
         self.seed = seed
         self.rng = random.Random(seed)
         self.seconds = seconds
@@ -136,6 +151,7 @@ class Monkey:
         self.wins = []          # dicts: kind, x, y, w, h, min_w, min_h,
         self.opened = {}        # saved_rect, minimized, maximized
         self.menu_open = False
+        self.self_off = False
         self.actions = []       # every action, for the report
         self.hb = []            # (ticks, free) from the heartbeat
         self.buf = bytearray()  # serial output
@@ -211,7 +227,7 @@ class Monkey:
 
     # ---- monitor plumbing ----
     def boot(self):
-        cmd = ["qemu-system-x86_64", "-m", "128", "-no-reboot", "-display", "none",
+        cmd = ["qemu-system-x86_64", "-m", str(self.mem), "-no-reboot", "-display", "none",
                "-kernel", os.path.join(ROOT, "build", "bloodos.elf"),
                "-serial", "stdio",
                "-monitor", "unix:%s,server,nowait" % self.sock,
@@ -222,6 +238,8 @@ class Monkey:
         else:
             cmd += ["-cpu", "max"]
         self.errf = open(os.path.join("build", "monkey-%d.qerr" % self.seed), "w")
+        if getattr(self, "net", False):
+            cmd += ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
         self.q = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=self.errf)
         self.mon = Monitor(self.sock)
@@ -313,7 +331,12 @@ class Monkey:
         k = self.rng.choice(["ret", "esc", "up", "down", "left", "right",
                              "spc", "tab", "f1", "f2", "f3", "f5", "f6",
                              "a", "b", "c", "x", "1", "2", "9", "0",
-                             "minus", "equal", "comma", "period", "slash"])
+                             "minus", "equal", "comma", "dot", "slash"])
+        # Escape toggles the menu on the machine: the model has to toggle too,
+        # or it drifts, and a drifted model leaves the machine with the menu
+        # open while a random move and Enter choose an entry nobody watched
+        if k == "esc":
+            self.menu_open = not self.menu_open
         self.m("sendkey %s 5" % k)
         return "key %s" % k
 
@@ -345,17 +368,14 @@ class Monkey:
     def act_app_open(self, name):
         idx = MENU.index(name)
         self.menu_open = False
-        if self.rng.randint(0, 1):
-            self.act_menu(True)
-            self.act_goto(*self.menu_item_point(idx))
-            self.m("mouse_button 1")
-            self.m("mouse_button 0")
-            self.menu_open = False
-        else:
-            self.m("sendkey esc 20")
-            for _ in range(idx):
-                self.m("sendkey down 5")
-            self.m("sendkey ret 20")
+        # the menu is opened by clicking its button: the keyboard path left
+        # the model and the machine out of step, and an out-of-step menu with a
+        # random Enter chooses Power off
+        self.act_menu(True)
+        self.act_goto(*self.menu_item_point(idx))
+        self.m("mouse_button 1")
+        self.m("mouse_button 0")
+        self.menu_open = False
         w = self.open_rect(name)
         self.wins.append(w)
         return "open %s at %d,%d %dx%d" % (name, w["x"], w["y"], w["w"], w["h"])
@@ -467,9 +487,10 @@ class Monkey:
         self.act_click(w["x"] + 60, w["y"] + 34)
         s = self.rng.choice(["file:///pages/a.html", "file:///pages/b.html",
                              "http://invalid/", "file:///nope"])
-        for ch in s:
-            if ch in KEY_NAMES:
-                self.m("sendkey %s 5" % KEY_NAMES[ch])
+        if self.heavy and self.rng.randint(0, 1):
+            # a heavy page of its own, served by the monkey itself
+            s = "http://10.0.2.2:%d/hw%d.html" % (self.port, self.rng.randrange(5))
+        type_str(self, s)
         self.m("sendkey ret 20")
         return "browser: %s" % s
 
@@ -483,9 +504,12 @@ class Monkey:
                                "write /a.txt hello", "rm /a.txt",
                                "mkdir /d", "basic /snd.bas", "beep",
                                "play tone.wav", "help"])
-        for ch in cmd:
-            if ch in KEY_NAMES:
-                self.m("sendkey %s 5" % KEY_NAMES[ch])
+        if self.heavy and self.rng.randint(0, 1):
+            # big files into the bag: fetched, read and edited through the
+            # window, so the editor, the terminal and the downloads grow
+            cmd = self.rng.choice(["get http://10.0.2.2:%d/big.txt /big.txt" % self.port,
+                                   "cat /big.txt", "edit /big.txt", "ls /"])
+        type_str(self, cmd)
         self.m("sendkey ret 20")
         return "terminal: %s" % cmd
 
@@ -584,6 +608,9 @@ class Monkey:
     # ---- liveness ----
     def check_live(self, n):
         if self.q.poll() is not None:
+            if self.went_off():
+                self.self_off = True
+                return False
             self.dead = "the machine exited by itself at action %d" % n
             return False
         low = bytes(self.buf).lower()
@@ -598,6 +625,12 @@ class Monkey:
                 self.dead = "no chaos heartbeat at action %d" % n
                 return False
         return True
+
+    def went_off(self):
+        """True when the machine exited cleanly after naming its own way out:
+        the monkey reached the shutdown dialog, which is the monkey's doing and
+        not a halt of the machine."""
+        return self.q.poll() == 0 and b"go_now" in bytes(self.buf).lower()
 
     def last_hb(self):
         now = [(int(t), int(f)) for t, f in re.findall(rb"hb (\d+) free=(\d+)", bytes(self.buf))]
@@ -649,7 +682,7 @@ class Monkey:
                     self.dead = "the clock stopped at action %d" % n
                 if self.dead or not self.check_live(n):
                     break
-            if self.q.poll() is not None:
+            if self.q.poll() is not None and not self.self_off:
                 self.dead = "the machine exited at action %d" % n
                 break
         self.pump(0.3)
@@ -665,7 +698,10 @@ class Monkey:
         with open(os.path.join("build", "monkey-%d.ser" % self.seed), "wb") as f:
             f.write(bytes(self.buf))
         self.say("monkey seed %d: %d actions, %s" %
-                 (self.seed, n, "HALTED: " + self.dead if self.dead else "alive"))
+                 (self.seed, n,
+                  "HALTED: " + self.dead if self.dead else
+                  ("ended early: the monkey powered off itself, not a halt"
+                   if self.self_off else "alive")))
         if self.dead:
             self.report(n)
         return 1 if self.dead else 0
@@ -698,6 +734,9 @@ class Monkey:
             f.write("seed %d\nshortest halting list, %d actions:\n" % (self.seed, len(small)))
             for a in small:
                 f.write("  %s\n" % a[0])
+        with open(path + ".small.cmds", "w") as f:
+            for a in small:
+                f.write(json.dumps({"d": a[0], "c": a[1]}) + "\n")
         self.say("shrunk to %d actions:" % len(small), path + ".small")
 
 
@@ -740,8 +779,9 @@ def ddmin(seq, mk):
         low = bytes(m.buf).lower()
         # a silent exit leaves no line in the log: watch the process, and a
         # hang with interrupts off never prints its heartbeat
-        dead = (any(b in low for b in BAD_BYTES) or m.q.poll() is not None
-                or not re.search(rb"hb \d+ free=", bytes(m.buf)))
+        dead = ((any(b in low for b in BAD_BYTES) or m.q.poll() is not None
+                 or not re.search(rb"hb \d+ free=", bytes(m.buf)))
+                and not (m.q.poll() == 0 and b"go_now" in low))
         try:
             m.q.send_signal(signal.SIGKILL)
             m.q.wait(timeout=5)
@@ -775,14 +815,50 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--seconds", type=float, default=50.0)
     ap.add_argument("--img", default=None)
+    ap.add_argument("--heavy", action="store_true")
+    ap.add_argument("--mem", type=int, default=128)
     ap.add_argument("--log", default=None)
     ap.add_argument("--leaky", action="store_true")
     ap.add_argument("--kvm", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--replay", default=None, help="run the actions of a .cmds file")
+    ap.add_argument("--reshrink", default=None, help="delta-debug a .cmds file into .small.cmds")
     a = ap.parse_args()
+
+    def load_cmds(path):
+        # the .cmds file carries the actions as json lines, then the serial
+        # tail as plain text: stop where the json stops
+        acts = []
+        for l in open(path):
+            if not l.strip():
+                continue
+            try:
+                acts.append(json.loads(l))
+            except ValueError:
+                break
+        return acts
+
+    if a.reshrink:
+        acts = [(d["d"], d["c"]) for d in load_cmds(a.reshrink)]
+        seed = int(os.path.basename(a.reshrink).split("-")[1].split(".")[0])
+        img = os.path.join("build", "monkey-%d.img" % seed)
+        if not os.path.exists(img) or os.path.getsize(img) == 0:
+            with open(img, "wb") as f:
+                f.write(b"\x00" * (32 * 1024 * 1024))
+        m = Monkey(seed, 60, img, os.path.join("build", "monkey-%d.log" % seed), quiet=True)
+        m.sock = os.path.join("build", "monkey-%d.sock" % seed)
+        small = ddmin(acts, m)
+        path = os.path.join("build", "monkey-%d.halt" % seed)
+        with open(path + ".small", "w") as f:
+            f.write("seed %d\nshortest halting list, %d actions:\n" % (seed, len(small)))
+            for a in small:
+                f.write("  %s\n" % a[0])
+        with open(path + ".small.cmds", "w") as f:
+            for a in small:
+                f.write(json.dumps({"d": a[0], "c": a[1]}) + "\n")
+        sys.exit(0)
     if a.replay:
-        acts = [json.loads(l) for l in open(a.replay) if l.strip()]
+        acts = load_cmds(a.replay)
         m = Monkey(a.seed, a.seconds, os.path.join("build", "monkey-%d.img" % a.seed),
                    a.log, quiet=a.quiet)
         m.actions = [(x["d"], x["c"]) for x in acts]
@@ -812,7 +888,19 @@ def main():
     if not os.path.exists(img) or os.path.getsize(img) == 0:
         with open(img, "wb") as f:
             f.write(b"\x00" * (32 * 1024 * 1024))
-    m = Monkey(a.seed, a.seconds, img, a.log, leaky=a.leaky, kvm=a.kvm, quiet=a.quiet)
+    port = 0
+    if a.heavy:
+        # the monkey serves its own heavy files, on its own port
+        import functools
+        import http.server
+        import threading
+        port = 8962 + a.seed % 200
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler,
+                                    directory=os.path.join(ROOT, "build"))
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    m = Monkey(a.seed, a.seconds, img, a.log, leaky=a.leaky, kvm=a.kvm, quiet=a.quiet,
+               heavy=a.heavy, port=port, mem=a.mem)
     sys.exit(m.run())
 
 
