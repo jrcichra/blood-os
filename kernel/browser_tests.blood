@@ -445,7 +445,7 @@ test "drawing puts ink on the paper, links underlined" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let p = page_rect(r)
     // The first "AAAA" starts at the body margin: 8px in, one paragraph down.
     assert c.get(p.x + 12, p.y + 16) == 0x000000
@@ -455,7 +455,7 @@ test "drawing puts ink on the paper, links underlined" {
     // Links are drawn with an underline.
     let b2 = Browser.new()
     open(mut b2, fs, "about:home", r)
-    draw(mut c, f, r, b2)
+    draw(mut c, f, r, mut b2)
     let found = false
     for it in b2.page.items {
         if it.link < 0 { continue }
@@ -471,7 +471,7 @@ test "drawing puts ink on the paper, links underlined" {
     key(mut b3, .PageDown, r, fs)
     key(mut b3, .PageDown, r, fs)
     assert b3.scroll > 0
-    draw(mut c, f, r, b3)
+    draw(mut c, f, r, mut b3)
 }
 
 
@@ -489,7 +489,7 @@ test "headings are drawn at their scale" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let p = page_rect(r)
     // The heading sits under its collapsed margin, 8px in from the page.
     let sx = p.x + 12
@@ -555,7 +555,7 @@ test "a link is underlined as one piece per line" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let p = page_rect(r)
     // The paragraph sits 8px in and one margin down; the underline rides its
     // bottom row.
@@ -601,7 +601,7 @@ test "bold thickens strokes without closing gaps" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let p = page_rect(r)
     // The paragraph sits 8px in and one margin down.
     let sx = p.x + 12
@@ -689,7 +689,7 @@ test "latin-1 letters reach the font as code page 437 glyphs" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let pr = page_rect(r)
     // The paragraph sits 8px in and one margin down; é is the fourth glyph.
     let sx = pr.x + 12
@@ -1592,7 +1592,7 @@ test "a picture is drawn where the page put it, and a page frees its pictures" {
     for _ in 0..4096u64 { glyphs.push(0) }
     let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(720, 480)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     // A new page frees the pictures of the old one.
     open(mut b, fs, "file:///p.html", r)
     assert picture_count(b) == 0
@@ -1789,7 +1789,7 @@ test "a hostile data: picture never traps" {
         let glyphs: Vec<u8> = Vec.new()
         for _ in 0..256u64 { glyphs.push(0) }
         let c = bloodos.gfx.Canvas.new(720, 480)
-        draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b)
+        draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, mut b)
     }
 }
 
@@ -1837,8 +1837,8 @@ test "a data: picture of a megabyte is refused, not trapped" {
     let glyphs: Vec<u8> = Vec.new()
     for _ in 0..256u64 { glyphs.push(0) }
     let c = bloodos.gfx.Canvas.new(720, 480)
-    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b)
-    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, b2)
+    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, mut b)
+    draw(mut c, bloodos.gfx.Font.new(glyphs.clone()), r, mut b2)
 }
 
 // ---------------------------------------------------------------- the random walk
@@ -2032,12 +2032,12 @@ pub fn fuzz_round(mut g: Rng, width: i64, urls: Vec<str>) {
     for _ in 0..256u64 { glyphs.push(0) }
     let f = bloodos.gfx.Font.new(glyphs.clone())
     let c = bloodos.gfx.Canvas.new(r1.w.to_u64(), r1.h.to_u64())
-    draw(mut c, f, r1, b)
+    draw(mut c, f, r1, mut b)
     let other = if width > 400 { 240 } else { 700 }
     let r6 = bloodos.gfx.Rect { x: 0, y: 0, w: other, h: 300 }
     relayout(mut b, r6)
     let c2 = bloodos.gfx.Canvas.new(other.to_u64(), 300)
-    draw(mut c2, bloodos.gfx.Font.new(glyphs.clone()), r6, b)
+    draw(mut c2, bloodos.gfx.Font.new(glyphs.clone()), r6, mut b)
 }
 
 /// The whole path over and over with random pages: an answer in, the page out,
@@ -2484,7 +2484,7 @@ test "a text area takes a line break, wraps and scrolls with the caret" {
     let glyphs: Vec<u8> = Vec.new()
     for _ in 0..256u64 { glyphs.push(0) }
     let c = bloodos.gfx.Canvas.new(720, 480)
-    draw(mut c, bloodos.gfx.Font.new(glyphs), r, b)
+    draw(mut c, bloodos.gfx.Font.new(glyphs), r, mut b)
     let lines = wrap_text(b.vals[2].clone(), (b.page.fields[2].w - 8) / 8)
     assert lines.len() == 2
     // a page of text after it is below the box, not over it
@@ -2584,7 +2584,7 @@ test "style: a mask cuts what stands behind it, smoothly" {
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
     let _ = take_pics(mut b, r, 4)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     assert c.get(p.x + 24, p.y + 10) == 0xC04040
     assert c.get(p.x + 5, p.y + 1) == 0xFFFFFF
     let edge = c.get(p.x + 31, p.y + 16)
@@ -2596,7 +2596,7 @@ test "style: a mask cuts what stands behind it, smoothly" {
     let b2 = Browser.new()
     open(mut b2, fs, "file:///doc.txt", r)
     let _ = take_pics(mut b2, r, 4)
-    draw(mut c, f, r, b2)
+    draw(mut c, f, r, mut b2)
     let mid = c.get(p.x + 24, p.y + 10)
     assert ((mid >> 16) & 0xFF) > 100
     assert (mid & 0xFF) > 100
@@ -2607,7 +2607,7 @@ test "style: a mask cuts what stands behind it, smoothly" {
     let b3 = Browser.new()
     open(mut b3, fs, "file:///doc.txt", r)
     let _ = take_pics(mut b3, r, 4)
-    draw(mut c, f, r, b3)
+    draw(mut c, f, r, mut b3)
     assert c.get(p.x + 24, p.y + 10) == 0x208040
     assert c.get(p.x + 5, p.y + 1) == 0xFFFFFF
 }
@@ -2623,7 +2623,7 @@ test "style: a field's background stands cut to its radius, and a select shows i
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = Browser.new()
     open(mut b, fs, "file:///doc.txt", r)
-    draw(mut c, f, r, b)
+    draw(mut c, f, r, mut b)
     let p = page_rect(r)
     // The corner of the round field stands the paper, not the background.
     assert c.get(p.x + 6, p.y + 2) == 0xFFFFFF
@@ -2670,4 +2670,115 @@ test "a half transparent picture lets the page behind it through, in its own col
     let g = (p >> 8) & 0xFF
     assert r > 125 && r < 131 && g > 125 && g < 131 && (p & 0xFF) == 0
     assert (c.px[1] & 0xFFFFFF) == 0x102030
+}
+
+/// A page with enough in it that a parse and a layout take real time: four
+/// hundred boxes of words.
+priv fn big_page() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><title>big</title><body>")
+    for i in 0..400u64 {
+        out.push_str("<div style=\"padding:6px\"><b>box $i</b> and a run of words to lay out across the width of the window and then some more</div>")
+    }
+    out.push_str("</body>")
+    out.to_str() ?? ""
+}
+
+@tag("speed")
+test "browser: a page opens once and a resize lays out that document" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/big.html", big_page())? } catch { _ => {} }
+        let r = win()
+        // Opening: the best of five, so a hiccup is not the open's fault.
+        let best_open = 1000000000000u64
+        for _ in 0..5u64 {
+            let b = Browser.new()
+            let t0 = std.sys.Clock.now()
+            open(mut b, fs, "file:///big.html", r)
+            best_open = std.num.min(best_open, std.sys.Clock.now() - t0)
+        }
+        assert best_open < 10000000000
+        // Resizing: ten layouts at two widths, once the page is open.
+        let b = Browser.new()
+        open(mut b, fs, "file:///big.html", r)
+        let t0 = std.sys.Clock.now()
+        for i in 0..10u64 {
+            let r2 = if i % 2 == 0 { bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 } } else { r }
+            resize(mut b, r2)
+        }
+        let per = (std.sys.Clock.now() - t0) / 10000
+        assert per < 100000000
+        let out = std.bytes.Bytes.new()
+        out.push_str("open us: ")
+        out.push_u64(best_open / 1000)
+        out.push_str("\nresize us per layout: ")
+        out.push_u64(per)
+        out.push_str("\n")
+        try { std.sys.Fs.write("build/perf-task6.txt", out.into_vec())? } catch { _ => {} }
+    }
+}
+
+test "browser: changes lay out once per redraw and the state stays by its node" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        let page = std.bytes.Bytes.new()
+        page.push_str("<!doctype html><body><form><input name=a value=\"one\"><input type=checkbox name=b><input name=c value=\"three\"></form><div style=\"height:2000px\">tall</div>")
+        try { fs.write("/form.html", page.to_str() ?? "")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///form.html", r)
+        let p0 = page_rect(r)
+        // Type into the first field and tick the check box.
+        let fd0 = b.page.fields[0]
+        click(mut b, r, p0.x + 4 + fd0.x + 5, p0.y + fd0.y + 8, fs)
+        key(mut b, .Char('x'), r, fs)
+        assert b.vals[0].contains("x")
+        let node_a = b.page.fields[0].node
+        let node_b = b.page.fields[1].node
+        let fd1 = b.page.fields[1]
+        click(mut b, r, p0.x + 4 + fd1.x + 4, p0.y + fd1.y + 4, fs)
+        assert b.ticks[1]
+        // The cursor now stands in the check box, by its node.
+        let fc0 = b.fcaret
+        // Scroll down a little.
+        b.scroll = 100
+        // Change the document: a field in front of the first one, so the order
+        // shifts and only the nodes know what is what.
+        let form = bloodos.dom.Doc.find_tags(b.pd.doc, "form")
+        assert form.len() == 1
+        let first_in = bloodos.dom.Doc.find_tags(b.pd.doc, "input")
+        assert first_in.len() == 3
+        let z = bloodos.dom.Doc.create_element(mut b.pd.doc, "input")
+        bloodos.dom.Doc.set_attribute(mut b.pd.doc, z, "name", "z")
+        bloodos.dom.Doc.insert_before(mut b.pd.doc, form[0], z, first_in[0])
+        bloodos.browser.dom_changed(mut b)
+        bloodos.browser.dom_changed(mut b)
+        bloodos.browser.dom_changed(mut b)
+        let laid0 = b.laid
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        let f = bloodos.gfx.Font.new(glyphs)
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        draw(mut c, f, r, mut b)
+        // However many changes were made: one layout, and only then.
+        assert b.laid == laid0 + 1
+        draw(mut c, f, r, mut b)
+        assert b.laid == laid0 + 1
+        // The typed text, the tick and the cursor stayed by their nodes,
+        // though the order shifted under them.
+        assert b.page.fields.len() == 4
+        assert b.page.fields[1].node == node_a
+        assert b.vals[1].contains("x")
+        // The cursor followed its field, and the tick its node.
+        assert b.fcaret == fc0
+        assert b.focus == 2
+        assert b.page.fields[2].node == node_b
+        assert b.ticks[2]
+        // The scroll stays where the reader was.
+        assert b.scroll == 100
+        // With nothing changed, a redraw does not lay out again.
+        draw(mut c, f, r, mut b)
+        assert b.laid == laid0 + 1
+    }
 }

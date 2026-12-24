@@ -258,7 +258,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let pics_slot: u64 = 0
     let pics_mark: u64 = 0
 
-    draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+    draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
     let _ = flush(mut canvas, mut prev, g)
     while true {
         // The pointer keeps the speed the settings ask for, and the wallpaper
@@ -640,7 +640,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             clock_at = t
         }
         if event {
-            draw(mut canvas, font, mut tf, mut tm, wm, slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+            draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
             let _ = flush(mut canvas, mut prev, g)
         }
         if !event && loading == 0 && pics_slot == 0 { bloodos.hw.Hw.wait() }
@@ -2207,14 +2207,14 @@ priv fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, b
 
 /// One frame of the desktop into the back-buffer canvas. The drawing ticks of
 /// every window go into `acc`, for the system monitor's time shares.
-priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, mut slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }, top_col, bot_col)
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
         let t0 = bloodos.hw.Hw.tsc()
-        draw_window(mut c, f, mut tf, mut tm, win, focused == .Some(win.id), slots)
+        draw_window(mut c, f, mut tf, mut tm, win, focused == .Some(win.id), mut slots)
         let t1 = bloodos.hw.Hw.tsc()
         add_ticks(mut acc, win.id, if t1 > t0 { t1 - t0 } else { 0 })
     }
@@ -2246,7 +2246,7 @@ priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bl
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.
 /// The app state is looked up by id and borrowed, never cloned: a browser page
 /// can hold tens of thousands of items.
-priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, slots: Vec<Slot>) needs { bloodos.hw.Hw } {
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, mut slots: Vec<Slot>) needs { bloodos.hw.Hw } {
     let r = win.rect
     c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
     c.round(r, 6, WIN_EDGE)
@@ -2266,7 +2266,7 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
     c.round(xr, 3, BAR_BTN)
     // The maximise sign: a small square outline.
     c.frame(bloodos.gfx.Rect { x: xr.x + 4, y: xr.y + 4, w: xr.w - 8, h: xr.h - 8 }, TEXT)
-    for s in slots {
+    for s in mut slots {
         if s.id != win.id { continue }
         let body = bloodos.gfx.Rect { x: r.x + 1, y: r.y + bloodos.wm.TITLE_H + 1, w: r.w - 2, h: r.h - bloodos.wm.TITLE_H - 2 }
         c.set_clip(body)
@@ -2277,7 +2277,11 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
             .Mines => bloodos.mines.draw(mut c, f, mut tf, win.rect, s.mines),
             .Calc => bloodos.calc.draw(mut c, f, mut tf, win.rect, s.calc),
             .About => draw_about(mut c, f, mut tf, body, s.about, uptime_str()),
-            .Browser => bloodos.browser.draw(mut c, f, win.rect, s.browser),
+            .Browser => {
+                let br = s.browser.clone()
+                bloodos.browser.draw(mut c, f, win.rect, mut br)
+                s.browser = br
+            }
             .Pictures => bloodos.viewer.draw(mut c, mut tf, body, s.viewer),
             .Paint => bloodos.paint.draw(mut c, mut tf, body, s.paint),
             .Settings => bloodos.settings.draw(mut c, mut tf, body, s.set),

@@ -2081,6 +2081,123 @@ priv fn finish(p: P) -> bloodos.dom.Doc {
 
 // ---------------------------------------------------------------- entry point
 
+/// The insertion mode a fragment of the element `ctx` starts in.
+priv fn frag_mode(ctx: str) -> u64 {
+    if ctx == "table" { M_IN_TABLE }
+    else if ctx == "thead" || ctx == "tbody" || ctx == "tfoot" { M_IN_TABLE_BODY }
+    else if ctx == "tr" { M_IN_ROW }
+    else if ctx == "td" || ctx == "th" { M_IN_CELL }
+    else if ctx == "caption" { M_IN_CAPTION }
+    else if ctx == "colgroup" { M_IN_COLUMN_GROUP }
+    else { M_IN_BODY }
+}
+
+/// Parses `html` as a fragment of the element `ctx`: the context element
+/// seeds the stack of open elements and the mode its tag calls for stands,
+/// so `<tr>` in a `table` stands a row and not a stray element. What comes
+/// out is the children of the context; what foster parenting puts in front
+/// of a table stands in front of them, as the standard's fragment algorithm
+/// puts it. The document never passes the node and depth caps.
+pub fn parse_fragment(html: [u8], ctx: str) -> bloodos.dom.Doc {
+    let p = P {
+        html,
+        n: html.len(),
+        i: 0,
+        nodes: Vec.new(),
+        stack: Vec.new(),
+        fmt: Vec.new(),
+        fcell: Vec.new(),
+        foster: false,
+        form: NONE,
+        mode: frag_mode(ctx),
+        quirks: true,
+        run: std.bytes.Bytes.new(),
+        run_live: false,
+        raw_kind: 0,
+        raw_name: "",
+        esc: 0,
+        saved_mode: M_IN_BODY,
+        done: false,
+    }
+    p.nodes.push(NodeRec { kind: K_DOC, name: "", text: "", attrs: Vec.new(), kids: Vec.new(), parent: 0 })
+    let seed = add_node(mut p, 0, K_EL, ctx.clone(), "", Vec.new())
+    p.stack.push(seed)
+    let guard: u64 = 0
+    let tok = next_tok(mut p)
+    while tok.kind != T_EOF && !p.done && guard < 20000000 {
+        guard += 1
+        let reconsume: u64 = 0
+        loop {
+            reconsume += 1
+            if reconsume > 64 { break }
+            if build(mut p, tok) { break }
+        }
+        if p.done { break }
+        tok = next_tok(mut p)
+    }
+    finish_frag(p, seed)
+}
+
+/// Copies the fragment's nodes -- what the context holds and whatever
+/// foster parenting set in front of it, in the order they stand -- into a
+/// document of their own, under the caps.
+priv fn finish_frag(p: P, seed: u64) -> bloodos.dom.Doc {
+    let doc = bloodos.dom.Doc.new()
+    let tops: Vec<u64> = Vec.new()
+    let dk = p.nodes[0].kids.view_of()
+    let j: u64 = 0
+    while j < dk.len() {
+        let k = dk[j]
+        if k == seed {
+            let sk = p.nodes[seed].kids.view_of()
+            let m: u64 = 0
+            while m < sk.len() { tops.push(sk[m]); m += 1 }
+        } else { tops.push(k) }
+        j += 1
+    }
+    let work: Vec<(u64, u64, u64)> = Vec.new()
+    let t = tops.len()
+    // Back to front, so the tops come out in order off the stack.
+    let z = t
+    while z > 0 { z -= 1; work.push((tops[z], 0u64, 1u64)) }
+    while work.len() > 0 {
+        if doc.count() >= bloodos.dom.MAX_NODES { break }
+        let last = work.len() - 1
+        let entry = work[last]
+        work.truncate(last)
+        let a = entry.0
+        let fp = entry.1
+        let depth = entry.2
+        if depth > bloodos.dom.MAX_DEPTH { continue }
+        let kind = p.nodes[a].kind
+        if kind == K_CMT { continue }
+        if kind == K_EL {
+            let tag = node_name(p, a).to_owned()
+            let idx = doc.create_element(tag)
+            if idx == 0 { break }
+            doc.append(fp, idx)
+            let attrs = p.nodes[a].attrs.view_of()
+            let na = if attrs.len() < bloodos.dom.MAX_ATTRS { attrs.len() } else { bloodos.dom.MAX_ATTRS }
+            let k: u64 = 0
+            while k < na {
+                doc.set_attribute(idx, attrs[k].name.clone(), attrs[k].value.clone())
+                k += 1
+            }
+            let kids = p.nodes[a].kids.view_of()
+            let jj = kids.len()
+            while jj > 0 {
+                jj -= 1
+                work.push((kids[jj], if depth > FLAT_DEPTH { fp } else { idx }, if depth > FLAT_DEPTH { depth } else { depth + 1 }))
+            }
+        } else if kind == K_TEXT {
+            let idx = doc.create_text(p.nodes[a].text.clone())
+            if idx == 0 { break }
+            doc.append(fp, idx)
+        }
+    }
+    doc
+}
+
 /// Parses `html` the way a browser does: the tokenizer and the tree
 /// construction of the HTML standard, building a bloodos.dom.Doc. Hostile
 /// input never traps: every index, slice and count is guarded, the formatting

@@ -81,10 +81,13 @@ test "set_text replaces the children with one text node" {
     d.append(0, p)
     let t = d.create_text("old")
     d.append(p, t)
+    let n0 = d.count()
     d.set_text(p, "new")
     assert d.text_of(p) == "new"
     assert d.child_count(p) == 1
-    assert d.parent_of(t) == -1
+    // The old node stands detached; its number waits in the free list and a
+    // later creation may reuse it, so the document never grows with churn.
+    assert d.count() <= n0 + 1
 }
 
 test "bad indices find nothing and never trap" {
@@ -134,4 +137,276 @@ test "depth counts from the root and text_of walks in order" {
     d.append(b, t1)
     d.append(b, t2)
     assert d.text_of(a) == "xy"
+}
+test "an attribute is removed and the rest stand" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "x")
+    d.set_attribute(div, "class", "a")
+    d.remove_attribute(div, "id")
+    assert d.attr(div, "id") == ""
+    assert !d.has_attr(div, "id")
+    assert d.attr(div, "class") == "a"
+    d.remove_attribute(div, "nope")
+    assert d.attr(div, "class") == "a"
+    d.remove_attribute(99, "id")
+}
+
+test "insert_before stands a node in front of another" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let c = d.create_element("c")
+    let b = d.create_element("b")
+    d.append(0, a)
+    d.append(0, c)
+    d.insert_before(0, b, c)
+    assert d.child(0, 0) == a
+    assert d.child(0, 1) == b
+    assert d.child(0, 2) == c
+    // A before that is no child of the parent does nothing; 0 stands the end.
+    d.insert_before(0, a, c)
+    assert d.child_count(0) == 3
+    d.insert_before(0, a, 0)
+    assert d.child(0, 2) == a
+}
+
+test "replace_child stands the new in the old's place" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let old = d.create_element("old")
+    let new = d.create_element("new")
+    d.append(0, a)
+    d.append(a, old)
+    let n0 = d.count()
+    d.replace_child(a, new, old)
+    assert d.child_count(a) == 1
+    assert d.child(a, 0) == new
+    assert d.parent_of(old) == -1
+    assert d.count() <= n0 + 1
+    // The old must be a child of the parent, and the new no ancestor of it.
+    d.replace_child(a, new, a)
+    assert d.child(a, 0) == new
+    d.replace_child(99, new, old)
+}
+
+test "a clone stands a copy, deep or not" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "id", "x")
+    let p = d.create_element("p")
+    let t = d.create_text("hi")
+    d.append(div, p)
+    d.append(p, t)
+    let deep = d.clone_node(div, true)
+    assert d.tag_of(deep) == "div"
+    assert d.attr(deep, "id") == "x"
+    assert d.child_count(deep) == 1
+    let cp = d.child(deep, 0)
+    assert d.tag_of(cp) == "p"
+    assert d.text_of(deep) == "hi"
+    assert d.parent_of(deep) == -1
+    let shallow = d.clone_node(div, false)
+    assert d.child_count(shallow) == 0
+    assert d.text_of(deep) == "hi"
+    let tc = d.clone_node(t, true)
+    assert d.own_text(tc) == "hi"
+    assert d.clone_node(99, true) == 0
+}
+
+test "innerHTML reads as the standard serializes it" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.append(0, div)
+    let p = d.create_element("p")
+    let t = d.create_text("a < b & c > d")
+    d.append(div, p)
+    d.append(p, t)
+    let br = d.create_element("br")
+    d.append(div, br)
+    let img = d.create_element("img")
+    d.set_attribute(img, "src", "x.png")
+    d.append(div, img)
+    let html = d.inner_html(div)
+    assert html == "<p>a &lt; b &amp; c &gt; d</p><br><img src=\"x.png\">"
+    // A script's text stands raw, and the root serializes its children.
+    let sc = d.create_element("script")
+    let st = d.create_text("if (a < b) {}")
+    d.append(div, sc)
+    d.append(sc, st)
+    let html2 = d.inner_html(div)
+    assert html2.contains("<script>if (a < b) {}</script>")
+    assert d.inner_html(0).contains("<div>")
+    assert d.inner_html(99) == ""
+    assert d.inner_html(t) == "a &lt; b &amp; c &gt; d"
+}
+
+test "innerHTML parses a fragment in the context element" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.append(0, div)
+    d.set_inner_html(div, "<p>one</p><p>two</p>")
+    assert d.child_count(div) == 2
+    assert d.tag_of(d.child(div, 0)) == "p"
+    assert d.text_of(div) == "onetwo"
+    // A table stands its rows and cells, not stray elements.
+    let tb = d.create_element("table")
+    d.append(0, tb)
+    d.set_inner_html(tb, "<tr><td>x</td></tr>")
+    let found = d.find_tags("td")
+    assert found.len() == 1
+    let par = d.parent_of(found[0])
+    assert par >= 0
+    assert d.tag_of(par.to_u64()) == "tr"
+    // The old children go away.
+    d.set_inner_html(div, "<b>only</b>")
+    assert d.child_count(div) == 1
+    assert d.tag_of(d.child(div, 0)) == "b"
+    d.set_inner_html(99, "<p>x</p>")
+}
+
+test "textContent reads and stands the text of a node" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    let p = d.create_element("p")
+    let t = d.create_text("a")
+    d.append(div, p)
+    d.append(p, t)
+    d.append(div, d.create_text("b"))
+    assert d.text_content(div) == "ab"
+    assert d.text_content(t) == "a"
+    d.set_text_content(div, "x")
+    assert d.child_count(div) == 1
+    assert d.text_of(div) == "x"
+    d.set_text_content(t, "y")
+    assert d.own_text(t) == "y"
+    d.set_text_content(99, "z")
+}
+
+test "matches, closest and query read the selector engine" {
+    let d = Doc.new()
+    let div = d.create_element("div")
+    d.set_attribute(div, "class", "card")
+    let p = d.create_element("p")
+    d.set_attribute(p, "id", "lead")
+    let t = d.create_text("x")
+    d.append(div, p)
+    d.append(p, t)
+    assert d.matches(p, "#lead")
+    assert d.matches(p, "div p")
+    assert !d.matches(p, "span")
+    assert d.matches(div, ".card")
+    assert d.closest(t, "div") == div
+    assert d.closest(t, ".card") == div
+    assert d.closest(div, "p") == 0
+    let q = d.query("div > p")
+    assert q.len() == 1 && q[0] == p
+    let q2 = d.query(".card, #lead")
+    assert q2.len() == 2
+    assert !d.matches(99, "p")
+}
+
+test "siblings and contains walk the tree" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let b = d.create_element("b")
+    let c = d.create_element("c")
+    d.append(0, a)
+    d.append(0, b)
+    d.append(0, c)
+    assert d.next_sibling(a) == b
+    assert d.next_sibling(b) == c
+    assert d.next_sibling(c) == 0
+    assert d.prev_sibling(c) == b
+    assert d.prev_sibling(a) == 0
+    assert d.contains(0, c)
+    assert d.contains(b, b)
+    assert !d.contains(c, b)
+    assert !d.contains(99, a)
+}
+
+test "a move keeps the node's number and a cycle is refused" {
+    let d = Doc.new()
+    let a = d.create_element("a")
+    let b = d.create_element("b")
+    let c = d.create_element("c")
+    d.append(0, a)
+    d.append(a, b)
+    d.append(b, c)
+    // A parent into its own child, and a child into its own parent: nothing.
+    d.append(b, a)
+    assert d.parent_of(a) == 0
+    d.append(c, b)
+    assert d.parent_of(b) == a.to_i64()
+    // A move keeps the node's number.
+    let nb = b
+    d.append(0, b)
+    assert b == nb
+    assert d.parent_of(b) == 0
+    assert d.child(0, 1) == b
+    // The same under insert_before, and a number stays through a removal.
+    d.insert_before(0, c, b)
+    assert d.parent_of(c) == 0
+    assert d.child(0, 1) == c
+    let nc = c
+    d.remove(c)
+    d.append(0, c)
+    assert c == nc
+    assert d.parent_of(c) == 0
+}
+
+test "a million additions and removals need no more memory" {
+    let d = Doc.new()
+    let host = d.create_element("div")
+    d.append(0, host)
+    let peak: u64 = 0
+    for i in 0..1000000u64 {
+        let n = d.create_element("span")
+        if n == 0 { continue }
+        d.append(host, n)
+        d.remove(n)
+        peak = std.num.max(peak, d.count())
+        if i % 100000 == 0 { let _ = d.create_text("t") }
+    }
+    assert peak <= bloodos.dom.MAX_NODES
+    assert d.count() <= bloodos.dom.MAX_NODES
+}
+
+test "the document never passes the node and depth caps" {
+    let d = Doc.new()
+    let host = d.create_element("div")
+    d.append(0, host)
+    let made: u64 = 0
+    let parent = host
+    while made < bloodos.dom.MAX_NODES + 10 {
+        let n = d.create_element("i")
+        if n == 0 { break }
+        made += 1
+        let before = d.count()
+        d.append(parent, n)
+        if d.count() == before { break }
+        parent = n
+    }
+    assert d.count() <= bloodos.dom.MAX_NODES
+    assert d.depth_of(parent) <= bloodos.dom.MAX_DEPTH
+    // A chain deeper than the cap stands refused at the top.
+    let d2 = Doc.new()
+    let a = d2.create_element("a")
+    d2.append(0, a)
+    let deep = d2.create_element("deep")
+    // Fill a chain to the cap, then one more past it.
+    let chain = d2.create_element("x")
+    d2.append(a, chain)
+    let cur = chain
+    let steps: u64 = 0
+    while steps < bloodos.dom.MAX_DEPTH + 5 {
+        let nx = d2.create_element("x")
+        if nx == 0 { break }
+        let before = d2.count()
+        d2.append(cur, nx)
+        if d2.count() == before { break }
+        cur = nx
+        steps += 1
+    }
+    assert d2.depth_of(cur) <= bloodos.dom.MAX_DEPTH
+    let _ = deep
 }

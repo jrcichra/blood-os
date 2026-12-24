@@ -201,6 +201,13 @@ pub struct ERec {
     y: i64,
     w: i64,
     h: i64,
+    /// The node the element stands for.
+    node: u64 = 0,
+    /// True for an element of a position:fixed box: it stands with the
+    /// window, not with the scroll.
+    fixed: bool = false,
+    /// How deep the element stands below the document.
+    depth: u64 = 0,
 }
 
 /// The place of an element among all its siblings and among those of its own
@@ -325,7 +332,12 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
     size(mut ctx, 0, w, w, -1, 0, 0, 0)
     out_of_flow(mut ctx)
     emit(mut ctx)
+    let nsty: Vec<(u64, u64)> = Vec.new()
+    for i in 0..ctx.styles.len() { nsty.push((i, ctx.styles[i])) }
     let page = bloodos.html.Page {
+        erecs: ctx.erecs.clone(),
+        nstyles: nsty,
+        pcomps: ctx.comps.clone(),
         title: ctx.title,
         items: ctx.items,
         rules: ctx.rules,
@@ -4237,7 +4249,7 @@ priv fn file_rect(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
     if n == NO_NODE || n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return }
     let class = class_of(ctx, n)
     let key = if class.len() > 0 { class } else { attr(ctx, n, "id") }
-    ctx.erecs.push(ERec { tag: bloodos.dom.Doc.tag_of(ctx.doc, n), key: key, x: x, y: y, w: w, h: h })
+    ctx.erecs.push(ERec { tag: bloodos.dom.Doc.tag_of(ctx.doc, n), key: key, x: x, y: y, w: w, h: h, node: n, fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0, depth: bloodos.dom.Doc.depth_of(ctx.doc, n) })
 }
 
 priv fn file_anchor(mut ctx: Ctx, b: u64, y: i64) {
@@ -4634,7 +4646,7 @@ priv fn file_field(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64, hidden:
     let bcol = if plain { bloodos.css.NO_COLOR }
         else if st.bt > 0 { st.bct } else if st.br > 0 { st.bcr } else if st.bb > 0 { st.bcb } else { st.bcl }
     ctx.fields.push(bloodos.html.Field {
-        form: fi, name: attr(ctx, n, "name"), kind: kind, x: x, y: y, w: w, h: h, value: value,
+        node: n, form: fi, name: attr(ctx, n, "name"), kind: kind, x: x, y: y, w: w, h: h, value: value,
         on: bloodos.dom.Doc.has_attr(ctx.doc, n, "checked"),
         chosen: if chosen < opts.len() { chosen } else { 0 }, options: opts, usable: usable,
         bg: if plain || !st.bg_set { bloodos.css.NO_COLOR } else { st.bg },

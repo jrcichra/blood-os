@@ -27,13 +27,19 @@ pub struct Node {
     parent: i64,
     /// The text of a text node; empty for an element.
     text: str,
+    /// True when the node stands detached: it waits in the free list for a
+    /// later creation to reuse its number, so a million additions and
+    /// removals need no more memory.
+    dead: bool = false,
 }
 
 /// A document: node 0 is the root element every top-level node hangs from.
-/// `quirks` is true when the page had no doctype or an old one.
+/// `quirks` is true when the page had no doctype or an old one. `free` lists
+/// the detached nodes a creation may reuse.
 pub struct Doc {
     nodes: Vec<Node>,
     quirks: bool,
+    free: Vec<u64> = Vec.new(),
 }
 
 /// An empty document with its root.
@@ -164,6 +170,15 @@ pub fn Doc.depth_of(d: Doc, n: u64) -> u64 {
 /// Creates an element `tag` with no parent and returns its index, or 0 when
 /// the document is full.
 pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
+    // A detached node's number stands reused before a new one is made.
+    while d.free.len() > 0 {
+        let last = d.free.len() - 1
+        let v = d.free[last]
+        d.free.truncate(last)
+        if v >= d.nodes.len() || !d.nodes[v].dead { continue }
+        d.nodes[v] = Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "", dead: false }
+        return v
+    }
     if d.nodes.len() >= MAX_NODES { return 0 }
     d.nodes.push(Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
     d.nodes.len() - 1
@@ -171,24 +186,119 @@ pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
 
 /// Creates a text node and returns its index, or 0 when the document is full.
 pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
+    while d.free.len() > 0 {
+        let last = d.free.len() - 1
+        let v = d.free[last]
+        d.free.truncate(last)
+        if v >= d.nodes.len() || !d.nodes[v].dead { continue }
+        let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
+        d.nodes[v] = Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t, dead: false }
+        return v
+    }
     if d.nodes.len() >= MAX_NODES { return 0 }
     let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
-    d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t.clone() })
+    d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t })
     d.nodes.len() - 1
 }
 
+/// Detaches `n` and its whole subtree: they stand in the free list for a
+/// later creation to reuse, so removals never grow the document.
+priv fn detach(mut d: Doc, n: u64) {
+    if n == 0 || n >= d.nodes.len() { return }
+    let old = d.nodes[n].parent
+    if old >= 0 && old.to_u64() < d.nodes.len() {
+        let oc = d.nodes[old.to_u64()].children
+        let kept: Vec<u64> = Vec.new()
+        for c in oc { if c != n { kept.push(c) } }
+        d.nodes[old.to_u64()].children = kept
+    }
+    d.nodes[n].parent = -1
+    let stack: Vec<u64> = Vec.new()
+    stack.push(n)
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let v = stack[last]
+        stack.truncate(last)
+        if v >= d.nodes.len() { continue }
+        if d.nodes[v].dead { continue }
+        d.nodes[v].dead = true
+        d.free.push(v)
+        let ch = d.nodes[v].children.view_of()
+        let k: u64 = 0
+        while k < ch.len() { stack.push(ch[k]); k += 1 }
+    }
+}
+
+/// Brings a detached node and its subtree back, so an append can place them
+/// again under their own number.
+priv fn revive(mut d: Doc, n: u64) {
+    if n >= d.nodes.len() { return }
+    if !d.nodes[n].dead { return }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(n)
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let v = stack[last]
+        stack.truncate(last)
+        if v >= d.nodes.len() { continue }
+        if !d.nodes[v].dead { continue }
+        d.nodes[v].dead = false
+        let ch = d.nodes[v].children.view_of()
+        let k: u64 = 0
+        while k < ch.len() { stack.push(ch[k]); k += 1 }
+    }
+}
+
+/// How many nodes deep `n`'s subtree stands: 1 for a leaf.
+priv fn height_of(d: Doc, n: u64) -> u64 {
+    let st: Vec<u64> = Vec.new()
+    let hv: Vec<u64> = Vec.new()
+    st.push(n)
+    hv.push(1)
+    let best: u64 = 1
+    while st.len() > 0 {
+        let last = st.len() - 1
+        let v = st[last]
+        let h = hv[last]
+        st.truncate(last)
+        hv.truncate(last)
+        if v >= d.nodes.len() { continue }
+        if h > best { best = h }
+        let ch = d.nodes[v].children.view_of()
+        let k: u64 = 0
+        while k < ch.len() { st.push(ch[k]); hv.push(h + 1); k += 1 }
+    }
+    best
+}
+
+/// True when `child`, under `parent`, keeps the tree inside the depth cap.
+priv fn fits_depth(d: Doc, parent: u64, child: u64) -> bool {
+    Doc.depth_of(d, parent) + height_of(d, child) <= MAX_DEPTH
+}
+
+/// True when `a` stands inside `b`: `a` is `b` or hangs from it.
+priv fn inside(d: Doc, a: u64, b: u64) -> bool {
+    let cur: i64 = a.to_i64()
+    while cur >= 0 {
+        let u = cur.to_u64()
+        if u == b { return true }
+        if u >= d.nodes.len() { return false }
+        cur = d.nodes[u].parent
+    }
+    false
+}
+
 /// Moves `child` to the end of `parent`'s children. A child already in the
-/// tree moves; the root, a bad index and a node inside itself do nothing.
+/// tree moves; the root, a bad index, a cycle and a move past the depth cap
+/// do nothing. The number stands: a move keeps it.
 pub fn Doc.append(mut d: Doc, parent: u64, child: u64) {
     if parent >= d.nodes.len() || child >= d.nodes.len() || child == parent { return }
     if !d.is_element(parent) { return }
-    // A node cannot become its own ancestor.
-    let cur: i64 = child.to_i64()
-    while cur >= 0 {
-        let u = cur.to_u64()
-        if u == parent { return }
-        cur = d.nodes[u].parent
-    }
+    // A node cannot become its own ancestor: the parent must not stand
+    // inside the child's subtree.
+    if inside(d, parent, child) { return }
+    if !fits_depth(d, parent, child) { return }
+    revive(mut d, child)
     // Take it out of its old parent first.
     let old = d.nodes[child].parent
     if old >= 0 {
@@ -205,12 +315,9 @@ pub fn Doc.append(mut d: Doc, parent: u64, child: u64) {
 pub fn Doc.insert_at(mut d: Doc, parent: u64, pos: u64, child: u64) {
     if parent >= d.nodes.len() || child >= d.nodes.len() || child == parent { return }
     if !d.is_element(parent) { return }
-    let cur: i64 = child.to_i64()
-    while cur >= 0 {
-        let u = cur.to_u64()
-        if u == parent { return }
-        cur = d.nodes[u].parent
-    }
+    if inside(d, parent, child) { return }
+    if !fits_depth(d, parent, child) { return }
+    revive(mut d, child)
     let old = d.nodes[child].parent
     if old >= 0 {
         let oc = d.nodes[old.to_u64()].children
@@ -237,13 +344,7 @@ pub fn Doc.insert_at(mut d: Doc, parent: u64, pos: u64, child: u64) {
 /// but hang from nothing, so a later append can place them again.
 pub fn Doc.remove(mut d: Doc, n: u64) {
     if n >= d.nodes.len() || n == 0 { return }
-    let old = d.nodes[n].parent
-    if old < 0 { return }
-    let oc = d.nodes[old.to_u64()].children
-    let kept: Vec<u64> = Vec.new()
-    for c in oc { if c != n { kept.push(c) } }
-    d.nodes[old.to_u64()].children = kept
-    d.nodes[n].parent = -1
+    detach(mut d, n)
 }
 
 /// Sets attribute `name` of `n` to `value`; the first occurrence wins, as the
@@ -263,10 +364,8 @@ pub fn Doc.set_attribute(mut d: Doc, n: u64, name: str, value: str) {
 /// Replaces the children of `n` with the one text node `text`.
 pub fn Doc.set_text(mut d: Doc, n: u64, text: str) {
     if n >= d.nodes.len() || !d.is_element(n) { return }
-    let old = d.nodes[n].children
-    for c in old {
-        if c < d.nodes.len() { d.nodes[c].parent = -1 }
-    }
+    let old = d.nodes[n].children.clone()
+    for c in old { detach(mut d, c) }
     d.nodes[n].children = Vec.new()
     if text.len() > 0 {
         let t = d.create_text(text)
@@ -333,6 +432,314 @@ pub fn Doc.query(d: Doc, sel: str) -> Vec<u64> {
         }
     }
     out
+}
+
+/// Removes the attribute `name` from `n`; a node without it stands as it is.
+pub fn Doc.remove_attribute(mut d: Doc, n: u64, name: str) {
+    if n >= d.nodes.len() || !d.is_element(n) { return }
+    let at = d.nodes[n].attrs.len()
+    let kept: Vec<(str, str)> = Vec.new()
+    let k: u64 = 0
+    while k < at {
+        let a = d.nodes[n].attrs[k].clone()
+        if a.0 != name { kept.push(a) }
+        k += 1
+    }
+    d.nodes[n].attrs = kept
+}
+
+/// Inserts `child` into `parent` before `before`; `before` 0 stands for the
+/// end, and a `before` that is no child of `parent` does nothing.
+pub fn Doc.insert_before(mut d: Doc, parent: u64, child: u64, before: u64) {
+    if before == 0 { append(mut d, parent, child); return }
+    if before >= d.nodes.len() || before == child { return }
+    if parent >= d.nodes.len() { return }
+    let ch = d.nodes[parent].children.view_of()
+    let pos: i64 = -1
+    let k: u64 = 0
+    while k < ch.len() { if ch[k] == before { pos = k.to_i64(); break }; k += 1 }
+    if pos < 0 { return }
+    insert_at(mut d, parent, pos.to_u64(), child)
+}
+
+/// Stands `new_child` in `old_child`'s place under `parent`, and detaches
+/// `old_child` and its subtree to the free list.
+pub fn Doc.replace_child(mut d: Doc, parent: u64, new_child: u64, old_child: u64) {
+    if parent >= d.nodes.len() || new_child >= d.nodes.len() || old_child >= d.nodes.len() { return }
+    if !d.is_element(parent) || new_child == old_child { return }
+    let ch = d.nodes[parent].children.view_of()
+    let pos: i64 = -1
+    let k: u64 = 0
+    while k < ch.len() { if ch[k] == old_child { pos = k.to_i64(); break }; k += 1 }
+    if pos < 0 { return }
+    // The new child cannot become its own ancestor.
+    if inside(d, new_child, parent) { return }
+    detach(mut d, old_child)
+    insert_at(mut d, parent, pos.to_u64(), new_child)
+}
+
+/// Copies the node `n` into the document and returns the new number, or 0
+/// when there is no room: deep copies the whole subtree, shallow the element
+/// without its children. The copy stands detached, under a number of its own.
+pub fn Doc.clone_node(mut d: Doc, n: u64, deep: bool) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    let src = d.nodes[n].clone()
+    let idx = if src.kind == TEXT { create_text(mut d, src.text.clone()) } else { create_element(mut d, src.tag.clone()) }
+    if idx == 0 { return 0 }
+    if src.kind == ELEMENT {
+        let at = if src.attrs.len() < MAX_ATTRS { src.attrs.len() } else { MAX_ATTRS }
+        let k: u64 = 0
+        while k < at { set_attribute(mut d, idx, src.attrs[k].0.clone(), src.attrs[k].1.clone()); k += 1 }
+        if deep {
+            let stack: Vec<(u64, u64)> = Vec.new()
+            let c1 = src.children.len()
+            let q = c1
+            while q > 0 { q -= 1; stack.push((src.children[q], idx)) }
+            while stack.len() > 0 {
+                if d.count() >= MAX_NODES { break }
+                let last = stack.len() - 1
+                let entry = stack[last]
+                stack.truncate(last)
+                let a = entry.0
+                let fp = entry.1
+                if a >= d.nodes.len() { continue }
+                let is_t = d.nodes[a].kind == TEXT
+                let tg = d.nodes[a].tag.clone()
+                let tx = d.nodes[a].text.clone()
+                let ni = if is_t { create_text(mut d, tx) } else { create_element(mut d, tg) }
+                if ni == 0 { break }
+                if !is_t {
+                    let at2 = if d.nodes[a].attrs.len() < MAX_ATTRS { d.nodes[a].attrs.len() } else { MAX_ATTRS }
+                    let k2: u64 = 0
+                    while k2 < at2 {
+                        let aname = d.nodes[a].attrs[k2].0.clone()
+                        let aval = d.nodes[a].attrs[k2].1.clone()
+                        set_attribute(mut d, ni, aname, aval)
+                        k2 += 1
+                    }
+                }
+                append(mut d, fp, ni)
+                if !is_t {
+                    let ch2 = d.nodes[a].children.view_of()
+                    let m2 = ch2.len()
+                    let q2 = m2
+                    while q2 > 0 { q2 -= 1; stack.push((ch2[q2], ni)) }
+                }
+            }
+        }
+    }
+    idx
+}
+
+/// The inner HTML of `n`: its children as the standard serializes them --
+/// text escaped, attributes quoted, void elements without an end tag, and
+/// the raw text of a script or style as it stands.
+pub fn Doc.inner_html(mut d: Doc, n: u64) -> str {
+    if n >= d.nodes.len() { return "" }
+    let node = d.nodes[n]
+    if node.kind == TEXT { return esc_text(node.text, false) }
+    let out = std.bytes.Bytes.new()
+    let ch = node.children.view_of()
+    let k: u64 = 0
+    let raw = is_raw(node.tag)
+    while k < ch.len() { ser_child(mut d, mut out, ch[k], raw); k += 1 }
+    out.to_str() ?? ""
+}
+
+/// Stands `html` as the children of `n`, parsed as a fragment of `n`'s
+/// element: a `<tr>` into a table stands a row, as the standard's fragment
+/// algorithm puts it. The old children go to the free list.
+pub fn Doc.set_inner_html(mut d: Doc, n: u64, html: str) {
+    if n >= d.nodes.len() { return }
+    if n != 0 && !d.is_element(n) { return }
+    let old = d.nodes[n].children.clone()
+    for c in old { detach(mut d, c) }
+    d.nodes[n].children = Vec.new()
+    let ctx = if d.is_element(n) { d.nodes[n].tag.clone() } else { "body" }
+    let frag = bloodos.parse.parse_fragment(std.bytes.of_str(html), ctx)
+    // The fragment's nodes stand copied in, each under its own parent.
+    let stack: Vec<(u64, u64)> = Vec.new()
+    let tops = frag.children_of(0)
+    let q = tops.len()
+    while q > 0 { q -= 1; stack.push((tops[q], n)) }
+    while stack.len() > 0 {
+        if d.count() >= MAX_NODES { break }
+        let last = stack.len() - 1
+        let entry = stack[last]
+        stack.truncate(last)
+        let a = entry.0
+        let fp = entry.1
+        if a >= frag.count() { continue }
+        let is_t = frag.nodes[a].kind == TEXT
+        let tg = frag.nodes[a].tag.clone()
+        let tx = frag.nodes[a].text.clone()
+        let ni = if is_t { create_text(mut d, tx) } else { create_element(mut d, tg) }
+        if ni == 0 { break }
+        if !is_t {
+            let at2 = if frag.nodes[a].attrs.len() < MAX_ATTRS { frag.nodes[a].attrs.len() } else { MAX_ATTRS }
+            let k2: u64 = 0
+            while k2 < at2 {
+                let aname = frag.nodes[a].attrs[k2].0.clone()
+                let aval = frag.nodes[a].attrs[k2].1.clone()
+                set_attribute(mut d, ni, aname, aval)
+                k2 += 1
+            }
+        }
+        append(mut d, fp, ni)
+        if !is_t {
+            let ch2 = frag.nodes[a].children.view_of()
+            let m2 = ch2.len()
+            let q2 = m2
+            while q2 > 0 { q2 -= 1; stack.push((ch2[q2], ni)) }
+        }
+    }
+}
+
+/// The text content of `n`: for a text node its own text, for an element
+/// the text of all it holds.
+pub fn Doc.text_content(d: Doc, n: u64) -> str { text_of(d, n) }
+
+/// Stands `text` as the whole content of `n`: a text node keeps its own
+/// text, an element one text child.
+pub fn Doc.set_text_content(mut d: Doc, n: u64, text: str) {
+    if n >= d.nodes.len() { return }
+    if d.nodes[n].kind == TEXT {
+        let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
+        d.nodes[n].text = t
+        return
+    }
+    set_text(mut d, n, text)
+}
+
+/// True when `n` matches the selector list `sel`, as a style sheet reads it.
+pub fn Doc.matches(d: Doc, n: u64, sel: str) -> bool {
+    if n >= d.nodes.len() || !d.is_element(n) { return false }
+    let node = d.nodes[n]
+    let anc = ancestors_of(d, n)
+    for s in bloodos.css.parse_selectors(sel) {
+        if bloodos.css.sel_matches(s, node.tag.clone(), attr_of(node, "class"), attr_of(node, "id"), anc.view_of()) { return true }
+    }
+    false
+}
+
+/// The nearest node at or above `n` that matches `sel`, or 0 when none does.
+pub fn Doc.closest(d: Doc, n: u64, sel: str) -> u64 {
+    let cur: i64 = n.to_i64()
+    while cur >= 0 {
+        let u = cur.to_u64()
+        if u >= d.nodes.len() { return 0 }
+        if matches(d, u, sel) { return u }
+        cur = d.nodes[u].parent
+    }
+    0
+}
+
+/// The sibling node after `n` under the same parent, or 0 when there is none.
+pub fn Doc.next_sibling(d: Doc, n: u64) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    let par = d.nodes[n].parent
+    if par < 0 { return 0 }
+    let ch = d.nodes[par.to_u64()].children.view_of()
+    let k: u64 = 0
+    while k < ch.len() { if ch[k] == n && k + 1 < ch.len() { return ch[k + 1] }; k += 1 }
+    0
+}
+
+/// The sibling node before `n` under the same parent, or 0 when there is none.
+pub fn Doc.prev_sibling(d: Doc, n: u64) -> u64 {
+    if n >= d.nodes.len() { return 0 }
+    let par = d.nodes[n].parent
+    if par < 0 { return 0 }
+    let ch = d.nodes[par.to_u64()].children.view_of()
+    let k: u64 = 0
+    while k < ch.len() { if ch[k] == n && k > 0 { return ch[k - 1] }; k += 1 }
+    0
+}
+
+/// True when `other` is `n` or stands anywhere below it.
+pub fn Doc.contains(d: Doc, n: u64, other: u64) -> bool {
+    if n >= d.nodes.len() || other >= d.nodes.len() { return false }
+    inside(d, other, n)
+}
+
+/// The ancestors of `n`, the outermost first, as the sheet matcher reads them.
+priv fn ancestors_of(d: Doc, n: u64) -> Vec<(str, str, str)> {
+    let up: Vec<(str, str, str)> = Vec.new()
+    if n < d.nodes.len() {
+        let cur: i64 = d.nodes[n].parent
+        while cur > 0 && cur.to_u64() < d.nodes.len() {
+            let an = d.nodes[cur.to_u64()]
+            up.push((an.tag.clone(), attr_of(an, "class"), attr_of(an, "id")))
+            cur = an.parent
+        }
+    }
+    let anc: Vec<(str, str, str)> = Vec.new()
+    for k in 0..up.len() { anc.push(up[up.len() - 1 - k].clone()) }
+    anc
+}
+
+/// True for the elements whose content is raw text: what stands inside is
+/// serialized as it is, without escaping.
+priv fn is_raw(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "textarea" || tag == "title"
+        || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes" || tag == "plaintext"
+}
+
+/// True for the elements that stand no end tag.
+priv fn is_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+        || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+/// Escapes text for serialization: & < > and the no-break space stand for
+/// their entities; `attr` also escapes the quote.
+priv fn esc_text(s: str, attr: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if attr && c == '"' { out.push_str("&quot;") }
+        else if c == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xA0 { out.push_str("&nbsp;"); i += 1 }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Serializes one child of an element, `raw` saying the parent holds raw text.
+priv fn ser_child(mut d: Doc, mut out: std.bytes.Bytes, c: u64, raw: bool) {
+    if c >= d.nodes.len() { return }
+    let node = d.nodes[c]
+    if node.kind == TEXT {
+        if raw { out.push_str(node.text) } else { out.push_str(esc_text(node.text, false)) }
+        return
+    }
+    let tag = node.tag.clone()
+    out.push_str("<")
+    out.push_str(tag)
+    let at = if node.attrs.len() < MAX_ATTRS { node.attrs.len() } else { MAX_ATTRS }
+    let k: u64 = 0
+    while k < at {
+        out.push_str(" ")
+        out.push_str(node.attrs[k].0)
+        out.push_str("=\"")
+        out.push_str(esc_text(node.attrs[k].1, true))
+        out.push_str("\"")
+        k += 1
+    }
+    out.push_str(">")
+    if is_void(tag) { return }
+    let raw2 = is_raw(tag)
+    let ch = node.children.view_of()
+    let j: u64 = 0
+    while j < ch.len() { ser_child(mut d, mut out, ch[j], raw2); j += 1 }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">")
 }
 
 /// The value of attribute `name` of `node`, empty when it has none.

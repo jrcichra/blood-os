@@ -189,7 +189,7 @@ test "style: the browser draws a field the page styled" {
     let b = bloodos.browser.Browser.new()
     bloodos.browser.open(mut b, fs, "file:///f.html", r)
     assert b.page.fields.len() == 2
-    bloodos.browser.draw(mut c, f, r, b)
+    bloodos.browser.draw(mut c, f, r, mut b)
     let p = bloodos.browser.page_rect(r)
     let fd = b.page.fields[0]
     let bx = bloodos.gfx.Rect { x: p.x + 4 + fd.x, y: p.y + fd.y - b.scroll, w: fd.w, h: fd.h }
@@ -266,7 +266,7 @@ test "style: the browser fades a see-through box" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = bloodos.browser.Browser.new()
     bloodos.browser.open(mut b, fs, "file:///op.html", r)
-    bloodos.browser.draw(mut c, f, r, b)
+    bloodos.browser.draw(mut c, f, r, mut b)
     let p = bloodos.browser.page_rect(r)
     // Half red over the white paper.
     assert c.get(p.x + 4 + 20, p.y + 20) == 0xFF8080
@@ -336,7 +336,7 @@ test "style: the browser paints a gradient" {
     let c = bloodos.gfx.Canvas.new(720, 480)
     let b = bloodos.browser.Browser.new()
     bloodos.browser.open(mut b, fs, "file:///g.html", r)
-    bloodos.browser.draw(mut c, f, r, b)
+    bloodos.browser.draw(mut c, f, r, mut b)
     let p = bloodos.browser.page_rect(r)
     let left = c.get(p.x + 4 + 10, p.y + 20)
     let right = c.get(p.x + 4 + 8 + 197, p.y + 20)
@@ -601,7 +601,7 @@ test "style: the redraw speed baseline" {
         let b = bloodos.browser.Browser.new()
         bloodos.browser.open(mut b, fs, "file:///bench.html", r)
         let t1 = std.sys.Clock.now()
-        for _ in 0..300u64 { bloodos.browser.draw(mut c, f, r, b) }
+        for _ in 0..300u64 { bloodos.browser.draw(mut c, f, r, mut b) }
         let drw = (std.sys.Clock.now() - t1) / 300000
         let out = std.bytes.Bytes.new()
         out.push_str("layout us per page: $lay2\ndraw us per frame: $drw\n")
@@ -739,7 +739,7 @@ test "style: a page of many effects stays quick" {
     let br = bloodos.browser.Browser.new()
     bloodos.browser.open(mut br, fs, "file:///doc.txt", r)
     let t1 = std.sys.Clock.now()
-    bloodos.browser.draw(mut c, f, r, br)
+    bloodos.browser.draw(mut c, f, r, mut br)
     let drw = std.sys.Clock.now() - t1
     assert drw < 500000000
     assert p.boxes.len() >= 2001
@@ -773,4 +773,64 @@ test "style: a fill the page's style sheet chose reaches the inline svg" {
     let b = im.pixels[5u64 * im.width + 15u64]
     assert ((a >> 8) & 0xFF) > 200 && ((a >> 16) & 0xFF) < 60
     assert ((b >> 16) & 0xFF) > 200 && ((b >> 8) & 0xFF) < 60
+}
+
+test "style: the element under a point, its rect and its style" {
+    let p = render_with(slb("<div id=out><div id=inner style=\"position:absolute;top:20px;left:30px;width:50px;height:40px\">x</div><div style=\"position:fixed;top:0;left:0;width:100px;height:50px\">f</div></div>"), 320, Vec.new())
+    // The deepest element under a point: the inner one stands over the outer.
+    let inner = 0u64
+    let fixedn = 0u64
+    let outn = 0u64
+    for e in p.erecs {
+        if e.key == "inner" { inner = e.node }
+        if e.tag == "div" && e.fixed { fixedn = e.node }
+    }
+    for e in p.erecs { if e.key == "" && e.tag == "div" && e.w >= 300 { outn = e.node } }
+    assert inner > 0
+    assert fixedn > 0
+    // The deepest element under a point: (60, 55) stands in the inner one and
+    // below the fixed box, which covers (40, 30) from above.
+    assert bloodos.html.Page.node_at(p, 60, 55, 0) == inner
+    assert bloodos.html.Page.node_at(p, 40, 30, 0) == fixedn
+    // A fixed box stands with the window, not with the scroll.
+    assert bloodos.html.Page.node_at(p, 10, 25, 100) == fixedn
+    assert bloodos.html.Page.node_at(p, 10, 125, 100) != fixedn
+    // Nothing under a point stands for the root.
+    assert bloodos.html.Page.node_at(p, 10000, 10000, 0) == 0
+    // The rectangle of an element is what its box covers.
+    let rr = bloodos.html.Page.rect_of(p, inner)
+    match rr {
+        .Some(rc) => { assert rc.w == 50 && rc.h == 40 },
+        .None => assert false,
+    }
+    // The computed style of an element, by property name.
+    let p2 = render_with(slb("<div id=a style=\"color:#ff0000;background-color:#00ff00;font-size:20px\">x</div>"), 320, Vec.new())
+    let an = 0u64
+    for e in p2.erecs { if e.key == "a" { an = e.node } }
+    assert an > 0
+    assert bloodos.html.Page.style_of(p2, an, "color") == "#ff0000"
+    assert bloodos.html.Page.style_of(p2, an, "background-color") == "#00ff00"
+    assert bloodos.html.Page.style_of(p2, an, "font-size") == "20px"
+    assert bloodos.html.Page.style_of(p2, an, "display") == "block"
+    assert bloodos.html.Page.style_of(p2, an, "nope") == ""
+    assert bloodos.html.Page.style_of(p2, 999, "color") == ""
+}
+
+test "style: a rounded clip cuts its corners out of what it holds" {
+    let p = render_with(slb("<div id=clip style=\"overflow:hidden;border-radius:20px;width:100px;height:100px\"><div id=full style=\"width:100px;height:100px\">c</div></div>"), 320, Vec.new())
+    let clipn = 0u64
+    let fulln = 0u64
+    for e in p.erecs {
+        if e.key == "clip" { clipn = e.node }
+        if e.key == "full" { fulln = e.node }
+    }
+    assert clipn > 0 && fulln > 0
+    // The corners stand for the cover behind, not for what the clip holds.
+    assert bloodos.html.Page.node_at(p, 12, 12, 0) != fulln
+    assert bloodos.html.Page.node_at(p, 104, 12, 0) != fulln
+    assert bloodos.html.Page.node_at(p, 12, 104, 0) != fulln
+    assert bloodos.html.Page.node_at(p, 104, 104, 0) != fulln
+    // Inside the round and in the middle stand for the child.
+    assert bloodos.html.Page.node_at(p, 25, 25, 0) == fulln
+    assert bloodos.html.Page.node_at(p, 50, 50, 0) == fulln
 }

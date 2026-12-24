@@ -182,6 +182,14 @@ pub struct Page {
     groups: Vec<GroupRec> = Vec.new(),
     /// The pixels the page rasterized itself, against the budget.
     px: u64 = 0,
+    /// The rect of every element the layout placed, in document order, with
+    /// the node it stands for: what the window hit-tests against.
+    erecs: Vec<bloodos.layout.ERec> = Vec.new(),
+    /// The style index of every node, in node order: (node, index into
+    /// `pcomps`).
+    nstyles: Vec<(u64, u64)> = Vec.new(),
+    /// The computed styles the layout reached, shared by their index.
+    pcomps: Vec<bloodos.css.Computed> = Vec.new(),
 
     /// The hrefs of the page's external stylesheets, in the order the page
     /// asks for them: `<link rel=stylesheet>` and every `@import`, so the
@@ -259,6 +267,9 @@ pub enum FieldKind {
 /// One field of a form: where its box sits in the page, what it is called, and
 /// what it starts holding.
 pub struct Field {
+    /// The node the field stands for: what a change of the page keeps its
+    /// typed text and its tick by.
+    node: u64 = 0,
     /// Which form it belongs to, an index into `Page.forms`.
     form: u64,
     name: str,
@@ -997,6 +1008,135 @@ priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)],
     bloodos.layout.render(doc, o)
 }
 
+/// A page's text, parsed once. The browser keeps one of these per page, so a
+/// resize, a picture or a style sheet arriving and a typed letter lay the same
+/// tree out again instead of parsing the text over and over.
+pub struct ParsedDoc {
+    /// The whole page as one document, once it has been parsed.
+    doc: bloodos.dom.Doc,
+    has_full: bool,
+    /// The main text and the menus, as two documents, when the page gets the
+    /// main-text-first rearrangement; both empty when it does not.
+    doc_main: bloodos.dom.Doc,
+    doc_menus: bloodos.dom.Doc,
+    rearranged: bool,
+    /// Whether the main text holds the page's first anchor.
+    in_main: bool,
+    /// Whether the page carries a `<style>` of its own.
+    own_style: bool,
+    /// The decoded text, so the whole page can be parsed later when a sheet
+    /// arrives and the rearrangement no longer stands.
+    text: str,
+}
+
+/// A document with nothing in it: the empty page.
+pub fn ParsedDoc.empty() -> ParsedDoc {
+    ParsedDoc {
+        doc: bloodos.dom.Doc.new(),
+        has_full: true,
+        doc_main: bloodos.dom.Doc.new(),
+        doc_menus: bloodos.dom.Doc.new(),
+        rearranged: false,
+        in_main: true,
+        own_style: false,
+        text: "",
+    }
+}
+
+/// Parses `html` once, the way `relayout_doc` lays it out again: the charset,
+/// the main-text rearrangement into two documents, and the whole page.
+pub fn parse_page(html: [u8]) -> ParsedDoc {
+    let hlim: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
+    let cs = charset_scan(html, hlim)
+    let uv = decode_to_utf8(html, hlim, cs)
+    let uvv: [u8] = uv.view_of()
+    let end: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
+    let own = has_style_tag(uvv, end)
+    let text = std.text.from_utf8_slice(uvv[0..end]) ?? ""
+    let (ra, rb) = main_range(uvv, end)
+    if ra >= 0 && rb > ra && !own {
+        // The same rearrangement `render_sheets` does: the menus of the main
+        // text stand at the end of the page, and the main text stands first.
+        let fa = find_tag_start(uvv, 0, end, "a")
+        let in_main = fa >= ra && fa < rb
+        let menus = all_menus(uvv, end)
+        let ra64 = ra.to_u64()
+        let rb64 = rb.to_u64()
+        let p1b = std.bytes.Bytes.new()
+        let cur = ra64
+        for r in menus {
+            if r.0 >= ra64 && r.1 <= rb64 {
+                p1b.push_bytes(uvv[cur..r.0])
+                cur = r.1
+            }
+        }
+        p1b.push_bytes(uvv[cur..rb64])
+        let p2b = std.bytes.Bytes.new()
+        p2b.push_bytes(uvv[0..ra64])
+        for r in menus {
+            if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(uvv[r.0..r.1]) }
+        }
+        p2b.push_bytes(uvv[rb64..end])
+        let d1 = bloodos.parse.parse_html(p1b.view_of())
+        let d2 = bloodos.parse.parse_html(p2b.view_of())
+        return ParsedDoc { doc: bloodos.dom.Doc.new(), has_full: false, doc_main: d1, doc_menus: d2, rearranged: true, in_main, own_style: own, text }
+    }
+    ParsedDoc { doc: bloodos.parse.parse_html(uvv[0..end]), has_full: true, doc_main: bloodos.dom.Doc.new(), doc_menus: bloodos.dom.Doc.new(), rearranged: false, in_main: true, own_style: own, text }
+}
+
+/// Parses the whole page when a sheet has arrived and the rearrangement, which
+/// stands only for pages that bring no sheet, no longer does.
+pub fn ensure_full(mut pd: ParsedDoc) {
+    if pd.has_full { return }
+    let uvv: [u8] = std.bytes.of_str(pd.text.clone()).view_of()
+    let end: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
+    pd.doc = bloodos.parse.parse_html(uvv[0..end])
+    pd.has_full = true
+}
+
+/// Lays a parsed document out for a page `width` pixels wide, as a resize, a
+/// picture or a sheet arriving does: the text is parsed once, at `parse_page`.
+pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>) -> Page {
+    let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
+    if pd.rearranged && sheets.len() == 0 && !pd.own_style {
+        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone())
+        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets)
+        return combine(p1.0, p2.0, w)
+    }
+    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets).0
+}
+
+/// Lays a document out for a page `width` pixels wide: the layout half of
+/// `render_pass`, for a page whose text was parsed once already.
+pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>) -> (Page, Vec<bloodos.layout.ERec>) {
+    let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
+    let sz: Vec<(str, u64, u64)> = Vec.new()
+    for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
+    let o = bloodos.layout.Opts {
+        width: w,
+        vp_h: if vp_h > 0 { vp_h } else { 0 },
+        fonts: fonts.clone(),
+        sizes: sz,
+        sheets: sheets.clone(),
+        drop_first: drop_first,
+        quirks: doc.quirks,
+    }
+    bloodos.layout.render(doc, o)
+}
+
+/// True when the text carries a `<style>` of its own.
+priv fn has_style_tag(html: [u8], end: u64) -> bool {
+    let i: u64 = 0
+    while i + 6 <= end {
+        if html[i] == '<' && html[i + 1] == 's' && html[i + 2] == 't'
+            && html[i + 3] == 'y' && html[i + 4] == 'l' && html[i + 5] == 'e' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Parses `html` into a document tree with the standard tree-construction
 /// parser, for the window and for the tests.
 pub fn parse_html(html: [u8], cs: u64) -> bloodos.dom.Doc {
@@ -1536,8 +1676,8 @@ priv fn combine(move p1: Page, p2: Page, width: i64) -> Page {
     for an in p2.anchors { anchors.push((an.0.clone(), an.1 + off)) }
     let h2 = p2.height + off
     let fields: Vec<Field> = Vec.new()
-    for fd in p1.fields { fields.push(Field { form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
-    for fd in p2.fields { fields.push(Field { form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y + off, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
+    for fd in p1.fields { fields.push(Field { node: fd.node, form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
+    for fd in p2.fields { fields.push(Field { node: fd.node, form: fd.form, name: fd.name.clone(), kind: fd.kind, x: fd.x, y: fd.y + off, w: fd.w, h: fd.h, value: fd.value.clone(), on: fd.on, options: fd.options.clone(), chosen: fd.chosen, usable: fd.usable }) }
     let forms: Vec<Form> = Vec.new()
     for fm in p1.forms { forms.push(Form { action: fm.action.clone(), method: fm.method.clone() }) }
     for fm in p2.forms { forms.push(Form { action: fm.action.clone(), method: fm.method.clone() }) }
@@ -1743,6 +1883,164 @@ priv fn path_only(s: str) -> str {
 /// Resolves `href` against the absolute URL `base`: absolute references, `//host`,
 /// `/path`, relative paths with `.` and `..`, `?query` and `#fragment`.
 /// A base without a scheme leaves `href` unchanged.
+/// The deepest element under the point (x, y) in window coordinates, `top`
+/// being the scroll: a fixed box stands with the window, the corners a
+/// rounded clip cuts out stand for the cover behind and not for what it
+/// holds, and of two elements at one depth the later in the document stands
+/// on top, as the paint puts it, and wins. 0 when nothing is there.
+pub fn Page.node_at(p: Page, x: i64, y: i64, top: i64) -> u64 {
+    let best: u64 = 0
+    let best_depth: u64 = 0
+    for e in p.erecs {
+        if e.w <= 0 || e.h <= 0 { continue }
+        let ey = if e.fixed { e.y } else { e.y - top }
+        if x < e.x || x >= e.x + e.w || y < ey || y >= ey + e.h { continue }
+        let py = if e.fixed { y } else { y + top }
+        let cut = false
+        for rc in p.rounds {
+            if e.x >= rc.x && e.y >= rc.y && e.x + e.w <= rc.x + rc.w && e.y + e.h <= rc.y + rc.h && in_cut(rc, x, py) { cut = true; break }
+        }
+        if cut { continue }
+        // The deepest wins, and of two at one depth the later in the document
+        // stands on top, as the paint puts it.
+        if e.depth >= best_depth { best = e.node; best_depth = e.depth }
+    }
+    best
+}
+
+/// True when (x, y) stands in one of the clip's four corner squares and
+/// outside the quarter that rounds it: there the cover stands, not content.
+priv fn in_cut(rc: bloodos.html.RoundClip, x: i64, y: i64) -> bool {
+    let r0 = rc.rad[0]
+    let r1 = rc.rad[1]
+    let r2 = rc.rad[2]
+    let r3 = rc.rad[3]
+    let x1 = rc.x + rc.w
+    let y1 = rc.y + rc.h
+    if r0 > 0 && x < rc.x + r0 && y < rc.y + r0 { let dx = x - (rc.x + r0); let dy = y - (rc.y + r0); if dx * dx + dy * dy > r0 * r0 { return true } }
+    if r1 > 0 && x >= x1 - r1 && y < rc.y + r1 { let dx = x - (x1 - r1); let dy = y - (rc.y + r1); if dx * dx + dy * dy > r1 * r1 { return true } }
+    if r2 > 0 && x >= x1 - r2 && y >= y1 - r2 { let dx = x - (x1 - r2); let dy = y - (y1 - r2); if dx * dx + dy * dy > r2 * r2 { return true } }
+    if r3 > 0 && x < rc.x + r3 && y >= y1 - r3 { let dx = x - (rc.x + r3); let dy = y - (y1 - r3); if dx * dx + dy * dy > r3 * r3 { return true } }
+    false
+}
+
+/// The rectangle of the element `n`: what all the boxes the layout gave it
+/// cover together, or none when the page placed no box for it.
+pub fn Page.rect_of(p: Page, n: u64) -> Option<bloodos.gfx.Rect> {
+    let x0: i64 = 0
+    let y0: i64 = 0
+    let x1: i64 = 0
+    let y1: i64 = 0
+    let found = false
+    for e in p.erecs {
+        if e.node != n { continue }
+        if !found { x0 = e.x; y0 = e.y; x1 = e.x + e.w; y1 = e.y + e.h; found = true }
+        else {
+            x0 = std.num.min(x0, e.x)
+            y0 = std.num.min(y0, e.y)
+            x1 = std.num.max(x1, e.x + e.w)
+            y1 = std.num.max(y1, e.y + e.h)
+        }
+    }
+    if !found { return .None }
+    .Some(bloodos.gfx.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// The computed style of the element `n` for the property `prop`, written
+/// the way a page writes it; "" when the element has no style of its own or
+/// the property is not one the engine computes.
+pub fn Page.style_of(p: Page, n: u64, prop: str) -> str {
+    let ix: u64 = 0
+    let found = false
+    for t in p.nstyles { if t.0 == n { ix = t.1; found = true; break } }
+    if !found || ix >= p.pcomps.len() { return "" }
+    let c = p.pcomps[ix]
+    if prop == "color" { return hex_of(c.color) }
+    if prop == "background-color" {
+        if c.bg == bloodos.css.NO_COLOR { return "rgba(0, 0, 0, 0)" }
+        return hex_of(c.bg)
+    }
+    if prop == "display" {
+        return match c.display { 1 => "none", 3 => "inline", 4 => "inline-block", 5 => "flex", 6 => "grid", _ => "block" }
+    }
+    if prop == "position" { return match c.pos { 1 => "relative", 2 => "absolute", 3 => "fixed", _ => "static" } }
+    if prop == "font-size" {
+        let px = if c.font_q > 0 { (c.font_q / 64).to_i64() } else { c.font_px.to_i64() }
+        return pxs(px)
+    }
+    if prop == "font-weight" { return if c.bold { "bold" } else { "normal" } }
+    if prop == "font-style" { return if c.italic { "italic" } else { "normal" } }
+    if prop == "text-align" { return match c.align { 1 => "center", 2 => "right", _ => "left" } }
+    if prop == "overflow" { return if c.overflow == 1 { "hidden" } else { "visible" } }
+    if prop == "float" { return match c.flt { 1 => "left", 2 => "right", _ => "none" } }
+    if prop == "clear" { return match c.clr { 1 => "left", 2 => "right", 3 => "both", _ => "none" } }
+    if prop == "visibility" { return if c.invis { "hidden" } else { "visible" } }
+    if prop == "margin-top" { return margin_of(c.mt, false) }
+    if prop == "margin-right" { return margin_of(c.mr, c.mr_auto) }
+    if prop == "margin-bottom" { return margin_of(c.mb, false) }
+    if prop == "margin-left" { return margin_of(c.ml, c.ml_auto) }
+    if prop == "padding-top" { return pxs(c.pt_) }
+    if prop == "padding-right" { return pxs(c.pr) }
+    if prop == "padding-bottom" { return pxs(c.pb) }
+    if prop == "padding-left" { return pxs(c.pl) }
+    if prop == "border-width" { return pxs(c.border_w.to_i64()) }
+    if prop == "border-color" { return if c.border_col == bloodos.css.NO_COLOR { hex_of(c.color) } else { hex_of(c.border_col) } }
+    if prop == "width" {
+        if c.width > 0 { return pxs(c.width.to_i64()) }
+        return "auto"
+    }
+    if prop == "height" {
+        if c.height > 0 { return pxs(c.height.to_i64()) }
+        return "auto"
+    }
+    if prop == "top" { return offset_of(c.top) }
+    if prop == "right" { return offset_of(c.right) }
+    if prop == "bottom" { return offset_of(c.bottom) }
+    if prop == "left" { return offset_of(c.left) }
+    if prop == "letter-spacing" { return pxs(c.letter) }
+    if prop == "text-decoration" {
+        if c.underline && c.strike { return "underline line-through" }
+        if c.strike { return "line-through" }
+        if c.underline { return "underline" }
+        return "none"
+    }
+    ""
+}
+
+/// A length as a page writes it: "20px", no space.
+priv fn pxs(v: i64) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("$v")
+    o.push_str("px")
+    o.to_str() ?? ""
+}
+
+/// A margin: what the page set, the renderer's own zero when it set none.
+priv fn margin_of(v: i64, auto: bool) -> str {
+    if auto { return "auto" }
+    if v == bloodos.css.UNSET { return "0px" }
+    pxs(v)
+}
+
+/// An offset of a positioned box: "auto" when the page set none.
+priv fn offset_of(v: i64) -> str {
+    if v == bloodos.css.UNSET { return "auto" }
+    pxs(v)
+}
+
+/// A colour as a page writes it: "#rrggbb".
+priv fn hex_of(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("#")
+    for sh in [16u32, 8u32, 0u32] {
+        let b = ((c >> sh) & 0xFF)
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 0xF).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
 pub fn join_url(base: str, href: str) -> str {
     if href.len() == 0 { return base.clone() }
     if has_scheme(href) { return href.clone() }

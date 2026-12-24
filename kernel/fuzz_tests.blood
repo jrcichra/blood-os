@@ -251,7 +251,7 @@ test "fuzz: hostile pages with svgs, drawn through the browser" {
                 if k == 1 { bloodos.browser.key(mut b, bloodos.keyboard.Key.PageDown, r, fs) }
                 if k == 2 { bloodos.browser.key(mut b, bloodos.keyboard.Key.End, r, fs) }
                 let c = bloodos.gfx.Canvas.new(if r.w > 0 { r.w.to_u64() } else { 1u64 }, if r.h > 0 { r.h.to_u64() } else { 1u64 })
-                bloodos.browser.draw(mut c, f, r, b)
+                bloodos.browser.draw(mut c, f, r, mut b)
             }
         }
     }
@@ -426,7 +426,7 @@ test "fuzz: nasty effect lengths, drawn by the browser" {
             let b = bloodos.browser.Browser.new()
             bloodos.browser.open(mut b, fs, "file:///doc.txt", r)
             let c = bloodos.gfx.Canvas.new(if r.w > 0 { r.w.to_u64() } else { 1u64 }, if r.h > 0 { r.h.to_u64() } else { 1u64 })
-            bloodos.browser.draw(mut c, f, r, b)
+            bloodos.browser.draw(mut c, f, r, mut b)
         }
     }
 }
@@ -479,6 +479,213 @@ test "fuzz: the text functions with damaged letters" {
             assert up.len() == t.len()
             let dn = bloodos.utf8.fold(up)
             assert dn == up
+        }
+    }
+}
+
+/// True for the plain containers a change may move about without the parser
+/// taking the tree apart again: div, span and the body.
+priv fn plain(tag: str) -> bool { tag == "div" || tag == "span" || tag == "body" }
+
+/// True when `n` stands inside an svg: the parser reads foreign content by
+/// its own rules, so a change inside an svg could not stand for itself again.
+priv fn in_svg(d: bloodos.dom.Doc, n: u64) -> bool {
+    let cur: i64 = n.to_i64()
+    while cur >= 0 {
+        let u = cur.to_u64()
+        if u >= d.count() { return false }
+        if bloodos.dom.Doc.tag_of(d, u) == "svg" { return true }
+        cur = d.parent_of(u)
+    }
+    false
+}
+
+/// True when character data stands as a child of `tag` when the parser reads
+/// it back: text in a head or in a table is moved or fostered, so a change
+/// that puts text there could not stand for itself again.
+priv fn chars_ok(tag: str) -> bool {
+    !(tag == "head" || tag == "html" || tag == "table" || tag == "thead"
+        || tag == "tbody" || tag == "tfoot" || tag == "tr" || tag == "select"
+        || tag == "optgroup" || tag == "colgroup" || tag == "caption" || tag == "frameset")
+}
+
+/// The changes a stranger's script makes to a document: append and remove and
+/// replace and clone, innerHTML read and written, attributes set and dropped,
+/// and the root and the table parts among them. None of it may trap, and the
+/// document never passes its caps.
+/// True for the tags whose content the HTML standard restricts: a change that
+/// puts one of them inside another makes a tree the parser itself would take
+/// apart again, and the serialization could not stand for it.
+priv fn touchy(tag: str) -> bool {
+    tag == "p" || tag == "li" || tag == "td" || tag == "th" || tag == "tr"
+        || tag == "tbody" || tag == "thead" || tag == "table" || tag == "ul" || tag == "ol"
+        || tag == "dl" || tag == "form" || tag == "select" || tag == "option"
+        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "dt" || tag == "dd" || tag == "head" || tag == "html" || tag == "body"
+        || tag == "caption" || tag == "colgroup" || tag == "optgroup" || tag == "frameset"
+        || tag == "svg"
+}
+
+/// The changes a stranger's script makes to a document: append and remove and
+/// replace and clone, innerHTML read and written, attributes set and dropped,
+/// and the root and the table parts among them. None of it may trap, and the
+/// document never passes its caps. `safe` keeps every change inside the trees
+/// the HTML parser itself would build, so the serialization stands for them.
+priv fn rand_changes(mut s: u64, mut d: bloodos.dom.Doc, n: u64, safe: bool) {
+    for i in 0..n {
+        let cnt = bloodos.dom.Doc.count(d)
+        let rn = if cnt > 1 { next(mut s, cnt - 1) + 1 } else { 0 }
+        let par = if cnt > 0 { next(mut s, cnt) } else { 0 }
+        let rtouch = safe && rn > 0 && rn < cnt && !plain(bloodos.dom.Doc.tag_of(d, rn))
+        let ptouch = safe && par > 0 && par < cnt && !plain(bloodos.dom.Doc.tag_of(d, par))
+        match next(mut s, 10) {
+            0 => {
+                if cnt < 3000 && !ptouch && !(safe && rtouch) {
+                    let c = bloodos.dom.Doc.create_element(mut d, "div")
+                    if c > 0 {
+                        match next(mut s, 3) {
+                            0 => bloodos.dom.Doc.append(mut d, par, c),
+                            1 => bloodos.dom.Doc.insert_before(mut d, par, c, rn),
+                            _ => { if !rtouch { bloodos.dom.Doc.append(mut d, rn, c) } },
+                        }
+                    }
+                }
+            },
+            1 => {
+                // The parser builds the head and the body itself: a change
+                // that took one away could not stand for itself again.
+                let tg = if rn > 0 && rn < cnt { bloodos.dom.Doc.tag_of(d, rn) } else { "" }
+                if !safe || rn == 0 || rn >= cnt || (tg != "html" && tg != "body" && tg != "head") {
+                    bloodos.dom.Doc.remove(mut d, rn)
+                }
+            },
+            2 => { if !safe || (rn > 0 && rn < cnt && plain(bloodos.dom.Doc.tag_of(d, rn))) { bloodos.dom.Doc.set_text_content(mut d, rn, "text") } },
+
+            3 => {
+                if !(safe && rtouch) {
+                    let big = std.bytes.Bytes.new()
+                    for _ in 0..next(mut s, 80) + 20 {
+                        if safe { big.push_str("<span>hello <b>world</b></span>") } else { big.push_str("<p>hello <b>world</b></p>") }
+                    }
+                    bloodos.dom.Doc.set_inner_html(mut d, rn, big.to_str() ?? "")
+                }
+            },
+            4 => {
+                let c = bloodos.dom.Doc.clone_node(mut d, rn, next(mut s, 2) == 0)
+                if c > 0 && cnt < 3000 && !ptouch && !(safe && rtouch) { bloodos.dom.Doc.append(mut d, par, c) }
+            },
+            5 => {
+                let n2 = if cnt > 1 { next(mut s, cnt - 1) + 1 } else { 0 }
+                if !ptouch && !(safe && n2 > 0 && n2 < cnt && !plain(bloodos.dom.Doc.tag_of(d, n2))) {
+                    bloodos.dom.Doc.replace_child(mut d, par, n2, rn)
+                }
+            },
+            6 => bloodos.dom.Doc.set_attribute(mut d, rn, "class", "fz"),
+            7 => bloodos.dom.Doc.remove_attribute(mut d, rn, "class"),
+            8 => { let _ = bloodos.dom.Doc.inner_html(mut d, rn) },
+            _ => {
+                let q = bloodos.dom.Doc.query(d, "div p, .fz, #nope")
+                if q.len() > 0 && (!safe || plain(bloodos.dom.Doc.tag_of(d, q[0]))) { bloodos.dom.Doc.set_text_content(mut d, q[0], "q") }
+            },
+        }
+    }
+}
+
+/// A document of every part a change may touch: a table, a list, a form, an
+/// svg and a script.
+priv fn change_page() -> Vec<u8> {
+    std.bytes.of_str("<!doctype html><body><div class=a><p>one</p><ul><li>x</li><li>y</li></ul></div><table><tr><td>c</td></tr></table><form><input name=q value=v></form><svg width=9 height=9><circle r=4></svg><script>var x = 1 < 2;</script></body>")
+}
+
+priv fn change_round(seed: u64, n: u64) needs { std.sys.Fs } {
+    let s = seed
+    let fs = bloodos.fs.Fs.new()
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let glyphs: Vec<u8> = Vec.new()
+    for _ in 0..4096u64 { glyphs.push(0) }
+    let f = bloodos.gfx.Font.new(glyphs)
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let b = bloodos.browser.Browser.new()
+    try { fs.write("/chg.html", std.text.from_utf8_slice(change_page().view_of())?)? } catch { _ => {} }
+    bloodos.browser.open(mut b, fs, "file:///chg.html", r)
+    let d = b.pd.doc.clone()
+    for i in 0..n {
+        let before = bloodos.dom.Doc.count(d)
+        rand_changes(mut s, mut d, 1, false)
+        assert bloodos.dom.Doc.count(d) <= bloodos.dom.MAX_NODES
+        assert before <= bloodos.dom.MAX_NODES
+        bloodos.browser.dom_changed(mut b)
+        if i % 10 == 9 {
+            // The changes stand in the window: lay the document out and draw.
+            let pd = b.pd
+            pd.doc = d.clone()
+            b.pd = pd
+            bloodos.browser.resize(mut b, r)
+            bloodos.browser.draw(mut c, f, r, mut b)
+        }
+    }
+    // The last document lays out and draws too.
+    let pd = b.pd
+    pd.doc = d.clone()
+    b.pd = pd
+    bloodos.browser.resize(mut b, r)
+    bloodos.browser.draw(mut c, f, r, mut b)
+}
+
+test "fuzz: random changes to random documents, first part" { provide { std.sys.Host } { change_round(0x51A9D00D00000001, 1000) } }
+test "fuzz: random changes to random documents, second part" { provide { std.sys.Host } { change_round(0x51A9D00D00000002, 1000) } }
+test "fuzz: random changes to random documents, third part" { provide { std.sys.Host } { change_round(0x51A9D00D00000003, 1000) } }
+
+test "fuzz: random changes lay out as a fresh parse of the serialization" {
+    provide { std.sys.Host } {
+        let s = 0x51A9D00DDEAD0001
+        let fonts = Fonts { sans: .None, mono: .None }
+        for i in 0..40u64 {
+            let d = bloodos.html.parse_html(change_page().view_of(), 0)
+            rand_changes(mut s, mut d, 60, true)
+            // The document stands serialized, and parsed again from scratch.
+            let ser = std.bytes.Bytes.new()
+            ser.push_str("<!doctype html>")
+            ser.push_str(bloodos.dom.Doc.inner_html(mut d, 0))
+            let d2 = bloodos.html.parse_html(ser.view_of(), 0)
+            let pa = bloodos.html.render_doc(d, 320, 0, Vec.new(), true, fonts.clone(), Vec.new())
+            let pb = bloodos.html.render_doc(d2, 320, 0, Vec.new(), true, fonts.clone(), Vec.new())
+            // Only a document that kept its html element can stand compared:
+            // a change that took the root away leaves nothing to parse back.
+            if bloodos.dom.Doc.find_tags(d, "html").len() > 0 {
+                assert pa.0.height == pb.0.height
+                // The text stands in the same runs: a change may leave two
+                // text nodes side by side where the parser would merge them,
+                // and the words and their places stand the same either way.
+                let ta = std.bytes.Bytes.new()
+                for it in pa.0.items { ta.push_str(it.text) }
+                let tb = std.bytes.Bytes.new()
+                for it in pb.0.items { tb.push_str(it.text) }
+                let sa = ta.to_str() ?? ""
+                let sb = tb.to_str() ?? ""
+                assert sa == sb
+                // Where the runs stand the same, their places stand the same.
+                if pa.0.items.len() == pb.0.items.len() {
+                    let ka = pa.0.items.len()
+                    let q: u64 = 0
+                    while q < ka {
+                        assert pa.0.items[q].x == pb.0.items[q].x
+                        assert pa.0.items[q].y == pb.0.items[q].y
+                        q += 1
+                    }
+                }
+                assert pa.0.erecs.len() == pb.0.erecs.len()
+                assert pa.0.fields.len() == pb.0.fields.len()
+                let k = std.num.min(pa.0.erecs.len(), pb.0.erecs.len())
+                let j: u64 = 0
+                while j < k {
+                    assert pa.0.erecs[j].x == pb.0.erecs[j].x
+                    assert pa.0.erecs[j].y == pb.0.erecs[j].y
+                    assert pa.0.erecs[j].w == pb.0.erecs[j].w
+                    assert pa.0.erecs[j].h == pb.0.erecs[j].h
+                    j += 1
+                }
+            }
         }
     }
 }
