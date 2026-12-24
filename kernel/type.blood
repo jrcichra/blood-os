@@ -300,6 +300,24 @@ pub fn has_glyph(face: Face, cp: u64) -> bool {
     glyph_of(face, cp) != 0
 }
 
+/// True for the code points that stand for nothing on the screen and take no
+/// room: the soft hyphen, the combining marks, the variation selectors and the
+/// zero-width characters. A browser sets them without a box or a gap, and the
+/// measuring and drawing loops skip them.
+pub fn invisible_cp(cp: u64) -> bool {
+    cp == 0x00AD
+        || (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x200B && cp <= 0x200F)
+        || (cp >= 0x2060 && cp <= 0x2064)
+        || (cp >= 0x20D0 && cp <= 0x20F0)
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+        || cp == 0xFEFF
+}
+
 /// Format 4: binary search the segments by end code, then the idDelta or the
 /// glyphIdArray indirection. Every read is bounds checked.
 priv fn cmap4(f: Face, cp: u64) -> u64 {
@@ -411,8 +429,9 @@ priv fn advance_scaled(f: Face, gid: u64, size: u64) -> u64 {
 /// that is too narrow to draw.
 priv fn cell_advance(f: Face, gid: u64, size: u64) -> u64 {
     if gid != 0 { return advance_scaled(f, gid, size) }
-    let a = advance_scaled(f, 0, size)
-    if a >= 2 { a } else { size / 2 }
+    // A code point the face lacks stands as a box of the width a browser
+    // roughly gives it: one em.
+    size
 }
 
 /// `text` cut to at most `max_w` pixels wide at `size`, ending in "..." when it
@@ -441,6 +460,7 @@ pub fn width(face: Face, text: str, size: u64) -> u64 {
     while i < n {
         let (cp, nb) = decode_at(text, i)
         i += if nb == 0 { 1 } else { nb }
+        if invisible_cp(cp) { continue }
         total += cell_advance(face, glyph_of(face, cp), size)
     }
     total
@@ -456,6 +476,7 @@ pub fn decode(s: str, i: u64) -> (u64, u64) {
 /// The pen move one code point takes at `size`, in pixels: the advance of its
 /// glyph, or the box's when the cmap does not map it.
 pub fn advance_cp(face: Face, cp: u64, size: u64) -> u64 {
+    if invisible_cp(cp) { return 0 }
     cell_advance(face, glyph_of(face, cp), clamp_size(size))
 }
 
@@ -471,11 +492,14 @@ priv fn clamp_q(q: u64) -> u64 { std.num.max(std.num.min(q, 6144), 64) }
 /// The advance of one code point at `q`, in 64ths of a pixel.
 pub fn advance_q(face: Face, cp: u64, q: u64) -> u64 {
     let q = clamp_q(q)
+    if invisible_cp(cp) { return 0 }
     let gid = glyph_of(face, cp)
     let h = face.hmetrics
     if h.is_empty() { return 0 }
+    // A code point the face lacks stands as a box of one em, the width a
+    // browser roughly gives it.
+    if gid == 0 { return q }
     let a = rdiv_u(h[if gid < h.len() { gid } else { h.len() - 1 }] * q, face.upem)
-    if gid == 0 && a < 128 { return q / 2 }
     std.num.min(a, 4 * q)
 }
 
@@ -519,6 +543,8 @@ pub fn draw_q_l_a(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i
     while i < text.len() {
         let (cp, nb) = decode_at(text, i)
         i += if nb == 0 { 1 } else { nb }
+        // The marks and zero-width characters draw nothing and take no room.
+        if invisible_cp(cp) { continue }
         let at = fdiv(pen + 8, 16)
         let px = fdiv(at, 4)
         let part = (at - px * 4).to_u64()
@@ -617,6 +643,8 @@ priv fn draw_run(mut c: bloodos.gfx.Canvas, mut face: Face, x: i64, baseline: i6
     while i < n {
         let (cp, nb) = decode_at(text, i)
         i += if nb == 0 { 1 } else { nb }
+        // The marks and zero-width characters draw nothing and take no room.
+        if invisible_cp(cp) { continue }
         let gid = glyph_of(face, cp)
         let key = cp * 128 + size
         if face.cache.lookup(key).is_none() {

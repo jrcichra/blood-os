@@ -799,6 +799,10 @@ pub struct Browser {
     hover: u64 = 0,
     last_tgt: u64 = 0,
     clicks: u64 = 0,
+    /// Where the pointer last stood, held until this frame's draw stands the
+    /// one mousemove it may: at most one per redraw, at the newest place.
+    pmx: i64 = -1,
+    pmy: i64 = -1,
     /// What the focused field held when the cursor went into it: a change
     /// stands told when the value stands different at the going out.
     fval0: str = "",
@@ -2291,6 +2295,13 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
     }
 }
 
+/// Stands the place the pointer reached for the frame: the draw fires the one
+/// mousemove it may stand for, at the newest place the pointer reached.
+pub fn pointer_track(mut b: Browser, x: i64, y: i64) {
+    b.pmx = x
+    b.pmy = y
+}
+
 /// While the scroll bar is held, the thumb follows the pointer.
 pub fn pointer_move(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64) {
     if !b.dragging { return }
@@ -2844,6 +2855,24 @@ priv fn caret_line_col(text: str, room: i64, caret: u64) -> (i64, i64) {
 pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, mut b: Browser) {
     // The page changed since the last frame: lay it out once, and only then.
     if b.dirty { relayout(mut b, r); b.dirty = false }
+    // The one mousemove of the frame, at the newest place the pointer reached;
+    // the hover moves with it, as a click's does.
+    if b.pmx >= 0 {
+        let mx = b.pmx
+        let my = b.pmy
+        b.pmx = -1
+        b.pmy = -1
+        let p = page_rect(r)
+        let lx = mx - (p.x + PAGE_PAD)
+        let tgt = bloodos.html.Page.node_at(b.page, lx, my - p.y, b.scroll)
+        if tgt != b.hover {
+            let old = b.hover
+            b.hover = tgt
+            if old > 0 { fire(mut b, "mouseout", old, lx, my - p.y, "", "", 0) }
+            if tgt > 0 { fire(mut b, "mouseover", tgt, lx, my - p.y, "", "", 0) }
+        }
+        let _ = fire(mut b, "mousemove", tgt, lx, my - p.y, "", "", 0)
+    }
     let body = body_rect(r)
     c.fill(body, PAPER)
     draw_toolbar(mut c, f, r, b)

@@ -2854,6 +2854,33 @@ test "browser: a click stands the mouse events on their way and the default afte
     }
 }
 
+test "browser: a hover stands one mousemove per redraw at the newest place" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/ev.html", ev_page())? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///ev.html", r)
+        let cb = b.page.fields[0].clone()
+        let p = page_rect(r)
+        // Nothing stands held before a move.
+        assert b.pmx == -1
+        // Two moves between the draws: only the newest stands for the frame.
+        pointer_track(mut b, p.x + 4 + cb.x + 5, p.y + cb.y + 6)
+        pointer_track(mut b, p.x + 4 + cb.x + 5, p.y + cb.y + 6)
+        assert b.pmx >= 0
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        draw(mut c, bloodos.gfx.Font.new(glyphs), r, mut b)
+        // The frame stood the one mousemove and cleared the held place, so a
+        // second draw without a move would stand none.
+        assert b.pmx == -1
+        // The hover moved to the node under the pointer.
+        assert b.hover == cb.node
+    }
+}
+
 test "browser: a refused click stands the default refused, and only that one" {
     provide { std.sys.Host } {
         let fs = bloodos.fs.Fs.new()

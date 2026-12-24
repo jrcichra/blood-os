@@ -285,9 +285,32 @@ test "advances: whole pixels, and width matches the sum" {
     // Sizes clamp to 8..=96.
     assert width(f, "A", 1) == width(f, "A", 8)
     assert width(f, "A", 500) == width(f, "A", 96)
-    // A missing code point draws as a box: the notdef advance, or half an em.
-    assert width(f, "Z", 16) == 8        // 500 * 16 / 1000 = 8
-    assert width(f, "ZZ", 16) == 16
+    // A missing code point draws as a box of one em, the width a browser gives it.
+    assert width(f, "Z", 16) == 16       // one em
+    assert width(f, "ZZ", 16) == 32
+}
+
+test "type: zero-width marks, variation selectors and the soft hyphen take no room" {
+    let f = small()
+    // The classifier names the marks and zero-width characters, and letters are not.
+    assert invisible_cp(0x00ad) && invisible_cp(0x0301) && invisible_cp(0x200b)
+    assert invisible_cp(0xfe00) && invisible_cp(0xfeff)
+    assert !invisible_cp(0x41) && !invisible_cp(0x20ac) && !invisible_cp(0x1f300)
+    // Each of these draws nothing and takes no room, whatever the face maps.
+    assert width(f, "\u{200b}", 16) == 0      // zero-width space
+    assert width(f, "\u{ad}", 16) == 0        // soft hyphen
+    assert width(f, "\u{301}", 16) == 0       // combining acute accent
+    assert width(f, "\u{fe00}", 16) == 0      // variation selector-1
+    assert width(f, "\u{feff}", 16) == 0      // zero-width no-break space
+    assert advance_cp(f, 0x200b, 16) == 0
+    assert advance_q(f, 0xad, 64 * 16) == 0
+    // They sit between letters without widening the word, in both measures.
+    assert width(f, "a\u{200b}\u{ad}b", 16) == width(f, "ab", 16)
+    assert width_q(f, "a\u{fe00}b", 64 * 16) == width_q(f, "ab", 64 * 16)
+    // Drawing them does not trap and moves the pen not at all.
+    let c = canvas(40, 40)
+    let cl = full(c)
+    let _ = draw(mut c, mut f, 5, 30, "a\u{200b}\u{301}b", 16, 0xFF0000, cl)
 }
 
 // ---- rasterising -------------------------------------------------------------------------
@@ -392,11 +415,11 @@ test "draw: missing code points draw as a box" {
     let c = canvas(40, 40)
     let cl = full(c)
     let _ = draw(mut c, mut f, 5, 30, "Z", 16, 0xFF0000, cl)
-    // The box is 8 wide (the notdef advance) from the ascent to the descent.
+    // The box is one em wide (16) from the ascent to the descent.
     let m = metrics(f, 16)
     assert c.get(5, 30 - m.ascent) != 0            // top edge
     assert c.get(5, 30 + m.descent - 1) != 0       // bottom edge
-    assert c.get(5 + 7, 30 - m.ascent) != 0        // right edge
+    assert c.get(5 + 15, 30 - m.ascent) != 0       // right edge
     assert c.get(6, 30 - m.ascent / 2) == 0        // hollow inside
 }
 
@@ -406,7 +429,7 @@ test "draw: multi-byte text and absurd coordinates" {
     let c = canvas(200, 60)
     let cl = full(c)
     let w3 = width(f, "\u{3b1}\u{3b2}\u{3b3}", 16)
-    assert w3 == 24
+    assert w3 == 48
     let _ = draw(mut c, mut f, 0, 40, "\u{3b1}\u{3b2}\u{3b3}", 16, 0xFFFFFF, cl)
     // Mixed scripts and control-range code points: boxes, no trap.
     let _ = draw(mut c, mut f, 0, 20, "\u{4}\u{e4}\u{ff}\u{2192}", 16, 0xFFFFFF, cl)
