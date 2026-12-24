@@ -267,6 +267,34 @@ int clock_gettime(int id, long ts[2]) {
   (void)id; uint64_t t = hw_ticks(); ts[0] = t / 100; ts[1] = t % 100 * 10000000; return 0;
 }
 
+// ---- libm bits the engine reaches for --------------------------------------
+// The engine's float helpers (js_fmod, pow) call trunc; there is no libm here,
+// so the integer part comes out of the exponent and the mantissa: for an
+// exponent of e the integer part stands at the top (e - 1023) mantissa bits
+// and every bit under it is fraction.
+double trunc(double x) {
+  union { uint64_t u; double d; } v;
+  v.d = x;
+  uint64_t sign = v.u >> 63;
+  uint64_t e = (v.u >> 52) & 0x7FF;
+  if (e >= 1075) { return x; }               // no fraction bits, infinite, or not a number
+  if (e < 0x3FF) { v.u = sign << 63; return v.d; }  // |x| under 1: +-0
+  uint64_t bits = 1075 - e;                  // fraction bits to clear
+  if (bits > 52) { bits = 52; }
+  v.u &= (v.u >> bits) << bits;
+  return v.d;
+}
+
+double floor(double x) {
+  double t = trunc(x);
+  return (x < 0.0 && t != x) ? t - 1.0 : t;
+}
+
+double ceil(double x) {
+  double t = trunc(x);
+  return (x > 0.0 && t != x) ? t + 1.0 : t;
+}
+
 // ---- entry from boot.S --------------------------------------------------------------
 void shim_start(uint32_t magic, uint32_t *info) {
   // Multiboot: bit 0 of flags says mem_upper (KiB above 1 MiB) is valid.

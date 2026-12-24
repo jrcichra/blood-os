@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/.." || exit 1
 stats=${TMPDIR:-/tmp}/bloodos-ka-stats.txt
 rm -f "${stats:?}"
-python3 test/ka_server.py "$stats" 18971 >/dev/null 2>&1 &
+python3 test/ka_server.py "$stats" 18971 </dev/null >/dev/null 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null; wait $pid 2>/dev/null' EXIT
 i=0

@@ -1,0 +1,1103 @@
+/// The JavaScript engine's public face: the `Js` machine and its values.
+/// The lexer is in js_lex.blood, the parser in js_parse.blood, the runtime in
+/// js_run.blood. Everything is pure logic: no hardware, no traps. A hostile
+/// script ends in an error value, never in a halt.
+namespace bloodos.js
+
+/// A JavaScript value. Numbers are 64-bit floats, strings are UTF-8.
+pub enum JsVal {
+    Num(f64)
+    Str(str)
+    Bool(bool)
+    Null
+    Undefined
+    /// An object in the heap arena; the id indexes `Js.objs`.
+    Obj(u64)
+    /// A function the host provides; calling it yields to the caller.
+    Host(str)
+}
+
+/// What can stop the engine.
+///
+/// `Throw` is a JavaScript exception: it is caught by `try`/`catch` and only
+/// ends the script when nothing catches it. `Abort` is an engine limit (bad
+/// syntax, out of memory, too many steps, too deep): it is not catchable and
+/// ends the script at once with a message and a line number.
+pub enum JsErr {
+    Throw { val: JsVal, line: u64 }
+    Abort { line: u64, msg: str }
+    /// The step budget ran out; the machine resumes where it stopped.
+    Paused
+}
+
+/// The machine's state. One `Js` runs one script at a time; dropping it frees
+/// every object, closure and string it made (they may form cycles, which is
+/// why there is no incremental collector: the whole heap goes at once).
+pub fn Js.objects_used(js: Js) -> u64 { js.objs.len() }
+
+
+pub struct Js {
+    /// Tokens of the running script and the line of each.
+    toks: Vec<Tok> = []
+    lines: Vec<u64> = []
+    /// The program's syntax tree; nodes refer to each other by index.
+    nodes: Vec<Node> = []
+    /// Compiled code templates, the top level among them.
+    tmpls: Vec<Tmpl> = []
+    top_tmpl: u64 = 0
+    /// The code buffers the templates point into.
+    bufs: Vec<CodeBuf> = []
+    /// The heap: every object the script makes.
+    objs: Vec<Obj> = []
+    /// Scopes: function and block environments, parent by index.
+    envs: Vec<Env> = []
+    /// The value stack and the call stack of the virtual machine.
+    stack: Vec<JsVal> = []
+    frames: Vec<Frame> = []
+    /// The arguments of each frame, parallel to `frames`.
+    frames_args: Vec<Vec<JsVal>> = []
+    /// Scopes no closure captured, ready to be reused.
+    env_free: Vec<u64> = []
+    /// Scopes some closure captured; they stay until the machine goes.
+    captured: std.Set<u64> = std.Set.new()
+    /// Active `try` regions of the running frames.
+    tries: Vec<Try> = []
+    /// A pending break/continue target or return value, carried through the
+    /// finally blocks between the jump site and its loop.
+    pend: Option<u64> = .None
+    pend_fins: u64 = 0
+    pend_ret: bool = false
+    pend_val: JsVal = .Undefined
+    /// Monotonic counter giving every frame a distinct id.
+    frame_id: u64 = 0
+    /// The global scope and the global object.
+    glob_env: u64 = 0
+    glob_obj: u64 = 0
+    /// Built-in prototype and constructor objects, by id.
+    p_obj: u64 = 0
+    p_arr: u64 = 0
+    p_str: u64 = 0
+    p_num: u64 = 0
+    p_re: u64 = 0
+    p_map: u64 = 0
+    p_set: u64 = 0
+    p_wmap: u64 = 0
+    p_wset: u64 = 0
+    p_date: u64 = 0
+    p_err: u64 = 0
+    p_fn: u64 = 0
+    p_sym: u64 = 0
+    p_promise: u64 = 0
+    p_iter: u64 = 0
+    p_gen: u64 = 0
+    /// Each generator frame's collected values, by frame id.
+    gen_colls: std.Map<u64, Vec<JsVal>> = std.Map.new()
+    /// Set by the async wrapper's rejection: the result is already a promise.
+    async_no_wrap: bool = false
+    /// Symbol.for registry: key, symbol id.
+    sym_reg: Vec<(str, u64)> = []
+    /// ToPrimitive nesting guard: cycles end with None, never a SIGSEGV.
+    prim_depth: u64 = 0
+    text_depth: u64 = 0
+    join_depth: u64 = 0
+    /// Bytes accounted so far, and the limit (16 MiB).
+    mem: u64 = 0
+    mem_limit: u64 = 16777216
+    /// Steps run since the last budget was set, and the budget itself.
+    steps: u64 = 0
+    budget: u64 = 0
+    /// Native (built-in callback) nesting depth and the JS call depth.
+    nat_depth: u64 = 0
+    call_depth: u64 = 0
+    /// The frame boundary of the running vm_run slice; unwinding never pops below it.
+    run_stop: u64 = 0
+    /// True while a js_call_value slice runs: frames dropping to zero means the call returned.
+    slice_call: bool = false
+    /// Console output waiting to be taken, and host events.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The page's state (INTERFACE.md): host functions run through it.
+    page: bloodos.web.Page = bloodos.web.Page { }
+    /// One reference per template, taken each time a function object is
+    /// made from it: a load whose templates are all unreferenced hands
+    /// their compiled code back instead of growing forever.
+    trefs: Vec<u64> = []
+    /// The part of js.mem that compiled code accounts for right now.
+    code_charged: u64 = 0
+    /// The part of js.mem the current script's nodes account for.
+    nodes_charged: u64 = 0
+    /// A pending host function call, waiting for `host_done`.
+    host_name: str = ""
+    host_args: Vec<JsVal> = []
+    host_waiting: bool = false
+    /// Random number state for Math.random.
+    rand: u64 = 12345
+    /// Trace mode: every instruction goes to `trace_out` as one line.
+    trace: bool = false
+    trace_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The bytes of the machine stack the host has measured at the turn's
+    /// start: zero when no host measures, and then the stack check stands off.
+    stack_used: u64 = 0,
+    /// The step budget of one run, a pending host-call throw, and the
+    /// out-of-memory flag the charging helpers set.
+    max_steps: u64 = 50000000
+    throw_pending: Option<JsErr> = .None
+    oomed: bool = false
+    /// Millisecond clock, set by `tick`; timers read it.
+    now: u64 = 0
+    timers: Vec<Timer> = []
+    /// Timer callbacks ready to run, as (function object, arguments).
+    tasks: Vec<(u64, Vec<JsVal>)> = []
+    /// Pending microtasks: callee, this, arguments.
+    micro: Vec<(JsVal, JsVal, Vec<JsVal>, u64)> = []
+    timer_next: u64 = 1
+    /// The completion value of the last expression statement.
+    last: JsVal = .Undefined
+    /// Set when the script ended, so a second `step` does nothing.
+    ended: bool = false
+}
+
+/// One pending timer.
+pub struct Timer {
+    id: u64
+    due: u64
+    /// 0 for setTimeout, the period for setInterval.
+    interval: u64
+    fn_obj: u64
+    args: Vec<JsVal>
+}
+
+/// A stack frame of the virtual machine.
+@derive(Copy)
+pub struct Frame {
+    /// The function object running, or NONE for the top level.
+    fn_obj: u64
+    /// Index into the function's code.
+    pc: u64
+    /// Stack height where the frame's result will land.
+    base: u64
+    /// The scope the frame runs in.
+    env: u64
+    /// Distinct id, so stale try regions cannot catch.
+    id: u64
+    /// The runtime depth of the frame's own env, so EnvTo's compile-time
+    /// depths (frame-relative) land on the right env.
+    base_depth: u64 = 0
+    /// The code template being run.
+    tmpl: u64
+    /// For `new f()`: the object being constructed, or NONE.
+    new_obj: u64
+}
+
+/// One active `try` region.
+pub struct Try {
+    frame: u64
+    catch_pc: u64
+    /// Where the finally of this region starts (0: none); pending completions
+    /// land here instead of the catch.
+    fin_pc: u64 = 0
+    st_len: u64
+    frames_len: u64
+    tries_len: u64
+    env: u64
+}
+// ---- building the machine ----
+
+/// What a run or a slice ended with.
+pub enum JsRun {
+    /// The script ended; the text of its completion value.
+    Ok(str)
+    /// An error, with the line it happened on.
+    Err { line: u64, msg: str }
+    /// The step budget ran out; `step` continues.
+    Running
+    /// A host function was called; `host_done` or `host_fail` continues.
+    HostWait
+}
+
+/// Add a native function under a name.
+fn Js.def_global(mut js: Js, move name: str, native: u64) -> () {
+    let f = js.native_fun(native)
+    js.envs[js.glob_env].vars.insert(name, f)
+}
+
+/// Add a native function as a property of an object.
+fn Js.def_method(mut js: Js, oid: u64, move name: str, native: u64) -> () {
+    let f = js.native_fun(native)
+    // built-in prototype methods do not enumerate
+    let nm = name.clone()
+    // every built-in knows its own name
+    if f is .Obj(fid) {
+        js.objs[fid].fields.insert("name".clone(), .Str(nm.clone()))
+        js.objs[fid].hidden.push("name".clone())
+        // built-ins carry their arity as an own, hidden length too
+        js.objs[fid].fields.insert("length".clone(), .Num(0.0))
+        js.objs[fid].hidden.push("length".clone())
+    }
+    js.objs[oid].fields.insert(name, f)
+    js.objs[oid].hidden.push(nm)
+}
+
+/// A fresh machine with the whole standard library in place.
+pub fn Js.new() -> Js {
+    let js = Js {}
+    js.setup_globals()
+    js
+}
+
+fn Js.setup_globals(mut js: Js) -> () {
+    // the global scope and object
+    js.glob_env = js.env_new(NOBJ, .Undefined, true, NOBJ)
+    // Object.prototype first: everything hangs from it
+    let p_obj = js.heap_obj(Obj { kind: ObjKind.Plain, proto: NOBJ })
+    js.p_obj = p_obj
+    // Function.prototype BEFORE the first def_method: built-in methods hang
+    // from it, so .call/.apply/.bind reach them like any other function
+    let p_fn = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_fn = p_fn
+    let glob = Obj { kind: ObjKind.Plain, proto: p_obj }
+    js.glob_obj = js.heap_obj(glob)
+    // Array.prototype and its methods
+    let p_arr = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_arr = p_arr
+    js.def_method(p_arr, "push", N_PUSH)
+    js.def_method(p_arr, "pop", N_POP)
+    js.def_method(p_arr, "shift", N_SHIFT)
+    js.def_method(p_arr, "unshift", N_UNSHIFT)
+    js.def_method(p_arr, "slice", N_SLICE)
+    js.def_method(p_arr, "splice", N_SPLICE)
+    js.def_method(p_arr, "concat", N_CONCAT)
+    js.def_method(p_arr, "join", N_JOIN)
+    js.def_method(p_arr, "copyWithin", N_ARR_COPY_WITHIN)
+    js.def_method(p_arr, "entries", N_ARR_ENTRIES)
+    js.def_method(p_arr, "keys", N_ARR_KEYS)
+    js.def_method(p_arr, "values", N_ARR_VALUES)
+    js.def_method(p_arr, "at", N_ARR_AT)
+    js.def_method(p_arr, "reverse", N_REVERSE)
+    js.def_method(p_arr, "sort", N_SORT)
+    js.def_method(p_arr, "fill", N_FILL)
+    js.def_method(p_arr, "indexOf", N_INDEX_OF)
+    js.def_method(p_arr, "lastIndexOf", N_LAST_INDEX_OF)
+    js.def_method(p_arr, "includes", N_INCLUDES)
+    js.def_method(p_arr, "forEach", N_FOR_EACH)
+    js.def_method(p_arr, "map", N_MAP)
+    js.def_method(p_arr, "filter", N_FILTER)
+    js.def_method(p_arr, "reduce", N_REDUCE)
+    js.def_method(p_arr, "reduceRight", N_REDUCE_RIGHT)
+    js.def_method(p_arr, "some", N_SOME)
+    js.def_method(p_arr, "every", N_EVERY)
+    js.def_method(p_arr, "find", N_FIND)
+    js.def_method(p_arr, "findIndex", N_FIND_INDEX)
+    js.def_method(p_arr, "flat", N_FLAT)
+    js.def_method(p_arr, "flatMap", N_FLAT_MAP)
+    // String.prototype
+    let p_str = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_str = p_str
+    js.def_method(p_str, "charAt", N_STR_CHAR_AT)
+    js.def_method(p_str, "at", N_STR_AT)
+    js.def_method(p_str, "codePointAt", N_STR_CODEPOINTAT)
+    js.def_method(p_str, "localeCompare", N_STR_LOCALECMP)
+    js.def_method(p_str, "charCodeAt", N_STR_CHAR_CODE)
+    js.def_method(p_str, "indexOf", N_STR_INDEX_OF2)
+    js.def_method(p_str, "lastIndexOf", N_STR_LAST_INDEX_OF2)
+    js.def_method(p_str, "slice", N_STR_SLICE)
+    js.def_method(p_str, "substring", N_STR_SUBSTRING)
+    js.def_method(p_str, "substr", N_STR_SUBSTR)
+    js.def_method(p_str, "toLowerCase", N_STR_LOWER)
+    js.def_method(p_str, "toUpperCase", N_STR_UPPER)
+    js.def_method(p_str, "trim", N_STR_TRIM)
+    js.def_method(p_str, "trimStart", N_STR_TRIM_START)
+    js.def_method(p_str, "trimEnd", N_STR_TRIM_END)
+    js.def_method(p_str, "trimLeft", N_STR_TRIM_START)
+    js.def_method(p_str, "trimRight", N_STR_TRIM_END)
+    js.def_method(p_str, "split", N_STR_SPLIT)
+    js.def_method(p_str, "replace", N_STR_REPLACE)
+    js.def_method(p_str, "replaceAll", N_STR_REPLACE_ALL)
+    js.def_method(p_str, "startsWith", N_STR_STARTS)
+    js.def_method(p_str, "endsWith", N_STR_ENDS)
+    js.def_method(p_str, "includes", N_STR_INCLUDES2)
+    js.def_method(p_str, "repeat", N_STR_REPEAT)
+    js.def_method(p_str, "padStart", N_STR_PAD_START)
+    js.def_method(p_str, "padEnd", N_STR_PAD_END)
+    js.def_method(p_str, "concat", N_STR_CONCAT)
+    js.def_method(p_str, "search", N_STR_SEARCH)
+    js.def_method(p_str, "match", N_STR_MATCH)
+    js.def_method(p_str, "toString", N_STR_TO_STRING)
+    js.def_method(p_str, "valueOf", N_STR_VALUE_OF)
+    // Number.prototype
+    let p_num = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_num = p_num
+    js.def_method(p_num, "toFixed", N_NUM_FIXED)
+    js.def_method(p_num, "toPrecision", N_NUM_PRECISION)
+    js.def_method(p_num, "toString", N_NUM_TO_STRING)
+    js.def_method(p_num, "valueOf", N_NUM_VALUE_OF)
+    // RegExp.prototype
+    let p_re = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_re = p_re
+    js.def_method(p_re, "test", N_RE_TEST)
+    js.def_method(p_re, "exec", N_RE_EXEC)
+    js.def_method(p_re, "toString", N_RE_TO_STRING)
+    // Map.prototype, Set.prototype
+    let p_map = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_map = p_map
+    js.def_method(p_map, "get", N_MAP_GET)
+    js.def_method(p_map, "set", N_MAP_SET)
+    js.def_method(p_map, "has", N_MAP_HAS)
+    js.def_method(p_map, "delete", N_MAP_DELETE)
+    js.def_method(p_map, "clear", N_MAP_CLEAR)
+    js.def_method(p_map, "forEach", N_MAP_FOR_EACH)
+    js.def_method(p_map, "keys", N_MAP_KEYS)
+    js.def_method(p_map, "values", N_MAP_VALUES)
+    js.def_method(p_map, "entries", N_MAP_ENTRIES)
+    let p_set = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_set = p_set
+    js.def_method(p_set, "add", N_SET_ADD)
+    js.def_method(p_set, "has", N_SET_HAS)
+    js.def_method(p_set, "delete", N_SET_DELETE)
+    js.def_method(p_set, "clear", N_SET_CLEAR)
+    js.def_method(p_set, "forEach", N_SET_FOR_EACH)
+    js.def_method(p_set, "keys", N_SET_KEYS)
+    js.def_method(p_set, "values", N_SET_VALUES)
+    js.def_method(p_set, "entries", N_SET_ENTRIES)
+    // WeakMap and WeakSet: the same storage, no iteration, object keys only
+    let p_wmap = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_wmap = p_wmap
+    js.def_method(p_wmap, "get", N_MAP_GET)
+    js.def_method(p_wmap, "set", N_MAP_SET)
+    js.def_method(p_wmap, "has", N_MAP_HAS)
+    js.def_method(p_wmap, "delete", N_MAP_DELETE)
+    let p_wset = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_wset = p_wset
+    js.def_method(p_wset, "add", N_SET_ADD)
+    js.def_method(p_wset, "has", N_SET_HAS)
+    js.def_method(p_wset, "delete", N_SET_DELETE)
+    // Date.prototype, Error.prototype
+    let p_date = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_date = p_date
+    js.def_method(p_date, "getTime", N_DATE_GET_TIME)
+    js.def_method(p_date, "toISOString", N_DATE_TO_ISO)
+    js.def_method(p_date, "getDay", N_DATE_GET_DAY)
+    js.def_method(p_date, "getTimezoneOffset", N_DATE_GET_TZ_OFF)
+    js.def_method(p_date, "setDate", N_DATE_SET_DATE)
+    js.def_method(p_date, "setMonth", N_DATE_SET_MONTH)
+    js.def_method(p_date, "setFullYear", N_DATE_SET_FULL_YEAR)
+    js.def_method(p_date, "setHours", N_DATE_SET_HOURS)
+    js.def_method(p_date, "setMinutes", N_DATE_SET_MINUTES)
+    js.def_method(p_date, "setSeconds", N_DATE_SET_SECONDS)
+    js.def_method(p_date, "setMilliseconds", N_DATE_SET_MS)
+    js.def_method(p_date, "setTime", N_DATE_SET_TIME)
+    js.def_method(p_date, "valueOf", N_DATE_VALUE_OF)
+    js.def_method(p_date, "toString", N_DATE_TO_STRING)
+    js.def_method(p_date, "getFullYear", N_DATE_GET_FULL_YEAR)
+    js.def_method(p_date, "getMonth", N_DATE_GET_MONTH)
+    js.def_method(p_date, "getDate", N_DATE_GET_DATE)
+    js.def_method(p_date, "getHours", N_DATE_GET_HOURS)
+    js.def_method(p_date, "getMinutes", N_DATE_GET_MINUTES)
+    js.def_method(p_date, "getSeconds", N_DATE_GET_SECONDS)
+    js.def_method(p_date, "getMilliseconds", N_DATE_GET_MS)
+    let p_err = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_err = p_err
+    js.def_method(p_err, "toString", N_STR_TO_STRING)
+    js.def_method(p_err, "valueOf", N_STR_VALUE_OF)
+    // Symbol.prototype and the global Symbol function
+    let p_sym = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_sym = p_sym
+    js.def_method(p_sym, "toString", N_SYM_TOSTRING)
+    js.def_method(p_sym, "valueOf", N_SYM_VALUEOF)
+    let sym_ctor = js.native_fun(N_SYMBOL_NEW)
+    if sym_ctor is .Obj(scid) {
+        js.def_method(scid, "for", N_SYMBOL_FOR)
+        js.def_method(scid, "keyFor", N_SYMBOL_KEYFOR)
+        // the well-known symbols, registered by name
+        let wk_pairs: Vec<(str, str)> = [("iterator", "Symbol.iterator"), ("asyncIterator", "Symbol.asyncIterator"), ("toStringTag", "Symbol.toStringTag"), ("hasInstance", "Symbol.hasInstance"), ("isConcatSpreadable", "Symbol.isConcatSpreadable")]
+        let wkn: u64 = 0
+        while wkn < wk_pairs.len() {
+            let sv = js.make_sym(wk_pairs[wkn].1)
+            if sv is .Obj(xw) {
+                js.objs[scid].fields.insert(wk_pairs[wkn].0.clone(), sv.clone())
+                js.sym_reg.push((wk_pairs[wkn].1.clone(), xw))
+            }
+            wkn = wkn + 1
+        }
+    }
+    js.envs[js.glob_env].vars.insert("Symbol", sym_ctor)
+    // Object.prototype: the universal methods, all non-enumerable
+    js.def_method(p_obj, "hasOwnProperty", N_HAS_OWN_PROPERTY)
+    js.def_method(p_obj, "toString", N_OBJ_TOSTRING)
+    js.def_method(p_obj, "valueOf", N_OBJ_VALUE_OF)
+    js.def_method(p_obj, "isPrototypeOf", N_IS_PROTOTYPE_OF)
+    js.def_method(p_obj, "propertyIsEnumerable", N_PROPERTY_IS_ENUMERABLE)
+    // Array.prototype.toString joins with commas
+    js.def_method(p_arr, "toString", N_ARR_TOSTRING)
+    // constructors and namespaces
+    let array_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_ARRAY_CTOR_ID)), proto: p_fn })
+    js.objs[array_ctor].fields.insert("prototype".clone(), .Obj(p_arr))
+    js.def_method(array_ctor, "isArray", N_ARR_IS_ARRAY)
+    js.def_method(array_ctor, "from", N_ARRAY_FROM)
+    // the array iterator prototype and the Array.prototype iterators
+    let p_iter = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_iter = p_iter
+    js.def_method(p_iter, "next", N_ITER_NEXT)
+    // Generator.prototype and its next method
+    let p_gen = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_gen = p_gen
+    js.def_method(p_gen, "next", N_GEN_NEXT)
+    js.def_method(array_ctor, "of", N_ARR_OF)
+    js.envs[js.glob_env].vars.insert("Array".clone(), .Obj(array_ctor))
+    let string_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_STRING_CONV)), proto: p_fn })
+    js.objs[string_ctor].fields.insert("prototype".clone(), .Obj(p_str))
+    js.def_method(string_ctor, "fromCharCode", N_STR_FROM_CHAR_CODE)
+    js.def_method(string_ctor, "raw", N_STR_RAW)
+    js.envs[js.glob_env].vars.insert("String".clone(), .Obj(string_ctor))
+    let number_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_NUMBER_CONV)), proto: p_fn })
+    js.objs[number_ctor].fields.insert("prototype".clone(), .Obj(p_num))
+    js.def_method(number_ctor, "isInteger", N_NUM_IS_INTEGER)
+    js.def_method(number_ctor, "isFinite", N_NUM_IS_FINITE)
+    js.def_method(number_ctor, "isNaN", N_NUM_IS_NAN)
+    // the Number constants live on the constructor, non-enumerable
+    js.objs[number_ctor].fields.insert("MAX_SAFE_INTEGER".clone(), .Num(9007199254740991.0))
+    js.objs[number_ctor].fields.insert("MIN_SAFE_INTEGER".clone(), .Num(-9007199254740991.0))
+    js.objs[number_ctor].fields.insert("EPSILON".clone(), .Num(2.220446049250313e-16))
+    // the limits and the not-a-number, all frozen like the spec says
+    js.objs[number_ctor].fields.insert("MAX_VALUE".clone(), .Num(1.7976931348623157e308))
+    js.objs[number_ctor].fields.insert("MIN_VALUE".clone(), .Num(5e-324))
+    js.objs[number_ctor].fields.insert("NEGATIVE_INFINITY".clone(), .Num(std.f64.NEG_INFINITY))
+    js.objs[number_ctor].fields.insert("POSITIVE_INFINITY".clone(), .Num(std.f64.INFINITY))
+    js.objs[number_ctor].fields.insert("NaN".clone(), .Num(std.f64.NAN))
+    js.objs[number_ctor].hidden.push("MAX_SAFE_INTEGER".clone())
+    js.objs[number_ctor].hidden.push("MIN_SAFE_INTEGER".clone())
+    js.objs[number_ctor].hidden.push("EPSILON".clone())
+    js.objs[number_ctor].hidden.push("MAX_VALUE".clone())
+    js.objs[number_ctor].hidden.push("MIN_VALUE".clone())
+    js.objs[number_ctor].hidden.push("NEGATIVE_INFINITY".clone())
+    js.objs[number_ctor].hidden.push("POSITIVE_INFINITY".clone())
+    js.objs[number_ctor].hidden.push("NaN".clone())
+    js.envs[js.glob_env].vars.insert("Number".clone(), .Obj(number_ctor))
+    let bool_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_BOOLEAN_CONV)), proto: p_fn })
+    js.envs[js.glob_env].vars.insert("Boolean".clone(), .Obj(bool_ctor))
+    let object_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_OBJECT_CTOR_ID)), proto: p_fn })
+    js.objs[object_ctor].fields.insert("prototype".clone(), .Obj(p_obj))
+    js.def_method(object_ctor, "keys", N_OBJ_KEYS)
+    js.def_method(object_ctor, "values", N_OBJ_VALUES)
+    js.def_method(object_ctor, "entries", N_OBJ_ENTRIES)
+    js.def_method(object_ctor, "assign", N_OBJ_ASSIGN)
+    js.def_method(object_ctor, "isFrozen", N_OBJ_IS_FROZEN)
+    js.def_method(object_ctor, "fromEntries", N_OBJ_FROM_ENTRIES)
+    js.def_method(object_ctor, "create", N_OBJ_CREATE)
+    js.def_method(object_ctor, "freeze", N_OBJ_FREEZE)
+    js.def_method(object_ctor, "is", N_OBJ_IS)
+    js.def_method(object_ctor, "defineProperty", N_OBJ_DEFINE_PROPERTY)
+    js.def_method(object_ctor, "defineProperties", N_OBJ_DEFINE_PROPERTIES)
+    js.def_method(object_ctor, "getOwnPropertyDescriptor", N_OBJ_GOPD)
+    js.def_method(object_ctor, "getOwnPropertyNames", N_OBJ_GOPN)
+    js.def_method(object_ctor, "getPrototypeOf", N_OBJ_GET_PROTO)
+    js.def_method(object_ctor, "setPrototypeOf", N_OBJ_SET_PROTO)
+    js.def_method(object_ctor, "seal", N_OBJ_SEAL)
+    js.def_method(object_ctor, "preventExtensions", N_OBJ_PREVENT_EXTENSIONS)
+    js.def_method(object_ctor, "isSealed", N_OBJ_IS_SEALED)
+    js.def_method(object_ctor, "isExtensible", N_OBJ_IS_EXTENSIBLE)
+    js.def_method(object_ctor, "hasOwn", N_OBJ_HAS_OWN)
+    js.def_method(object_ctor, "getOwnPropertyDescriptors", N_OBJ_GOPDS)
+    js.envs[js.glob_env].vars.insert("Object".clone(), .Obj(object_ctor))
+    // Math
+    let math = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.def_method(math, "abs", N_MATH_ABS)
+    js.def_method(math, "hypot", N_MATH_HYPOT)
+    js.def_method(math, "cbrt", N_MATH_CBRT)
+    js.def_method(math, "clz32", N_MATH_CLZ32)
+    js.def_method(math, "sqrt", N_MATH_SQRT)
+    js.def_method(math, "pow", N_MATH_POW)
+    js.def_method(math, "min", N_MATH_MIN)
+    js.def_method(math, "max", N_MATH_MAX)
+    js.def_method(math, "floor", N_MATH_FLOOR)
+    js.def_method(math, "ceil", N_MATH_CEIL)
+    js.def_method(math, "round", N_MATH_ROUND)
+    js.def_method(math, "trunc", N_MATH_TRUNC)
+    js.def_method(math, "sign", N_MATH_SIGN)
+    js.def_method(math, "sin", N_MATH_SIN)
+    js.def_method(math, "cos", N_MATH_COS)
+    js.def_method(math, "tan", N_MATH_TAN)
+    js.def_method(math, "asin", N_MATH_ASIN)
+    js.def_method(math, "acos", N_MATH_ACOS)
+    js.def_method(math, "atan", N_MATH_ATAN)
+    js.def_method(math, "atan2", N_MATH_ATAN2)
+    js.def_method(math, "log", N_MATH_LOG)
+    js.def_method(math, "exp", N_MATH_EXP)
+    js.def_method(math, "random", N_MATH_RANDOM)
+    js.objs[math].fields.insert("PI".clone(), .Num(3.141592653589793))
+    js.objs[math].fields.insert("E".clone(), .Num(2.718281828459045))
+    js.envs[js.glob_env].vars.insert("Math".clone(), .Obj(math))
+    // JSON
+    let json = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.def_method(json, "parse", N_JSON_PARSE)
+    js.def_method(json, "stringify", N_JSON_STRINGIFY)
+    js.envs[js.glob_env].vars.insert("JSON".clone(), .Obj(json))
+    // Date, RegExp, Map, Set, Error kinds
+    let date_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_DATE_CTOR_ID)), proto: p_fn })
+    js.objs[date_ctor].fields.insert("prototype".clone(), .Obj(p_date))
+    js.def_method(date_ctor, "now", N_DATE_NOW)
+    js.def_method(date_ctor, "UTC", N_DATE_UTC)
+    js.envs[js.glob_env].vars.insert("Date".clone(), .Obj(date_ctor))
+    // the legacy escape family
+    js.def_global("escape", N_ESCAPE)
+    js.def_global("unescape", N_UNESCAPE)
+    // Promise.prototype and the global Promise function
+    let p_promise = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.p_promise = p_promise
+    js.def_method(p_promise, "then", N_PROMISE_THEN)
+    js.def_method(p_promise, "catch", N_PROMISE_CATCH)
+    let promise_ctor = js.native_fun(N_PROMISE_NEW)
+    if promise_ctor is .Obj(pc2) {
+        js.objs[pc2].fields.insert("prototype".clone(), .Obj(js.p_promise))
+        js.def_method(pc2, "resolve", N_PROMISE_RS)
+        js.def_method(pc2, "reject", N_PROMISE_RJ)
+    }
+    js.envs[js.glob_env].vars.insert("Promise", promise_ctor)
+    let re_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_REGEXP_CTOR_ID)), proto: p_fn })
+    js.objs[re_ctor].fields.insert("prototype".clone(), .Obj(p_re))
+    js.envs[js.glob_env].vars.insert("RegExp".clone(), .Obj(re_ctor))
+    let map_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_MAP_CTOR_ID)), proto: p_fn })
+    js.objs[map_ctor].fields.insert("prototype".clone(), .Obj(p_map))
+    js.envs[js.glob_env].vars.insert("Map".clone(), .Obj(map_ctor))
+    let set_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_SET_CTOR_ID)), proto: p_fn })
+    js.objs[set_ctor].fields.insert("prototype".clone(), .Obj(p_set))
+    js.envs[js.glob_env].vars.insert("Set".clone(), .Obj(set_ctor))
+    let wmap_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_WEAKMAP_CTOR_ID)), proto: p_fn })
+    js.objs[wmap_ctor].fields.insert("prototype".clone(), .Obj(p_wmap))
+    js.envs[js.glob_env].vars.insert("WeakMap".clone(), .Obj(wmap_ctor))
+    let wset_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_WEAKSET_CTOR_ID)), proto: p_fn })
+    js.objs[wset_ctor].fields.insert("prototype".clone(), .Obj(p_wset))
+    js.envs[js.glob_env].vars.insert("WeakSet".clone(), .Obj(wset_ctor))
+    let err_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_ERROR_NEW)), proto: p_fn })
+    js.objs[err_ctor].fields.insert("prototype".clone(), .Obj(p_err))
+    // Error.prototype.constructor is Error, so super() in a subclass finds it
+    js.objs[p_err].fields.insert("constructor".clone(), .Obj(err_ctor))
+    js.objs[p_err].hidden.push("constructor".clone())
+    js.objs[err_ctor].fields.insert("name".clone(), .Str("Error".clone()))
+    js.objs[err_ctor].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("Error".clone(), .Obj(err_ctor))
+    let type_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_TYPE_ERROR_NEW)), proto: p_fn })
+    js.objs[type_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[type_err].fields.insert("name".clone(), .Str("TypeError".clone()))
+    js.objs[type_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("TypeError".clone(), .Obj(type_err))
+    let range_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_RANGE_ERROR_NEW)), proto: p_fn })
+    js.objs[range_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[range_err].fields.insert("name".clone(), .Str("RangeError".clone()))
+    js.objs[range_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("RangeError".clone(), .Obj(range_err))
+    // browser-style global aliases
+    js.envs[js.glob_env].vars.insert("globalThis".clone(), .Obj(js.glob_obj))
+    js.envs[js.glob_env].vars.insert("self".clone(), .Obj(js.glob_obj))
+    js.envs[js.glob_env].vars.insert("global".clone(), .Obj(js.glob_obj))
+    js.envs[js.glob_env].vars.insert("window".clone(), .Obj(js.glob_obj))
+    let fn_ctor = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_FUNCTION_NEW)), proto: p_fn })
+    js.objs[fn_ctor].fields.insert("prototype".clone(), .Obj(p_fn))
+    js.objs[fn_ctor].fields.insert("name".clone(), .Str("Function".clone()))
+    js.objs[fn_ctor].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("Function".clone(), .Obj(fn_ctor))
+    // Function.prototype.constructor points back at the Function itself
+    js.objs[p_fn].fields.insert("constructor".clone(), .Obj(fn_ctor))
+    js.objs[p_fn].hidden.push("constructor".clone())
+    js.def_method(p_fn, "toString", N_FN_TOSTRING)
+    js.def_method(p_fn, "call", N_FN_CALL)
+    js.def_method(p_fn, "apply", N_FN_APPLY)
+    js.def_method(p_fn, "bind", N_FN_BIND)
+    let ref_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_REFERENCE_ERROR_NEW)), proto: p_fn })
+    js.objs[ref_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[ref_err].fields.insert("name".clone(), .Str("ReferenceError".clone()))
+    js.objs[ref_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("ReferenceError".clone(), .Obj(ref_err))
+    let syn_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_SYNTAX_ERROR_NEW)), proto: p_fn })
+    js.objs[syn_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[syn_err].fields.insert("name".clone(), .Str("SyntaxError".clone()))
+    js.objs[syn_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("SyntaxError".clone(), .Obj(syn_err))
+    // console
+    let eval_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_EVAL_ERROR_NEW)), proto: p_fn })
+    js.objs[eval_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[eval_err].fields.insert("name".clone(), .Str("EvalError".clone()))
+    js.objs[eval_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("EvalError".clone(), .Obj(eval_err))
+    let uri_err = js.heap_obj(Obj { kind: ObjKind.Fun, ext: .Fun(.Native(N_URI_ERROR_NEW)), proto: p_fn })
+    js.objs[uri_err].fields.insert("prototype".clone(), .Obj(p_err))
+    js.objs[uri_err].fields.insert("name".clone(), .Str("URIError".clone()))
+    js.objs[uri_err].hidden.push("name".clone())
+    js.envs[js.glob_env].vars.insert("URIError".clone(), .Obj(uri_err))
+    let console = js.heap_obj(Obj { kind: ObjKind.Plain, proto: p_obj })
+    js.def_method(console, "log", N_CONSOLE_LOG)
+    js.def_method(console, "error", N_CONSOLE_ERROR)
+    js.def_method(console, "warn", N_CONSOLE_WARN)
+    js.def_method(console, "info", N_CONSOLE_INFO)
+    js.envs[js.glob_env].vars.insert("console".clone(), .Obj(console))
+    // NaN and Infinity
+    js.envs[js.glob_env].vars.insert("NaN".clone(), .Num(std.f64.NAN))
+    js.envs[js.glob_env].vars.insert("Infinity".clone(), .Num(std.f64.INFINITY))
+    // plain global functions
+    js.def_global("parseInt", N_PARSE_INT)
+    js.def_global("encodeURI", N_ENCODE_URI)
+    js.def_global("encodeURIComponent", N_ENCODE_COMP)
+    js.def_global("decodeURI", N_DECODE_URI)
+    js.def_global("decodeURIComponent", N_DECODE_COMP)
+    js.def_global("parseFloat", N_PARSE_FLOAT)
+    js.def_global("isNaN", N_IS_NAN)
+    js.def_global("isFinite", N_IS_FINITE)
+    js.def_global("setTimeout", N_SET_TIMEOUT)
+    js.def_global("setInterval", N_SET_INTERVAL)
+    js.def_global("clearTimeout", N_CLEAR_TIMEOUT)
+    js.def_global("clearInterval", N_CLEAR_INTERVAL)
+}
+
+// ---- running ----
+
+/// Reset the machine for a new script, keeping the library.
+fn Js.reset(mut js: Js) -> () {
+    js.objs.clear()
+    js.envs.clear()
+    js.stack.clear()
+    js.frames.clear()
+    js.frames_args.clear()
+    js.tries.clear()
+    js.env_free.clear()
+    js.captured = std.Set.new()
+    js.timers.clear()
+    js.tasks.clear()
+    js.micro.clear()
+    js.tmpls.clear()
+    js.bufs.clear()
+    js.trefs.clear()
+    js.code_charged = 0
+    js.nodes_charged = 0
+    js.mem = 0
+    js.steps = 0
+    js.call_depth = 0
+    js.nat_depth = 0
+    js.pend = .None
+    js.pend_fins = 0
+    js.pend_ret = false
+    js.pend_val = .Undefined
+    js.host_waiting = false
+    js.host_name = ""
+    js.host_args = []
+    js.throw_pending = .None
+    js.last = .Undefined
+    js.ended = false
+    js.timer_next = 1
+    js.out.clear()
+    js.setup_globals()
+}
+
+/// Run a whole script: lex, parse, compile and execute, up to the step
+/// budget. Returns the completion value, an error with a line, `Running`
+/// when the budget ran out, or `HostWait` for a host function.
+/// Parse only: lex and parse, never compile or run. True when the source
+/// is syntactically valid. Used by the test262 parse yardstick.
+pub fn Js.parse_check(js: Js, source: str) -> bool {
+    if source.len() > MAX_SOURCE { return false }
+    let toks = match js_lex_out(js, source) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let okp: bool = try {
+        let _pd = parse(toks.0, toks.1, toks.2)?;
+        true
+    } catch { _ => false }
+    okp
+}
+
+pub fn Js.run(mut js: Js, source: str) -> JsRun {
+    js.reset()
+    if source.len() > MAX_SOURCE {
+        return .Err { line: 0, msg: "source too big".clone() }
+    }
+    let toks = try { js_lex_out(js, source)? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "lexing failed".clone() } }
+    js.toks = toks.0
+    js.lines = toks.1
+    let parsed = try { parse(js.toks.clone(), js.lines.clone(), toks.2.clone())? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "parsing failed".clone() } }
+    js.nodes = parsed.0
+    let nlines = parsed.1
+    js.charge_nodes(js.nodes.len() + nlines.len())
+    let compiled = try { compile_all(js.nodes.clone(), nlines, parsed.2, 0, 0, js.stack_used)? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "compiling failed".clone() } }
+    js.tmpls = compiled.0
+    js.bufs = compiled.1
+    js.top_tmpl = compiled.2
+    js.charge_code()
+    // the top-level frame
+    let e = js.glob_env
+    let fid = js.next_id()
+    js.frames.push(Frame { fn_obj: NOBJ, pc: 0, base: 0, env: e, id: fid, tmpl: js.top_tmpl, new_obj: NOBJ, base_depth: js.envs[e].depth })
+    js.frames_args.push([])
+    js.steps = 0
+    js.budget = js.max_steps
+    js.begin_slice()
+}
+
+/// Reset the machine once and set up the globals; nothing a page loads
+/// later wipes them (INTERFACE.md). Js.new already did this for a fresh
+/// machine; open is for a Js that was reset or half-used.
+pub fn Js.open(mut js: Js) -> () {
+    js.reset()
+}
+
+/// Compile one more script INTO the running realm and run it: the global
+/// let/const/class/function/var are shared by all scripts, as in a browser.
+/// A syntax error is `.Err` for this script only; the realm stays usable.
+pub fn Js.load(mut js: Js, source: str, budget: u64) -> JsRun {
+    if source.len() > MAX_SOURCE {
+        return .Err { line: 0, msg: "source too big".clone() }
+    }
+    // per-script state; the realm (objects, environments, globals, timers)
+    // is what the scripts share and it stays
+    js.stack.clear()
+    js.frames.clear()
+    js.frames_args.clear()
+    js.tries.clear()
+    js.micro.clear()
+    js.steps = 0
+    js.budget = budget
+    js.call_depth = 0
+    js.nat_depth = 0
+    js.pend = .None
+    js.pend_fins = 0
+    js.pend_ret = false
+    js.pend_val = .Undefined
+    js.throw_pending = .None
+    js.host_waiting = false
+    js.host_name = ""
+    js.host_args = []
+    js.last = .Undefined
+    js.ended = false
+    js.run_stop = 0
+    js.slice_call = false
+    let t0 = js.tmpls.len()
+    let b0 = js.bufs.len()
+    let toks = try { js_lex_out(js, source)? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "lexing failed".clone() } }
+    js.toks = toks.0
+    js.lines = toks.1
+    let parsed = try { parse(js.toks.clone(), js.lines.clone(), toks.2.clone())? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "parsing failed".clone() } }
+    js.nodes = parsed.0
+    let nlines = parsed.1
+    js.charge_nodes(js.nodes.len() + nlines.len())
+    // the compiler works at an offset so this script's templates and
+    // buffers append to the realm's instead of colliding with earlier ones
+    let compiled = try { compile_all(js.nodes.clone(), nlines.clone(), parsed.2, t0, b0, js.stack_used)? }
+        catch { JsErr.Abort { line, msg } => return .Err { line: line, msg: msg }, _ => return .Err { line: 0, msg: "compiling failed".clone() } }
+    let ci: u64 = 0
+    while ci < compiled.0.len() { js.tmpls.push(compiled.0[ci].clone()); ci = ci + 1 }
+    let cj: u64 = 0
+    while cj < compiled.1.len() { js.bufs.push(compiled.1[cj].clone()); cj = cj + 1 }
+    while js.trefs.len() < js.tmpls.len() { js.trefs.push(0) }
+    js.charge_code()
+    let e = js.glob_env
+    let fid = js.next_id()
+    js.frames.push(Frame { fn_obj: NOBJ, pc: 0, base: 0, env: e, id: fid, tmpl: compiled.2, new_obj: NOBJ, base_depth: js.envs[e].depth })
+    js.frames_args.push([])
+    js.begin_slice_of(t0, b0)
+}
+
+/// Run the machine for a load and, once the script ended, hand back the
+/// compiled code of a script that made no function objects: 10,000 loads
+/// of small scripts must not grow the machine beyond what they keep.
+fn Js.begin_slice_of(mut js: Js, t0: u64, b0: u64) -> JsRun {
+    let r = js.begin_slice()
+    match r {
+        .Running => r,
+        .HostWait => r,
+        .Ok(_) => { js.reclaim(t0, b0); r },
+        .Err { .. } => { js.reclaim(t0, b0); r },
+    }
+}
+
+fn Js.reclaim(mut js: Js, t0: u64, b0: u64) -> () {
+    if js.frames.len() > 0 { return }
+    let i = t0
+    let dead = true
+    while i < js.tmpls.len() {
+        if js.trefs[i] > 0 { dead = false }
+        i = i + 1
+    }
+    if !dead { return }
+    vec_to(mut js.tmpls, t0)
+    vec_to(mut js.bufs, b0)
+    vec_to(mut js.trefs, t0)
+    js.charge_code()
+}
+
+/// Call a function value from outside the running realm.
+pub fn Js.call(mut js: Js, f: JsVal, this_v: JsVal, move args: Vec<JsVal>, budget: u64) -> JsRun {
+    js.steps = 0
+    js.budget = budget
+    js.throw_pending = .None
+    js.host_waiting = false
+    // the last load ended the machine; a call starts a fresh run
+    js.ended = false
+    let r = js.js_call_value(f.clone(), this_v.clone(), args.clone())
+    match r {
+        .Ok(v) => .Ok(js.to_text(v)),
+        .Err(e) => match e {
+            .Throw { val, line } => {
+                let msg = js.throw_message(val)
+                .Err { line: line, msg: msg }
+            },
+            .Abort { line, msg } => .Err { line: line, msg: msg },
+            .Paused => .Running,
+        },
+    }
+}
+
+/// How deep the machine stands in JS calls right now: the stack's own room
+/// stands counted by the depth times the frame, and the depth stands read here.
+pub fn Js.depth(js: Js) -> u64 { js.call_depth }
+
+/// Stands the bytes of machine stack the host has measured, for the stack
+/// checks at the head of the compile and the run.
+pub fn Js.set_stack_used(mut js: Js, v: u64) -> () { js.stack_used = v }
+
+/// Read a global (the prelude's dispatcher).
+pub fn Js.global(js: Js, name: str) -> JsVal {
+    js.env_lookup(js.glob_env, name.clone()) ?? js.objs[js.glob_obj].fields.get_str(name) ?? .Undefined
+}
+
+/// Continue a script that stopped with `Running`: run up to `budget` more
+/// steps.
+pub fn Js.step(mut js: Js, budget: u64) -> JsRun {
+    if js.ended { return .Ok("".clone()) }
+    js.budget = js.steps + budget
+    js.begin_slice()
+}
+
+/// Give the result of a pending host function call and continue.
+pub fn Js.host_done(mut js: Js, move v: JsVal) -> JsRun {
+    if !js.host_waiting { return .Err { line: 0, msg: "no host call is waiting".clone() } }
+    js.host_waiting = false
+    js.host_name = ""
+    js.host_args = []
+    js.stack.push(v)
+    js.begin_slice()
+}
+
+/// Make a pending host function call throw.
+pub fn Js.host_fail(mut js: Js, msg: str) -> JsRun {
+    if !js.host_waiting { return .Err { line: 0, msg: "no host call is waiting".clone() } }
+    js.host_waiting = false
+    js.host_name = ""
+    js.host_args = []
+    let o = Obj { kind: ObjKind.ErrObj, ext: .ErrT { name: "Error".clone(), msg: msg.clone() }, proto: js.p_err }
+    let oid = js.heap_obj(o)
+    js.throw_pending = .Some(.Throw { val: .Obj(oid), line: 0 })
+    js.begin_slice()
+}
+
+/// Set a global the script can read and write.
+pub fn Js.set_global(mut js: Js, move name: str, move v: JsVal) -> () {
+    js.envs[js.glob_env].vars.insert(name.clone(), v.clone())
+    js.objs[js.glob_obj].fields.insert(name, v)
+}
+
+/// Register a host function: calls to it yield to the caller.
+pub fn Js.set_host(mut js: Js, move name: str) -> () {
+    let h: JsVal = .Host(name.clone())
+    js.envs[js.glob_env].vars.insert(name, h)
+}
+
+/// Advance the clock and fire the timers that are due; returns how many.
+pub fn Js.tick(mut js: Js, now: u64) -> u64 {
+    js.now = now
+    let fired: u64 = 0
+    let i = 0
+    while i < js.timers.len() {
+        if js.timers[i].due <= now {
+            let t = js.timers[i].clone()
+            if t.interval > 0 {
+                js.timers[i].due = wadd(now, t.interval)
+                i = i + 1
+            } else {
+                let kept: Vec<Timer> = []
+                let j = 0
+                while j < js.timers.len() {
+                    if j != i { kept.push(js.timers[j].clone()) }
+                    j = j + 1
+                }
+                js.timers = kept
+                // the next timer slid into index i: re-check it, no increment
+            }
+            js.tasks.push((t.fn_obj, t.args.clone()))
+            fired = fired + 1
+        } else {
+            i = i + 1
+        }
+    }
+    fired
+}
+
+/// The console output so far, and forget it.
+pub fn Js.take_output(mut js: Js) -> str {
+    let s = js.out.to_str() ?? ""
+    js.out.clear()
+    s
+}
+
+/// The memory the script has accounted so far.
+pub fn Js.memory_used(js: Js) -> u64 {
+    js.mem
+}
+
+/// Memory for the syntax tree.
+fn Js.charge_nodes(mut js: Js, n: u64) -> () {
+    // incremental like charge_code: each script's nodes replace the last
+    // script's, so the charge follows the replacement instead of piling up
+    let total = n * 48
+    let back = if js.nodes_charged <= js.mem { js.nodes_charged } else { js.mem }
+    js.mem = js.mem - back + total
+    js.nodes_charged = total
+    if js.mem > js.mem_limit { js.oom() }
+}
+
+fn Js.oom(mut js: Js) -> () {
+    js.mem = js.mem_limit
+}
+
+/// Memory for the compiled code.
+fn Js.charge_code(mut js: Js) -> () {
+    let total: u64 = 0
+    for t in js.tmpls {
+        total = total + 32
+        let _ = t
+    }
+    for b in js.bufs {
+        total = total + b.code.len() * 24 + b.lines.len() * 8 + b.consts.len() * 16
+        for c in b.consts {
+            if c is .Str(s) { total = total + s.len() }
+        }
+    }
+    // incremental: a load that reclaims its code refunds exactly that part
+    let back = if js.code_charged <= js.mem { js.code_charged } else { js.mem }
+    js.mem = js.mem - back + total
+    js.code_charged = total
+    if js.mem > js.mem_limit { js.oom() }
+}
+
+/// The shared body of run and step: run the machine and shape the result.
+fn Js.begin_slice(mut js: Js) -> JsRun {
+    let r = vm_main(mut js)
+    match r {
+        .Done(v) => {
+            js.ended = true
+            .Ok(js.to_text(v))
+        }
+        .Running => .Running,
+        .HostWait => .HostWait,
+        .Err(e) => match e {
+            .Throw { val, line } => {
+                let msg = js.throw_message(val)
+                .Err { line: line, msg: msg }
+            }
+            .Abort { line, msg } => .Err { line: line, msg: msg },
+            .Paused => .Running,
+        },
+    }
+}
+
+/// An uncaught exception as a message.
+fn Js.throw_message(mut js: Js, v: JsVal) -> str {
+    if v is .Obj(id) {
+        let kind = js.objs[id].kind
+        if kind == ObjKind.ErrObj {
+            let name = "Error".clone()
+            let msg = "".clone()
+            let ename = "Error".clone()
+            let emsg = "".clone()
+            if js.objs[id].ext is .ErrT { name } { ename = name.clone() }
+            if js.objs[id].ext is .ErrT { msg } { emsg = msg.clone() }
+            return "${ename}: ${emsg}".clone()
+        }
+    }
+    "Uncaught ${js.to_text_call(v)}".clone()
+}
+
+/// Call `meth` on `v` when it is callable; Some the result when it is a
+/// primitive, None when missing, broken or object-valued.
+fn Js.prim_via(mut js: Js, v: JsVal, id: u64, meth: str) -> Option<JsVal> {
+    let mv = try { js.read_prop(v.clone(), id, meth.clone())? } catch { _ => .Undefined }
+    if !(mv is .Obj(_)) && !(mv is .Host(_)) { return .None }
+    let r = js.js_call_value(mv, v.clone(), [])
+    match r {
+        .Ok(x) => {
+            if x is .Obj(_) { .None } else { .Some(x) }
+        }
+        .Err(e) => {
+            // a throw from the method is re-raised by the VM loop; the
+            // conversion itself reports "nothing usable"
+            match e {
+                .Throw { val: tv, .. } => { js.throw_pending = .Some(.Throw { val: tv.clone(), line: 0 }) }
+                _ => {}
+            }
+            .None
+        }
+    }
+}
+
+/// ToPrimitive: an object runs the method the hint asks for first, then the
+/// other one; the first primitive result wins. None when nothing worked.
+/// A depth guard ends cycles (a valueOf that converts its own receiver, say)
+/// with None instead of a stack overflow: hostile scripts must not trap.
+fn Js.to_prim(mut js: Js, v: JsVal, str_hint: bool) -> Option<JsVal> {
+    if !(v is .Obj(_)) { return .Some(v.clone()) }
+    if js.prim_depth >= 6 { return .None }
+    js.prim_depth = js.prim_depth + 1
+    let r = js.to_prim_obj(v.clone(), str_hint)
+    js.prim_depth = js.prim_depth - 1
+    r
+}
+
+fn Js.to_prim_obj(mut js: Js, v: JsVal, str_hint: bool) -> Option<JsVal> {
+    if v is .Obj(id0) {
+        // a symbol never converts: callers turn the None into a TypeError
+        if js.objs[id0].kind == ObjKind.SymObj { return .None }
+        let first = if str_hint { "toString".clone() } else { "valueOf".clone() }
+        let second = if str_hint { "valueOf".clone() } else { "toString".clone() }
+        let fo = js.prim_via(v.clone(), id0, first)
+        if fo is .Some(x) { return .Some(x) }
+        if js.throw_pending is .Some(_) { return .None }
+        let so = js.prim_via(v.clone(), id0, second)
+        if so is .Some(x) { return .Some(x) }
+        return .None
+    }
+    .Some(v.clone())
+}
+
+/// The text of a value for messages, console output and templates: a string
+/// hint, so toString runs before valueOf; anything else uses to_text.
+fn Js.to_text_call(mut js: Js, v: JsVal) -> str {
+    if v is .Obj(id) {
+        let kind = js.objs[id].kind
+        // the hook attempt can cycle through a native back into here
+        // (join -> to_text_call -> toString -> join); the depth counter
+        // ends it with the plain formatting instead of a stack overflow.
+        // The kernel stack is 16 KiB (boot/boot.S: stack_top skips 16384),
+        // so every native recursion cap stays in the low double digits.
+        if js.text_depth >= 8 && kind != ObjKind.ErrObj && kind != ObjKind.DateObj {
+            return js.to_text(v)
+        }
+        if kind != ObjKind.ErrObj && kind != ObjKind.DateObj {
+            js.text_depth = js.text_depth + 1
+            let ts = js.prim_via(v.clone(), id, "toString".clone())
+            if ts is .Some(x) { js.text_depth = js.text_depth - 1; return js.to_text(x) }
+            let vo = js.prim_via(v.clone(), id, "valueOf".clone())
+            js.text_depth = js.text_depth - 1
+            if vo is .Some(x) { return js.to_text(x) }
+        }
+    }
+    js.to_text(v)
+}
+
+/// Lex, wrapped so the run can turn the error into a result.
+fn js_lex_out(js: Js, source: str) -> Result<(Vec<Tok>, Vec<u64>, Vec<u64>), JsErr> {
+    let r = try { .Ok(lex(source.clone())?) }
+        catch { JsErr.Abort { line, msg } => .Err(.Abort { line: line, msg: msg }), _ => .Err(.Abort { line: 0, msg: "lexing failed".clone() }) }
+    r
+}

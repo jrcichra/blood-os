@@ -1,0 +1,2050 @@
+/// The syntax tree and the parser for the JavaScript subset.
+/// The parser recurses over the token stream, so nesting is counted and
+/// capped: ten thousand open brackets end in an error, never a stack crash.
+namespace bloodos.js
+
+/// No node / no value index.
+pub const NONE: u64 = 18446744073709551615
+
+/// How deeply expressions and statements may nest. Sized so the native
+/// recursion of parsing fits well inside the kernel's 256 KiB stack.
+/// Nesting levels the recursive-descent parser accepts. The kernel stack is
+/// Nesting levels the recursive-descent parser accepts. Measured on the
+/// machine (BLOOD_CPU=generic): one structural level costs ~5.5 KiB of
+/// kernel stack across the primary -> expr_prec -> unary -> postfix cycle,
+/// and the machine faults past ~44 levels of the 256 KiB stack
+/// (boot/boot.S: the main stack is the 262144 bytes below `stack_top`).
+/// 40 keeps marked (which needs 33-40) parsing with a measured margin;
+/// 200 levels would need ~1.1 MiB and an iterative expression parser.
+pub const MAX_PARSE_DEPTH: u64 = 40
+
+/// Token visits one parse may spend. A runaway loop fails the parse with an
+/// error instead of hanging the machine, so a hostile file ends in a result.
+pub const MAX_PARSE_STEPS: u64 = 8000000
+
+/// One node of the syntax tree. Children are indices into the node arena.
+pub enum Node {
+    // ---- expressions, each leaves exactly one value ----
+    ENum(f64)
+    EStr(str)
+    /// Template literal: literal node, expression node, ... ending in a literal.
+    ETmpl(Vec<u64>)
+    EIdent(str)
+    EThis
+    ENull
+    EUndefined
+    EBool(bool)
+    /// Array elements; may contain .ESpread.
+    EArr(Vec<u64>)
+    /// Object members, flat: key node, value node, key node, ... or .ESpread.
+    EObj(Vec<u64>)
+    EBin(u8, u64, u64)
+    EUn(u8, u64)
+    /// Assignment: code 0 is `=`, otherwise a compound operator's code.
+    EAssign(u8, u64, u64)
+    ECond(u64, u64, u64)
+    ECall(u64, Vec<u64>)
+    ENew(u64, Vec<u64>)
+    EMem(u64, u64)
+    EIdx(u64, u64)
+    /// Optional chaining: the whole link yields undefined when the object is
+    /// null or undefined.
+    EOptMem(u64, u64)
+    EOptIdx(u64, u64)
+    EOptCall(u64, Vec<u64>)
+    /// Function: body block, parameter pattern nodes, name, is arrow.
+    EFun(u64, Vec<u64>, str, bool, u64)
+    /// `yield` / `yield*`: the operand or NONE.
+    EYield(u64)
+    /// `new.target`.
+    ENewTarget
+    /// A class field: key node, initialiser or NONE, static flag.
+    EField(u64, u64, u64)
+    /// A computed class member: key node, function node.
+    EComputed(u64, u64)
+    /// An import declaration; the specifiers are skipped, never run.
+    SImport
+    /// An `await using` declaration: parsed, never run.
+    SUsing
+    /// An await expression: parsed, compiled only with a clear error.
+    EAwait(u64)
+    /// A with statement: the object and the body. Never compiles.
+    SWith(u64, u64)
+    /// An export declaration wrapping the exported statement, or NONE.
+    SExport(u64)
+    /// Postfix update: 0 = ++, 1 = --.
+    EPost(u8, u64)
+    EPre(u8, u64)
+    /// Class: name, extends expression (NONE), method nodes.
+    SClass(str, u64, Vec<u64>)
+    /// A static class method: wraps the .EFun node id it holds.
+    EStatic(u64)
+    /// A static initialization block; parsed, never compiled yet.
+    EStaticBlock(u64)
+    /// An accessor: kind (0 get, 1 set), key node, function node.
+    EAccessor(u64, u64, u64)
+    /// An array-literal hole: `[1, , 3]`.
+    EHole
+    /// The comma operator: left then right, the value is the right one.
+    ESeq(u64, u64)
+    /// Spread of an expression, inside arrays, calls and object literals.
+    ESpread(u64)
+    /// super.m(...), super(...), super.m, super[e].
+    ESuperCall(u64, Vec<u64>)
+    ESuperC(Vec<u64>)
+    ESuperMem(u64)
+    ESuperIdx(u64)
+    // ---- destructuring patterns ----
+    PIdent(str)
+    PArr(Vec<u64>)
+    /// Flat: key node, pattern node, ...
+    PObj(Vec<u64>)
+    /// A rest element: the node holds the target pattern (PIdent, PArr, PObj).
+    PRest(u64)
+    /// Pattern with a default value.
+    PDefault(u64, u64)
+    // ---- declarations ----
+    /// Pattern and initialiser (NONE when absent).
+    SDclr(u64, u64)
+    // ---- statements ----
+    SBlock(Vec<u64>)
+    /// var/let/const: kind and declarator nodes.
+    SVar(u8, Vec<u64>)
+    SExpr(u64)
+    SIf(u64, u64, u64)
+    /// init, test, update, body; each of the first three may be NONE.
+    SFor(u64, u64, u64, u64)
+    /// Target pattern, iterable, body; `of` when the bool is true.
+    /// For-in/of; the first bool is of-vs-in, the second is `for await`.
+    SForOf(u64, u64, u64, bool, bool)
+    SWhile(u64, u64)
+    SDo(u64, u64)
+    /// NONE when bare.
+    SReturn(u64)
+    /// Empty label means "no label given".
+    SBreak(str)
+    SContinue(str)
+    SThrow(u64)
+    /// Try block, catch pattern (NONE), catch body (NONE), finally body (NONE).
+    STry(u64, u64, u64, u64)
+    /// Discriminant and clause nodes (.SCase).
+    SSwitch(u64, Vec<u64>)
+    /// Case value (NONE for default) and body statements.
+    SCase(u64, Vec<u64>)
+    /// Function declaration: the .EFun node and the name.
+    SFun(u64, str)
+    /// Class declaration: the .SClass node and the name.
+    SClassDecl(u64, str)
+    SEmpty
+    SLabel(str, u64)
+}
+
+pub struct P {
+    toks: Vec<Tok>
+    /// For each `(` token: the index of its matching `)`, or the sentinel.
+    /// Computed once so the arrow lookahead never rescans (it was quadratic).
+    closes: Vec<u64> = []
+    lines: Vec<u64>
+    /// Byte offset of each token, parallel to toks (for error columns).
+    offs: Vec<u64> = []
+    /// True while parsing a for head: `in` is syntax there, not an operator.
+    no_in: bool = false
+    /// True once a "use strict" directive has been seen.
+    strict: bool = false
+    /// How many static initialization blocks are open: `super` and `await`
+    /// bindings are rejected inside them.
+    static_init_depth: u64 = 0
+    /// Parameters of all functions being parsed, innermost last.
+    cur_params: Vec<u64> = []
+    /// Where the innermost function's parameters start in cur_params.
+    param_mark: u64 = 0
+    /// Token visits so far; compared against MAX_PARSE_STEPS.
+    steps: u64 = 0
+    /// How many async function bodies deep the cursor is: await is an
+    /// operator only there (elsewhere the name stays a plain identifier).
+    async_depth: u64 = 0
+    /// How deep inside a parameter list the parser is.
+    in_params: u64 = 0
+    /// How deep inside an unbraced control body the parser is.
+    ctl_body: u64 = 0
+    /// How many blocks deep the parser is (0: the script's top level).
+    in_block: u64 = 0
+    /// The current block's let/const/class names and its var names, for the
+    /// redeclaration early errors.
+    lex_names: Vec<str> = []
+    var_names: Vec<str> = []
+    fun_names: Vec<str> = []
+    i: u64 = 0
+    nodes: Vec<Node> = []
+    /// The line of each node, parallel to `nodes`.
+    nlines: Vec<u64> = []
+    depth: u64 = 0
+}
+
+fn v1(x: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    v.push(x)
+    return v
+}
+
+fn P.bad<T>(mut p: P, msg: str) -> T fails { JsErr } {
+    let ln = if p.i < p.lines.len() { p.lines[p.i] } else { 0 }
+    let off = if p.i < p.offs.len() { p.offs[p.i] } else { 0 }
+    // the column is the byte distance from the first token of the line
+    let j0 = p.i
+    while j0 > 0 {
+        let lj = if j0 - 1 < p.lines.len() { p.lines[j0 - 1] } else { 0 }
+        if lj != ln { break }
+        j0 = j0 - 1
+    }
+    let coff = if j0 < p.offs.len() { p.offs[j0] } else { 0 }
+    let col = if off >= coff { off - coff } else { 0 }
+    fail .Abort { line: ln, msg: "${msg} (line ${ln}:${col})".clone() }
+}
+
+fn P.peek_at(p: P, off: u64) -> Tok {
+    let j = p.i + off
+    if j < p.toks.len() { p.toks[j].clone() } else { .Eof }
+}
+
+fn P.is_punct(p: P, c: u8) -> bool {
+    if p.i >= p.toks.len() { return false }
+    if p.tok_at() is .Punct(cc) { return cc == c }
+    false
+}
+
+fn P.is_punct_at(p: P, off: u64, c: u8) -> bool {
+    let j = p.i + off
+    if j >= p.toks.len() { return false }
+    if p.toks[j] is .Punct(cc) { return cc == c }
+    false
+}
+
+fn P.is_kw(p: P, kw: str) -> bool {
+    p.i < p.toks.len() && match p.tok_at() { .Ident(s) => s == kw, _ => false }
+}
+
+fn P.is_kw_at(p: P, off: u64, kw: str) -> bool {
+    let j = p.i + off
+    j < p.toks.len() && match p.toks[j] { .Ident(s) => s == kw, _ => false }
+}
+
+fn P.ident_name(p: P) -> Option<str> {
+    if p.i < p.toks.len() {
+        if p.tok_at() is .Ident(name) {
+            return .Some(name.clone())
+        }
+        if p.tok_at() is .IdentEsc(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The token at the cursor, or Eof past the end: no raw indexing traps.
+fn P.tok_at(p: P) -> Tok {
+    if p.i < p.toks.len() { p.toks[p.i].clone() } else { .Eof }
+}
+
+/// `let` only starts a declaration when a binding name or a pattern follows:
+/// `for (let; ;)` and `let = 1` use it as a plain identifier.
+fn P.let_is_decl(p: P) -> bool {
+    match p.tok_ahead(1) {
+        .Ident(_) => true,
+        .IdentEsc(_) => true,
+        .Punct(c) => c == '[' || c == '{',
+        _ => false
+    }
+}
+
+/// The token `off` past the cursor, or Eof past the end.
+fn P.tok_ahead(p: P, off: u64) -> Tok {
+    let j = p.i + off
+    if j < p.toks.len() { p.toks[j].clone() } else { .Eof }
+}
+
+fn P.advance(mut p: P) -> () {
+    p.steps = p.steps + 1
+    if p.i < p.toks.len() { p.i = p.i + 1 }
+}
+
+/// No matching close: past the sentinel no index is valid.
+pub const NO_CLOSE: u64 = 18446744073709551615
+
+/// One pass maps every `(` token to its matching `)` so the parser's arrow
+/// lookahead is O(1) instead of rescanning to the close each time (that
+/// rescan made nested parens quadratic).
+fn paren_closes(toks: [Tok]) -> Vec<u64> {
+    let n = toks.len()
+    let closes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let k: u64 = 0
+    while k < n { closes.push(NO_CLOSE); k = k + 1 }
+    let st: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sp: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t is .Punct('(') {
+            // sp is the logical top: after a pop the vec is longer than sp,
+            // so the slot is overwritten instead of appended
+            if sp < st.len() { st[sp] = i } else { st.push(i) }
+            sp = sp + 1
+        }
+        else if t is .Punct(')') {
+            if sp > 0 { sp = sp - 1; closes[st[sp]] = i }
+        }
+        i = i + 1
+    }
+    closes
+}
+
+/// Fails the parse when a loop spends too many token visits.
+fn P.tick_steps(p: P) -> () fails { JsErr } {
+    if p.steps > MAX_PARSE_STEPS { fail .Abort { line: p.line(), msg: "parser step limit".clone() } }
+}
+
+fn P.eat_punct(mut p: P, c: u8) -> bool {
+    if p.is_punct(c) { p.advance(); true } else { false }
+}
+
+fn P.expect_punct(mut p: P, c: u8) -> () fails { JsErr } {
+    if !p.eat_punct(c) { let _: () = p.bad("expected punctuation")? }
+}
+
+fn P.eat_kw(mut p: P, kw: str) -> bool {
+    if p.is_kw(kw) { p.advance(); true } else { false }
+}
+
+fn P.add(mut p: P, move n: Node) -> u64 {
+    p.nodes.push(n)
+    let ln = if p.i < p.lines.len() { p.lines[p.i] } else { 0 }
+    p.nlines.push(ln)
+    p.nodes.len() - 1
+}
+
+fn P.line(p: P) -> u64 {
+    if p.i < p.lines.len() { p.lines[p.i] } else { 0 }
+}
+
+fn P.prev_line(p: P) -> u64 {
+    if p.i > 0 && p.i - 1 < p.lines.len() { p.lines[p.i - 1] } else { 0 }
+}
+
+/// A semicolon, or nothing when the next line, `}` or the end supplies one.
+fn P.semi(mut p: P) -> () fails { JsErr } {
+    if p.eat_punct(';') { return }
+    if p.is_punct('}') { return }
+    if p.i >= p.toks.len() { return }
+    if p.tok_at() is .Eof { return }
+    if p.line() != p.prev_line() { return }
+    let _: () = p.bad("expected ';' before the next line")?
+}
+
+/// Parses the whole program: a block of statements up to the end.
+pub fn parse(move toks: Vec<Tok>, move lines: Vec<u64>, move offs: Vec<u64>) -> (Vec<Node>, Vec<u64>, u64) fails { JsErr } {
+    let closes = paren_closes(toks.view_of())
+    let p = P { toks: toks, lines: lines, offs: offs, closes: closes }
+    let body = p.program()?
+    (p.nodes, p.nlines, body)
+}
+
+fn P.program(mut p: P) -> u64 fails { JsErr } {
+    let stmts: Vec<u64> = []
+    while !(p.i < p.toks.len() && p.tok_at() is .Eof) {
+        stmts.push(p.stmt()?)
+    }
+    p.add(.SBlock(stmts))
+}
+
+// ---- statements ----
+
+fn P.stmt(mut p: P) -> u64 fails { JsErr } {
+    p.tick_steps()?
+    p.depth = p.depth + 1
+    if p.depth > MAX_PARSE_DEPTH { fail .Abort { line: p.line(), msg: "too deeply nested code".clone() } }
+    // every statement starts fresh: the `in` suppression of a for head must
+    // not leak into a function body the head expression happens to contain
+    let saved_no_in = p.no_in
+    p.no_in = false
+    let r = p.stmt_inner()?
+    p.no_in = saved_no_in
+    p.depth = p.depth - 1
+    r
+}
+
+/// One unbraced control body: a lexical declaration or class may not sit here.
+fn P.ctl_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.ctl_body = p.ctl_body + 1
+    let r = p.stmt()?
+    p.ctl_body = p.ctl_body - 1
+    r
+}
+
+fn P.stmt_inner(mut p: P) -> u64 fails { JsErr } {
+    // a "use strict" string turns on strict mode for what follows
+    if p.tok_at() is .Str(s0) {
+        let s0c = s0.clone()
+        if s0c == "use strict" {
+            p.strict = true
+            let i2: u64 = p.param_mark
+            while i2 < p.cur_params.len() {
+                let pn2 = p.nodes[p.cur_params[i2]].clone()
+                match pn2 {
+                    .PIdent(_) => {}
+                    _ => fail .Abort { line: p.line(), msg: "use strict with non-simple parameters".clone() }
+                }
+                i2 = i2 + 1
+            }
+        }
+    }
+    if p.is_kw("with") {
+        // parsed, but it never runs: dynamic scope does not exist here
+        if p.strict { fail .Abort { line: p.line(), msg: "with is not allowed in strict mode".clone() } }
+        p.advance()
+        p.expect_punct('(')?
+        let obj = p.expr_seq()?
+        p.expect_punct(')')?
+        let body = p.ctl_stmt()?
+        return p.add(.SWith(obj, body))
+    }
+    if p.is_punct('{') { return p.block()? }
+    if p.is_punct(';') { p.advance(); return p.add(.SEmpty) }
+    if p.is_kw("var") { return p.var_stmt(0)? }
+    if p.is_kw("let") { if p.let_is_decl() { return p.var_stmt(1)? } }
+    if p.is_kw("const") { return p.var_stmt(2)? }
+    if p.is_kw("using") {
+        let nxu = p.peek_at(1)
+        let same_line = p.lines.len() > p.i + 1 && p.lines[p.i + 1] == p.lines[p.i]
+        let binds = same_line && match nxu { .Ident(_) | .IdentEsc(_) | .Punct('[') | .Punct('{') => true, _ => false }
+        if binds {
+            // `using x = ...`: parsed, never run
+            p.advance()
+            let udepth2: u64 = 0
+            loop {
+                if p.i >= p.toks.len() || p.tok_at() is .Eof { break }
+                let t2 = p.tok_at()
+                if t2 is .Punct('(') || t2 is .Punct('[') || t2 is .Punct('{') { udepth2 = udepth2 + 1 }
+                if (t2 is .Punct(')') || t2 is .Punct(']') || t2 is .Punct('}')) && udepth2 > 0 { udepth2 = udepth2 - 1 }
+                if udepth2 == 0 && t2 is .Punct(';') { p.advance(); break }
+                p.advance()
+            }
+            return p.add(.SUsing)
+        }
+    }
+    if p.is_kw("await") && p.is_kw_at(1, "using") {
+        // `await using x = ...`: the declaration is skipped, never run
+        p.advance()
+        p.advance()
+        let udepth: u64 = 0
+        loop {
+            if p.i >= p.toks.len() || p.tok_at() is .Eof { break }
+            let t = p.tok_at()
+            if t is .Punct('(') || t is .Punct('[') || t is .Punct('{') { udepth = udepth + 1 }
+            if t is .Punct(')') || t is .Punct(']') || t is .Punct('}') {
+                if udepth > 0 { udepth = udepth - 1 }
+            }
+            if udepth == 0 && t is .Punct(';') { p.advance(); break }
+            p.advance()
+        }
+        return p.add(.SUsing)
+    }
+    if p.is_kw("import") && !p.is_punct_at(1, '.') && !(p.is_punct_at(1, '(')) {
+        return p.import_decl()?
+    }
+    if p.is_kw("export") { return p.export_decl()? }
+    if p.is_kw("function") { return p.func_decl(0)? }
+    if p.is_kw("async") && p.is_kw_at(1, "function") {
+        p.advance()
+        return p.func_decl(2)?
+    }
+    if p.is_punct('@') {
+        // decorators: parsed and dropped
+        while p.is_punct('@') {
+            p.advance()
+            let _ = p.expr_prec(0)?
+        }
+        if p.is_kw("class") { return p.class_decl()? }
+        fail .Abort { line: p.line(), msg: "a decorator must precede a class".clone() }
+    }
+    if p.is_kw("class") { return p.class_decl()? }
+    if p.is_kw("if") { return p.if_stmt()? }
+    if p.is_kw("for") { return p.for_stmt()? }
+    if p.is_kw("while") { return p.while_stmt()? }
+    if p.is_kw("do") { return p.do_stmt()? }
+    if p.is_kw("return") { return p.return_stmt()? }
+    if p.is_kw("break") { return p.jump_stmt(true)? }
+    if p.is_kw("continue") { return p.jump_stmt(false)? }
+    if p.is_kw("throw") { return p.throw_stmt()? }
+    if p.is_kw("try") { return p.try_stmt()? }
+    if p.is_kw("switch") { return p.switch_stmt()? }
+    // labelled statement: `name : statement`
+    let iname = p.ident_name()
+    if iname is .Some(_) && p.is_punct_at(1, ':') {
+        let name = iname ?? "".clone()
+        p.advance()
+        p.advance()
+        let body = p.ctl_stmt()?
+        let bn = p.nodes[body].clone()
+        if bn is .SFun(_, _) && p.ctl_body > 0 {
+            fail .Abort { line: p.line(), msg: "a labelled function declaration is only valid at the top level".clone() }
+        }
+        return p.add(.SLabel(name, body))
+    }
+    // expression statement
+    let e = p.expr_seq()?
+    p.semi()?
+    p.add(.SExpr(e))
+}
+
+fn P.block(mut p: P) -> u64 fails { JsErr } {
+    p.expect_punct('{')?
+    p.in_block = p.in_block + 1
+    // a block is a scope of its own: declarations inside it are fine
+    let saved_ctl = p.ctl_body
+    p.ctl_body = 0
+    let saved_lex = p.lex_names.clone()
+    let saved_var = p.var_names.clone()
+    let saved_fun = p.fun_names.clone()
+    p.lex_names = []
+    p.var_names = []
+    p.fun_names = []
+    let stmts: Vec<u64> = []
+    while !p.is_punct('}') {
+        if p.i >= p.toks.len() || p.tok_at() is .Eof { fail .Abort { line: p.line(), msg: "unterminated block".clone() } }
+        stmts.push(p.stmt()?)
+    }
+    p.expect_punct('}')?
+    p.in_block = p.in_block - 1
+    p.ctl_body = saved_ctl
+    p.lex_names = saved_lex
+    p.var_names = saved_var
+    p.fun_names = saved_fun
+    p.add(.SBlock(stmts))
+}
+
+fn P.var_stmt(mut p: P, kind: u8) -> u64 fails { JsErr } {
+    if kind != 0 && p.ctl_body > 0 {
+        fail .Abort { line: p.line(), msg: "a lexical declaration needs a block here".clone() }
+    }
+    p.advance()
+    let dcls: Vec<u64> = []
+    loop {
+        let pat = p.pattern()?
+        let init = if p.eat_punct('=') { p.expr_prec(0)? } else { NONE }
+        if kind == 2 && init == NONE {
+            fail .Abort { line: p.line(), msg: "a const declaration needs an initializer".clone() }
+        }
+        // redeclaration: a lexical name binds once per block, and a var may
+        // not clash with one
+        let dnames: Vec<str> = []
+        c_names(p, pat, mut dnames)
+        let di: u64 = 0
+        while di < dnames.len() {
+            if p.lex_has(dnames[di]) || (kind != 0 && (p.var_has(dnames[di]) || p.fun_has(dnames[di]))) || (kind == 0 && p.lex_has(dnames[di])) {
+                fail .Abort { line: p.line(), msg: "duplicate declaration".clone() }
+            }
+            if kind != 0 { p.lex_names.push(dnames[di].clone()) } else { p.var_names.push(dnames[di].clone()) }
+            di = di + 1
+        }
+        dcls.push(p.add(.SDclr(pat, init)))
+        if !p.eat_punct(',') { break }
+    }
+    p.semi()?
+    p.add(.SVar(kind, dcls))
+}
+
+/// `import ...`: the specifiers are skipped; modules never run.
+fn P.import_decl(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    // skip to the end of the declaration: a `;` at depth zero, a line break
+    // at depth zero after the clause started, or the end of the input
+    let depth: u64 = 0
+    let started = false
+    loop {
+        if p.steps > MAX_PARSE_STEPS { fail .Abort { line: p.line(), msg: "parser step limit".clone() } }
+        if p.i >= p.toks.len() || p.tok_at() is .Eof { break }
+        let t = p.tok_at()
+        if t is .Punct('(') || t is .Punct('[') || t is .Punct('{') { depth = depth + 1 }
+        if t is .Punct(')') || t is .Punct(']') || t is .Punct('}') {
+            if depth > 0 { depth = depth - 1 }
+        }
+        if depth == 0 {
+            if t is .Punct(';') { p.advance(); break }
+            if started && p.line() != p.prev_line() { break }
+            if t is .Str(_) || t is .Ident(_) || t is .IdentEsc(_) { started = true }
+        }
+        p.advance()
+    }
+    p.add(.SImport)
+}
+
+/// `export ...`: the exported statement is parsed but never compiled.
+fn P.export_decl(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    if p.is_kw("default") {
+        p.advance()
+        // export default expr; | export default function... | export default class...
+        if p.is_kw("function") || p.is_kw("class") || p.is_kw("async") {
+            let inner = p.stmt_inner()?
+            return p.add(.SExport(inner))
+        }
+        let e = p.expr_seq()?
+        let _ = e
+        p.semi()?
+        return p.add(.SExport(NONE))
+    }
+    if p.is_punct('*') || p.tok_at() is .Str(_) {
+        // export * from "m"; | export { a, b } from "m";
+        let depth: u64 = 0
+        loop {
+            if p.steps > MAX_PARSE_STEPS { fail .Abort { line: p.line(), msg: "parser step limit".clone() } }
+            if p.i >= p.toks.len() || p.tok_at() is .Eof { break }
+            let t = p.tok_at()
+            if t is .Punct('{') || t is .Punct('(') || t is .Punct('[') { depth = depth + 1 }
+            if t is .Punct('}') || t is .Punct(')') || t is .Punct(']') {
+                if depth > 0 { depth = depth - 1 }
+            }
+            if depth == 0 && t is .Punct(';') { p.advance(); break }
+            p.advance()
+        }
+        return p.add(.SExport(NONE))
+    }
+    if p.tok_at() is .Punct('{') {
+        // export { a, b as c };
+        let depth: u64 = 0
+        loop {
+            if p.steps > MAX_PARSE_STEPS { fail .Abort { line: p.line(), msg: "parser step limit".clone() } }
+            if p.i >= p.toks.len() || p.tok_at() is .Eof { break }
+            let t = p.tok_at()
+            if t is .Punct('{') { depth = depth + 1 }
+            if t is .Punct('}') {
+                depth = depth - 1
+                p.advance()
+                if depth == 0 { break }
+                continue
+            }
+            if depth == 1 && t is .Punct(';') { p.advance(); break }
+            p.advance()
+        }
+        return p.add(.SExport(NONE))
+    }
+    // export var/function/class/let/const ...
+    let inner = p.stmt_inner()?
+    p.add(.SExport(inner))
+}
+
+fn P.func_decl(mut p: P, flags: u64) -> u64 fails { JsErr } {
+    p.advance()
+    let fl = flags | (if p.is_punct('*') { p.advance(); 1 } else { 0 })
+    let n = p.ident_name()
+    if n is .None { fail .Abort { line: p.line(), msg: "function needs a name".clone() } }
+    let name = n ?? "".clone()
+    p.advance()
+    if p.lex_has(name.clone()) {
+        fail .Abort { line: p.line(), msg: "duplicate declaration".clone() }
+    }
+    p.fun_names.push(name.clone())
+    let f = p.func_rest(name.clone(), false, fl)?
+    p.add(.SFun(f, name))
+}
+
+/// A Num token's value, decoding the legacy-octal marker -(v+1). Strict code
+/// rejects those.
+fn P.num_val(mut p: P, v: f64) -> f64 fails { JsErr } {
+    if v <= -1.0 {
+        if p.strict {
+            fail .Abort { line: p.line(), msg: "octal literals are not allowed in strict mode".clone() }
+        }
+        return -v - 1.0
+    }
+    v
+}
+
+fn P.lex_has(p: P, name: str) -> bool {
+    let i: u64 = 0
+    while i < p.lex_names.len() {
+        if p.lex_names[i] == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn P.var_has(p: P, name: str) -> bool {
+    let i: u64 = 0
+    while i < p.var_names.len() {
+        if p.var_names[i] == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn P.fun_has(p: P, name: str) -> bool {
+    let i: u64 = 0
+    while i < p.fun_names.len() {
+        if p.fun_names[i] == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn P.class_name_ok(p: P, name: str) -> bool {
+    // `class let {}` and friends: the strict-mode reserved words never bind
+    if name == "let" || name == "static" || name == "yield" || name == "eval" { return false }
+    if name == "interface" || name == "package" || name == "private" || name == "protected" || name == "public" { return false }
+    // inside a static block `await` may be read but never bound
+    if name == "await" && p.static_init_depth > 0 { return false }
+    true
+}
+
+fn P.class_decl(mut p: P) -> u64 fails { JsErr } {
+    if p.ctl_body > 0 {
+        fail .Abort { line: p.line(), msg: "a class declaration needs a block here".clone() }
+    }
+    p.advance()
+    let n = p.ident_name()
+    let name = if n is .Some(_) { let s2 = n ?? "".clone(); p.advance(); s2 } else { "".clone() }
+    if name.len() > 0 && !p.class_name_ok(name.clone()) {
+        fail .Abort { line: p.line(), msg: "invalid class name".clone() }
+    }
+    if name.len() > 0 && (p.lex_has(name.clone()) || p.var_has(name.clone()) || p.fun_has(name.clone())) {
+        fail .Abort { line: p.line(), msg: "duplicate declaration".clone() }
+    }
+    if name.len() > 0 { p.lex_names.push(name.clone()) }
+    let extends = if p.eat_kw("extends") { p.expr_prec(0)? } else { NONE }
+    let c = p.class_rest(name.clone(), extends)?
+    p.add(.SClassDecl(c, name))
+}
+
+fn P.if_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    p.expect_punct('(')?
+    let c = p.expr_seq()?
+    p.expect_punct(')')?
+    let then = p.ctl_stmt()?
+    let els = if p.eat_kw("else") { p.stmt()? } else { NONE }
+    p.add(.SIf(c, then, els))
+}
+
+fn P.while_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    p.expect_punct('(')?
+    let c = p.expr_seq()?
+    p.expect_punct(')')?
+    let body = p.ctl_stmt()?
+    p.add(.SWhile(c, body))
+}
+
+fn P.do_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    let body = p.ctl_stmt()?
+    if !p.eat_kw("while") { fail .Abort { line: p.line(), msg: "expected 'while' after do body".clone() } }
+    p.expect_punct('(')?
+    let c = p.expr_seq()?
+    p.expect_punct(')')?
+    p.semi()?
+    p.add(.SDo(c, body))
+}
+
+fn P.return_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    // a bare `return` ends here; anything on the same line is the value
+    let bare = p.is_punct(';') || p.is_punct('}') || p.i >= p.toks.len()
+        || p.tok_at() is .Eof || p.line() != p.prev_line()
+    let v = if bare { NONE } else { p.expr_seq()? }
+    p.semi()?
+    p.add(.SReturn(v))
+}
+
+fn P.jump_stmt(mut p: P, is_break: bool) -> u64 fails { JsErr } {
+    p.advance()
+    let n = p.ident_name()
+    let label = "".clone()
+    if n is .Some(_) {
+        // a label must sit on the same line as break/continue
+        if p.line() != p.prev_line() { fail .Abort { line: p.line(), msg: "label not on the same line".clone() } }
+        label = n ?? "".clone()
+        p.advance()
+    }
+    p.semi()?
+    if is_break { p.add(.SBreak(label)) } else { p.add(.SContinue(label)) }
+}
+
+fn P.throw_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    // `throw` needs its expression on the same line
+    if p.line() != p.prev_line() { fail .Abort { line: p.line(), msg: "illegal newline after throw".clone() } }
+    let v = p.expr_seq()?
+    p.semi()?
+    p.add(.SThrow(v))
+}
+
+fn P.try_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    let body = p.block()?
+    let cpat = NONE
+    let cbody = NONE
+    if p.eat_kw("catch") {
+        if p.eat_punct('(') {
+            cpat = p.pattern()?
+            p.expect_punct(')')?
+        }
+        cbody = p.block()?
+    }
+    let fin = NONE
+    if p.eat_kw("finally") { fin = p.block()? }
+    if cbody == NONE && fin == NONE { fail .Abort { line: p.line(), msg: "try needs catch or finally".clone() } }
+    p.add(.STry(body, cpat, cbody, fin))
+}
+
+fn P.switch_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    p.expect_punct('(')?
+    let disc = p.expr_seq()?
+    p.expect_punct(')')?
+    p.expect_punct('{')?
+    let clauses: Vec<u64> = []
+    while !p.is_punct('}') {
+        if p.i >= p.toks.len() || p.tok_at() is .Eof { fail .Abort { line: p.line(), msg: "unterminated switch".clone() } }
+        let val = NONE
+        if p.eat_kw("case") {
+            val = p.expr_seq()?
+        } else if p.eat_kw("default") {
+            // default carries no value
+        } else {
+            fail .Abort { line: p.line(), msg: "expected 'case' or 'default'".clone() }
+        }
+        p.expect_punct(':')?
+        let body: Vec<u64> = []
+        while !p.is_punct('}') && !p.is_kw("case") && !p.is_kw("default") {
+            if p.i >= p.toks.len() || p.tok_at() is .Eof { fail .Abort { line: p.line(), msg: "unterminated switch".clone() } }
+            body.push(p.stmt()?)
+        }
+        clauses.push(p.add(.SCase(val, body)))
+    }
+    p.expect_punct('}')?
+    p.add(.SSwitch(disc, clauses))
+}
+
+/// `for (...)` in all its shapes: C-style, for-in and for-of.
+fn P.for_stmt(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    // `for await (x of y)`: parsed, never run — async iteration comes later
+    let is_await = false
+    if p.is_kw("await") { is_await = true; p.advance() }
+    p.expect_punct('(')?
+    let kind: u64 = 255
+    if p.is_kw("var") { kind = 0 } else { if p.is_kw("let") { kind = if p.let_is_decl() { 1 } else { 255 } } else { if p.is_kw("const") { kind = 2 } else { if p.is_kw("using") { kind = 3 } } } }
+    if kind != 255 {
+        p.advance()
+        let pat = p.pattern()?
+        let init = if p.eat_punct('=') { p.expr_prec(0)? } else { NONE }
+        if p.is_kw("of") || p.is_kw("in") {
+            if init != NONE { fail .Abort { line: p.line(), msg: "for-in/of target cannot have an initialiser".clone() } }
+            let is_of = p.is_kw("of")
+            if is_await && !is_of { fail .Abort { line: p.line(), msg: "for await needs of".clone() } }
+            p.advance()
+            // for-in's iterable is a full Expression (commas allowed); for-of's
+            // is an AssignmentExpression
+            let it = if is_of { p.expr_prec(0)? } else { p.expr_seq()? }
+            p.expect_punct(')')?
+            let body = p.ctl_stmt()?
+            return p.add(.SForOf(pat, it, body, is_of, is_await))
+        }
+        let dcls: Vec<u64> = []
+        dcls.push(p.add(.SDclr(pat, init)))
+        while p.eat_punct(',') {
+            let pat2 = p.pattern()?
+            let init2 = if p.eat_punct('=') { p.expr_prec(0)? } else { NONE }
+            dcls.push(p.add(.SDclr(pat2, init2)))
+        }
+        let init_stmt = p.add(.SVar(kind.to_u8(), dcls))
+        p.expect_punct(';')?
+        let cond = if p.is_punct(';') { NONE } else { p.expr_seq()? }
+        p.expect_punct(';')?
+        let update = if p.is_punct(')') { NONE } else { p.expr_seq()? }
+        p.expect_punct(')')?
+        let body = p.ctl_stmt()?
+        return p.add(.SFor(init_stmt, cond, update, body))
+    }
+    // expression head: for-in/of with a bare name first
+    let n = p.ident_name()
+    if n is .Some(_) && (p.is_kw_at(1, "in") || p.is_kw_at(1, "of")) {
+        let tname = n ?? "".clone()
+        let is_of = p.is_kw_at(1, "of")
+        p.advance()
+        p.advance()
+        let it = if is_of { p.expr_prec(0)? } else { p.expr_seq()? }
+        p.expect_punct(')')?
+        let body = p.ctl_stmt()?
+        let pat = p.add(.PIdent(tname))
+        if is_await && !is_of { fail .Abort { line: p.line(), msg: "for await needs of".clone() } }
+        return p.add(.SForOf(pat, it, body, is_of, is_await))
+    }
+    // a `{` or `[` head followed by `of`/`in` is a destructuring pattern:
+    // `for ({a = 1} of xs)`, `for ([a, b] of pairs)`
+    let head_is_pat = false
+    if (p.is_punct('{') || p.is_punct('[')) && !p.is_punct(';') {
+        let dpat: u64 = 0
+        let j2 = p.i
+        while j2 < p.toks.len() {
+            let tj = p.toks[j2]
+            if tj is .Punct('{') || tj is .Punct('[') || tj is .Punct('(') { dpat = dpat + 1 }
+            if (tj is .Punct('}') || tj is .Punct(']') || tj is .Punct(')')) && dpat > 0 {
+                dpat = dpat - 1
+                if dpat == 0 { j2 = j2 + 1; break }
+            }
+            j2 = j2 + 1
+        }
+        if dpat == 0 && j2 < p.toks.len() {
+            head_is_pat = match p.toks[j2] { .Ident(s2) => s2 == "of" || s2 == "in", _ => false }
+        }
+    }
+    if head_is_pat {
+        let pat = p.pattern()?
+        let is_of2 = p.is_kw("of")
+        if !is_of2 && !p.is_kw("in") { fail .Abort { line: p.line(), msg: "expected in or of".clone() } }
+        if is_await && !is_of2 { fail .Abort { line: p.line(), msg: "for await needs of".clone() } }
+        p.advance()
+        let it2 = if is_of2 { p.expr_prec(0)? } else { p.expr_seq()? }
+        p.expect_punct(')')?
+        let body2 = p.ctl_stmt()?
+        return p.add(.SForOf(pat, it2, body2, is_of2, is_await))
+    }
+    let init = NONE
+    // `in`/`of` right after the head expression make a for-in/of with any
+    // assignable target: for (o.x in arr), for ([a, b] of pairs)
+    let head_in = false
+    let head_of = false
+    p.no_in = true
+    if p.is_punct(';') {
+        // an empty head: for (;c;u)
+        p.advance()
+    } else {
+        init = p.expr_seq()?
+        if p.is_kw("in") || p.is_kw("of") {
+            head_in = p.is_kw("in")
+            head_of = p.is_kw("of")
+            p.advance()
+        } else {
+            p.semi()?
+        }
+    }
+    p.no_in = false
+    if head_in || head_of {
+        let it = if head_of { p.expr_prec(0)? } else { p.expr_seq()? }
+        p.expect_punct(')')?
+        let body = p.ctl_stmt()?
+        if init == NONE { fail .Abort { line: p.line(), msg: "invalid for-in/of target".clone() } }
+        if is_await && !head_of { fail .Abort { line: p.line(), msg: "for await needs of".clone() } }
+        return p.add(.SForOf(init, it, body, head_of, is_await))
+    }
+    let cond = if p.is_punct(';') { NONE } else { p.expr_seq()? }
+    p.expect_punct(';')?
+    let update = if p.is_punct(')') { NONE } else { p.expr_seq()? }
+    p.expect_punct(')')?
+    let body = p.ctl_stmt()?
+    // the head's expression becomes a statement: a bare assignment in it
+    // would otherwise never run
+    let init_stmt = if init != NONE { p.add(.SExpr(init)) } else { NONE }
+    p.add(.SFor(init_stmt, cond, update, body))
+}
+
+// ---- patterns ----
+
+fn P.pattern(mut p: P) -> u64 fails { JsErr } {
+    p.tick_steps()?
+    p.depth = p.depth + 1
+    if p.depth > MAX_PARSE_DEPTH { fail .Abort { line: p.line(), msg: "too deeply nested code".clone() } }
+    let r = p.pattern_inner()?
+    p.depth = p.depth - 1
+    r
+}
+
+fn P.pattern_inner(mut p: P) -> u64 fails { JsErr } {
+    if p.is_punct('[') {
+        p.advance()
+        let items: Vec<u64> = []
+        while !p.is_punct(']') {
+            if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated array pattern".clone() } }
+            if p.is_punct(',') {
+                // an elision: a hole between commas, `[,]` and `[a,,b]`
+                items.push(p.add(.EHole))
+                p.advance()
+                continue
+            }
+            items.push(p.pattern_elem()?)
+            if !p.eat_punct(',') { break }
+        }
+        p.expect_punct(']')?
+        return p.add(.PArr(items))
+    }
+    if p.is_punct('{') {
+        p.advance()
+        let items: Vec<u64> = []
+        while !p.is_punct('}') {
+            if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated object pattern".clone() } }
+            if p.is_punct('.') && p.is_punct_at(1, '.') && p.is_punct_at(2, '.') {
+                p.advance()
+                p.advance()
+                p.advance()
+                let inner = p.pattern()?
+                if p.nodes[inner] is .PRest(_) { fail .Abort { line: p.line(), msg: "nested rest".clone() } }
+                items.push(p.add(.PRest(inner)))
+                if p.is_punct(',') { fail .Abort { line: p.line(), msg: "rest element must be last".clone() } }
+                if !p.eat_punct(',') { break }
+                continue
+            }
+            let key = if p.is_punct('[') {
+                p.advance()
+                let k = p.expr_prec(0)?
+                p.expect_punct(']')?
+                k
+            } else if p.tok_at() is .Str(s) {
+                let s2 = s.clone()
+                p.advance()
+                p.add(.EStr(s2))
+            } else if p.tok_at() is .Num(nv) {
+                let nv2 = p.num_val(nv)?
+                let s3 = js_num_str(nv2)
+                p.advance()
+                p.add(.EStr(s3))
+            } else {
+                let kn = p.ident_name()
+                if kn is .None { fail .Abort { line: p.line(), msg: "expected a name in the pattern".clone() } }
+                let n2 = kn ?? "".clone()
+                p.advance()
+                p.add(.EStr(n2))
+            }
+            if p.eat_punct(':') {
+                let pat = p.pattern()?
+                if p.eat_punct('=') {
+                    let d = p.expr_prec(0)?
+                    pat = p.add(.PDefault(pat, d))
+                }
+                items.push(key)
+                items.push(pat)
+            } else {
+                // shorthand { x }: the name is both key and pattern
+                let mname = if p.nodes[key] is .EStr(s) { s.clone() } else { "".clone() }
+                let pat = p.add(.PIdent(mname))
+                if p.eat_punct('=') {
+                    let d = p.expr_prec(0)?
+                    pat = p.add(.PDefault(pat, d))
+                }
+                items.push(key)
+                items.push(pat)
+            }
+            if !p.eat_punct(',') { break }
+        }
+        p.expect_punct('}')?
+        return p.add(.PObj(items))
+    }
+    let n = p.ident_name()
+    if n is .None { fail .Abort { line: p.line(), msg: "expected a name or [ ] or { }".clone() } }
+    let nm = n ?? "".clone()
+    p.advance()
+    p.add(.PIdent(nm))
+}
+
+fn P.pattern_elem(mut p: P) -> u64 fails { JsErr } {
+    // ...rest: the target is a full pattern, so `...[a, b]` and `...{x}` parse
+    if p.is_punct('.') && p.is_punct_at(1, '.') && p.is_punct_at(2, '.') {
+        p.advance()
+        p.advance()
+        p.advance()
+        let inner = p.pattern()?
+        if p.nodes[inner] is .PRest(_) { fail .Abort { line: p.line(), msg: "nested rest".clone() } }
+        let rn = p.add(.PRest(inner))
+        // a rest element has to be the last one
+        if !p.is_punct(']') && !p.is_punct('}') && !p.is_punct(')') && !p.is_punct('=') && !p.is_punct(';') {
+            fail .Abort { line: p.line(), msg: "rest element must be last".clone() }
+        }
+        return rn
+    }
+    let pat = p.pattern()?
+    if p.eat_punct('=') {
+        let d = p.expr_prec(0)?
+        return p.add(.PDefault(pat, d))
+    }
+    pat
+}
+
+// ---- functions and classes ----
+
+/// The plain name a parameter pattern binds, or "" for anything complex.
+fn c_name(p: P, pat: u64) -> str {
+    match p.nodes[pat].clone() {
+        .PIdent(s) => s,
+        .PDefault(inner, _) => c_name(p, inner),
+        .PRest(inner) => c_name(p, inner),
+        _ => "".clone()
+    }
+}
+
+/// Every name a pattern binds, for the duplicate-parameter check.
+fn c_names(p: P, pat: u64, mut out: Vec<str>) -> () {
+    match p.nodes[pat].clone() {
+        .PIdent(s) => out.push(s),
+        .PDefault(inner, _) => c_names(p, inner, mut out),
+        .PRest(inner) => c_names(p, inner, mut out),
+        .PArr(items) => {
+            let i: u64 = 0
+            while i < items.len() { c_names(p, items[i], mut out); i = i + 1 }
+        }
+        .PObj(items) => {
+            let i: u64 = 0
+            while i < items.len() {
+                if p.nodes[items[i]] is .PRest(_) { c_names(p, items[i], mut out); i = i + 1 }
+                else {
+                    if i + 1 < items.len() { c_names(p, items[i + 1], mut out) }
+                    i = i + 2
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// `(params) body` after the `function` keyword and name were handled.
+fn P.func_rest(mut p: P, move name: str, arrow: bool, flags: u64) -> u64 fails { JsErr } {
+    p.expect_punct('(')?
+    let params: Vec<u64> = []
+    let saw_rest = false
+    p.in_params = p.in_params + 1
+    while !p.is_punct(')') {
+        if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated parameter list".clone() } }
+        if saw_rest { fail .Abort { line: p.line(), msg: "rest parameter must be last".clone() } }
+        let pat = p.pattern_elem()?
+        // a default written as `name = expr`
+        if p.eat_punct('=') {
+            if p.nodes[pat] is .PRest(_) { fail .Abort { line: p.line(), msg: "rest parameter cannot have a default".clone() } }
+            let d = p.expr_prec(0)?
+            pat = p.add(.PDefault(pat, d))
+        }
+        if p.nodes[pat] is .PRest(_) { saw_rest = true }
+        // what the parameter calls itself, for the early-error checks
+        let pn = c_name(p, pat)
+        if p.strict && (pn == "arguments" || pn == "eval") {
+            fail .Abort { line: p.line(), msg: "invalid parameter name in strict mode".clone() }
+        }
+        if flags & 1 != 0 && pn == "yield" {
+            fail .Abort { line: p.line(), msg: "yield is not a parameter name in a generator".clone() }
+        }
+        if flags & 2 != 0 && pn == "await" {
+            fail .Abort { line: p.line(), msg: "await is not a parameter name in an async function".clone() }
+        }
+        params.push(pat)
+        if !p.eat_punct(',') { break }
+    }
+    p.expect_punct(')')?
+    p.in_params = p.in_params - 1
+    if !arrow && p.eat_punct(':') { fail .Abort { line: p.line(), msg: "type annotations are not supported".clone() } }
+    // no parameter name may appear twice, destructured or not; arrows and
+    // async functions reject duplicates even outside strict mode
+    if p.strict || arrow || (flags & 2 != 0) {
+        let all: Vec<str> = []
+        let i: u64 = 0
+        while i < params.len() {
+            c_names(p, params[i], mut all)
+            i = i + 1
+        }
+        let i2: u64 = 0
+        while i2 < all.len() {
+            let j: u64 = i2 + 1
+            while j < all.len() {
+                if all[j] == all[i2] { fail .Abort { line: p.line(), msg: "duplicate parameter name".clone() } }
+                j = j + 1
+            }
+            i2 = i2 + 1
+        }
+    }
+    // remember the parameters while the body parses, so a "use strict"
+    // directive inside can reject non-simple ones
+    p.param_mark = p.cur_params.len()
+    let i3: u64 = 0
+    while i3 < params.len() { p.cur_params.push(params[i3]); i3 = i3 + 1 }
+    // inside an async body, `await` is an operator; a "use strict" directive
+    // in the body scopes to this function
+    let saved_strict = p.strict
+    if flags & 2 != 0 { p.async_depth = p.async_depth + 1 }
+    let body = p.func_body()?
+    if flags & 2 != 0 { p.async_depth = p.async_depth - 1 }
+    p.strict = saved_strict
+    p.add(.EFun(body, params, name, arrow, flags))
+}
+
+fn P.func_body(mut p: P) -> u64 fails { JsErr } {
+    if p.is_punct('{') { return p.block()? }
+    fail .Abort { line: p.line(), msg: "expected a function body".clone() }
+}
+
+fn P.class_rest(mut p: P, move name: str, extends: u64) -> u64 fails { JsErr } {
+    p.expect_punct('{')?
+    // a class body is always strict code
+    let strict_saved = p.strict
+    p.strict = true
+    let methods: Vec<u64> = []
+    while !p.is_punct('}') {
+        p.tick_steps()?
+        if p.i >= p.toks.len() || p.tok_at() is .Eof { fail .Abort { line: p.line(), msg: "unterminated class".clone() } }
+        if p.eat_punct(';') { continue }
+        if p.is_punct('@') {
+            // decorators on members: parsed and dropped
+            while p.is_punct('@') {
+                p.advance()
+                let _ = p.expr_prec(0)?
+            }
+        }
+        // `static` is a modifier only when a method name follows; on its own
+        // it is a legal method name
+        let is_static = false
+        if p.is_kw("static") && p.is_punct_at(1, '{') {
+            // a static initialization block: parsed, never compiled yet
+            p.advance()
+            p.static_init_depth = p.static_init_depth + 1
+            let sbody = p.block()?
+            p.static_init_depth = p.static_init_depth - 1
+            methods.push(p.add(.EStaticBlock(sbody)))
+            continue
+        }
+        if p.is_kw("static") {
+            let nx = p.tok_ahead(1)
+            let name_follows = match nx {
+                .Ident(_) | .IdentEsc(_) => true,
+                .Str(_) => true,
+                .Num(_) => true,
+                _ => p.is_punct_at(1, '[') || p.is_punct_at(1, '*'),
+            }
+            if name_follows { is_static = true; p.advance() }
+        }
+        // `get`/`set` before a method name make an accessor
+        let acc_kind: u64 = 255
+        if p.is_kw("get") || p.is_kw("set") {
+            let n1 = p.peek_at(1)
+            let starts_name = match n1 { .Ident(_) | .IdentEsc(_) | .Str(_) | .Num(_) | .Punct('[') => true, _ => false }
+            if starts_name && !p.is_punct_at(1, ':') && !p.is_punct_at(1, '(') {
+                acc_kind = if p.is_kw("set") { 1 } else { 0 }
+                p.advance()
+            }
+        }
+        // generator and async modifiers, in either order
+        let extra: u64 = 0
+        loop {
+            let did = false
+            if p.is_punct('*') { p.advance(); extra = extra | 1; did = true }
+            if p.is_kw("async") {
+                let na = p.peek_at(1)
+                let name_after = match na { .Ident(_) | .IdentEsc(_) | .Str(_) | .Num(_) | .Punct('*') => true, _ => p.is_punct_at(1, '[') }
+                if name_after && !p.is_punct_at(1, '(') { p.advance(); extra = extra | 2; did = true }
+            }
+            if !did { break }
+        }
+        let comp_key = NONE
+        let mname = if p.is_punct('[') {
+            p.advance()
+            let kn = p.expr_seq()?
+            p.expect_punct(']')?
+            comp_key = kn
+            "".clone()
+        } else if p.tok_at() is .Str(s) {
+            let s2 = s.clone()
+            p.advance()
+            s2
+        } else if p.tok_at() is .Num(nv) {
+            // a numeric method name: `0(){}`
+            let nv2 = p.num_val(nv)?
+            p.advance()
+            js_num_str(nv2)
+        } else {
+            let mn = p.ident_name()
+            if mn is .None { fail .Abort { line: p.line(), msg: "expected a method name".clone() } }
+            let s3 = mn ?? "".clone()
+            p.advance()
+            s3
+        }
+        if p.is_punct('(') {
+            let f = p.func_rest(mname.clone(), false, extra)?
+            let kn = if comp_key != NONE { comp_key } else { p.add(.EStr(mname.clone())) }
+            if acc_kind != 255 {
+                // get/set wins over computed: `get [k]() {}` is an accessor
+                methods.push(p.add(.EAccessor(acc_kind, kn, f)))
+            } else if comp_key != NONE {
+                methods.push(p.add(.EComputed(kn, f)))
+            } else if is_static {
+                methods.push(p.add(.EStatic(f)))
+            } else {
+                methods.push(f)
+            }
+        } else if p.is_punct('=') {
+            // a class field: `x = init;`
+            p.advance()
+            let init = p.expr_seq()?
+            let kn = if comp_key != NONE { comp_key } else { p.add(.EStr(mname.clone())) }
+            methods.push(p.add(.EField(kn, init, if is_static { 1 } else { 0 })))
+            p.semi()?
+        } else if p.is_punct(';') || p.is_punct('}') || p.tok_at() is .Eof || p.line() != p.prev_line() {
+            // a field without an initialiser
+            let kn = if comp_key != NONE { comp_key } else { p.add(.EStr(mname.clone())) }
+            methods.push(p.add(.EField(kn, NONE, if is_static { 1 } else { 0 })))
+        } else {
+            fail .Abort { line: p.line(), msg: "expected a method body".clone() }
+        }
+    }
+    p.expect_punct('}')?
+    p.strict = strict_saved
+    p.add(.SClass(name, extends, methods))
+}
+
+// ---- expressions ----
+
+fn P.expr(mut p: P) -> u64 fails { JsErr } {
+    p.expr_prec(0)?
+}
+
+/// Whether an expression node may be an assignment target: names, members,
+/// and patterns whose leaves are all assignable.
+fn P.valid_target(p: P, id: u64, is_item: bool = false) -> bool {
+    let n = p.nodes[id].clone()
+    match n {
+        .EIdent(_) | .EMem(_, _) | .EIdx(_) | .EHole => true,
+        .ESuperMem(_) | .ESuperIdx(_) => true,
+        // a rest spread: its target decides
+        .ESpread(inner) => p.valid_target(inner, is_item),
+        // `a = b` inside a pattern slot is a default: its target decides.
+        // At the top level, `(a = b) = 1` is never a valid target.
+        .EAssign(0, l2, _) => is_item && p.valid_target(l2),
+        .EArr(items) => {
+            let rests: u64 = 0
+            let bad = false
+            let i: u64 = 0
+            while i < items.len() {
+                let inn = p.nodes[items[i]].clone()
+                if inn is .ESpread(_) {
+                    // one rest at most, and it must be the last element
+                    if i != items.len() - 1 { bad = true }
+                    if !p.valid_target(items[i], true) { bad = true }
+                } else { if !p.valid_target(items[i], true) { bad = true } }
+                i = i + 1
+            }
+            let _ = rests
+            !bad
+        }
+        .EObj(items) => {
+            let bad = false
+            let i: u64 = 0
+            while i < items.len() {
+                let inn = p.nodes[items[i]].clone()
+                if inn is .ESpread(_) {
+                    if i != items.len() - 1 { bad = true }
+                    if !p.valid_target(items[i], true) { bad = true }
+                    i = i + 1
+                } else {
+                    if i + 1 >= items.len() { bad = true }
+                    else { if !p.valid_target(items[i + 1], true) { bad = true }; i = i + 1 }
+                    i = i + 1
+                }
+            }
+            !bad
+        }
+        _ => false
+    }
+}
+
+fn P.expr_prec(mut p: P, min: u8) -> u64 fails { JsErr } {
+    p.tick_steps()?
+    let left = p.unary()?
+    loop {
+        // assignment: `=`, `+=`, ... (right associative, loosest)
+        if min <= 1 {
+            let asg = p.assign_op()
+            if asg != 255 {
+                if !p.valid_target(left) { fail .Abort { line: p.line(), msg: "invalid assignment target".clone() } }
+                // strict mode: eval and arguments are not assignable names
+                if p.strict && p.nodes[left] is .EIdent(ln2) && (ln2 == "eval" || ln2 == "arguments") {
+                    fail .Abort { line: p.line(), msg: "invalid assignment target".clone() }
+                }
+                // a compound assignment: `+=` is two tokens, `>>>=` four
+                let adv: u64 = if asg == 0 { 1 }
+                    else { if asg == 9 || asg == 10 || asg == 12 || asg == 13 || asg == 14 || asg == 15 { 3 }
+                    else { if asg == 11 { 4 } else { 2 } } }
+                let k: u64 = 0
+                while k < adv { p.advance(); k = k + 1 }
+                let right = p.expr_prec(1)?
+                left = p.add(.EAssign(asg, left, right))
+                continue
+            }
+        }
+        // conditional: a ? b : c (right associative, looser than binary ops)
+        if min <= 1 && p.is_punct('?') && !p.is_punct_at(1, '?') {
+            p.advance()
+            let mid = p.expr_prec(1)?
+            if !p.eat_punct(':') { fail .Abort { line: p.line(), msg: "expected ':' in conditional".clone() } }
+            let right = p.expr_prec(1)?
+            left = p.add(.ECond(left, mid, right))
+            continue
+        }
+        let op = p.binop()
+        if op.0 == 255 { break }
+        if op.1 < min { break }
+        let (code, prec, right, len) = op
+        for _ in 0..len { p.advance() }
+        let next_min = if right { prec } else { prec + 1 }
+        let rv = p.expr_prec(next_min)?
+        left = p.add(.EBin(code, left, rv))
+    }
+    left
+}
+
+/// An expression with commas: the sequence operator, looser than assignment.
+fn P.expr_seq(mut p: P) -> u64 fails { JsErr } {
+    let left = p.expr_prec(0)?
+    while p.is_punct(',') {
+        p.advance()
+        let right = p.expr_prec(0)?
+        left = p.add(.ESeq(left, right))
+    }
+    left
+}
+
+/// The assignment code at the cursor, or 255 when there is none.
+fn P.assign_op(p: P) -> u8 {
+    let c = if p.i < p.toks.len() { match p.tok_at() { .Punct(cc) => cc, _ => 0 } } else { 0 }
+    if c == 0 { return 255 }
+    if c == '=' && !p.is_punct_at(1, '=') { return 0 }
+    if p.is_punct_at(1, '=') {
+        // one character and then =: assignment; == and != are comparisons
+        if c == '+' { return 1 }
+        if c == '-' { return 2 }
+        if c == '*' { return 3 }
+        if c == '/' { return 4 }
+        if c == '%' { return 5 }
+        if c == '&' { return 6 }
+        if c == '|' { return 7 }
+        if c == '^' { return 8 }
+        return 255
+    }
+    if c == '<' && p.is_punct_at(1, '<') && p.is_punct_at(2, '=') { return 9 }
+    if c == '>' && p.is_punct_at(1, '>') && p.is_punct_at(2, '>') && p.is_punct_at(3, '=') { return 11 }
+    if c == '>' && p.is_punct_at(1, '>') && p.is_punct_at(2, '=') { return 10 }
+    if c == '*' && p.is_punct_at(1, '*') && p.is_punct_at(2, '=') { return 12 }
+    if c == '|' && p.is_punct_at(1, '|') && p.is_punct_at(2, '=') { return 13 }
+    if c == '&' && p.is_punct_at(1, '&') && p.is_punct_at(2, '=') { return 14 }
+    if c == '?' && p.is_punct_at(1, '?') && p.is_punct_at(2, '=') { return 15 }
+    255
+}
+
+/// (code, precedence, right-associative, token length) of the binary operator
+/// at the cursor, or (255, 0, false, 0) when there is none.
+fn P.binop(p: P) -> (u8, u8, bool, u64) {
+    if p.is_kw("instanceof") { return (24, 8, false, 1) }
+    if p.is_kw("in") {
+        // inside a for head `in` belongs to the loop syntax
+        if p.no_in { return (255, 0, false, 0) }
+        return (23, 8, false, 1)
+    }
+    let c = if p.i < p.toks.len() { match p.tok_at() { .Punct(c) => c, _ => 0 } } else { 0 }
+    if c == 0 { return (255, 0, false, 0) }
+    // three-byte operators
+    if c == '=' && p.is_punct_at(1, '=') && p.is_punct_at(2, '=') { return (8, 7, false, 3) }
+    if c == '!' && p.is_punct_at(1, '=') && p.is_punct_at(2, '=') { return (9, 7, false, 3) }
+    if c == '>' && p.is_punct_at(1, '>') && p.is_punct_at(2, '>') { return (19, 9, false, 3) }
+    // two-byte operators
+    if c == '=' && p.is_punct_at(1, '=') { return (6, 7, false, 2) }
+    if c == '!' && p.is_punct_at(1, '=') { return (7, 7, false, 2) }
+    if c == '<' && p.is_punct_at(1, '=') { return (11, 8, false, 2) }
+    if c == '>' && p.is_punct_at(1, '=') { return (13, 8, false, 2) }
+    if c == '<' && p.is_punct_at(1, '<') { return (17, 9, false, 2) }
+    if c == '>' && p.is_punct_at(1, '>') { return (18, 9, false, 2) }
+    if c == '&' && p.is_punct_at(1, '&') { return (20, 3, false, 2) }
+    if c == '|' && p.is_punct_at(1, '|') { return (21, 2, false, 2) }
+    if c == '?' && p.is_punct_at(1, '?') { return (22, 1, true, 2) }
+    if c == '*' && p.is_punct_at(1, '*') { return (25, 12, true, 2) }
+    // single-byte operators
+    if c == '+' { return (1, 10, false, 1) }
+    if c == '-' { return (2, 10, false, 1) }
+    if c == '*' { return (3, 11, false, 1) }
+    if c == '/' { return (4, 11, false, 1) }
+    if c == '%' { return (5, 11, false, 1) }
+    if c == '<' { return (10, 8, false, 1) }
+    if c == '>' { return (12, 8, false, 1) }
+    if c == '&' { return (30, 6, false, 1) }
+    if c == '|' { return (31, 4, false, 1) }
+    if c == '^' { return (32, 5, false, 1) }
+    (255, 0, false, 0)
+}
+
+/// True when the token at `off` can start a value: the await split uses it.
+fn P.val_start_at(p: P, off: u64) -> bool {
+    let j = p.i + off
+    if j >= p.toks.len() { return false }
+    match p.toks[j] {
+        .Ident(_) | .IdentEsc(_) | .Str(_) | .Num(_) | .Tmpl(_) => true,
+        .Punct(c) => c == '(' || c == '[' || c == '{' || c == '!',
+        _ => false
+    }
+}
+
+fn P.unary(mut p: P) -> u64 fails { JsErr } {
+    // the depth counter lives here: every atom path and every prefix chain
+    // (`----x` recurses through unary alone) passes through this one door
+    p.depth = p.depth + 1
+    if p.depth > MAX_PARSE_DEPTH { fail .Abort { line: p.line(), msg: "too deeply nested code".clone() } }
+    let ur = p.unary_body()?
+    p.depth = p.depth - 1
+    ur
+}
+
+fn P.unary_body(mut p: P) -> u64 fails { JsErr } {
+    // await: an operator inside async code; elsewhere it is a plain name
+    if p.is_kw("await") && p.in_params > 0 {
+        fail .Abort { line: p.line(), msg: "await is not allowed in a parameter list".clone() }
+    }
+    if p.is_kw("await") && (p.async_depth > 0 || (p.static_init_depth == 0 && p.val_start_at(1))) {
+        p.advance()
+        let op = p.unary()?
+        return p.add(.EAwait(op))
+    }
+    // arrow with a single bare parameter: `x => ...`
+    let n = p.ident_name()
+    if n is .Some(_) && p.is_punct_at(1, '=') && p.is_punct_at(2, '>') {
+        let name = n ?? "".clone()
+        p.advance()
+        p.advance()
+        p.advance()
+        let pat = p.add(.PIdent(name))
+        let body = p.arrow_body()?
+        return p.add(.EFun(body, v1(pat), "".clone(), true, 0))
+    }
+    if p.tok_at() is .Inc { p.advance(); let v = p.unary()?; return p.add(.EPre(0, v)) }
+    if p.tok_at() is .Dec { p.advance(); let v = p.unary()?; return p.add(.EPre(1, v)) }
+    if p.is_punct('!') { p.advance(); let v = p.unary()?; return p.add(.EUn(0, v)) }
+    if p.is_punct('-') { p.advance(); let v = p.unary()?; return p.add(.EUn(1, v)) }
+    if p.is_punct('+') { p.advance(); let v = p.unary()?; return p.add(.EUn(2, v)) }
+    if p.is_punct('~') { p.advance(); let v = p.unary()?; return p.add(.EUn(3, v)) }
+    if p.is_kw("typeof") { p.advance(); let v = p.unary()?; return p.add(.EUn(4, v)) }
+    if p.is_kw("void") { p.advance(); let v = p.unary()?; return p.add(.EUn(5, v)) }
+    if p.is_kw("delete") { p.advance(); let v = p.unary()?; return p.add(.EUn(6, v)) }
+    if p.is_kw("new") { let e = p.new_expr()?; return p.postfix_of(e)? }
+    if p.is_kw("super") {
+        // `super` parses anywhere a primary can start; the compiler decides
+        let e = p.super_expr()?
+        return p.postfix_of(e)?
+    }
+    p.postfix()?
+}
+
+/// `super.m(...)`, `super(...)`, `super.m` or `super[e]`.
+fn P.super_expr(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    if p.eat_punct('.') {
+        let key = p.prop_name()?
+        if p.is_punct('(') {
+            let args: Vec<u64> = []
+            p.call_args(mut args)?
+            return p.add(.ESuperCall(key, args))
+        }
+        return p.add(.ESuperMem(key))
+    }
+    if p.is_punct('[') {
+        p.advance()
+        let idx = p.expr_prec(0)?
+        p.expect_punct(']')?
+        if p.is_punct('(') {
+            let args: Vec<u64> = []
+            p.call_args(mut args)?
+            // super[e](...): look the name up, then call it as a method
+            let callee = p.add(.ESuperIdx(idx))
+            return p.add(.ECall(callee, args))
+        } else {
+            return p.add(.ESuperIdx(idx))
+        }
+    }
+    if p.is_punct('(') {
+        if p.static_init_depth > 0 {
+            fail .Abort { line: p.line(), msg: "super() is not allowed in a static block".clone() }
+        }
+        let args: Vec<u64> = []
+        p.call_args(mut args)?
+        return p.add(.ESuperC(args))
+    }
+    p.bad("unexpected token after 'super'")?
+}
+
+fn P.new_expr(mut p: P) -> u64 fails { JsErr } {
+    p.advance()
+    if p.is_punct('.') && p.is_kw_at(1, "target") {
+        p.advance()
+        p.advance()
+        return p.add(.ENewTarget)
+    }
+    // the callee: a member expression without calls
+    let callee = p.primary()?
+    loop {
+        if p.is_punct('.') {
+            p.advance()
+            let key = p.prop_name()?
+            callee = p.add(.EMem(callee, key))
+        } else if p.is_punct('[') {
+            p.advance()
+            let idx = p.expr_prec(0)?
+            p.expect_punct(']')?
+            callee = p.add(.EIdx(callee, idx))
+        } else { break }
+    }
+    let args: Vec<u64> = []
+    if p.is_punct('(') { p.call_args(mut args)? }
+    p.add(.ENew(callee, args))
+}
+
+/// A property name after `.`: any identifier or keyword will do.
+fn P.prop_name(mut p: P) -> u64 fails { JsErr } {
+    let n = p.ident_name()
+    if n is .Some(_) {
+        let nm = n ?? "".clone()
+        p.advance()
+        return p.add(.EStr(nm))
+    }
+    if p.tok_at() is .Num(v) {
+        let v2 = p.num_val(v)?
+        p.advance()
+        return p.add(.EStr(js_num_str(v2)))
+    }
+    fail .Abort { line: p.line(), msg: "expected a property name".clone() }
+}
+
+fn P.postfix(mut p: P) -> u64 fails { JsErr } {
+    let e = p.primary()?
+    p.postfix_of(e)?
+}
+
+/// The postfix loop over an already-parsed expression (`new A().m()` and friends).
+fn P.postfix_of(mut p: P, e0: u64) -> u64 fails { JsErr } {
+    let e: u64 = e0
+    loop {
+        if p.is_punct('.') {
+            p.advance()
+            let key = p.prop_name()?
+            e = p.add(.EMem(e, key))
+        } else if p.is_punct('[') {
+            p.advance()
+            let idx = p.expr_seq()?
+            p.expect_punct(']')?
+            e = p.add(.EIdx(e, idx))
+        } else if p.is_punct('(') {
+            let args: Vec<u64> = []
+            p.call_args(mut args)?
+            e = p.add(.ECall(e, args))
+        } else if p.is_punct('?') && p.is_punct_at(1, '.') {
+            p.advance()
+            p.advance()
+            if p.is_punct('(') {
+                let args: Vec<u64> = []
+                p.call_args(mut args)?
+                e = p.add(.EOptCall(e, args))
+            } else if p.is_punct('[') {
+                p.advance()
+                let idx = p.expr_seq()?
+                p.expect_punct(']')?
+                e = p.add(.EOptIdx(e, idx))
+            } else {
+                let key = p.prop_name()?
+                e = p.add(.EOptMem(e, key))
+            }
+        } else if p.tok_at() is .Tmpl(_) {
+            // a tagged template: tag`text`
+            let t = p.tok_at()
+            if t is .Tmpl(segs2) {
+                p.advance()
+                // String.raw`...`: the tag receives the raw text itself
+                let en = p.nodes[e].clone()
+                let is_raw = match en {
+                    .EMem(rcv, key) => match p.nodes[rcv] {
+                        .EIdent(rn) => rn == "String" && match p.nodes[key] { .EStr(ks) => ks == "raw", _ => false },
+                        _ => false
+                    },
+                    _ => false
+                }
+                let tn = if is_raw { p.add(.EStr(segs_raw(segs2.clone()))) } else { p.tmpl_node(segs2)? }
+                let args: Vec<u64> = [tn]
+                e = p.add(.ECall(e, args))
+            }
+        } else if (p.tok_at() is .Inc) || (p.tok_at() is .Dec) {
+            // postfix update, but not across a line break
+            if p.line() != p.prev_line() { break }
+            let code = if p.tok_at() is .Inc { 0 } else { 1 }
+            p.advance()
+            e = p.add(.EPost(code, e))
+        } else { break }
+    }
+    e
+}
+
+fn P.call_args(mut p: P, mut args: Vec<u64>) -> () fails { JsErr } {
+    p.expect_punct('(')?
+    while !p.is_punct(')') {
+        if p.i >= p.toks.len() { let _: () = p.bad("unterminated argument list")? }
+        if p.is_punct('.') && p.is_punct_at(1, '.') && p.is_punct_at(2, '.') {
+            p.advance()
+            p.advance()
+            p.advance()
+            let v = p.expr_prec(0)?
+            args.push(p.add(.ESpread(v)))
+        } else {
+            let v = p.expr_prec(0)?
+            args.push(v)
+        }
+        if !p.eat_punct(',') { break }
+    }
+    p.expect_punct(')')?
+}
+
+fn P.primary(mut p: P) -> u64 fails { JsErr } {
+    if p.tok_at() is .Num(v) { let v2 = p.num_val(v)?; p.advance(); return p.add(.ENum(v2)) }
+    if p.tok_at() is .Str(s) { let s2 = s.clone(); p.advance(); return p.add(.EStr(s2)) }
+    if p.tok_at() is .Tmpl(segs) {
+        let segs2 = segs.clone()
+        p.advance()
+        return p.tmpl_node(segs2)?
+    }
+    if p.tok_at() is .Re(b, f) {
+        let b2 = b.clone()
+        let f2 = f.clone()
+        p.advance()
+        // a regex literal is a call to the RegExp constructor
+        let src = p.add(.EStr(b2))
+        let fl = p.add(.EStr(f2))
+        let re_obj = p.add(.EIdent("RegExp".clone()))
+        let args: Vec<u64> = []
+        args.push(src)
+        args.push(fl)
+        return p.add(.ECall(re_obj, args))
+    }
+    let n = p.ident_name()
+    if n is .Some(_) {
+        let name2 = n ?? "".clone()
+        p.advance()
+        // a private name in expression position is a brand check: `#x in obj`
+        // yields the name as the key, never a variable read
+        if name2.len() > 0 && name2.byte(0) == '#' && p.is_kw("in") {
+            return p.add(.EStr(name2))
+        }
+        if name2 == "true" { return p.add(.EBool(true)) }
+        if name2 == "false" { return p.add(.EBool(false)) }
+        if name2 == "null" { return p.add(.ENull) }
+        if name2 == "undefined" { return p.add(.EUndefined) }
+        if name2 == "this" { return p.add(.EThis) }
+        if name2 == "import" {
+            // a bare `import` is only a dynamic import or `import.meta`
+            if !(p.is_punct('(') || p.is_punct('.')) {
+                fail .Abort { line: p.line(), msg: "unexpected import".clone() }
+            }
+        }
+        if name2 == "function" { return p.func_expr(0)? }
+        if name2 == "class" { return p.class_expr()? }
+        if name2 == "yield" {
+            // yield [star] [expression]: parsed everywhere, runs only in generators
+            if p.is_punct('*') { p.advance() }
+            let nx = p.tok_at()
+            // a line break ends a bare yield: `yield [no LineTerminator here]`
+            let nx_newline = p.line() != p.prev_line()
+            let has_arg = if nx_newline { false } else {
+                match nx {
+                    .Eof => false,
+                    .Punct(c) => !(c == ';' || c == ')' || c == ']' || c == '}' || c == ',' || c == ':' || c == '='),
+                    _ => true,
+                }
+            }
+            let arg = if has_arg { p.expr_prec(0)? } else { NONE }
+            return p.add(.EYield(arg))
+        }
+        if name2 == "async" {
+            if p.is_kw("function") {
+                p.advance()
+                return p.func_expr(2)?
+            }
+            if p.is_punct('(') && p.scans_to_arrow() {
+                p.advance()
+                let params: Vec<u64> = []
+                while !p.is_punct(')') {
+                    if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated parameter list".clone() } }
+                    let pat = p.pattern_elem()?
+                    params.push(pat)
+                    if !p.eat_punct(',') { break }
+                }
+                p.expect_punct(')')?
+                let alln2: Vec<str> = []
+                let ai2: u64 = 0
+                while ai2 < params.len() { c_names(p, params[ai2], mut alln2); ai2 = ai2 + 1 }
+                let bj2: u64 = 0
+                while bj2 < alln2.len() {
+                    let cj2 = bj2 + 1
+                    while cj2 < alln2.len() {
+                        if alln2[cj2] == alln2[bj2] { fail .Abort { line: p.line(), msg: "duplicate parameter name".clone() } }
+                        cj2 = cj2 + 1
+                    }
+                    bj2 = bj2 + 1
+                }
+                p.param_mark = p.cur_params.len()
+                let dk2: u64 = 0
+                while dk2 < params.len() { p.cur_params.push(params[dk2]); dk2 = dk2 + 1 }
+                if !(p.is_punct('=') && p.is_punct_at(1, '>')) { fail .Abort { line: p.line(), msg: "expected '=>'".clone() } }
+                p.advance()
+                p.advance()
+                p.async_depth = p.async_depth + 1
+                let body = p.arrow_body()?
+                p.async_depth = p.async_depth - 1
+                return p.add(.EFun(body, params, "".clone(), true, 2))
+            }
+            if p.tok_at() is .Ident(an) && p.is_punct_at(1, '=') && p.is_punct_at(2, '>') {
+                let aname = an.clone()
+                p.advance()
+                p.advance()
+                p.advance()
+                let pat = p.add(.PIdent(aname))
+                p.async_depth = p.async_depth + 1
+                let body = p.arrow_body()?
+                p.async_depth = p.async_depth - 1
+                return p.add(.EFun(body, v1(pat), "".clone(), true, 2))
+            }
+            return p.add(.EIdent(name2))
+        }
+        return p.add(.EIdent(name2))
+    }
+    if p.is_punct('(') {
+        // either a parenthesised expression or an arrow's parameter list
+        if p.scans_to_arrow() {
+            p.advance()
+            let params: Vec<u64> = []
+            while !p.is_punct(')') {
+                if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated parameter list".clone() } }
+                let pat = p.pattern_elem()?
+                params.push(pat)
+                if !p.eat_punct(',') { break }
+            }
+            p.expect_punct(')')?
+            // arrows reject duplicates and remember their params for the
+            // "use strict" directive check
+            let alln: Vec<str> = []
+            let ai: u64 = 0
+            while ai < params.len() { c_names(p, params[ai], mut alln); ai = ai + 1 }
+            let bj: u64 = 0
+            while bj < alln.len() {
+                let cj = bj + 1
+                while cj < alln.len() {
+                    if alln[cj] == alln[bj] { fail .Abort { line: p.line(), msg: "duplicate parameter name".clone() } }
+                    cj = cj + 1
+                }
+                bj = bj + 1
+            }
+            p.param_mark = p.cur_params.len()
+            let dk: u64 = 0
+            while dk < params.len() { p.cur_params.push(params[dk]); dk = dk + 1 }
+            if !(p.is_punct('=') && p.is_punct_at(1, '>')) { fail .Abort { line: p.line(), msg: "expected '=>'".clone() } }
+            p.advance()
+            p.advance()
+            let body = p.arrow_body()?
+            return p.add(.EFun(body, params, "".clone(), true, 0))
+        }
+        p.advance()
+        // one group per recursion level: collapsing a run of `(` is only
+        // safe when they are one group, and ((a>0.1)+-(0)) is two, so the
+        // depth cap - not a collapse - is what keeps a hostile run of
+        // parentheses off the 256 KiB kernel stack
+        let left = p.expr_prec(0)?
+        while p.is_punct(',') {
+            p.advance()
+            let right = p.expr_prec(0)?
+            left = p.add(.ESeq(left, right))
+        }
+        p.expect_punct(')')?
+        return left
+    }
+    if p.is_punct('[') {
+        p.advance()
+        let items: Vec<u64> = []
+        while !p.is_punct(']') {
+            if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated array".clone() } }
+            if p.is_punct('.') && p.is_punct_at(1, '.') && p.is_punct_at(2, '.') {
+                p.advance()
+                p.advance()
+                p.advance()
+                let v = p.expr_prec(0)?
+                items.push(p.add(.ESpread(v)))
+            } else if p.is_punct(',') {
+                // an elision: a hole between commas
+                items.push(p.add(.EHole))
+            } else {
+                let v = p.expr_prec(0)?
+                items.push(v)
+            }
+            if !p.eat_punct(',') { break }
+        }
+        p.expect_punct(']')?
+        return p.add(.EArr(items))
+    }
+    if p.is_punct('{') { return p.obj_lit()? }
+    let n2: u64 = p.bad("unexpected token")?
+    n2
+}
+
+fn P.func_expr(mut p: P, flags: u64) -> u64 fails { JsErr } {
+    // primary already stepped past the `function` keyword
+    let fl = flags | (if p.is_punct('*') { p.advance(); 1 } else { 0 })
+    let n = p.ident_name()
+    let name = if n is .Some(_) { let s = n ?? "".clone(); p.advance(); s } else { "".clone() }
+    p.func_rest(name, false, fl)?
+}
+
+fn P.class_expr(mut p: P) -> u64 fails { JsErr } {
+    // primary already stepped past the `class` keyword
+    let n = p.ident_name()
+    // `extends` after a bare `class` is the clause, not the name
+    let name: str = n ?? "".clone()
+    if name.len() > 0 && name != "extends" {
+        if !p.class_name_ok(name.clone()) {
+            fail .Abort { line: p.line(), msg: "invalid class name".clone() }
+        }
+        p.advance()
+    }
+    let extends = if p.eat_kw("extends") { p.expr_prec(0)? } else { NONE }
+    p.class_rest(name, extends)?
+}
+
+fn P.arrow_body(mut p: P) -> u64 fails { JsErr } {
+    let saved_strict = p.strict
+    let r = if p.is_punct('{') { p.block()? } else { p.expr_prec(0)? }
+    p.strict = saved_strict
+    r
+}
+
+/// True when the `(` at the cursor opens an arrow's parameter list: a balanced
+/// `(...)` followed by `=>`.
+fn P.scans_to_arrow(p: P) -> bool {
+    if !p.is_punct('(') { return false }
+    // the matching `)` comes from the precomputed map: no rescan
+    let j = p.closes[p.i]
+    if j == NO_CLOSE { return false }
+    j + 1 < p.toks.len() && p.toks[j + 1] is .Punct('=') && j + 2 < p.toks.len() && p.toks[j + 2] is .Punct('>')
+}
+
+/// One property key: [expr], string, number or identifier.
+fn P.obj_key(mut p: P) -> u64 fails { JsErr } {
+    if p.is_punct('[') {
+        p.advance()
+        let k = p.expr_prec(0)?
+        p.expect_punct(']')?
+        return k
+    }
+    if p.tok_at() is .Str(s2) {
+        let s3 = s2.clone()
+        p.advance()
+        return p.add(.EStr(s3))
+    }
+    if p.tok_at() is .Num(v) {
+        let v2 = p.num_val(v)?
+        p.advance()
+        return p.add(.EStr(js_num_str(v2)))
+    }
+    let kn = p.ident_name()
+    if kn is .None { fail .Abort { line: p.line(), msg: "expected a property name".clone() } }
+    let n2 = kn ?? "".clone()
+    p.advance()
+    p.add(.EStr(n2))
+}
+
+fn P.obj_lit(mut p: P) -> u64 fails { JsErr } {
+    p.expect_punct('{')?
+    let members: Vec<u64> = []
+    while !p.is_punct('}') {
+        if p.i >= p.toks.len() { fail .Abort { line: p.line(), msg: "unterminated object".clone() } }
+        if p.is_punct('.') && p.is_punct_at(1, '.') && p.is_punct_at(2, '.') {
+            p.advance()
+            p.advance()
+            p.advance()
+            let v = p.expr_prec(0)?
+            members.push(p.add(.ESpread(v)))
+            if !p.eat_punct(',') { break }
+            continue
+        }
+        let oflags: u64 = 0
+        // method shorthand: `*`, `async` in either order
+        loop {
+            let did = false
+            if p.is_punct('*') { p.advance(); oflags = oflags | 1; did = true }
+            if p.is_kw("async") {
+                let na = p.peek_at(1)
+                let name_after = match na { .Ident(_) | .IdentEsc(_) | .Str(_) | .Num(_) | .Punct('*') => true, _ => false }
+                if name_after && !p.is_punct_at(1, '(') { p.advance(); oflags = oflags | 2; did = true }
+            }
+            if !did { break }
+        }
+        if p.is_kw("get") || p.is_kw("set") {
+            let n1 = p.peek_at(1)
+            let starts_name = match n1 { .Ident(_) | .IdentEsc(_) | .Str(_) | .Num(_) | .Punct('[') => true, _ => false }
+            if starts_name && !p.is_punct_at(1, ':') {
+                // an accessor: `get x() {...}` / `set x(v) {...}`
+                let kind: u64 = if p.is_kw("set") { 1 } else { 0 }
+                p.advance()
+                let akey = p.obj_key()?
+                let f = p.func_rest("".clone(), false, oflags)?
+                members.push(p.add(.EAccessor(kind, akey, f)))
+                if !p.eat_punct(',') { break }
+                continue
+            }
+        }
+        let key = p.obj_key()?
+        if p.eat_punct(':') {
+            if oflags != 0 { fail .Abort { line: p.line(), msg: "a starred or async shorthand needs a method body".clone() } }
+            let v = p.expr_prec(0)?
+            members.push(key)
+            members.push(v)
+        } else if p.is_punct('(') {
+            // method shorthand
+            let mname = if p.nodes[key] is .EStr(s) { s.clone() } else { "".clone() }
+            let f = p.func_rest(mname, false, oflags)?
+            members.push(key)
+            members.push(f)
+        } else {
+            if oflags != 0 { fail .Abort { line: p.line(), msg: "a starred or async shorthand needs a method body".clone() } }
+            // shorthand { x }: the key node holds the name
+            let mname = if p.nodes[key] is .EStr(s) { s.clone() } else { "".clone() }
+            members.push(key)
+            members.push(p.add(.EIdent(mname)))
+        }
+        if !p.eat_punct(',') { break }
+    }
+    p.expect_punct('}')?
+    p.add(.EObj(members))
+}
+
+/// Builds the node for a template literal from its lexed pieces. The `${ }`
+/// parts are lexed as their own token stream, so they are parsed with the
+/// main parser parked on that stream.
+fn P.tmpl_node(mut p: P, segs: Vec<TSeg>) -> u64 fails { JsErr } {
+    let parts: Vec<u64> = []
+    for seg in segs {
+        match seg {
+            TSeg.TLit(s) => parts.push(p.add(.EStr(s.clone()))),
+            TSeg.TExpr(toks) => {
+                let ln = p.line()
+                let saved_toks = p.toks.clone()
+                let saved_lines = p.lines.clone()
+                let saved_i = p.i
+                p.toks = toks.clone()
+                let ls: Vec<u64> = []
+                ls.push(ln)
+                p.lines = ls
+                p.i = 0
+                let e = p.expr_prec(0)?
+                if p.i < p.toks.len() {
+                    if p.tok_at() is .Eof {
+                        // the end of the substitution
+                    } else { fail .Abort { line: p.line(), msg: "bad template expression".clone() } }
+                }
+                p.toks = saved_toks.clone()
+                p.lines = saved_lines.clone()
+                p.i = saved_i
+                parts.push(e)
+            }
+        }
+    }
+    p.add(.ETmpl(parts))
+}

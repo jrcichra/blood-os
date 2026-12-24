@@ -35,6 +35,7 @@ net="-netdev user,id=net0 -device e1000,netdev=net0"
 n=$(grep -c '^[[:space:]]*screendump[[:space:]]*$' "$script")
 feed() {
     shots=0
+    g2=0.15
     {
         sleep 2
         while IFS= read -r l; do
@@ -51,7 +52,12 @@ feed() {
                     sleep 0.3
                     ;;
                 ''|'#'*) ;;
-                *) printf '%s\n' "$l"; sleep 0.15 ;;
+                gap*)
+                    # A line of its own that changes the gap after a command.
+                    g2=${l#gap}
+                    g2=${g2# }
+                    ;;
+                *) printf '%s\n' "$l"; sleep ${g2:-0.15} ;;
             esac
         done < "$script"
         # A quit sent right behind a big screendump can be swallowed, so leave the

@@ -189,6 +189,8 @@ pub struct Opts {
     drop_first: bool,
     /// True for a page that has no doctype.
     quirks: bool = false,
+    /// True when the page's scripts stand off: a noscript shows its content.
+    js_off: bool = false,
 }
 
 /// The element rect of a laid out element, for the window's measurements and
@@ -230,6 +232,8 @@ priv struct Ctx {
     /// True for a page without a doctype, which browsers lay out as the oldest
     /// ones did.
     quirks: bool = false,
+    /// True when the page's scripts stand off: a noscript shows its content.
+    js_off: bool = false,
     drop_first: bool,
     saw_anchor: bool = false,
     /// True when the page brings a style of its own. A page with none gets a
@@ -313,6 +317,7 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         sheet: bloodos.css.Sheet.new(),
         budget: bloodos.css.DEFAULT_BUDGET,
         drop_first: o.drop_first,
+        js_off: o.js_off,
         quirks: o.quirks,
     }
     let hrefs: Vec<str> = Vec.new()
@@ -332,6 +337,18 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
     size(mut ctx, 0, w, w, -1, 0, 0, 0)
     out_of_flow(mut ctx)
     emit(mut ctx)
+    // The geometry and the cascade, stood for the page side: every box that
+    // stands for a node, and the computed style the cascade gave it.
+    let geo: Vec<bloodos.html.GeoRec> = Vec.new()
+    let cstyle: Vec<(u64, str)> = Vec.new()
+    for bi in 0..ctx.boxes.len() {
+        let n = ctx.boxes[bi].node
+        if n == NO_NODE { continue }
+        geo.push(bloodos.html.GeoRec { node: n, x: ctx.boxes[bi].x, y: ctx.boxes[bi].y, w: ctx.boxes[bi].w, h: ctx.boxes[bi].h })
+        let cx = ctx.boxes[bi].cx
+        let cs = if cx > 0 && cx < ctx.comps.len() { cstyle_of(ctx.comps[cx]) } else { "".clone() }
+        cstyle.push((n, cs))
+    }
     let nsty: Vec<(u64, u64)> = Vec.new()
     for i in 0..ctx.styles.len() { nsty.push((i, ctx.styles[i])) }
     let page = bloodos.html.Page {
@@ -358,11 +375,77 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         page_bg: ctx.page_bg,
         sheets: hrefs,
         height: ctx.height,
+        geo: geo,
+        cstyle: cstyle,
     }
     (page, ctx.erecs)
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// A colour as a page writes it: "#rrggbb".
+priv fn hex6(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("#")
+    for sh in [16u32, 8u32, 0u32] {
+        let b = ((c >> sh) & 0xFF)
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 0xF).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// A margin in pixels: "auto" when the page set none of its own.
+priv fn pxs(v: i64) -> str {
+    if v == bloodos.css.UNSET { return "auto" }
+    "${v}px"
+}
+
+/// The computed style of a box, as a string of properties for getComputedStyle:
+/// the cascade's result, not only what the element's own style attribute said.
+priv fn cstyle_of(c: bloodos.css.Computed) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("color:")
+    out.push_str(hex6(c.color))
+    out.push_str(";background-color:")
+    out.push_str(hex6(c.bg))
+    out.push_str(";font-size:")
+    out.push_str("${c.font_px}px")
+    out.push_str(";display:")
+    out.push_str(match c.display {
+        1 => "none",
+        2 => "block",
+        3 => "inline",
+        4 => "inline-block",
+        5 => "flex",
+        6 => "grid",
+        _ => "block",
+    })
+    out.push_str(";margin-top:")
+    out.push_str(pxs(c.mt))
+    out.push_str(";margin-right:")
+    out.push_str(pxs(c.mr))
+    out.push_str(";margin-bottom:")
+    out.push_str(pxs(c.mb))
+    out.push_str(";margin-left:")
+    out.push_str(pxs(c.ml))
+    out.push_str(";padding-top:")
+    out.push_str("${c.pt_}px")
+    out.push_str(";padding-right:")
+    out.push_str("${c.pr}px")
+    out.push_str(";padding-bottom:")
+    out.push_str("${c.pb}px")
+    out.push_str(";padding-left:")
+    out.push_str("${c.pl}px")
+    out.push_str(";border-width:")
+    out.push_str("${c.border_w}px")
+    out.push_str(";width:")
+    out.push_str("${c.width}px")
+    out.push_str(";height:")
+    out.push_str("${c.height}px")
+    out.to_str() ?? ""
+}
 
 /// True when `c` is ASCII white space.
 priv fn is_ws(c: u8) -> bool {
@@ -381,8 +464,14 @@ priv fn tag_block(name: str) -> bool {
 }
 
 /// True when the element's content is skipped: head and its friends.
-priv fn tag_skip(name: str) -> bool {
-    match name { "script" | "noscript" | "template" | "head" | "title" | "meta" | "link" | "base" | "style" => true, _ => false }
+priv fn tag_skip(name: str, js_off: bool) -> bool {
+    match name {
+        "script" | "template" | "head" | "title" | "meta" | "link" | "base" | "style" => true,
+        // With the scripts off the page's text stands in a noscript, as in a
+        // browser that never runs JavaScript.
+        "noscript" => !js_off,
+        _ => false
+    }
 }
 
 /// True when the tag is a heading, and which level it is.
@@ -453,7 +542,7 @@ priv fn sheet_text(ctx: Ctx, mut hrefs: Vec<str>) -> str {
         }
         // head and title are skipped for layout, but the sheets and links
         // inside them are exactly what this walk is after.
-        if tag_skip(tag) && tag != "title" && tag != "head" { continue }
+        if tag_skip(tag, ctx.js_off) && tag != "title" && tag != "head" { continue }
         // The stack is last in, first out: push the children back to front so
         // the walk visits them in document order, which is the sheet's order.
         let nc = bloodos.dom.Doc.child_count(ctx.doc, cur)
@@ -1378,7 +1467,7 @@ priv fn build_one(mut ctx: Ctx, node: u64, p: u64, depth: u64) {
         return
     }
     let tag = bloodos.dom.Doc.tag_of(ctx.doc, node)
-    if tag_skip(tag) || tag == "col" || tag == "colgroup" { return }
+    if tag_skip(tag, ctx.js_off) || tag == "col" || tag == "colgroup" { return }
     if tag == "wbr" {
         // A word-break opportunity: nothing shown, but a place a line may
         // break. With no face there is nothing to mark, and the break stands.

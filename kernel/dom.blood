@@ -52,12 +52,18 @@ pub struct Doc {
     nodes: Vec<Node>,
     quirks: bool,
     free: Vec<u64> = Vec.new(),
+    /// The bytes the nodes of this document stand charged: a node with its
+    /// tables, a text with its letters. The page's budget counts this, so a
+    /// page that grows without end stands ended before the machine's heap
+    /// stands out of room.
+    bytes: u64 = 0,
 }
 
 /// An empty document with its root.
 pub fn Doc.new() -> Doc {
     let d = Doc { nodes: Vec.new(), quirks: true }
     d.nodes.push(Node { kind: ELEMENT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
+    d.bytes = d.bytes + 96
     d
 }
 
@@ -195,6 +201,7 @@ pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
     }
     if d.nodes.len() >= MAX_NODES { return 0 }
     d.nodes.push(Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
+    d.bytes = d.bytes + 96
     d.nodes.len() - 1
 }
 
@@ -212,7 +219,9 @@ pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
     }
     if d.nodes.len() >= MAX_NODES { return 0 }
     let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
+    let tl = t.len()
     d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t })
+    d.bytes = d.bytes + 96 + tl
     d.nodes.len() - 1
 }
 
@@ -449,7 +458,7 @@ pub fn Doc.set_text(mut d: Doc, n: u64, text: str) {
 pub fn Doc.find_id(d: Doc, id: str) -> u64 {
     for i in 0..d.nodes.len() {
         let node = d.nodes[i]
-        if node.kind != ELEMENT { continue }
+        if node.kind != ELEMENT || node.dead { continue }
         for a in node.attrs {
             if a.0 == "id" && a.1 == id { return i }
         }
@@ -461,7 +470,7 @@ pub fn Doc.find_id(d: Doc, id: str) -> u64 {
 pub fn Doc.find_tags(d: Doc, tag: str) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
     for i in 0..d.nodes.len() {
-        if d.nodes[i].kind == ELEMENT && d.nodes[i].tag == tag { out.push(i) }
+        if d.nodes[i].kind == ELEMENT && !d.nodes[i].dead && d.nodes[i].tag == tag { out.push(i) }
     }
     out
 }
@@ -471,7 +480,7 @@ pub fn Doc.find_class(d: Doc, cls: str) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
     for i in 0..d.nodes.len() {
         let node = d.nodes[i]
-        if node.kind != ELEMENT { continue }
+        if node.kind != ELEMENT || node.dead { continue }
         for a in node.attrs {
             if a.0 == "class" && bloodos.css.class_has(a.1, cls) { out.push(i); break }
         }
@@ -486,7 +495,7 @@ pub fn Doc.query(d: Doc, sel: str) -> Vec<u64> {
     for s in bloodos.css.parse_selectors(sel) {
         for i in 0..d.nodes.len() {
             let node = d.nodes[i]
-            if node.kind != ELEMENT { continue }
+            if node.kind != ELEMENT || node.dead { continue }
             // The ancestors from the outermost in, as the sheet matcher reads them.
             let up: Vec<(str, str, str)> = Vec.new()
             let cur: i64 = node.parent

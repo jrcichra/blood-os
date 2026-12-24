@@ -1458,10 +1458,19 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)
             sys.screen.println("read ${p.read()}")
         }
+        // Test-only: recurses until the kernel stack stands out of its room,
+        // so the guard page stands faulted on and the line stands clean. It
+        // stands out of the help on purpose.
+        "guardprobe" => sys.screen.println("guard: ${guard_deep(0)}")
         "reboot" => sys.shutdown(false, "reboot")
         "off" => sys.shutdown(true, "off")
         _ => sys.screen.color(.LightRed, "unknown command: $cmd (try help)\n"),
     }
+}
+
+/// Recurses until the machine stops: the guard page's proof.
+priv fn guard_deep(n: u64) -> u64 {
+    if n >= 4000000 { 0 } else { guard_deep(n + 1) + 1 }
 }
 
 /// Loads a program file and runs it.

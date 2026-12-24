@@ -163,13 +163,13 @@ desk_run() {
     sleep 2.6
     printf 'vol 80\r'
     printf 'play tone.wav\r'
-    sleep 1.9
+    sleep 2.4
     printf 'vol 20\r'
     printf 'play tone.wav\r'
-    sleep 1.9
+    sleep 2.4
     printf 'vol 0\r'
     printf 'play tone.wav\r'
-    sleep 1.5
+    sleep 2.2
     printf 'off\r'
     sleep 0.8
 } | qemu_at "-accel tcg -cpu max" build/sound-vol.wav "-serial stdio -monitor none" vol &

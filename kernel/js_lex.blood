@@ -1,0 +1,732 @@
+/// Tokens and the lexer for the JavaScript subset this engine runs.
+/// Pure logic: no hardware. Every broken or hostile input ends in an error,
+/// never a trap: every slice and index is guarded, every depth is counted.
+namespace bloodos.js
+
+/// One piece of a template literal: literal text or a `${ ... }` expression.
+pub enum TSeg { TLit(str), TExpr(Vec<Tok>) }
+
+/// A token. Punctuation is one byte each; the parser combines the pairs.
+pub enum Tok {
+    Num(f64)
+    Str(str)
+    Tmpl(Vec<TSeg>)
+    Re(str, str)
+    Ident(str)
+    /// An identifier that contained a \u escape: never a keyword.
+    IdentEsc(str)
+    Punct(u8)
+    /// An adjacent `++`; separate `+` `+` stay two Puncts.
+    Inc
+    /// An adjacent `--`; separate `-` `-` stay two Puncts.
+    Dec
+    Eof
+}
+
+/// The raw source text of the segments of a template.
+pub fn segs_raw(segs: Vec<TSeg>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < segs.len() {
+        match segs[i].clone() {
+            TSeg.TLit(s) => out.push_str(s),
+            TSeg.TExpr(toks) => {
+                out.push_str("${")
+                let j: u64 = 0
+                while j < toks.len() { tok_raw(mut out, toks[j].clone()); j = j + 1 }
+                out.push_str("}")
+            }
+        }
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+/// One token back to source-style text, for String.raw.
+pub fn tok_raw(mut out: std.bytes.Bytes, t: Tok) -> () {
+    match t {
+        .Ident(s) => out.push_str(s),
+        .IdentEsc(s) => out.push_str(s),
+        .Num(v) => out.push_str(js_num_str(v)),
+        .Str(s) => { out.push_byte('"'); out.push_str(s); out.push_byte('"') }
+        .Tmpl(segs2) => { out.push_byte('`'); let s2 = segs_raw(segs2); out.push_str(s2); out.push_byte('`') }
+        .Re(b, f) => { out.push_byte('/'); out.push_str(b); out.push_byte('/'); out.push_str(f); out.push_byte('/') }
+        .Punct(c) => out.push_byte(c),
+        .Inc => out.push_str("++"),
+        .Dec => out.push_str("--"),
+        .Eof => ()
+    }
+}
+
+/// Bytes that may start an identifier.
+fn ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128
+}
+
+fn ident_part(c: u8) -> bool {
+    ident_start(c) || (c >= '0' && c <= '9')
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Keywords after which a `/` starts a regular expression, not a division.
+fn regex_kw(s: str) -> bool {
+    s == "return" || s == "typeof" || s == "instanceof" || s == "in" || s == "of"
+        || s == "new" || s == "delete" || s == "void" || s == "throw" || s == "case"
+        || s == "do" || s == "else"
+}
+
+/// Appends one code point as UTF-8.
+fn push_utf8(mut out: std.bytes.Bytes, cp: u64) -> () {
+    if cp < 0x80 { out.push_byte(cp.to_u8()) }
+    else if cp < 0x800 {
+        out.push_byte((0xC0 + (cp >> 6)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 + (cp >> 12)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 + (cp >> 18)).to_u8())
+        out.push_byte((0x80 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 + (cp & 0x3F)).to_u8())
+    }
+}
+
+const MAX_TMPL_DEPTH: u64 = 48
+
+pub struct Lex {
+    s: str
+    i: u64 = 0
+    line: u64 = 1
+    /// True when the token before the cursor ends a value: then `/` divides.
+    after_val: bool = false
+    /// Stack of "does this `(` open a control header": after the matching
+    /// `)` a `/` starts a regex (`for (...) /re/.test(x)`), not a division.
+    pc_ctl: Vec<bool> = []
+    tmpl: u64 = 0
+    toks: Vec<Tok> = []
+    lines: Vec<u64> = []
+    /// Byte offset of each token's first character, parallel to toks.
+    offs: Vec<u64> = []
+    /// The cursor when the current token started.
+    tstart: u64 = 0
+}
+
+fn Lex.bad(mut x: Lex, msg: str) -> () fails { JsErr } {
+    fail .Abort { line: x.line, msg: msg.clone() }
+}
+
+fn Lex.c(x: Lex) -> u8 {
+    if x.i < x.s.len() { x.s.byte(x.i) } else { 0 }
+}
+
+fn Lex.ck(x: Lex, off: u64) -> u8 {
+    let j = x.i + off
+    if j < x.s.len() { x.s.byte(j) } else { 0 }
+}
+
+fn Lex.adv(mut x: Lex) -> () {
+    if x.i < x.s.len() {
+        if x.s.byte(x.i) == '\n' { x.line = x.line + 1 }
+        x.i = x.i + 1
+    }
+}
+
+fn Lex.emit(mut x: Lex, move t: Tok, ln: u64) -> () {
+    x.toks.push(t)
+    x.lines.push(ln)
+    x.offs.push(x.tstart)
+}
+
+/// Skips whitespace and comments, counting lines.
+fn Lex.ws(mut x: Lex) -> () {
+    loop {
+        if x.i >= x.s.len() { return }
+        let c = x.s.byte(x.i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\u{b}' || c == '\u{c}' { x.adv(); continue }
+        // the unicode spaces: NBSP, ZWNBSP, U+2028 and U+2029 (the last two
+        // also end a line, so ASI sees them)
+        if c == 0xC2 && x.ck(1) == 0xA0 { x.adv(); x.adv(); continue }
+        if c == 0xEF && x.ck(1) == 0xBB && x.ck(2) == 0xBF { x.adv(); x.adv(); x.adv(); continue }
+        if c == 0xE2 && x.ck(1) == 0x80 && (x.ck(2) == 0xA8 || x.ck(2) == 0xA9) {
+            x.adv(); x.adv(); x.adv()
+            x.line = x.line + 1
+            continue
+        }
+        if c == '/' && x.ck(1) == '/' {
+            while x.i < x.s.len() && x.s.byte(x.i) != '\n' { x.adv() }
+            continue
+        }
+        if c == '/' && x.ck(1) == '*' {
+            x.adv()
+            x.adv()
+            loop {
+                if x.i >= x.s.len() { break }
+                let d = x.s.byte(x.i)
+                x.adv()
+                if d == '*' && x.c() == '/' { x.adv(); break }
+            }
+            continue
+        }
+        return
+    }
+}
+
+fn Lex.hexval(c: u8) -> u64 fails { JsErr } {
+    if c >= '0' && c <= '9' { c.to_u64() - 48 }
+    else if c >= 'a' && c <= 'f' { c.to_u64() - 97 + 10 }
+    else if c >= 'A' && c <= 'F' { c.to_u64() - 65 + 10 }
+    else { fail .Abort { line: 0, msg: "bad hex digit".clone() } }
+}
+
+/// Reads 0x, 0b, 0o or a decimal number at the cursor and emits it.
+fn Lex.number(mut x: Lex) -> () fails { JsErr } {
+    let start = x.i
+    let ln = x.line
+    if x.i + 1 < x.s.len() && x.s.byte(x.i) == '0' {
+        let p = x.s.byte(x.i + 1)
+        let (base, lo, hi): (f64, u8, u8) = if p == 'x' || p == 'X' { (16.0, '0', '9') }
+            else if p == 'b' || p == 'B' { (2.0, '0', '1') }
+            else if p == 'o' || p == 'O' { (8.0, '0', '7') }
+            else { (0.0, 0, 0) }
+        if base > 0.0 {
+            x.adv()
+            x.adv()
+            let acc: f64 = 0.0
+            let any = false
+            let pd = false
+            while x.i < x.s.len() {
+                let c = x.s.byte(x.i)
+                if c == '_' {
+                    // a separator only ever sits between two digits
+                    if !pd || x.i + 1 >= x.s.len() { break }
+                    let nx = x.s.byte(x.i + 1)
+                    let okn = if base == 16.0 { (nx >= lo && nx <= hi) || (nx >= 'a' && nx <= 'f') || (nx >= 'A' && nx <= 'F') }
+                        else { nx >= lo && nx <= hi }
+                    if !okn { break }
+                    x.adv()
+                    pd = false
+                    continue
+                }
+                let ok = if base == 16.0 { (c >= lo && c <= hi) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+                    else { c >= lo && c <= hi }
+                if !ok { break }
+                let d = if base == 16.0 && c > '9' {
+                    if c >= 'a' { c.to_u64() - 97 + 10 } else { c.to_u64() - 65 + 10 }
+                } else { c.to_u64() - 48 }
+                acc = acc * base + d.to_f64()
+                any = true
+                pd = true
+                x.adv()
+            }
+            if !any { x.bad("invalid number")? }
+            if x.c() == 'n' { x.adv() }  // a bigint literal: parsed, never run as one
+            x.emit(.Num(acc), ln)
+            if ident_start(x.c()) { x.bad("invalid number")? }
+            x.after_val = true
+            return
+        }
+    }
+    // legacy octal: a 0 followed by octal digits. The value goes out as
+    // -(value+1) so the parser can tell it apart and reject it in strict code
+    if x.s.byte(x.i) == '0' && x.i + 1 < x.s.len() {
+        let n1 = x.s.byte(x.i + 1)
+        if n1 >= '0' && n1 <= '7' {
+            let oacc: f64 = 0.0
+            x.adv()
+            while x.i < x.s.len() {
+                let oc = x.s.byte(x.i)
+                if oc < '0' || oc > '7' { break }
+                oacc = oacc * 8.0 + (oc.to_u64() - 48).to_f64()
+                x.adv()
+            }
+            if ident_start(x.c()) { x.bad("invalid number")? }
+            x.emit(.Num(-(oacc + 1.0)), ln)
+            x.after_val = true
+            return
+        }
+    }
+    // a 0 followed by a separator is a broken legacy octal: not allowed
+    if x.s.byte(x.i) == '0' && x.i + 1 < x.s.len() && x.s.byte(x.i + 1) == '_' {
+        x.bad("invalid number")?
+    }
+    // decimal, possibly with a fraction and an exponent
+    let seen_dot = false
+    let seen_digit = false
+    let pd = false
+    while x.i < x.s.len() {
+        let c = x.s.byte(x.i)
+        if c >= '0' && c <= '9' { seen_digit = true; pd = true; x.adv() }
+        else if c == '_' && pd && x.i + 1 < x.s.len() && x.s.byte(x.i + 1) >= '0' && x.s.byte(x.i + 1) <= '9' { x.adv(); pd = false }
+        else if c == '.' && !seen_dot { seen_dot = true; pd = false; x.adv() }
+        else { break }
+    }
+    if x.c() == 'e' || x.c() == 'E' {
+        x.adv()
+        if x.c() == '+' || x.c() == '-' { x.adv() }
+        let es = x.i
+        let pe = false
+        while x.i < x.s.len() {
+            let ec = x.s.byte(x.i)
+            if ec >= '0' && ec <= '9' { pe = true; x.adv(); continue }
+            if ec == '_' && pe && x.i + 1 < x.s.len() && x.s.byte(x.i + 1) >= '0' && x.s.byte(x.i + 1) <= '9' { x.adv(); pe = false; continue }
+            break
+        }
+        if x.i == es { x.bad("invalid number")? }
+    }
+    if !seen_digit { x.bad("invalid number")? }
+    let num_end = x.i
+    if x.c() == 'n' { x.adv() }  // a bigint literal: parsed, never run as one
+    // normalise for the parser: ".5" gets a 0 in front, "1." a 0 behind
+    let text = x.s[start..num_end].clone()
+    let norm = std.bytes.Bytes.new()
+    if text.byte(0) == '.' { norm.push_byte('0') }
+    let k: u64 = 0
+    while k < text.len() {
+        let c = text.byte(k)
+        if c != '_' { norm.push_byte(c) }
+        if c == '.' && (k + 1 >= text.len() || !(text.byte(k + 1) >= '0' && text.byte(k + 1) <= '9')) {
+            norm.push_byte('0')
+        }
+        k = k + 1
+    }
+    let v = try { std.num.parse_f64(norm.to_str() ?? "0")? }
+        catch { std.Malformed { .. } => { x.bad("invalid number")?; 0.0 } }
+    x.emit(.Num(v), ln)
+    if ident_start(x.c()) { x.bad("invalid number")? }
+    x.after_val = true
+}
+
+/// Reads a ' or " quoted string at the cursor and emits it.
+fn Lex.string(mut x: Lex) -> () fails { JsErr } {
+    let q = x.s.byte(x.i)
+    let ln = x.line
+    x.adv()
+    let out = std.bytes.Bytes.new()
+    loop {
+        if x.i >= x.s.len() { x.bad("unterminated string")? }
+        let c = x.s.byte(x.i)
+        if c == q { x.adv(); break }
+        if c == '\n' { x.bad("unterminated string")? }
+        if c == '\\' {
+            x.adv()
+            if x.i >= x.s.len() { x.bad("unterminated string")? }
+            let e = x.s.byte(x.i)
+            x.adv()
+            if e == 'n' { out.push_byte('\n') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 'b' { out.push_byte(8) }
+            else if e == 'f' { out.push_byte(12) }
+            else if e == 'v' { out.push_byte(11) }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '\'' { out.push_byte('\'') }
+            else if e == '"' { out.push_byte('"') }
+            else if e == '`' { out.push_byte('`') }
+            else if e == '0' { out.push_byte(0) }
+            else if e == 'x' {
+                let h1 = x.ck(0)
+                let h2 = x.ck(1)
+                if !is_hex(h1) || !is_hex(h2) { x.bad("bad escape")? }
+                let v = (Lex.hexval(h1) ?? 0) * 16 + (Lex.hexval(h2) ?? 0)
+                x.adv()
+                x.adv()
+                out.push_byte(v.to_u8())
+            } else if e == 'u' {
+                if x.ck(0) == '{' {
+                    // \u{10FFFF}: any code point in braces
+                    x.adv()
+                    let cpb: u64 = 0
+                    let gotb: u64 = 0
+                    let okb = true
+                    while x.ck(0) != '}' && x.ck(0) != 0 {
+                        let h = x.ck(0)
+                        if !is_hex(h) || gotb >= 8 { okb = false; break }
+                        cpb = cpb * 16 + (Lex.hexval(h) ?? 0)
+                        x.adv()
+                        gotb = gotb + 1
+                    }
+                    if !okb || x.ck(0) != '}' { x.bad("bad \\u escape")? }
+                    x.adv()
+                    push_utf8(mut out, cpb)
+                } else {
+                let cp: u64 = 0
+                let got: u64 = 0
+                while got < 4 {
+                    let h = x.ck(0)
+                    if !is_hex(h) { x.bad("bad \\u escape")? }
+                    cp = cp * 16 + (Lex.hexval(h) ?? 0)
+                    x.adv()
+                    got = got + 1
+                }
+                // fold a surrogate pair into one character
+                if cp >= 0xD800 && cp <= 0xDBFF && x.ck(0) == '\\' && x.ck(1) == 'u' {
+                    let lo: u64 = 0
+                    let ok = true
+                    let g2: u64 = 0
+                    while g2 < 4 {
+                        let h = x.ck(2 + g2)
+                        if !is_hex(h) { ok = false; break }
+                        lo = lo * 16 + (Lex.hexval(h) ?? 0)
+                        g2 = g2 + 1
+                    }
+                    if ok && lo >= 0xDC00 && lo <= 0xDFFF {
+                        for _ in 0..6 { x.adv() }
+                        push_utf8(mut out, 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00))
+                    } else {
+                        push_utf8(mut out, cp)
+                    }
+                } else {
+                    push_utf8(mut out, cp)
+                }
+                }
+            } else if e == '\n' {
+                x.line = x.line + 1
+                x.adv()
+            } else {
+                x.bad("unknown escape")?
+            }
+            continue
+        }
+        out.push_byte(c)
+        x.adv()
+    }
+    x.emit(.Str(out.to_str() ?? ""), ln)
+    x.after_val = true
+}
+
+/// Reads a `template` at the cursor. `${ ... }` parts are lexed recursively,
+/// with a depth limit so nested templates cannot blow the native stack.
+fn Lex.template(mut x: Lex) -> () fails { JsErr } {
+    if x.tmpl >= MAX_TMPL_DEPTH { x.bad("template too deeply nested")? }
+    x.tmpl = x.tmpl + 1
+    let ln = x.line
+    x.adv()
+    let segs: Vec<TSeg> = []
+    let lit = std.bytes.Bytes.new()
+    loop {
+        if x.i >= x.s.len() { x.bad("unterminated template")? }
+        let c = x.s.byte(x.i)
+        if c == '`' {
+            x.adv()
+            break
+        }
+        if c == '\\' {
+            x.adv()
+            if x.i >= x.s.len() { x.bad("unterminated template")? }
+            let e = x.s.byte(x.i)
+            x.adv()
+            if e == 'n' { lit.push_byte('\n') }
+            else if e == 't' { lit.push_byte('\t') }
+            else if e == 'r' { lit.push_byte('\r') }
+            else if e == '\\' { lit.push_byte('\\') }
+            else if e == '`' { lit.push_byte('`') }
+            else if e == '$' { lit.push_byte('$') }
+            else if e == '\'' { lit.push_byte('\'') }
+            else if e == '"' { lit.push_byte('"') }
+            else if e == 'u' {
+                if x.ck(0) == '{' {
+                    x.adv()
+                    let cpb: u64 = 0
+                    let gotb: u64 = 0
+                    let okb = true
+                    while x.ck(0) != '}' && x.ck(0) != 0 {
+                        let h = x.ck(0)
+                        if !is_hex(h) || gotb >= 8 { okb = false; break }
+                        cpb = cpb * 16 + (Lex.hexval(h) ?? 0)
+                        x.adv()
+                        gotb = gotb + 1
+                    }
+                    if okb && x.ck(0) == '}' { x.adv(); push_utf8(mut lit, cpb) } else { lit.push_str("\\u") }
+                } else {
+                let cp: u64 = 0
+                let got: u64 = 0
+                let ok = true
+                while got < 4 {
+                    let h = x.ck(0)
+                    if !is_hex(h) { ok = false; break }
+                    cp = cp * 16 + (Lex.hexval(h) ?? 0)
+                    x.adv()
+                    got = got + 1
+                }
+                if ok { push_utf8(mut lit, cp) } else { lit.push_str("\\u") }
+                }
+            } else { lit.push_byte(e) }
+            continue
+        }
+        if c == '$' && x.ck(1) == '{' {
+            x.adv()
+            x.adv()
+            segs.push(TSeg.TLit(lit.to_str() ?? ""))
+            let expr = x.template_expr()?
+            segs.push(TSeg.TExpr(expr))
+            // template_expr leaves the closing } for us
+            if x.c() == '}' { x.adv() }
+            lit.clear()
+            continue
+        }
+        lit.push_byte(c)
+        x.adv()
+    }
+    // a template with no substitution carries one literal segment
+    if segs.len() == 0 {
+        segs.push(TSeg.TLit(lit.to_str() ?? ""))
+    } else {
+        if !lit.is_empty() { segs.push(TSeg.TLit(lit.to_str() ?? "")) }
+    }
+    x.emit(.Tmpl(segs), ln)
+    x.tmpl = x.tmpl - 1
+    x.after_val = true
+}
+
+/// Lexes the tokens of one `${ ... }` part, up to the matching `}`, which is
+/// left for the caller. Runs with the token stream parked aside.
+fn Lex.template_expr(mut x: Lex) -> Vec<Tok> fails { JsErr } {
+    let saved_toks = x.toks.clone()
+    let saved_lines = x.lines.clone()
+    let saved_offs = x.offs.clone()
+    let saved_after = x.after_val
+    x.toks = []
+    x.lines = []
+    x.offs = []
+    x.after_val = false
+    let depth: u64 = 0
+    let _ = try {
+        loop {
+            x.ws()
+            if x.i >= x.s.len() { fail .Abort { line: x.line, msg: "unterminated template".clone() } }
+            let c = x.s.byte(x.i)
+            let ln = x.line
+            if c == '}' && depth == 0 { break }
+            if c == '{' { depth = depth + 1 }
+            if c == '}' { depth = depth - 1 }
+            x.token(ln)?
+        }
+        ()
+    } catch {
+        JsErr.Abort { line, msg } => {
+            x.toks = saved_toks.clone()
+            x.lines = saved_lines.clone()
+            x.offs = saved_offs.clone()
+            x.after_val = saved_after
+            fail .Abort { line: line, msg: msg }
+        }
+        _ => ?
+    }
+    x.emit(.Eof, x.line)
+    let r = x.toks.clone()
+    x.toks = saved_toks.clone()
+    x.lines = saved_lines.clone()
+    x.offs = saved_offs.clone()
+    x.after_val = saved_after
+    r
+}
+
+/// Reads a /regex/ at the cursor and emits it with its flags.
+fn Lex.regex(mut x: Lex) -> () fails { JsErr } {
+    let ln = x.line
+    x.adv()
+    let body = std.bytes.Bytes.new()
+    let in_class = false
+    loop {
+        if x.i >= x.s.len() { x.bad("unterminated regular expression")? }
+        let c = x.s.byte(x.i)
+        if c == '\n' { x.bad("unterminated regular expression")? }
+        if c == '\\' {
+            body.push_byte('\\')
+            x.adv()
+            if x.i >= x.s.len() { x.bad("unterminated regular expression")? }
+            body.push_byte(x.s.byte(x.i))
+            x.adv()
+            continue
+        }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '/' && !in_class { x.adv(); break }
+        body.push_byte(c)
+        x.adv()
+    }
+    let flags = std.bytes.Bytes.new()
+    while x.i < x.s.len() {
+        let c = x.s.byte(x.i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { flags.push_byte(c); x.adv() } else { break }
+    }
+    x.emit(.Re(body.to_str() ?? "", flags.to_str() ?? ""), ln)
+    x.after_val = true
+}
+
+/// Lexes one token at the cursor (whitespace already skipped).
+fn Lex.token(mut x: Lex, ln: u64) -> () fails { JsErr } {
+    if x.i >= x.s.len() { return }
+    x.tstart = x.i
+    let c = x.s.byte(x.i)
+    if c >= '0' && c <= '9' { x.number()?; return }
+    if c == '.' && x.ck(1) >= '0' && x.ck(1) <= '9' { x.number()?; return }
+    if ident_start(c) || (c == '\\' && x.ck(1) == 'u') {
+        // an identifier: plain chars plus \u escapes, which may also start it
+        let escaped = false
+        let outb = std.bytes.Bytes.new()
+        loop {
+            if x.i >= x.s.len() { break }
+            let b = x.s.byte(x.i)
+            if ident_part(b) { outb.push_byte(b); x.adv(); continue }
+            if b == '\\' && x.ck(1) == 'u' {
+                escaped = true
+                x.adv()
+                x.adv()
+                if x.ck(0) == '{' {
+                    // \u{10FFFF}: any code point in braces
+                    x.adv()
+                    let cpb: u64 = 0
+                    let gotb: u64 = 0
+                    let okb = true
+                    while x.i < x.s.len() && x.ck(0) != '}' {
+                        let h = x.ck(0)
+                        if !is_hex(h) || gotb >= 8 { okb = false; break }
+                        cpb = cpb * 16 + (Lex.hexval(h) ?? 0)
+                        x.adv()
+                        gotb = gotb + 1
+                    }
+                    if !okb || x.ck(0) != '}' { x.bad("bad \\u escape")? }
+                    x.adv()
+                    push_utf8(mut outb, cpb)
+                } else {
+                    let cp: u64 = 0
+                    let got: u64 = 0
+                    while got < 4 {
+                        let h = x.ck(0)
+                        if !is_hex(h) { x.bad("bad \\u escape")? }
+                        cp = cp * 16 + (Lex.hexval(h) ?? 0)
+                        x.adv()
+                        got = got + 1
+                    }
+                    // fold a surrogate pair into one character
+                    if cp >= 0xD800 && cp <= 0xDBFF && x.ck(0) == '\\' && x.ck(1) == 'u' {
+                        let lo: u64 = 0
+                        let ok = true
+                        let g2: u64 = 0
+                        while g2 < 4 {
+                            let h = x.ck(2 + g2)
+                            if !is_hex(h) { ok = false; break }
+                            lo = lo * 16 + (Lex.hexval(h) ?? 0)
+                            g2 = g2 + 1
+                        }
+                        if ok && lo >= 0xDC00 && lo <= 0xDFFF {
+                            for _ in 0..6 { x.adv() }
+                            push_utf8(mut outb, 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00))
+                        } else {
+                            push_utf8(mut outb, cp)
+                        }
+                    } else {
+                        push_utf8(mut outb, cp)
+                    }
+                }
+                continue
+            }
+            break
+        }
+        let name = outb.to_str() ?? ""
+        if escaped {
+            // an escaped name is an identifier even when it spells a keyword
+            x.emit(.IdentEsc(name), ln)
+            x.after_val = true
+            return
+        }
+        let kw = regex_kw(name.clone())
+        x.emit(.Ident(name), ln)
+        x.after_val = !kw
+        return
+    }
+    if c == '#' && (ident_start(x.ck(1)) || (x.ck(1) == '\\' && x.ck(2) == 'u')) {
+        // a private name: #x lexes as one identifier token, escapes included
+        let hstart = x.i
+        x.adv()
+        while x.i < x.s.len() {
+            let d = x.s.byte(x.i)
+            if ident_part(d) { x.adv(); continue }
+            if d == '\\' && x.ck(1) == 'u' {
+                // an escape inside the name: \u{...} or \uXXXX
+                x.adv()
+                if x.ck(1) == '{' {
+                    x.adv()
+                    x.adv()
+                    while x.i < x.s.len() && x.s.byte(x.i) != '}' { x.adv() }
+                    if x.i < x.s.len() { x.adv() }
+                } else {
+                    x.adv()
+                    let gotp: u64 = 0
+                    while gotp < 4 && x.i < x.s.len() && is_hex(x.s.byte(x.i)) { x.adv(); gotp = gotp + 1 }
+                }
+                continue
+            }
+            break
+        }
+        let pname = x.s[hstart..x.i].clone()
+        x.emit(.Ident(pname), ln)
+        x.after_val = false
+        return
+    }
+    if c == '"' || c == '\'' { x.string()?; return }
+    if c == '`' { x.template()?; return }
+    if c == '/' {
+        if x.after_val {
+            x.adv()
+            x.emit(.Punct('/'), ln)
+            x.after_val = false
+        } else {
+            x.regex()?
+        }
+        return
+    }
+    // an adjacent ++ / -- is one token; a spaced `- -` stays two
+    if (c == '+' || c == '-') && x.ck(1) == c {
+        x.adv()
+        x.adv()
+        if c == '+' { x.emit(.Inc, ln) } else { x.emit(.Dec, ln) }
+        // after a `++`/`--` a `/` divides
+        x.after_val = true
+        return
+    }
+    x.adv()
+    // the token BEFORE this one: a `(` right after a control keyword opens
+    // a header, after which a `/` starts a regex
+    let before: str = ""
+    if x.toks.len() > 0 {
+        if x.toks[x.toks.len() - 1] is .Ident(pb) { before = pb.clone() }
+    }
+    x.emit(.Punct(c), ln)
+    if c == '(' {
+        let ctl = before == "for" || before == "if" || before == "while" || before == "with" || before == "switch"
+        x.pc_ctl.push(ctl)
+        x.after_val = false
+    } else if c == ')' {
+        // pop the matching `(`: a control header means `/` is a regex next
+        let ctl = false
+        if x.pc_ctl.len() > 0 {
+            ctl = x.pc_ctl[x.pc_ctl.len() - 1]
+            let _ = try { x.pc_ctl.remove(x.pc_ctl.len() - 1)? } catch { std.NotFound { .. } => false }
+        }
+        x.after_val = !ctl
+    } else
+    // after `]` `}` a `/` divides; after a single `+`/`-` a regex may start
+    // (an adjacent `++`/`--` is handled above, and after it `/` divides)
+    if c == ']' || c == '}' { x.after_val = true }
+    else { x.after_val = false }
+}
+
+/// Lexes the whole source. Returns the tokens and, per token, its line.
+pub fn lex(move s: str) -> (Vec<Tok>, Vec<u64>, Vec<u64>) fails { JsErr } {
+    let x = Lex { s: s }
+    loop {
+        x.ws()
+        if x.i >= x.s.len() { break }
+        let ln = x.line
+        x.token(ln)?
+    }
+    x.emit(.Eof, x.line)
+    (x.toks, x.lines, x.offs)
+}

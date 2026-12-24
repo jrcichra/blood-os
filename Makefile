@@ -7,6 +7,7 @@ QEMU_ARGS := -m 128 -kernel $(B)/bloodos.elf -no-reboot $(if $(wildcard /dev/kvm
 CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-avx -Wall -Wextra
 FONTS := $(wildcard vendor/fonts/*)
 BROTLI_DATA := $(wildcard vendor/brotli/*)
+WEB_DATA := $(wildcard kernel/web/*.js)
 
 all: $(B)/bloodos.elf $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
 
@@ -15,7 +16,7 @@ $(B)/libbloodos.a: package.blood $(wildcard kernel/*.blood)
 	@mkdir -p $(B)
 	BLOOD_CPU=generic $(BLOOD) build bloodos --emit staticlib -o $@
 
-$(B)/bloodos64.elf: $(B)/libbloodos.a $(B)/userprogs.o boot/boot.S boot/shim.c boot/linker.ld $(FONTS) $(BROTLI_DATA)
+$(B)/bloodos64.elf: $(B)/libbloodos.a $(B)/userprogs.o boot/boot.S boot/shim.c boot/linker.ld $(FONTS) $(BROTLI_DATA) $(WEB_DATA)
 	clang -c boot/boot.S -o $(B)/boot.o
 	clang -c $(CFLAGS) boot/shim.c -o $(B)/shim.o
 	ld -n -static --gc-sections -T boot/linker.ld -o $@ $(B)/boot.o $(B)/shim.o $(B)/userprogs.o $(B)/libbloodos.a
@@ -43,26 +44,27 @@ qemu-image:
 	@docker image inspect bloodos-qemu >/dev/null 2>&1 || \
 	  printf 'FROM alpine:3\nRUN apk add --no-cache qemu-system-x86_64 qemu-ui-curses\n' | docker build -t bloodos-qemu -
 
+# The lanes run side by side and at most four QEMU machines stand at once:
+# the boot drive, the web drive, the net and iso drive, and the picture and
+# store drive. The unit tests stand a lane of their own, the four tests over
+# ten seconds tagged `slow` and run after the rest. What measures time -- the
+# speed run and the gif page -- stands last, alone, so no lane's machine
+# stands in its way.
 test: all
 	sh test/gifanim.sh
-	BLOOD_CPU=generic $(BLOOD) test --skip-tag speed
-	BLOOD=$(BLOOD) sh test/brotlicheck.sh
-	BLOOD=$(BLOOD) sh test/speed.sh
-	sh test/pngcheck.sh
-	sh test/boot.sh session
-	sh test/boot.sh net
-	sh test/boot.sh crash 6
-	sh test/boot.sh quick
-	sh test/boot.sh windemo 30
-	sh test/getnet.sh
-	sh test/brotnet.sh
-	sh test/bootiso.sh
-	BLOOD=$(BLOOD) sh test/webpcheck.sh
-	sh test/gifpage.sh
-	sh test/sound.sh
-	sh test/monkey.sh short
-	sh test/proc.sh
-	sh test/persist.sh
+	@fail=0; \
+	( sh test/boot.sh session && sh test/boot.sh net && sh test/boot.sh crash 6 && sh test/boot.sh quick && sh test/boot.sh windemo 30 && sh test/guard.sh ) & p1=$$!; \
+	( sh test/web.sh && sh test/webload.sh && sh test/proc.sh ) & p2=$$!; \
+	( sh test/getnet.sh && sh test/brotnet.sh && sh test/bootiso.sh && BLOOD=$(BLOOD) sh test/webpcheck.sh && sh test/webprelude.sh ) & p3=$$!; \
+	( BLOOD=$(BLOOD) sh test/brotlicheck.sh && sh test/pngcheck.sh && sh test/monkey.sh short && sh test/persist.sh ) & p4=$$!; \
+	( BLOOD_CPU=generic $(BLOOD) test --skip-tag speed --skip-tag slow && BLOOD_CPU=generic $(BLOOD) test --tag slow && BLOOD_CPU=generic $(BLOOD) test --timeout 2 -k "one megabyte of comment lines" ) & p5=$$!; \
+	wait $$p1 || { echo "test: lane 1 (boot) failed"; fail=1; }; \
+	wait $$p2 || { echo "test: lane 2 (web) failed"; fail=1; }; \
+	wait $$p3 || { echo "test: lane 3 (net and iso) failed"; fail=1; }; \
+	wait $$p4 || { echo "test: lane 4 (pictures and stores) failed"; fail=1; }; \
+	wait $$p5 || { echo "test: lane 5 (units) failed"; fail=1; }; \
+	sh test/speed.sh && sh test/gifpage.sh && sh test/sound.sh; \
+	test $$fail = 0
 
 # ---- the programs of their own --------------------------------------------------
 # Each is a Blood package with its own start, libc and layout, linked at the

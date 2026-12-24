@@ -134,6 +134,35 @@ pub const SEARCH_URL: str = "https://en.wikipedia.org/w/index.php?search="
 
 /// The start page: a search box, a few sites that work over TLS 1.3, the
 /// built-in pages and one line about what this browser cannot do.
+/// Escapes a console line: & < > stand for their entities.
+priv fn esc_con(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The console window: the ring of the newest 200 lines, the oldest first.
+pub fn console_page(con: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><title>console</title><body><pre>")
+    let i: u64 = 0
+    while i < con.len() {
+        out.push_str(esc_con(con[i].clone()))
+        out.push_str("\n")
+        i += 1
+    }
+    out.push_str("</pre></body></html>")
+    out.to_str() ?? ""
+}
+
 pub fn home_page() -> str {
     """
 <html><head><title>BloodOS Browser</title></head><body>
@@ -151,8 +180,9 @@ above, or pick one of these:</p>
 </ul>
 <p>Or look at <a href="about:test">about:test</a>, a page that uses every supported
 element, or open a file such as <a href="file:///welcome.txt">/welcome.txt</a>.</p>
-<p>This browser shows pictures and sends a form, but it cannot run JavaScript
-or load two pages at once: it shows one page at a time.</p>
+<p>This browser shows pictures and sends a form. JavaScript stands off by
+ default; the settings window turns it on, and even then pages that depend on
+ it stand working only in part: it shows one page at a time.</p>
 </body></html>
 """
 }
@@ -306,9 +336,10 @@ priv fn file_error(e: bloodos.fs.FsError, path: str) -> str {
 /// Loads `url` into page HTML, for the pages that need no network: about:home,
 /// about:test and file:///PATH from the file system. A web address is fetched
 /// by the state machine in online.blood, a step at a time, and never comes here.
-pub fn fetch(url: str, fs: bloodos.fs.Fs, sites: Vec<(str, str)> = Vec.new()) -> Result<str, str> {
+pub fn fetch(url: str, fs: bloodos.fs.Fs, sites: Vec<(str, str)> = Vec.new(), con: Vec<str> = Vec.new()) -> Result<str, str> {
     let u = url.trim()
     if u.starts_with("about:home") { return .Ok(home_page()) }
+    if u.starts_with("about:console") { return .Ok(console_page(con)) }
     if u.starts_with("about:test") { return .Ok(test_page()) }
     if u.starts_with("about:cookies") { return .Ok(cookies_page(sites)) }
     if u.starts_with("file://") {
@@ -696,6 +727,16 @@ pub fn hit(r: bloodos.gfx.Rect, x: i64, y: i64) -> Hit {
 
 // ---------------------------------------------------------------- state
 
+/// One script in the queue: its text to load, or the address of an external
+/// whose text has not arrived and stands waited for.
+pub struct QItem {
+    text: str,
+    /// True while the text stands nowhere: the entry stands the address.
+    wait: bool,
+    /// The address the text came from: the console names the script it speaks of.
+    src: str = "",
+}
+
 /// One browser window: history, the current page and its layout, the address
 /// bar, the scroll offset and the status line.
 pub struct Browser {
@@ -719,6 +760,20 @@ pub struct Browser {
     /// The scroll the fetch list was last ordered by.
     wake_scroll: i64 = 0,
     status: str = "",
+    /// The newest 200 lines of the page's console: the serial port stands the
+    /// same lines as they come, and about:console reads this ring.
+    con: Vec<str> = Vec.new(),
+    /// The address of the script last loaded: the console line names it.
+    cur_src: str = "",
+    /// The turns the machine has stood for this page.
+    turns: u64 = 0,
+    /// True once this turn's change stands laid out: the draw that stands in
+    /// the turn's end stands waited for before the flag stands cleared.
+    relaid: bool = false,
+    /// The file system and the window's rect: the page's own navigation stands
+    /// loaded through them, at any depth.
+    wfs: bloodos.fs.Fs = bloodos.fs.Fs.new(),
+    wrect: bloodos.gfx.Rect = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 },
     dragging: bool = false,
     drag_off: i64 = 0,
     /// Caret byte index inside the address bar, and whether it is all selected.
@@ -836,8 +891,41 @@ pub struct Browser {
     /// What the focused field held when the cursor went into it: a change
     /// stands told when the value stands different at the going out.
     fval0: str = "",
-    /// True when the page's scripts stand fetched and read: off for now.
+    /// True when the page's scripts stand fetched and read: the JavaScript
+    /// setting stands, and the page's own scripts run on the engine below.
     scripts_on: bool = false,
+    /// True when the page has stood ended by its budget: the error line
+    /// stands written once, and the page stands kept as it is.
+    budget_hit: bool = false,
+    /// The slices this page has stood run: its room for the machine's churn.
+    slices: u64 = 0,
+    /// The heap's free bytes when this page began: the budget counts what the
+    /// page has taken from the heap since, measured and not guessed.
+    heap0: u64 = 0,
+    /// The page's engine: it stands empty until the first page whose scripts
+    /// stand on, and `Js.open` gives it its realm. For a page whose scripts
+    /// stand off, no engine is ever made.
+    js: bloodos.js.Js = bloodos.js.Js { }
+    /// True once the engine stands for the page on screen.
+    js_set: bool = false
+    /// True while the page's document stands in the engine's page; between
+    /// turns of the machine it stands back in the parsed document, for the
+    /// layout to read. Nothing is copied: the document stands in one place.
+    doc_held: bool = false
+    /// The text of the prelude, set by the desktop when the window stands.
+    prelude: str = ""
+    /// The scripts to run, in order: the prelude as one load, then the page's
+    /// own scripts in document order, and the externals as their text arrives.
+    queue: Vec<QItem> = Vec.new()
+    /// How far the queue has gone in.
+    qi: u64 = 0
+    /// True while a script stands mid run, cut short by the turn's time.
+    running: bool = false
+    /// The numbers of the timers due, waiting to be stood up one by one.
+    tq: Vec<u64> = Vec.new()
+    /// True once the document's ready event has stood, and the page's load.
+    ready_fired: bool = false
+    load_fired: bool = false
     /// The script elements of the page, in document order.
     scripts: Vec<bloodos.html.ScriptRec> = Vec.new(),
     /// The addresses of the external scripts fetched, and their text.
@@ -951,6 +1039,9 @@ pub fn Browser.new() -> Browser {
 /// Lays the page out for the window's width, with the sizes of the pictures
 /// that have arrived, and keeps the scroll in range.
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
+    // The layout reads the parsed document: the page's document stands back
+    // in it, whatever turn of the machine came before.
+    web_release(mut b)
     b.view_h = body_rect(r).h
     b.last_rect = r
     let w = page_width(r)
@@ -962,7 +1053,7 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     // A sheet has arrived: the main-text rearrangement no longer stands, and
     // the whole page is parsed for the first time.
     if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd) }
-    b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone())
+    b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone(), !b.scripts_on)
     // The budget stands over what the page rasterized itself and over the
     // pictures the window holds, counted together: each at exactly what it
     // holds, the pixels it stands at plus the scaled copy of its last frame.
@@ -975,10 +1066,23 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     // the cursor.
     sync_fields(mut b)
     b.laid += 1
+    // The geometry and the cascade stand copied into the page for the machine
+    // to read: __geo and getComputedStyle reach them here, and never a copy
+    // of a copy: the layout stands them once, here.
+    let g: Vec<(u64, i64, i64, i64, i64)> = Vec.new()
+    for e in b.page.geo { g.push((e.node, e.x, e.y, e.w, e.h)) }
+    b.js.page.geo = g
+    b.js.page.cstyle = b.page.cstyle.clone()
 }
 
 /// Marks the page changed: the next redraw lays the document out once.
 pub fn dom_changed(mut b: Browser) { b.dirty = true }
+
+/// True while the page stands changed and waiting for the next draw.
+pub fn web_dirty(b: Browser) -> bool { b.dirty }
+
+/// The page stands drawn: the next change stands laid out and stood waited for.
+pub fn web_clear_dirty(mut b: Browser) { b.dirty = false; b.relaid = false }
 
 /// Brings the fields back in line with the page: what the reader typed,
 /// ticked and chose stays by the node it was typed into, and the cursor
@@ -1039,7 +1143,7 @@ priv fn load(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, r
 
 /// The same, with the history position left alone.
 priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect, record: bool) {
-    match fetch(url, fs, b.cookie_sites) {
+    match fetch(url, fs, b.cookie_sites, b.con.clone()) {
         .Ok(html) => {
             // Layout holds several times the page: when the heap cannot, the
             // window says so instead of trapping mid parse.
@@ -1163,6 +1267,21 @@ pub fn stop(mut b: Browser) {
 /// Frees the pictures of the page that goes, lays the new one out and starts
 /// the list of pictures it needs.
 priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
+    // The page that goes stands reaped before the new one stands parsed: its
+    // engine, its queue and its listeners are freed here, so the two pages'
+    // memory never stand at once however slow the turns run.
+    if bloodos.js.Js.memory_used(b.js) > 0 { b.js = bloodos.js.Js.new() }
+    b.js_set = false
+    b.running = false
+    b.qi = 0
+    b.queue = Vec.new()
+    b.script_srcs = Vec.new()
+    b.script_bodies = Vec.new()
+    b.scripts_todo = Vec.new()
+    b.ev = bloodos.events.Reg.new()
+    b.budget_hit = false
+    b.slices = 0
+    b.heap0 = 0
     // The text is parsed once, here; every layout after this one lays the
     // same document out again.
     b.pd = bloodos.html.parse_page(std.bytes.of_str(b.html))
@@ -1196,9 +1315,297 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.script_srcs = Vec.new()
     b.script_bodies = Vec.new()
     b.scripts_todo = scripts_todo(b)
-    // The page stands loaded: the document is ready, and then the page.
-    let _ = fire(mut b, "DOMContentLoaded", 0, 0, 0, "", "", 0)
-    let _ = fire(mut b, "load", 0, 0, 0, "", "", 0)
+    // The page's scripts stand queued behind all of this: the prelude as one
+    // load, and the page's own scripts in their order after it. With an engine
+    // standing, the ready and the load events come from the machine's turns,
+    // once the queue has drained; without one, they stand here.
+    begin_web(mut b)
+    if !b.js_set {
+        let _ = fire(mut b, "DOMContentLoaded", 0, 0, 0, "", "", 0)
+        let _ = fire(mut b, "load", 0, 0, 0, "", "", 0)
+    }
+}
+
+/// Stands the page's JavaScript up: the engine gets its realm, the page its
+/// state at its address, and the host functions stand registered again. The
+/// scripts stand queued: the prelude as one load, and then the page's own
+/// inline scripts in document order; the externals join the queue as their
+/// text arrives. A page whose scripts stand off, or whose window never got
+/// the prelude, stands without an engine at all.
+pub fn begin_web(mut b: Browser) {
+    b.budget_hit = false
+    b.slices = 0
+    b.heap0 = 0
+    if !b.scripts_on || b.prelude.len() == 0 { return }
+    let local = bloodos.web.is_local_host(bloodos.web.url_host(b.url))
+    // A new page stands a new realm: nothing of the page that goes is kept,
+    // and with it its engine, its document and its requests. The engine stands
+    // made afresh: its reset keeps the oomed flag, so a page that ran out of
+    // memory would poison every page after it.
+    b.js = bloodos.js.Js.new()
+    b.js.page = bloodos.web.Page.at(bloodos.dom.Doc.new(), b.url.clone(), local)
+    bloodos.js.Js.set_host(mut b.js, "__dom")
+    bloodos.js.Js.set_host(mut b.js, "__time")
+    bloodos.js.Js.set_host(mut b.js, "__listen")
+    bloodos.js.Js.set_host(mut b.js, "__unlisten")
+    bloodos.js.Js.set_host(mut b.js, "__timer")
+    bloodos.js.Js.set_host(mut b.js, "__win")
+    bloodos.js.Js.set_host(mut b.js, "__store")
+    bloodos.js.Js.set_host(mut b.js, "__net")
+    bloodos.js.Js.set_host(mut b.js, "__event")
+    bloodos.js.Js.set_host(mut b.js, "__doc")
+    bloodos.js.Js.set_host(mut b.js, "__geo")
+    bloodos.js.Js.set_host(mut b.js, "__con")
+    b.cur_src = b.url.clone()
+    b.queue = Vec.new()
+    b.qi = 0
+    b.running = false
+    b.doc_held = false
+    b.tq = Vec.new()
+    b.ready_fired = false
+    b.load_fired = false
+    b.queue.push(QItem { text: b.prelude.clone(), wait: false, src: "" })
+    // The classics stand in document order -- their inline text now, an
+    // external as a wait until its text arrives -- then the deferred in their
+    // order. The async ones stand up as their text arrives, which is the only
+    // place their queue entry comes from.
+    for pass in 0..2 {
+        for sc in b.scripts {
+            if sc.kind != 0 || sc.nomodule { continue }
+            let want = if pass == 0 { !sc.defer && !sc.async } else { sc.defer }
+            if !want { continue }
+            if sc.src.len() == 0 { b.queue.push(QItem { text: sc.text.clone(), wait: false, src: b.url.clone() }); continue }
+            let url = picture_url(b.url, sc.src)
+            let i: u64 = 0
+            while i < b.script_srcs.len() { if b.script_srcs[i] == url { break }; i += 1 }
+            if i < b.script_srcs.len() { b.queue.push(QItem { text: b.script_bodies[i].clone(), wait: false, src: url.clone() }) }
+            else { b.queue.push(QItem { text: url.clone(), wait: true, src: url.clone() }) }
+        }
+    }
+    b.js_set = true
+    // The page's scripts stand queued: the first turn lays the document out
+    // again, so the machine reads geometry and cascade that stand current.
+    b.dirty = true
+}
+
+/// Moves the page's document into the engine's page, for a turn of the
+/// machine: nothing is copied, the document stands in one place at a time.
+priv fn web_hold(mut b: Browser) {
+    if b.doc_held || !b.js_set { return }
+    let d = std.mem.replace(mut b.pd.doc, bloodos.dom.Doc.new())
+    b.js.page.doc = d
+    b.doc_held = true
+}
+
+/// Moves the document back to the parsed page, between turns of the machine,
+/// so the layout reads the newest text.
+priv fn web_release(mut b: Browser) {
+    if !b.doc_held { return }
+    let d = std.mem.replace(mut b.js.page.doc, bloodos.dom.Doc.new())
+    b.pd.doc = d
+    b.doc_held = false
+}
+
+/// One turn of the page's scripts: at most 8 ms of the machine, chosen by the
+/// clock and not by a constant -- the slice that fits the time that stands.
+/// The queued scripts run first, in order; a script cut short by the time
+/// goes on before the next; and the timers due stand up one by one with a
+/// call of the prelude's `__fire_timer`. The document stands in the engine
+/// while the machine runs and back in the parsed page between runs.
+/// One slice of the page's machine: the script standing mid run goes on, or
+/// the next queued script is loaded, or one timer due stands up. True when the
+/// machine had work this slice; false when the page stands idle -- after the
+/// document's ready event and the page's load have stood once each.
+/// Stands the page's own navigation address whole: a relative one against the
+/// page it stands on, as the standard wants.
+priv fn resolve_nav(base: str, move rel: str) -> str {
+    if rel.starts_with("http://") || rel.starts_with("https://") || rel.starts_with("file://") {
+        return rel
+    }
+    if rel.starts_with("/") {
+        // The origin stands from the start up to the first slash after "://".
+        let k: i64 = -1
+        let i: u64 = 0
+        while i + 2 < base.len() {
+            if base.byte(i) == ':' && base.byte(i + 1) == '/' && base.byte(i + 2) == '/' { k = i.to_i64(); break }
+            i += 1
+        }
+        if k >= 0 {
+            let i = k.to_u64() + 3
+            while i < base.len() && base.byte(i) != '/' { i += 1 }
+            let o = base[0..i].clone()
+            o.push(rel)
+            return o
+        }
+        return rel
+    }
+    let cut = base.len()
+    let i: u64 = 0
+    while i < base.len() { if base.byte(i) == '/' { cut = i }; i += 1 }
+    let o = base[0..cut].clone()
+    o.push("/")
+    o.push(rel)
+    return o
+}
+
+pub fn web_slice(mut b: Browser, now_ms: u64, quantum: u64) -> bool {
+    if !b.scripts_on || !b.js_set { return false }
+    // The page's own room stands counted at every turn: the nodes, the
+    // engine's arena counted twice for its doubling, and the laid out boxes.
+    // Over the budget the page's scripts stand ended with an error line, the
+    // page stands kept and the desktop stands living.
+    // A changed document stands laid out before the machine reads it, so
+    // __geo and getComputedStyle reach the newest place and the newest cascade.
+    // A changed document stands laid out once a turn: the turn's draw comes
+    // after the last slice, and the change stands waited for until then, so
+    // the last change of a turn stands drawn in this very turn.
+    if b.dirty && !b.relaid {
+        let r = b.last_rect
+        relayout(mut b, r)
+        b.relaid = true
+    }
+    bloodos.web.set_now(mut b.js.page, now_ms)
+    // The page standing its own navigation: location.href or a reload. The
+    // load stands begun through the window's own file system and rect, and the
+    // turn stands over.
+    let nav = std.mem.replace(mut b.js.page.nav_url, "".clone())
+    let rel = std.mem.replace(mut b.js.page.nav_reload, false)
+    if nav.len() > 0 || rel {
+        let url = if rel { b.url.clone() } else { resolve_nav(b.url.clone(), nav) }
+        navigate(mut b, b.wfs, url, b.wrect)
+        return true
+    }
+    if b.running {
+        web_hold(mut b)
+        let r = bloodos.js.Js.step(mut b.js, quantum)
+        web_release(mut b)
+        match r {
+            .Running => return true,
+            .Err { line, msg } => { b.js.page.con.push("${msg} (${b.cur_src}:${line})".clone()); b.running = false; b.dirty = true },
+            _ => { b.running = false; b.dirty = true },
+        }
+        return true
+    }
+    if b.qi < b.queue.len() {
+        let item = b.queue[b.qi]
+        if item.wait {
+            // The external's text stands nowhere yet: the queue waits for it.
+            let i: u64 = 0
+            while i < b.script_srcs.len() { if b.script_srcs[i] == item.text { break }; i += 1 }
+            if i >= b.script_srcs.len() { return false }
+            let was_src = b.queue[b.qi].src.clone()
+            b.queue[b.qi] = QItem { text: b.script_bodies[i].clone(), wait: false, src: was_src }
+            return true
+        }
+        b.qi += 1
+        let dlen = item.text.len()
+        web_hold(mut b)
+        let r = bloodos.js.Js.load(mut b.js, item.text.clone(), quantum)
+        web_release(mut b)
+        b.dirty = true
+        let _ = dlen
+        match r {
+            .Running => b.running = true,
+            .Err { line, msg } => b.js.page.con.push("${msg} (${b.cur_src}:${line})".clone()),
+            _ => (),
+        }
+        return true
+    }
+    if b.tq.len() > 0 {
+        let num = b.tq[0]
+        b.tq = b.tq.slice(1, b.tq.len())
+        let fire_fn = bloodos.js.Js.global(b.js, "__fire_timer")
+        let args: Vec<bloodos.js.JsVal> = Vec.new()
+        args.push(bloodos.js.JsVal.Num(num.to_f64()))
+        web_hold(mut b)
+        let r = bloodos.js.Js.call(mut b.js, fire_fn, bloodos.js.JsVal.Undefined, args, quantum)
+        web_release(mut b)
+        // The timer's callback stands changed the document when it stands one:
+        // a timer that changes nothing, an interval of an empty function,
+        // stands no reason to lay the page out and draw it again every turn.
+        if b.js.page.mut_seen {
+            b.js.page.mut_seen = false
+            b.dirty = true
+        }
+        match r {
+            .Running => b.running = true,
+            .Err { line, msg } => b.js.page.con.push("${msg} (${b.cur_src}:${line})".clone()),
+            _ => (),
+        }
+        return true
+    }
+    // The page stands idle: the document ready, and then the page, once each.
+    if !b.ready_fired {
+        b.ready_fired = true
+        let _ = fire(mut b, "DOMContentLoaded", body_node(b), 0, 0, "", "", 0)
+        return true
+    }
+    if !b.load_fired && b.todo.len() == 0 && b.stodo.len() == 0 && b.scripts_todo.len() == 0 && !b.loading {
+        b.load_fired = true
+        let _ = fire(mut b, "load", body_node(b), 0, 0, "", "", 0)
+        return true
+    }
+    // The timers due at this moment stand queued for the slices after this.
+    b.tq = bloodos.web.due_timers(mut b.js.page, now_ms)
+    b.tq.len() > 0
+}
+
+/// One turn of the page's scripts: at most 8 ms of the machine, chosen by the
+/// clock and not by a constant -- the slice that fits the time that stands.
+/// The document stands in the engine while the machine runs and back in the
+/// parsed page between runs.
+pub fn step_web(mut b: Browser, now_ms: u64, per_ms: u64) -> bloodos.js.JsRun needs { bloodos.hw.Hw, std.Unsafe } {
+    if !b.scripts_on || !b.js_set { return .Ok("".clone()) }
+    // The machine's stack stands measured at the turn's head: the compile and
+    // the run check their room against it, and host tests stand zero, off.
+    bloodos.js.Js.set_stack_used(mut b.js, bloodos.hw.Hw.stack_used())
+    // The page's budget stands measured: the bytes the heap has lost since
+    // the page began, whatever took them -- nodes, strings, tables, the
+    // machine's own churn -- and a table standing doubled counts its old
+    // half and its new half at once, as the heap shows it. Over it the page's
+    // scripts stand ended with an error line, the page stands kept and the
+    // desktop stands living.
+    if b.heap0 == 0 { b.heap0 = bloodos.hw.Hw.heap_free() }
+    let drop = b.heap0.to_i64() - bloodos.hw.Hw.heap_free().to_i64()
+    let spent = if drop > 0 { drop.to_u64() } else { 0 }
+    // The floor under every page: the machine's heap stands kept room for
+    // itself, so a page's own growth stands ended before a table's doubling
+    // can fail the host's allocation -- and a failed allocation must never
+    // end the machine.
+    let free_now = bloodos.hw.Hw.heap_free()
+    if (spent > PAGE_BUDGET || b.slices >= PAGE_SLICES || free_now < PAGE_FLOOR) && !b.budget_hit {
+        b.budget_hit = true
+        b.js.page.con.push("out of memory: the page stands full".clone())
+        b.running = false
+        b.qi = b.queue.len()
+        b.tq = Vec.new()
+    }
+    let t0 = bloodos.hw.Hw.tsc()
+    // One slice of a fixed number of steps, and the loop stands gone on while
+    // the eight milliseconds stand and the work stands left: the limit counts
+    // steps, never time, and a slice used up stands gone on in the next turn.
+    loop {
+        let el = if per_ms > 0 { (bloodos.hw.Hw.tsc() - t0) / per_ms } else { 999 }
+        if el >= 8 { break }
+        if !web_slice(mut b, now_ms, 20000) { break }
+        b.slices = b.slices + 1
+    }
+    // The console lines the turn made stand moved: to the serial port, with
+    // "[js] " before them, and to the ring of the newest 200 that about:console
+    // reads.
+    if b.js.page.con.len() > 0 {
+        let fresh = std.mem.replace(mut b.js.page.con, Vec.new())
+        let scr = bloodos.screen.Screen { serial: true }
+        let i: u64 = 0
+        while i < fresh.len() {
+            b.con.push(fresh[i].clone())
+            scr.println("[js] ${fresh[i]}")
+            i += 1
+        }
+        if b.con.len() > 200 { b.con = b.con.slice(200, b.con.len()) }
+    }
+    if b.running { return .Running }
+    .Ok("".clone())
 }
 
 // ---------------------------------------------------------------- the scroll
@@ -2284,6 +2691,22 @@ priv fn store_sheet(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rec
 /// How many scripts a page fetches at most, and how many bytes together: the
 /// same bounds the style sheets keep, at four times their bytes.
 const SCRIPTS_MAX: u64 = 64
+
+/// The room one page stands allowed: the bytes its nodes stand charged, the
+/// engine's arena counted twice for a table standing doubled, and the laid
+/// out boxes. Far above what a page ever needs and far under what stands
+/// free, so that a table growing still fits its old half and its new half.
+const PAGE_BUDGET: u64 = 8 * 1024 * 1024
+
+/// The slices one page stands allowed: a slice's own temporaries stand churn
+/// on the machine's heap, and churn stands fragmented, so a page that runs
+/// without end stands ended before the heap stands too torn to give a block.
+const PAGE_SLICES: u64 = 2000
+
+/// The heap's free bytes the machine keeps under its pages: a page's scripts
+/// stand ended when less stands free, so no table's doubling ever asks the
+/// host for more than the heap can give.
+const PAGE_FLOOR: u64 = 16 * 1024 * 1024
 const SCRIPT_BYTES_MAX: u64 = 4 * 1024 * 1024
 
 /// The addresses of the external scripts the page still needs, in document
@@ -2338,8 +2761,13 @@ priv fn store_script(mut b: Browser, a: bloodos.online.Answer) {
     for t in b.script_bodies { total += t.len() }
     if total + text.len() > SCRIPT_BYTES_MAX { return }
     b.script_srcs.push(a.url.clone())
-    b.script_bodies.push(text)
-    // The text of the script stands read; the engine runs it once joined.
+    b.script_bodies.push(text.clone())
+    // An async script stands up as soon as its text arrives; the queue of the
+    // classics and the deferred finds an external's text where it stands.
+    for sc in b.scripts {
+        if sc.kind != 0 || sc.nomodule || !sc.async { continue }
+        if picture_url(b.url, sc.src) == a.url { b.queue.push(QItem { text: text.clone(), wait: false, src: a.url.clone() }) }
+    }
 }
 
 /// The work behind `pic_answer` and `inline_picture`: the bytes in, the pixels
@@ -2799,12 +3227,15 @@ pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
 
 /// Starts a browser on `url`, laid out for a window of rect `r`.
 pub fn open(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
+    b.wfs = fs.clone()
+    b.wrect = r
     navigate(mut b, fs, url, r)
 }
 
 /// Lays the page out again for `r`, as a resize does, and keeps the scroll in
 /// range. The window's refit calls this once the faces have arrived.
 pub fn resize(mut b: Browser, r: bloodos.gfx.Rect) {
+    b.wrect = r
     relayout(mut b, r)
     let _ = fire(mut b, "resize", body_node(b), 0, 0, "", "", 0)
 }
@@ -2984,6 +3415,48 @@ priv fn body_node(b: Browser) -> u64 {
 /// script yet to pause it -- and answers whether the default action stands:
 /// a page without listeners stands answered true at no cost.
 priv fn fire(mut b: Browser, typ: str, target: u64, x: i64, y: i64, key: str, code: str, mods: u64) -> bool {
+    // With an engine standing, the page's own listeners walk the event: the
+    // capture comes down, the target stands, the bubble comes up, a stop ends
+    // the walk, and the default action comes after, only when none refused it.
+    if b.scripts_on && b.js_set {
+        web_hold(mut b)
+        let ev = bloodos.web.fire_event(mut b.js.page, typ, target, x, y, key, code)
+        // The target's wrapper stands made before the walk is listed: an
+        // on* attribute stands a listener of its own when the node is wrapped.
+        let wrapf = bloodos.js.Js.global(b.js, "__wrap")
+        let wargs: Vec<bloodos.js.JsVal> = Vec.new()
+        wargs.push(bloodos.js.JsVal.Str(bloodos.web.ref_of(b.js.page.doc, target)))
+        let wr = bloodos.js.Js.call(mut b.js, wrapf, bloodos.js.JsVal.Undefined, wargs, 200000)
+        if wr is .Running { b.running = true }
+        let liss = bloodos.web.dispatch_listeners(b.js.page, typ, target)
+        let dispatcher = bloodos.js.Js.global(b.js, "__dispatch")
+        let i: u64 = 0
+        while i < liss.len() {
+            if bloodos.web.event_stopped(b.js.page, ev) { break }
+            let args: Vec<bloodos.js.JsVal> = Vec.new()
+            args.push(bloodos.js.JsVal.Num(liss[i].to_f64()))
+            args.push(bloodos.js.JsVal.Num(ev.to_f64()))
+            let r = bloodos.js.Js.call(mut b.js, dispatcher, bloodos.js.JsVal.Undefined, args, 200000)
+            match r {
+                .Running => { b.running = true; break },
+                .Err { line, msg } => b.js.page.con.push("${msg} (${b.cur_src}:${line})".clone()),
+                _ => (),
+            }
+            i += 1
+        }
+        let canceled = bloodos.web.event_canceled(b.js.page, ev)
+        bloodos.web.retire_once(mut b.js.page, liss.view_of())
+        // A listener may have changed the document: the next frame lays it out.
+        b.dirty = true
+        let done = bloodos.js.Js.global(b.js, "__event_done")
+        let dargs: Vec<bloodos.js.JsVal> = Vec.new()
+        dargs.push(bloodos.js.JsVal.Num(ev.to_f64()))
+        let dr = bloodos.js.Js.call(mut b.js, done, bloodos.js.JsVal.Undefined, dargs, 200000)
+        if dr is .Running { b.running = true }
+        bloodos.web.event_pop(mut b.js.page, ev)
+        web_release(mut b)
+        return !canceled
+    }
     if bloodos.events.Reg.count(b.ev) == 0 { return true }
     let d = bloodos.events.begin(b.ev.clone(), b.pd.doc, typ, target, x, y, key, code, mods)
     loop {
@@ -3006,6 +3479,13 @@ priv fn fire(mut b: Browser, typ: str, target: u64, x: i64, y: i64, key: str, co
 /// Stands the next event refused, as a script that calls preventDefault
 /// would: the engine, once joined, stands the refusal itself.
 pub fn prevent_next(mut b: Browser) { b.prevent_flag = true }
+
+/// Stands one event up on the page at once, as the input and change of a
+/// typed field and the submit of a form do: the listeners walk it, and the
+/// answer says whether the default action stands.
+pub fn fire_now(mut b: Browser, typ: str, target: u64, x: i64, y: i64, key: str, code: str) -> bool {
+    fire(mut b, typ, target, x, y, key, code, 0)
+}
 
 /// Adds a listener of `typ` on the node (number, generation), with the number
 /// `listener` the caller hands in; a reference of the wrong generation adds

@@ -39,6 +39,8 @@ pub struct Settings {
     /// True when the menu starts the programs of their own; off until the
     /// agents and the owner have tested them in the machine.
     pub apps_programs: bool = false,
+    /// True when pages run their JavaScript; off unless chosen.
+    pub javascript: bool = false,
 }
 
 /// The defaults: what a missing or damaged file means.
@@ -91,6 +93,7 @@ pub fn Settings.from_text(text: str) -> Settings {
     }
     if field(text, "errsound") is .Some(v) { s.err_sound = v == "1" }
     if field(text, "apps") is .Some(v) { s.apps_programs = v == "programs" }
+    if field(text, "js") is .Some(v) { s.javascript = v == "1" }
     s
 }
 
@@ -112,7 +115,8 @@ pub fn Settings.to_text(s: Settings) -> str {
     let clock = if s.clock24 { "24" } else { "12" }
     let apps = if s.apps_programs { "programs" } else { "builtin" }
     let errs = if s.err_sound { "1" } else { "0" }
-    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\napps=$apps\n"
+    let js = if s.javascript { "1" } else { "0" }
+    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\napps=$apps\njs=$js\n"
 }
 
 /// Reads the settings from the file system: a missing or unreadable file means
@@ -153,6 +157,12 @@ pub fn vol_plus_rect(b: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
 /// The error-sound Off and On buttons in row 5.
 pub fn err_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
     let r = row_rect(b, 5)
+    bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 64, y: r.y + 1, w: 60, h: r.h - 2 }
+}
+
+/// The JavaScript Off and On buttons in row 6.
+pub fn js_rect(b: bloodos.gfx.Rect, i: u64) -> bloodos.gfx.Rect {
+    let r = row_rect(b, 6)
     bloodos.gfx.Rect { x: r.x + LABEL_W + i.to_i64() * 64, y: r.y + 1, w: 60, h: r.h - 2 }
 }
 
@@ -211,6 +221,8 @@ pub fn click(b: bloodos.gfx.Rect, s: Settings, x: i64, y: i64) -> Option<Setting
     if vol_plus_rect(b).contains(x, y) { return .Some(Settings { volume: std.num.clamp(s.volume + 10, 0, 100), ..s }) }
     if err_rect(b, 0).contains(x, y) { return .Some(Settings { err_sound: false, ..s }) }
     if err_rect(b, 1).contains(x, y) { return .Some(Settings { err_sound: true, ..s }) }
+    if js_rect(b, 0).contains(x, y) { return .Some(Settings { javascript: false, ..s }) }
+    if js_rect(b, 1).contains(x, y) { return .Some(Settings { javascript: true, ..s }) }
     .None
 }
 
@@ -219,8 +231,8 @@ priv fn ui_base(y: i64, h: i64) -> i64 { y + (h - UI.to_i64()) / 2 + UI.to_i64()
 
 /// The settings window: the four rows of controls, the chosen one marked.
 pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx.Rect, s: Settings) {
-    let labels: [str; 6] = ["Wallpaper", "Mouse speed", "Clock", "Time zone", "Volume", "Error sound"]
-    for i in 0..6u64 {
+    let labels: [str; 7] = ["Wallpaper", "Mouse speed", "Clock", "Time zone", "Volume", "Error sound", "JavaScript"]
+    for i in 0..7u64 {
         let r = row_rect(b, i)
         let _ = bloodos.type.draw(mut c, mut tf, r.x, ui_base(r.y, r.h), labels[i], UI, 0x97909Fu32, b)
     }
@@ -274,6 +286,15 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
         let on = (i == 0 && !s.err_sound) || (i == 1 && s.err_sound)
         c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
         let lab = bloodos.type.fit(tf, elabels[i], UI, r.w - 8)
+        let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, UI).to_i64()) / 2, ui_base(r.y, r.h), lab, UI, 0xDCD6E2u32, b)
+    }
+    // JavaScript: Off and On, the chosen one lit.
+    let jlabels: [str; 2] = ["Off", "On"]
+    for i in 0..2u64 {
+        let r = js_rect(b, i)
+        let on = (i == 0 && !s.javascript) || (i == 1 && s.javascript)
+        c.round(r, 3, if on { 0x8C2334u32 } else { 0x241C28u32 })
+        let lab = bloodos.type.fit(tf, jlabels[i], UI, r.w - 8)
         let _ = bloodos.type.draw(mut c, mut tf, r.x + (r.w - bloodos.type.width(tf, lab, UI).to_i64()) / 2, ui_base(r.y, r.h), lab, UI, 0xDCD6E2u32, b)
     }
 }

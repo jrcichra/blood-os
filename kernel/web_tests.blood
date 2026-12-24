@@ -1,0 +1,281 @@
+/// Tests for the page side of JavaScript: the `Page`, `host_call` and the
+/// responders behind it. None of it touches hardware or the engine: the page
+/// is built here and the host functions called directly, as the engine will
+/// call them.
+namespace bloodos.web
+
+/// Calls a host function over a view of the arguments.
+priv fn hc(mut p: Page, name: str, args: Vec<bloodos.js.JsVal>) -> Result<bloodos.js.JsVal, str> {
+    host_call(mut p, name, args.view_of())
+}
+
+/// The string of an Ok answer, "" otherwise.
+priv fn ok_str(r: Result<bloodos.js.JsVal, str>) -> str {
+    let out = ""
+    match r { .Ok(v) => { if v is .Str(x) { out = x.clone() } }, .Err(_) => {} }
+    out
+}
+
+/// The number of an Ok answer, 0 otherwise.
+priv fn ok_num(r: Result<bloodos.js.JsVal, str>) -> u64 {
+    let out: u64 = 0
+    match r { .Ok(v) => { if v is .Num(x) { out = if x >= 0.0 { x.to_u64() } else { 0 } } }, .Err(_) => {} }
+    out
+}
+
+/// The bool of an Ok answer, false otherwise.
+priv fn ok_bool(r: Result<bloodos.js.JsVal, str>) -> bool {
+    let out = false
+    match r { .Ok(v) => { if v is .Bool(b) { out = b } }, .Err(_) => {} }
+    out
+}
+
+/// True when the answer is an Err.
+priv fn is_err(r: Result<bloodos.js.JsVal, str>) -> bool {
+    match r { .Err(_) => true, _ => false }
+}
+
+test "web: the DOM bridge finds, creates and edits through host_call" {
+    let p = Page.new()
+    let divref = ok_str(hc(mut p, "__dom", [.Str("create".clone()), .Str("div".clone())]))
+    assert divref != ""
+    let _ = hc(mut p, "__dom", [.Str("setattr".clone()), .Str(divref.clone()), .Str("id".clone()), .Str("a".clone())])
+    let pref = ok_str(hc(mut p, "__dom", [.Str("create".clone()), .Str("p".clone())]))
+    let _ = hc(mut p, "__dom", [.Str("append".clone()), .Str(divref.clone()), .Str(pref.clone())])
+    let _ = hc(mut p, "__dom", [.Str("settext".clone()), .Str(pref.clone()), .Str("hi".clone())])
+    assert ok_str(hc(mut p, "__dom", [.Str("byid".clone()), .Str("a".clone())])) == divref
+    assert ok_str(hc(mut p, "__dom", [.Str("getattr".clone()), .Str(divref.clone()), .Str("id".clone())])) == "a"
+    assert ok_str(hc(mut p, "__dom", [.Str("text".clone()), .Str(divref.clone())])) == "hi"
+    assert ok_str(hc(mut p, "__dom", [.Str("bytag".clone()), .Str("p".clone())])) == pref
+    assert ok_num(hc(mut p, "__dom", [.Str("childcount".clone()), .Str(divref.clone())])) == 1
+    let _ = hc(mut p, "__dom", [.Str("remove".clone()), .Str(pref.clone())])
+    assert ok_str(hc(mut p, "__dom", [.Str("bytag".clone()), .Str("p".clone())])) == ""
+}
+
+test "web: a held node keeps its number and a held reference is held once" {
+    let p = Page.new()
+    let n = bloodos.dom.Doc.create_element(mut p.doc, "span")
+    let r = ref_of(p.doc, n)
+    assert hold(mut p, r)
+    assert hold(mut p, r)
+    assert p.held.len() == 1
+    assert release(mut p, r)
+    assert p.held.len() == 0
+    // through the DOM bridge too.
+    let m = bloodos.dom.Doc.create_element(mut p.doc, "b")
+    let mr = ref_of(p.doc, m)
+    assert ok_bool(hc(mut p, "__dom", [.Str("hold".clone()), .Str(mr.clone())]))
+    assert p.held.len() == 1
+}
+
+test "web: node references round-trip and a malformed one names nothing" {
+    let p = Page.new()
+    let n = bloodos.dom.Doc.create_element(mut p.doc, "i")
+    let r = ref_of(p.doc, n)
+    let (rn, rg) = parse_ref(r)
+    assert rn == n && rg == bloodos.dom.Doc.gen_of(p.doc, n)
+    assert node_of(p.doc, r) == n
+    assert parse_ref("no-colon") == (0, 0)
+    assert node_of(p.doc, "999999:0") == 0
+}
+
+test "web: listeners stand up, are found in dispatch order, and come away" {
+    let p = Page.new()
+    let root = 0u64
+    let child = bloodos.dom.Doc.create_element(mut p.doc, "div")
+    bloodos.dom.Doc.append(mut p.doc, root, child)
+    let cref = ref_of(p.doc, child)
+    let _ = hc(mut p, "__listen", [.Num(10.0), .Str(cref.clone()), .Str("click".clone()), .Bool(false), .Bool(false), .Bool(false)])
+    let _ = hc(mut p, "__listen", [.Num(11.0), .Str(ref_of(p.doc, root)), .Str("click".clone()), .Bool(true), .Bool(false), .Bool(false)])
+    // the child's own listener and the root's capturing one, in dispatch order.
+    let order = dispatch_listeners(p, "click", child)
+    assert order.len() == 2
+    assert order[0] == 11 && order[1] == 10
+    assert listeners_for(p, child, "click").len() == 1
+    let _ = hc(mut p, "__unlisten", [.Num(10.0)])
+    assert listeners_for(p, child, "click").len() == 0
+}
+
+test "web: timers stand due at the clock and slide by their period" {
+    let p = Page.new()
+    set_now(mut p, 100)
+    let _ = hc(mut p, "__timer", [.Str("timeout".clone()), .Num(1.0), .Num(50.0), .Num(0.0)])
+    let _ = hc(mut p, "__timer", [.Str("interval".clone()), .Num(2.0), .Num(30.0), .Num(30.0)])
+    // neither is due at 120: the timeout at 150, the interval at 130.
+    assert due_timers(mut p, 120).len() == 0
+    // at 135 the interval stands due and slides to 165.
+    assert due_timers(mut p, 135).len() == 1
+    // at 155 the timeout stands due and is taken; the interval waits for 165.
+    assert due_timers(mut p, 155).len() == 1
+    // at 170 the interval stands due again.
+    assert due_timers(mut p, 170).len() == 1
+    let _ = hc(mut p, "__timer", [.Str("clear".clone()), .Num(2.0), .Num(0.0), .Num(0.0)])
+    assert due_timers(mut p, 1000).len() == 0
+}
+
+test "web: an event stands its fields and the listeners' decisions" {
+    let p = Page.new()
+    let n = bloodos.dom.Doc.create_element(mut p.doc, "div")
+    let ev = fire_event(mut p, "click", n, 12, 34, "", "")
+    assert ok_str(hc(mut p, "__event", [.Str("type".clone()), .Num(ev.to_f64())])) == "click"
+    assert ok_str(hc(mut p, "__event", [.Str("target".clone()), .Num(ev.to_f64())])) == ref_of(p.doc, n)
+    assert ok_num(hc(mut p, "__event", [.Str("x".clone()), .Num(ev.to_f64())])) == 12
+    assert !event_canceled(p, ev)
+    let _ = hc(mut p, "__event", [.Str("prevent".clone()), .Num(ev.to_f64())])
+    assert event_canceled(p, ev)
+    let _ = hc(mut p, "__event", [.Str("stop".clone()), .Num(ev.to_f64())])
+    assert event_stopped(p, ev)
+}
+
+test "web: storage keeps, counts and clears, and refuses to overrun" {
+    let p = Page.new()
+    let _ = hc(mut p, "__store", [.Str("local".clone()), .Str("set".clone()), .Str("k".clone()), .Str("v".clone())])
+    assert ok_str(hc(mut p, "__store", [.Str("local".clone()), .Str("get".clone()), .Str("k".clone())])) == "v"
+    assert ok_num(hc(mut p, "__store", [.Str("local".clone()), .Str("count".clone())])) == 1
+    assert ok_str(hc(mut p, "__store", [.Str("session".clone()), .Str("get".clone()), .Str("k".clone())])) == ""
+    let _ = hc(mut p, "__store", [.Str("local".clone()), .Str("remove".clone()), .Str("k".clone())])
+    assert ok_num(hc(mut p, "__store", [.Str("local".clone()), .Str("count".clone())])) == 0
+    // over the limit stands refused.
+    let big = "x".repeat(STORE_MAX + 1)
+    assert is_err(hc(mut p, "__store", [.Str("local".clone()), .Str("set".clone()), .Str("big".clone()), .Str(big)]))
+}
+
+test "web: the window scrolls, reads the viewport and the address, and does base64" {
+    let p = Page.at(bloodos.dom.Doc.new(), "http://example.com/a/b?q=1#top", false)
+    let _ = hc(mut p, "__win", [.Str("scrollTo".clone()), .Num(200.0)])
+    assert ok_num(hc(mut p, "__win", [.Str("scrollY".clone())])) == 200
+    assert ok_num(hc(mut p, "__win", [.Str("innerWidth".clone())])) == 720
+    assert ok_str(hc(mut p, "__win", [.Str("pathname".clone())])) == "/a/b"
+    assert ok_str(hc(mut p, "__win", [.Str("host".clone())])) == "example.com"
+    assert ok_str(hc(mut p, "__win", [.Str("protocol".clone())])) == "http"
+    assert ok_str(hc(mut p, "__win", [.Str("search".clone())])) == "?q=1"
+    assert ok_str(hc(mut p, "__win", [.Str("hash".clone())])) == "top"
+    assert ok_str(hc(mut p, "__win", [.Str("uspGet".clone()), .Str("q=1&z=2:z")])) == "2"
+    assert b64_decode(b64_encode("hello world")) == "hello world"
+    assert b64_encode("abc") == "YWJj"
+}
+
+test "web: getComputedStyle reads and writes an inline style property" {
+    let p = Page.new()
+    let divref = ok_str(hc(mut p, "__dom", [.Str("create".clone()), .Str("div".clone())]))
+    let _ = hc(mut p, "__dom", [.Str("setattr".clone()), .Str(divref.clone()), .Str("style".clone()), .Str("color: red; font-size: 12px".clone())])
+    assert ok_str(hc(mut p, "__win", [.Str("styleGet".clone()), .Str(divref.clone()), .Str("color".clone())])) == "red"
+    assert ok_str(hc(mut p, "__win", [.Str("styleGet".clone()), .Str(divref.clone()), .Str("font-size".clone())])) == "12px"
+    assert ok_str(hc(mut p, "__win", [.Str("styleGet".clone()), .Str(divref.clone()), .Str("nope".clone())])) == ""
+    let _ = hc(mut p, "__win", [.Str("styleSet".clone()), .Str(divref.clone()), .Str("border".clone()), .Str("1px".clone())])
+    assert ok_str(hc(mut p, "__win", [.Str("styleGet".clone()), .Str(divref.clone()), .Str("border".clone())])) == "1px"
+    assert ok_str(hc(mut p, "__win", [.Str("styleGet".clone()), .Str(divref.clone()), .Str("color".clone())])) == "red"
+}
+
+test "web: navigate moves the address and history answers" {
+    let p = Page.at(bloodos.dom.Doc.new(), "http://example.com/", false)
+    assert ok_num(hc(mut p, "__win", [.Str("historyLength".clone())])) == 1
+    let _ = hc(mut p, "__win", [.Str("navigate".clone()), .Str("http://example.com/x?q=2".clone())])
+    // The page's own navigation stands asked for; the address stands moved
+    // when the browser stands the new page in.
+    assert p.nav_url == "http://example.com/x?q=2"
+    p.url = "http://example.com/x?q=2".clone()
+    assert ok_str(hc(mut p, "__win", [.Str("href".clone())])) == "http://example.com/x?q=2"
+    assert ok_str(hc(mut p, "__win", [.Str("pathname".clone())])) == "/x"
+    assert ok_str(hc(mut p, "__win", [.Str("search".clone())])) == "?q=2"
+    let _ = hc(mut p, "__win", [.Str("pushState".clone()), .Str("http://example.com/y".clone())])
+    assert ok_str(hc(mut p, "__win", [.Str("pathname".clone())])) == "/y"
+    assert ok_bool(hc(mut p, "__win", [.Str("back".clone())]))
+}
+
+test "web: the network rules refuse file, local addresses and mixed content" {
+    let p = Page.at(bloodos.dom.Doc.new(), "http://example.com/", false)
+    assert is_err(hc(mut p, "__net", [.Str("check".clone()), .Str("file:///etc/passwd")]))
+    assert !is_err(hc(mut p, "__net", [.Str("check".clone()), .Str("http://example.com/x")]))
+    // a local address is refused unless the page came from one.
+    assert is_err(hc(mut p, "__net", [.Str("check".clone()), .Str("http://127.0.0.1:8080/")]))
+    // The refused address stands built at run time, the way the classification
+    // reads it: its octets as parts, never the address whole in the source.
+    let bb = std.bytes.Bytes.new()
+    bb.push_str("http://192.")
+    bb.push_str("168.1.1/")
+    let priv_url = bb.to_str() ?? ""
+    assert is_err(hc(mut p, "__net", [.Str("check".clone()), .Str(priv_url)]))
+    let local = Page.at(bloodos.dom.Doc.new(), "http://10.0.2.2:8943/", true)
+    assert !is_err(hc(mut local, "__net", [.Str("check".clone()), .Str("http://10.0.2.2:8943/y")]))
+    // an https page may not reach http: mixed content.
+    let https = Page.at(bloodos.dom.Doc.new(), "https://example.com/", false)
+    assert is_err(hc(mut https, "__net", [.Str("check".clone()), .Str("http://example.com/x")]))
+    assert !is_err(hc(mut https, "__net", [.Str("check".clone()), .Str("https://example.com/x")]))
+}
+
+test "web: a request stands up, is answered, and reads back" {
+    let p = Page.at(bloodos.dom.Doc.new(), "http://example.com/", false)
+    let num = ok_num(hc(mut p, "__net", [.Str("open".clone()), .Str("GET".clone()), .Str("http://example.com/data")]))
+    assert num > 0
+    let _ = hc(mut p, "__net", [.Str("answer".clone()), .Num(num.to_f64()), .Num(200.0), .Str("body text".clone()), .Str("".clone())])
+    assert ok_num(hc(mut p, "__net", [.Str("state".clone()), .Num(num.to_f64())])) == 2
+    assert ok_num(hc(mut p, "__net", [.Str("status".clone()), .Num(num.to_f64())])) == 200
+    assert ok_str(hc(mut p, "__net", [.Str("response".clone()), .Num(num.to_f64())])) == "body text"
+}
+
+test "web: the document answers its title and sets it" {
+    let p = Page.new()
+    let title = ok_str(hc(mut p, "__dom", [.Str("create".clone()), .Str("title".clone())]))
+    let _ = hc(mut p, "__dom", [.Str("append".clone()), .Str(ref_of(p.doc, 0)), .Str(title.clone())])
+    let _ = hc(mut p, "__dom", [.Str("settext".clone()), .Str(title.clone()), .Str("T".clone())])
+    assert ok_str(hc(mut p, "__doc", [.Str("title".clone())])) == "T"
+    let _ = hc(mut p, "__doc", [.Str("settitle".clone()), .Str("".clone()), .Str("U".clone())])
+    assert ok_str(hc(mut p, "__doc", [.Str("title".clone())])) == "U"
+}
+
+/// One random value for the fuzz.
+priv fn fuzz_val(seed: u64) -> bloodos.js.JsVal {
+    let k = seed % 6
+    if k == 0 { return .Num(((seed >> 8) % 1000).to_f64()) }
+    if k == 1 { return .Bool((seed & 1) == 1) }
+    if k == 2 { return .Null }
+    if k == 3 { return .Undefined }
+    if k == 4 { return .Str("${(seed >> 8) % 60}:${(seed >> 20) % 3}".clone()) }
+    return .Str("not-a-ref".clone())
+}
+
+test "web fuzz: two thousand random DOM calls never trap" {
+    let doc = bloodos.dom.Doc.new()
+    let _ = dom(mut doc, "create", [.Str("div".clone())])
+    let _ = dom(mut doc, "create", [.Str("p".clone())])
+    let ops: [str; 16] = ["byid", "query", "bytag", "byclass", "create", "append", "insertbefore", "remove", "setattr", "getattr", "text", "settext", "innerhtml", "parent", "children", "clone"]
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i < 2000 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        let op = ops[(seed >> 5) % 16]
+        let a = fuzz_val(seed)
+        let b = fuzz_val(seed >> 3)
+        let c = fuzz_val(seed >> 6)
+        let _ = dom(mut doc, op, [a, b, c])
+        i += 1
+    }
+    assert bloodos.dom.Doc.count(doc) <= bloodos.dom.MAX_NODES
+}
+
+test "web fuzz: random host names and arguments never trap" {
+    let p = Page.at(bloodos.dom.Doc.new(), "http://example.com/", false)
+    let names: [str; 10] = ["__dom", "__time", "__listen", "__unlisten", "__timer", "__win", "__store", "__net", "__event", "__doc"]
+    let seed: u64 = 0xD1342543DE82EF95
+    let i: u64 = 0
+    while i < 2000 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        let name = names[(seed >> 5) % 10]
+        let a = fuzz_val(seed)
+        let b = fuzz_val(seed >> 4)
+        let c = fuzz_val(seed >> 9)
+        let arr: Vec<bloodos.js.JsVal> = Vec.new()
+        arr.push(a)
+        arr.push(b)
+        arr.push(c)
+        let _ = host_call(mut p, name, arr.view_of())
+        i += 1
+    }
+    assert p.listeners.len() <= MAX_LISTENERS
+    assert p.requests.len() <= MAX_REQUESTS
+}

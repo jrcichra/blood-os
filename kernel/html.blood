@@ -199,6 +199,25 @@ pub struct Page {
     /// page area, not just the column. NO_COLOR when the page asks for none.
     page_bg: u32 = bloodos.css.NO_COLOR,
     height: i64,
+    /// The box of every element that stands for one, for the page side's
+    /// geometry: the node and the rectangle in the page's own coordinates.
+    geo: Vec<GeoRec> = Vec.new(),
+    /// The cascade's result for every element that stands for one: the node
+    /// and the computed style as a string of properties.
+    cstyle: Vec<(u64, str)> = Vec.new(),
+}
+
+/// The laid out boxes of this page: the budget counts them with the nodes
+/// and the engine's arena.
+pub fn Page.boxes(p: Page) -> u64 { p.items.len() }
+
+/// The box of one element, for the page side's geometry.
+pub struct GeoRec {
+    node: u64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
 }
 
 /// A picture placed in the page: an `<img>` whose size is known, drawn by the
@@ -1050,7 +1069,7 @@ priv fn skip_to_gt(html: [u8], from: u64, end: u64) -> u64 {
 // ---------------------------------------------------------------- render
 
 
-priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)], drop_first: bool, move fonts: Fonts, sheets: Vec<str>) -> (Page, Vec<bloodos.layout.ERec>) {
+priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)], drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false) -> (Page, Vec<bloodos.layout.ERec>) {
     let end: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     let doc = bloodos.parse.parse_html(html[0..end])
@@ -1064,6 +1083,7 @@ priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)],
         sheets: sheets.clone(),
         drop_first: drop_first,
         quirks: doc.quirks,
+        js_off: js_off,
     }
     bloodos.layout.render(doc, o)
 }
@@ -1156,19 +1176,19 @@ pub fn ensure_full(mut pd: ParsedDoc) {
 
 /// Lays a parsed document out for a page `width` pixels wide, as a resize, a
 /// picture or a sheet arriving does: the text is parsed once, at `parse_page`.
-pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>) -> Page {
+pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>, js_off: bool = false) -> Page {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     if pd.rearranged && sheets.len() == 0 && !pd.own_style {
-        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone())
-        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets)
+        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone(), js_off)
+        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets, js_off)
         return combine(p1.0, p2.0, w)
     }
-    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets).0
+    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets, js_off).0
 }
 
 /// Lays a document out for a page `width` pixels wide: the layout half of
 /// `render_pass`, for a page whose text was parsed once already.
-pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>) -> (Page, Vec<bloodos.layout.ERec>) {
+pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false) -> (Page, Vec<bloodos.layout.ERec>) {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     let sz: Vec<(str, u64, u64)> = Vec.new()
     for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
@@ -1180,6 +1200,7 @@ pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, 
         sheets: sheets.clone(),
         drop_first: drop_first,
         quirks: doc.quirks,
+        js_off: js_off,
     }
     bloodos.layout.render(doc, o)
 }

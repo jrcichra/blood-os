@@ -15,14 +15,20 @@ The browser lays pages out with its own CSS engine (blocks, floats, flexbox, gri
 measurements in `test/layout-ref`. Its HTML parser follows the standard, broken markup included, and builds the same tree as
 Chromium for all 242 cases in `test/parse-ref`.
 
-**In progress:** a small JavaScript engine. The goal is an operating
-system that is Blood all the way up, with its own programs rather than Linux ones.
+**JavaScript stands off by default.** The Settings window or `write /settings.txt js=1`
+turns it on; with it off no script is fetched, parsed or run, and pages cost what they
+cost on a machine without a script engine. With it on, pages run: the DOM, events,
+timers, `console` and `fetch` work. Big libraries do not yet: jQuery 3.6.0 still ends
+its init in our engine, and the gaps stand written in `NOTES-web.md`. The goal is an
+operating system that is Blood all the way up, with its own programs rather than Linux ones.
 
 ## Screenshots
 
 | Shell | Snake |
 |---|---|
 | ![The BloodOS shell listing its commands and files](docs/shell.png) | ![Snake running in text mode](docs/snake.png) |
+| Programs |
+| ![The shell starting spin in the background, listing it with ps and ending it with kill](docs/shellprogs.png) |
 | Desktop | Editor |
 | ![The desktop with the Terminal, Files and About windows open](docs/desktop.png) | ![The Editor window with its Save and Close buttons](docs/editor.png) |
 | Browser |
@@ -74,10 +80,22 @@ Docker image and draws the screen in your terminal. For a real window on Arch:
 Blood has no bare-metal target yet. The kernel is built as a Linux static library and linked against
 `shim.c` instead of libc.
 
+## Write a program
+
+A program is a folder under `user/` and a name in `USER_PROGS` in the Makefile: `user/hello`
+is the smallest one that works. The Makefile builds each name into a static library and links
+it into the image, so `make` is all it takes to put a new one in. `run hello` says hello from
+ring 3 and reads a file the way any program does; `run spin &` stands it beside the shell;
+`ps` lists what stands running and `kill NAME` ends it.
+
 ## Limits
 
-- One program at a time: no processes, user mode or memory protection.
+- Programs stand of their own: `run NAME`, `run NAME &`, `ps` and `kill` start, list and stop
+  them in ring 3, each with its own memory. One processor stands shared in one-millisecond
+  turns, and a program that crashes ends itself and leaves the machine standing. A fault in
+  the kernel itself halts the machine with a message.
 - Files are saved to the first disk when there is one and restored at the next boot; with no disk they live
   in memory only and are gone after a power off.
-- A Blood trap (overflow, bad index) or a CPU fault halts the machine with a message.
+- A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
+  the machine with a message.
 - `BLOOD_CPU=generic` is required, because the boot code turns on SSE but not AVX.

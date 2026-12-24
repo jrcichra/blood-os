@@ -1,0 +1,385 @@
+/// Throwaway: the engine and the page together, and the page's life across
+/// changes. Kept out of the counted suites until the real ones stand.
+namespace bloodos.web
+
+/// The prelude's text from the source tree, "" when it is not there.
+priv fn zz_prelude() -> str needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read("kernel/web/prelude.js")? } catch { _ => Vec.new() }
+    std.text.from_utf8_slice(data.view_of()) ?? ""
+}
+
+/// A machine stood open with the host functions registered.
+priv fn zz_open() -> bloodos.js.Js {
+    let js = bloodos.js.Js { }
+    bloodos.js.Js.open(mut js)
+    bloodos.js.Js.set_host(mut js, "__dom")
+    bloodos.js.Js.set_host(mut js, "__doc")
+    bloodos.js.Js.set_host(mut js, "__time")
+    bloodos.js.Js.set_host(mut js, "__win")
+    bloodos.js.Js.set_host(mut js, "__listen")
+    bloodos.js.Js.set_host(mut js, "__unlisten")
+    bloodos.js.Js.set_host(mut js, "__timer")
+    bloodos.js.Js.set_host(mut js, "__store")
+    bloodos.js.Js.set_host(mut js, "__net")
+    bloodos.js.Js.set_host(mut js, "__event")
+    bloodos.js.Js.set_host(mut js, "__geo")
+    js
+}
+
+test "zz: the engine opens from empty and runs the prelude with host calls" {
+    provide { std.sys.Host } {
+        let src = zz_prelude()
+        assert src.len() > 1000
+        let js = zz_open()
+        // A body stands in the page's document.
+        let _ = bloodos.dom.Doc.create_element(mut js.page.doc, "body")
+        // The prelude is one load.
+        let r = bloodos.js.Js.load(mut js, src, 4000000)
+        match r { .Ok(_) => {}, _ => assert false }
+        // A script of the page: append stands text up, and the host edited the document.
+        let r2 = bloodos.js.Js.load(mut js, "document.body.append(\"hi\"); __dom(\"text\", __doc(\"body\", \"\", \"\"), \"\", \"\")", 1000000)
+        match r2 { .Ok(s) => assert s == "hi", _ => assert false }
+        // A host call runs at depth: inside a forEach callback.
+        let r3 = bloodos.js.Js.load(mut js, "var t = \"\"; [1,2,3].forEach(function (x) { t = t + __dom(\"kind\", __doc(\"body\", \"\", \"\"), \"\", \"\") }); t", 1000000)
+        match r3 { .Ok(s) => assert s == "000", _ => assert false }
+        // A budget cut short: the script goes on with step.
+        let r4 = bloodos.js.Js.load(mut js, "var s = 0; for (var i = 0; i < 200000; i++) { s = s + i } s", 500)
+        match r4 { .Running => {}, _ => assert false }
+        let done = bloodos.js.Js.step(mut js, 4000000)
+        match done { .Ok(_) => {}, _ => assert false }
+        // A syntax error stops its own script only; the realm stays usable.
+        let r6 = bloodos.js.Js.load(mut js, "function ((( ", 10000)
+        match r6 { .Err { .. } => {}, _ => assert false }
+        let r7 = bloodos.js.Js.load(mut js, "1 + 1", 10000)
+        match r7 { .Ok(_) => {}, _ => assert false }
+        // An .Err of a host call stands a JavaScript exception.
+        let r8 = bloodos.js.Js.load(mut js, "var out = \"\"; try { __win(\"nosuch\", \"\", \"\", \"\") } catch (e) { out = \"caught\" } out", 100000)
+        match r8 { .Ok(s) => assert s == "caught", _ => assert false }
+    }
+}
+
+test "zz: the page's life stands ready, timers, promises and load between turns" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        assert prelude.len() > 1000
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><h1>t</h1><script>var hit = \"\"; var err = \"\"; try { document.addEventListener(\"click\", function () { hit = hit + \"c\" }); document.addEventListener(\"DOMContentLoaded\", function () { hit = hit + \"d\" }); window.addEventListener(\"load\", function () { hit = hit + \"l\" }); setTimeout(function () { hit = hit + \"t\" }, 1); Promise.resolve().then(function () { hit = hit + \"p\" }); } catch (e) { err = String(e) }</script></body></html>"
+        let _ = try { fs.write("/life.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///life.html", r)
+        // The turns stand the machine up: the queue, then the ready event, the
+        // load, and the timer due between them.
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            if !bloodos.browser.web_slice(mut b, guard, 200000) { break }
+            if guard > 1000 { break }
+        }
+        let hv = bloodos.js.Js.global(b.js, "hit")
+        let ev2 = bloodos.js.Js.global(b.js, "err")
+        match ev2 { .Str(s) => assert s == "", _ => assert false }
+        match hv { .Str(s) => assert s == "pdlt", _ => assert false }
+    }
+}
+
+test "zz: 200 page changes leave the machine where it stood" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        assert prelude.len() > 1000
+        let fs = bloodos.fs.Fs.new()
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        let html = "<html><body><script>document.body.append(\"x\"); setTimeout(function () {}, 1); document.addEventListener(\"click\", function () {}); var o = { a: 1, b: [1, 2, 3] };</script></body></html>"
+        let mem_at: u64 = 0
+        for i in 0..200 {
+            let _ = try { fs.write("/p.html", html)? } catch { _ => () }
+            bloodos.browser.open(mut b, fs, "file:///p.html", r)
+            let guard: u64 = 0
+            loop {
+                guard += 1
+                if !bloodos.browser.web_slice(mut b, guard, 100000) { break }
+                if guard > 1000 { break }
+            }
+            if i == 150 { mem_at = bloodos.js.Js.memory_used(b.js) }
+        }
+        let mem_end = bloodos.js.Js.memory_used(b.js)
+        // The machine stands where it stood at 150: nothing of the pages that
+        // went piles up in it.
+        assert mem_end <= mem_at + mem_at / 4 + 65536
+    }
+}
+
+test "zz3: a click walks capture, the target's on attribute and a stop" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><div id=\"a\" style=\"height:100px\" onclick=\"window.__seen += 'a'; event.stopPropagation();\">A</div><div id=\"b2\" style=\"height:100px\">B</div><script>window.__seen = \"\"; document.addEventListener(\"click\", function (e) { window.__seen += \"c\"; }, true); document.addEventListener(\"click\", function (e) { window.__seen += \"b\"; });</script></body></html>"
+        let _ = try { fs.write("/clk.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///clk.html", r)
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            if !bloodos.browser.web_slice(mut b, guard, 200000) { break }
+            if guard > 1000 { break }
+        }
+        // The page stands at window y 55: the first div at 55..155, the
+        // second at 155..255. The first click stops on its attribute; the
+        // second walks capture and bubble.
+        bloodos.browser.click(mut b, r, 300, 100, fs)
+        bloodos.browser.click(mut b, r, 300, 200, fs)
+        let d = bloodos.js.Js.load(mut b.js, "String(window.__seen)", 10000)
+        let ds = match d { .Ok(s) => s, _ => "".clone() }
+        assert ds == "cacb"
+    }
+}
+
+test "zz4: input, change, submit and a key reach the page's listeners" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><input id=\"t\"><p id=\"log\">log:</p><script>var seen = \"\"; document.addEventListener(\"input\", function (e) { seen += \"i\"; }); document.addEventListener(\"change\", function (e) { seen += \"c\"; }); document.addEventListener(\"submit\", function (e) { seen += \"s\"; }); document.addEventListener(\"keydown\", function (e) { seen += \"k\" + e.key; }); window.__seen = function () { return seen; };</script></body></html>"
+        let _ = try { fs.write("/ev.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///ev.html", r)
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            if !bloodos.browser.web_slice(mut b, guard, 200000) { break }
+            if guard > 1000 { break }
+        }
+        let t = bloodos.dom.Doc.find_tags(b.pd.doc, "input")
+        let node = if t.len() > 0 { t[0] } else { 0 }
+        let _ = bloodos.browser.fire_now(mut b, "input", node, 0, 0, "", "")
+        let _ = bloodos.browser.fire_now(mut b, "change", node, 0, 0, "", "")
+        let _ = bloodos.browser.fire_now(mut b, "submit", node, 0, 0, "", "")
+        let _ = bloodos.browser.fire_now(mut b, "keydown", node, 0, 0, "a", "a")
+        let d = bloodos.js.Js.load(mut b.js, "String(window.__seen())", 10000)
+        let ds = match d { .Ok(s) => s, _ => "".clone() }
+        assert ds == "icska"
+    }
+}
+
+test "zz5: geometry and the cascade's result stand read through the page" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><div id=\"g\" style=\"height:40px;width:200px;color:#00ff00\">x</div><script>var r = document.getElementById(\"g\").getBoundingClientRect(); window.__out = r.width + \"x\" + r.height + \" \" + window.getComputedStyle(document.getElementById(\"g\")).getPropertyValue(\"color\");</script></body></html>"
+        let _ = try { fs.write("/geo.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///geo.html", r)
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            if !bloodos.browser.web_slice(mut b, guard, 200000) { break }
+            if guard > 1000 { break }
+        }
+        let d = bloodos.js.Js.load(mut b.js, "String(window.__out)", 10000)
+        let ds = match d { .Ok(s) => s, _ => "".clone() }
+        assert ds == "200x40 #00ff00"
+    }
+}
+
+test "zz6: an interval stands fired between turns, and slides" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><script>var n = 0; var t = 0; t = setInterval(function () { n++; document.body.append(\"t\" + n + \" \"); if (n == 3) { clearInterval(t); } }, 100);</script></body></html>"
+        let _ = try { fs.write("/int.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///int.html", r)
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            let _ = bloodos.browser.web_slice(mut b, guard * 10, 200000)
+            if guard > 200 { break }
+        }
+        let d = bloodos.js.Js.load(mut b.js, "String(n)", 10000)
+        let ds = match d { .Ok(s) => s, _ => "".clone() }
+        assert ds == "3"
+    }
+}
+
+test "zz7: the js4b script stands run in the unit too" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><p id=\"log\">log:</p><script>console.log(\"ran@\" + Math.round(performance.now())); document.body.append(\"ran@\" + Math.round(performance.now()) + \" \"); setTimeout(function () { document.body.append(\"T300 \"); }, 300); var n = 0; setInterval(function () { n++; document.body.append(\"i\" + n + \" \"); }, 100);</script></body></html>"
+        let _ = try { fs.write("/j4b.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = true
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///j4b.html", r)
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            let _ = bloodos.browser.web_slice(mut b, guard * 10, 200000)
+            if guard > 300 { break }
+        }
+        let con = b.js.page.con.clone()
+        let out: str = if con.len() > 0 { con[0].clone() } else { "".clone() }
+        let txt = bloodos.dom.Doc.text_content(b.pd.doc, 0)
+        // The script stood run: the console line, the load-time append, the
+        // one-shot and the interval's ticks all stand in the document.
+        assert out.starts_with("ran@")
+        assert txt.contains("ran@20") && txt.contains("T300") && txt.contains("i2 ")
+    }
+}
+
+test "zz8: with the setting off no engine is made and nothing of a turn stands spent" {
+    provide { std.sys.Host } {
+        let prelude = zz_prelude()
+        let fs = bloodos.fs.Fs.new()
+        let html = "<html><body><script>document.body.append(\"z\" + \"zmark\");</script></body></html>"
+        let _ = try { fs.write("/off.html", html)? } catch { _ => () }
+        let b = bloodos.browser.Browser.new()
+        b.prelude = prelude
+        b.scripts_on = false
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 480 }
+        bloodos.browser.open(mut b, fs, "file:///off.html", r)
+        // No engine stands for the page: the machine never was made, and the
+        // page's script never ran.
+        assert bloodos.js.Js.memory_used(b.js) == 0
+        let guard: u64 = 0
+        loop {
+            guard += 1
+            if !bloodos.browser.web_slice(mut b, guard * 10, 200000) { break }
+            if guard > 50 { break }
+        }
+        assert bloodos.js.Js.memory_used(b.js) == 0
+        let txt = bloodos.dom.Doc.text_content(b.pd.doc, 0)
+        assert !txt.contains("zzmark")
+    }
+}
+
+test "engine: the deep recursions stand ended with an error, and the page goes on" {
+    provide { std.sys.Host } {
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        // A hundred thousand nested brackets, functions and arrays: the parser
+        // ends them with a syntax error, and the realm stays usable.
+        let bb = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 100000 { bb.push_byte('('); i += 1 }
+        let br: str = bb.to_str() ?? ""
+        let r1 = bloodos.js.Js.load(mut js, br.clone(), 400000)
+        let m1: str = match r1 { .Ok(s) => s, .Err { line, msg } => "err", .Running => "run", .HostWait => "host" }
+        let ab = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < 100000 { ab.push_str("a("); j += 1 }
+        ab.push_str("0")
+        let j: u64 = 0
+        while j < 100000 { ab.push_byte(')'); j += 1 }
+        let af: str = ab.to_str() ?? ""
+        let r2 = bloodos.js.Js.load(mut js, af.clone(), 400000)
+        let m2: str = match r2 { .Ok(s) => s, .Err { line, msg } => "err", .Running => "run", .HostWait => "host" }
+        // An else-if chain a hundred thousand deep: the parser ends it too.
+        let eb = std.bytes.Bytes.new()
+        let k: u64 = 0
+        while k < 100000 { eb.push_str("else if (0) {"); k += 1 }
+        eb.push_str("{}}0")
+        let el: str = eb.to_str() ?? ""
+        let r3 = bloodos.js.Js.load(mut js, el.clone(), 400000)
+        let m3: str = match r3 { .Ok(s) => s, .Err { line, msg } => "err", .Running => "run", .HostWait => "host" }
+        // A getter that calls itself: the call depth ends it with a RangeError
+        // the script catches, and the realm goes on.
+        let r4 = bloodos.js.Js.load(mut js, "var o = {}; Object.defineProperty(o, 'x', { get: function () { return o.x; } }); try { o.x; 'no' } catch (e) { e.name }", 400000)
+        let m4: str = match r4 { .Ok(s) => s, .Err { line, msg } => "err ${msg}", .Running => "run", .HostWait => "host" }
+        let r5 = bloodos.js.Js.load(mut js, "String(1 + 1)", 400000)
+        let m5: str = match r5 { .Ok(s) => s, .Err { line, msg } => "err", .Running => "run", .HostWait => "host" }
+        let msg: str = "br=${m1} af=${m2} el=${m3} getter=${m4} after=${m5}"
+        assert msg == "br=err af=err el=err getter=RangeError after=2"
+    }
+}
+
+test "engine: left-deep chains of twenty thousand links stand compiled in a loop" {
+    provide { std.sys.Host } {
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        // A comma chain: the value is the last of twenty thousand.
+        let cb = std.bytes.Bytes.new()
+        cb.push_str("var x = 0; x = (")
+        let i: u64 = 0
+        while i < 20000 {
+            if i > 0 { cb.push_byte(',') }
+            cb.push_str("7")
+            i += 1
+        }
+        cb.push_str("); String(x)")
+        let r1 = bloodos.js.Js.load(mut js, cb.to_str() ?? "", 4000000)
+        let m1: str = match r1 { .Ok(s) => s, .Err { line, msg } => "err ${msg}", .Running => "run", .HostWait => "host" }
+        // A binary chain: twenty thousand ones summed.
+        let bb = std.bytes.Bytes.new()
+        bb.push_str("var y = 0; y = ")
+        let j: u64 = 0
+        while j < 20000 {
+            if j > 0 { bb.push_str(" + ") }
+            bb.push_str("1")
+            j += 1
+        }
+        bb.push_str("; String(y)")
+        let r2 = bloodos.js.Js.load(mut js, bb.to_str() ?? "", 4000000)
+        let m2: str = match r2 { .Ok(s) => s, .Err { line, msg } => "err ${msg}", .Running => "run", .HostWait => "host" }
+        // A logical chain: the first falsy value of twenty thousand is the result.
+        let lb = std.bytes.Bytes.new()
+        lb.push_str("var z = 0; z = ")
+        let k: u64 = 0
+        while k < 20000 {
+            if k > 0 { lb.push_str(" && ") }
+            lb.push_str(if k == 7 { "0" } else { "1" })
+            k += 1
+        }
+        lb.push_str("; String(z)")
+        let r3 = bloodos.js.Js.load(mut js, lb.to_str() ?? "", 4000000)
+        let m3: str = match r3 { .Ok(s) => s, .Err { line, msg } => "err ${msg}", .Running => "run", .HostWait => "host" }
+        // A member chain: twenty thousand steps down one object.
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("var o = {}; var c = o; for (var q = 0; q < 20000; q++) { c.m = {}; c = c.m; } var t = o")
+        let s: u64 = 0
+        while s < 20000 {
+            mb.push_str(".m")
+            s += 1
+        }
+        mb.push_str("; typeof t")
+        let r4 = bloodos.js.Js.load(mut js, mb.to_str() ?? "", 4000000)
+        let m4: str = match r4 { .Ok(s) => s, .Err { line, msg } => "err ${msg}", .Running => "run", .HostWait => "host" }
+        let msg: str = "comma=${m1} bin=${m2} logic=${m3} mem=${m4}"
+        assert msg == "comma=7 bin=20000 logic=0 mem=object"
+    }
+}
+
+test "engine: one megabyte of comment lines stands lexed and parsed in linear time" {
+    provide { std.sys.Host } {
+        let bb = std.bytes.Bytes.new()
+        bb.push_str("var i = 0;")
+        let i: u64 = 0
+        while i < 15000 {
+            bb.push_str("/* a megabyte of nothing at all, just so the script stands big */\n")
+            i += 1
+        }
+        bb.push_str("for (var k = 0; k < 100; k++) { i = i + 1; }")
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        let r = bloodos.js.Js.load(mut js, bb.to_str() ?? "", 20000000)
+        let m: str = match r { .Ok(_) => "ok", .Err { line, msg } => "err ${line} ${msg}", .Running => "run", .HostWait => "host" }
+        assert m == "ok"
+    }
+}

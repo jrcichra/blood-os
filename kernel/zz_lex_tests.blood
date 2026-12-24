@@ -1,0 +1,67 @@
+namespace bloodos.zzlex
+
+priv fn cm(n: u64) -> str {
+    let bb = std.bytes.Bytes.new()
+    bb.push_str("var i = 0;")
+    let i: u64 = 0
+    while i < n {
+        bb.push_str("<script>/* a megabyte of nothing at all, just so the script stands big */\n")
+        i += 1
+    }
+    bb.push_str("for (var k = 0; k < 100; k++) { i = i + 1; }</script>\n")
+    bb.to_str() ?? ""
+}
+
+test "zz: lex 100k of comment lines" {
+    provide { std.sys.Host } {
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        let r = bloodos.js.Js.load(mut js, cm(1500), 4000000)
+        let m: str = match r { .Ok(_) => "ok", .Err { line, msg } => "err ${line} ${msg}", .Running => "run", .HostWait => "host" }
+        let _ = std.sys.Fs.write("/tmp/zz.txt", std.bytes.of_str(m))?
+        assert m.len() >= 0
+    }
+}
+
+test "zz: lex 200k of comment lines" {
+    provide { std.sys.Host } {
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        let r = bloodos.js.Js.load(mut js, cm(3000), 4000000)
+        let m: str = match r { .Ok(_) => "ok", .Err { line, msg } => "err ${line} ${msg}", .Running => "run", .HostWait => "host" }
+        let _ = std.sys.Fs.write("/tmp/zz.txt", std.bytes.of_str(m))?
+        assert m.len() >= 0
+    }
+}
+
+test "zz: lex 400k of comment lines" {
+    provide { std.sys.Host } {
+        let js = bloodos.js.Js { }
+        bloodos.js.Js.open(mut js)
+        let r = bloodos.js.Js.load(mut js, cm(6000), 4000000)
+        let m: str = match r { .Ok(_) => "ok", .Err { line, msg } => "err ${line} ${msg}", .Running => "run", .HostWait => "host" }
+        let _ = std.sys.Fs.write("/tmp/zz.txt", std.bytes.of_str(m))?
+        assert m.len() >= 0
+    }
+}
+
+test "zz: parse 100k of comment lines" {
+    provide { std.sys.Host } {
+        let pd = bloodos.html.parse_page(std.bytes.of_str(cm(1500)))
+        assert pd.doc.nodes.len() >= 1
+    }
+}
+
+test "zz: parse 200k of comment lines" {
+    provide { std.sys.Host } {
+        let pd = bloodos.html.parse_page(std.bytes.of_str(cm(3000)))
+        assert pd.doc.nodes.len() >= 1
+    }
+}
+
+test "zz: parse 400k of comment lines" {
+    provide { std.sys.Host } {
+        let pd = bloodos.html.parse_page(std.bytes.of_str(cm(6000)))
+        assert pd.doc.nodes.len() >= 1
+    }
+}

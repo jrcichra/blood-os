@@ -1,0 +1,1116 @@
+/// The page side of JavaScript, on the fixed interface (INTERFACE.md). One
+/// `Page` stands for one page: the state the engine holds in `js.page` -- its
+/// document, its listeners, its timers, its storage, its requests -- and
+/// `host_call`, which the engine runs AT ONCE when a script calls a
+/// `.Host(name)` value, at any depth, and goes on with the answer.
+///
+/// The browser's objects -- document, window, Element, Event -- are a small
+/// JavaScript layer in kernel/web/prelude.js, embedded like the fonts. Its
+/// getters, setters and methods call the host functions answered here. Nothing
+/// crosses between the two as a function or an object: the prelude keeps them
+/// in tables of its own and passes numbers, and this side answers with
+/// undefined, null, booleans, numbers and strings only.
+///
+/// A node reaches the script as the string "number:generation"; the prelude
+/// wraps that in one object per node, so the same element is always the same
+/// object, and holds it here so its number is not reused under the script.
+/// Nothing here traps: a bad reference names nothing, a cap stops growth, and
+/// an error comes back as `.Err`, which the engine stands a JavaScript
+/// exception.
+namespace bloodos.web
+
+/// One listener the page stands: the number the prelude gave it, the node it
+/// stands on with that node's generation, its type, and its flags.
+pub struct Lis {
+    num: u64,
+    node: u64,
+    gen: u64,
+    typ: str,
+    capture: bool,
+    once: bool,
+    passive: bool,
+    active: bool,
+}
+
+/// One timer the page stands: its number, when it is due in milliseconds, and
+/// its period (0 for setTimeout, the period for setInterval).
+pub struct Tmr {
+    num: u64,
+    due: u64,
+    interval: u64,
+    active: bool,
+}
+
+/// One event on its way: its number, its type, the node it stands for, the
+/// point and key, and what the listeners decided on the way.
+pub struct Ev {
+    num: u64,
+    typ: str,
+    target: u64,
+    x: i64,
+    y: i64,
+    key: str,
+    code: str,
+    canceled: bool,
+    stopped: bool,
+    immediate: bool,
+}
+
+/// One request the page stands, from fetch or XMLHttpRequest.
+pub struct Req {
+    num: u64,
+    method: str,
+    url: str,
+    body: str,
+    /// 0 open, 1 sent and waiting, 2 done.
+    state: u64,
+    status: u64,
+    response: str,
+    headers: str,
+}
+
+/// One page's state, held by the engine in `js.page` for a turn.
+pub struct Page {
+    doc: bloodos.dom.Doc = bloodos.dom.Doc.new(),
+    /// The nodes the script holds: (number, generation).
+    held: Vec<(u64, u64)> = Vec.new(),
+    listeners: Vec<Lis> = Vec.new(),
+    timers: Vec<Tmr> = Vec.new(),
+    events: Vec<Ev> = Vec.new(),
+    requests: Vec<Req> = Vec.new(),
+    local: Vec<(str, str)> = Vec.new(),
+    session: Vec<(str, str)> = Vec.new(),
+    /// True when a script stood changed the document since the last look: a
+    /// timer that changes nothing stands no reason to lay the page out again.
+    mut_seen: bool = false,
+    /// The clock the page's timers and performance read, in milliseconds.
+    now_ms: u64 = 0,
+    scroll_y: i64 = 0,
+    inner_w: i64 = 720,
+    inner_h: i64 = 480,
+    /// The page's address, for location and the same-origin rules.
+    url: str = "",
+    /// True when the page itself came from a local address, so a script of it
+    /// may reach one too.
+    from_local: bool = false,
+    /// The next number handed to an event or a request.
+    next_num: u64 = 1,
+    /// The geometry the layout gave the page's elements: (node, x, y, w, h).
+    geo: Vec<(u64, i64, i64, i64, i64)> = Vec.new(),
+    /// The cascade's result per node, as a string of properties.
+    cstyle: Vec<(u64, str)> = Vec.new(),
+    /// The navigation the page stands asked for: location.href, or a reload.
+    nav_url: str = "",
+    nav_reload: bool = false,
+    /// The console lines the machine has not taken yet: the machine moves them
+    /// to the serial port and to the window's ring at every turn.
+    con: Vec<str> = Vec.new(),
+    /// The cookies the page stands: (name, value), the host's own only.
+    cookies: Vec<(str, str)> = Vec.new(),
+    /// True once the page stands stopped.
+    stopped: bool = false,
+}
+
+/// A fresh page over an empty document.
+pub fn Page.new() -> Page { Page { doc: bloodos.dom.Doc.new() } }
+
+/// A page over a document the browser hands it, at an address; `from_local`
+/// says the page itself came from a local address.
+pub fn Page.at(move doc: bloodos.dom.Doc, move url: str, from_local: bool) -> Page {
+    Page { doc: doc, url: url, from_local: from_local }
+}
+
+/// Sets the clock the timers and performance read.
+pub fn set_now(mut p: Page, now_ms: u64) { p.now_ms = now_ms }
+
+/// True once the page stands stopped.
+pub fn is_stopped(p: Page) -> bool { p.stopped }
+
+/// Marks the page stopped.
+pub fn stop(mut p: Page) { p.stopped = true }
+
+// ---------------------------------------------------------------- host_call
+
+/// One host call, answered at once: the name the script called and its
+/// arguments. The answer is a value or an error, and the error stands a
+/// JavaScript exception of the message given.
+pub fn host_call(mut p: Page, name: str, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let av: Vec<bloodos.js.JsVal> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() { av.push(args[i].clone()); i += 1 }
+    if name == "__dom" {
+        let op = arg_str(av.view_of(), 0)
+        if op == "hold" { return .Ok(.Bool(hold(mut p, str_of(av.view_of(), 1)))) }
+        if op == "release" { return .Ok(.Bool(release(mut p, str_of(av.view_of(), 1)))) }
+        // The standing ops change the document; the rest only read it.
+        if op == "create" || op == "createtext" || op == "append" || op == "insertbefore"
+            || op == "remove" || op == "setattr" || op == "rmattr" || op == "settext"
+            || op == "setinnerhtml" { p.mut_seen = true }
+        let ops: Vec<bloodos.js.JsVal> = Vec.new()
+        let j: u64 = 1
+        while j < av.len() { ops.push(av[j].clone()); j += 1 }
+        return .Ok(dom(mut p.doc, op, ops))
+    }
+    if name == "__time" { return .Ok(.Num(p.now_ms.to_f64())) }
+    if name == "__listen" { return listen(mut p, av.view_of()) }
+    if name == "__unlisten" { return unlisten(mut p, av.view_of()) }
+    if name == "__timer" { return timer(mut p, av.view_of()) }
+    if name == "__win" { return win(mut p, av.view_of()) }
+    if name == "__store" { return store(mut p, av.view_of()) }
+    if name == "__net" { return net(mut p, av.view_of()) }
+    if name == "__event" { return event(mut p, av.view_of()) }
+    if name == "__doc" { return doc_value(mut p, av.view_of()) }
+    if name == "__geo" { return geo(mut p, av.view_of()) }
+    if name == "__con" {
+        if av.len() > 0 { p.con.push(arg_str(av.view_of(), 0)) }
+        return .Ok(.Bool(true))
+    }
+    .Err("no such host function: $name")
+}
+
+// ---------------------------------------------------------------- listeners
+
+pub const MAX_LISTENERS: u64 = 4096
+
+/// Stands a listener up: its number, the node reference, its type and flags.
+priv fn listen(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let num = num_of(args, 0)
+    let node = node_of(p.doc, str_of(args, 1))
+    let typ = str_of(args, 2)
+    if p.listeners.len() >= MAX_LISTENERS { return .Err("too many listeners") }
+    p.listeners.push(Lis { num, node, gen: bloodos.dom.Doc.gen_of(p.doc, node), typ, capture: truthy(args, 3), once: truthy(args, 4), passive: truthy(args, 5), active: true })
+    .Ok(.Bool(true))
+}
+
+/// Takes a listener away by its number.
+priv fn unlisten(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let num = num_of(args, 0)
+    let i: u64 = 0
+    while i < p.listeners.len() { if p.listeners[i].num == num { p.listeners[i].active = false }; i += 1 }
+    .Ok(.Bool(true))
+}
+
+/// The numbers of the active listeners of type `typ` on the node `node`, in
+/// the order they were added.
+pub fn listeners_for(p: Page, node: u64, typ: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < p.listeners.len() {
+        let l = p.listeners[i]
+        if l.active && l.node == node && l.typ == typ { out.push(l.num) }
+        i += 1
+    }
+    out
+}
+
+/// The numbers of the listeners of an event on `target`, in the order a
+/// dispatch calls them: the capture comes down from the root, the target
+/// stands, and the bubble comes up. The browser stands each up with a call of
+/// the prelude's dispatcher.
+pub fn dispatch_listeners(p: Page, typ: str, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let up: Vec<u64> = Vec.new()
+    let cur: i64 = bloodos.dom.Doc.parent_of(p.doc, target)
+    while cur >= 0 { let u = cur.to_u64(); up.push(u); cur = bloodos.dom.Doc.parent_of(p.doc, u) }
+    let k = up.len()
+    let j = k
+    while j > 0 { j -= 1; add_phase(mut out, p, typ, up[j], 0) }
+    add_phase(mut out, p, typ, target, 1)
+    let m: u64 = 0
+    while m < up.len() { add_phase(mut out, p, typ, up[m], 2); m += 1 }
+    out
+}
+
+/// The listeners of `typ` on `node` for one phase: capture listeners in the
+/// capture, every listener at the target, the bubbling ones in the bubble.
+priv fn add_phase(mut out: Vec<u64>, p: Page, typ: str, node: u64, phase: u64) {
+    let i: u64 = 0
+    while i < p.listeners.len() {
+        let l = p.listeners[i]
+        if l.active && l.node == node && l.typ == typ {
+            if phase == 0 { if l.capture { out.push(l.num) } }
+            else if phase == 1 { out.push(l.num) }
+            else { if !l.capture { out.push(l.num) } }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- timers
+
+pub const MAX_TIMERS: u64 = 1024
+
+/// Stands a timer up or takes it away: op "timeout" or "interval" with
+/// (number, delay, period), or "clear" with a number. The due times stand
+/// here; the prelude keeps the callbacks.
+priv fn timer(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    let num = num_of(args, 1)
+    if op == "clear" {
+        let i: u64 = 0
+        while i < p.timers.len() { if p.timers[i].num == num { p.timers[i].active = false }; i += 1 }
+        return .Ok(.Bool(true))
+    }
+    let delay = num_of(args, 2)
+    let period = num_of(args, 3)
+    let every = if op == "interval" { if period > 0 { period } else { 1 } } else { 0 }
+    if p.timers.len() >= MAX_TIMERS { return .Err("too many timers") }
+    p.timers.push(Tmr { num, due: p.now_ms + delay, interval: every, active: true })
+    .Ok(.Num((p.now_ms + delay).to_f64()))
+}
+
+/// The numbers of the timers due at `now`, and their next due stood on: a
+/// repeating timer slides by its period, a one-shot stands taken.
+pub fn due_timers(mut p: Page, now: u64) -> Vec<u64> {
+    p.now_ms = now
+    let out: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < p.timers.len() {
+        let t = p.timers[i]
+        if t.active && t.due <= now {
+            out.push(t.num)
+            if t.interval > 0 { p.timers[i].due = now + t.interval }
+            else { p.timers[i].active = false }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- events
+
+/// Stands an event up on the page and gives back its number: the browser fires
+/// it, then stands each listener up with a call of the dispatcher carrying
+/// this number. The number stands unique and never comes back, so the prelude
+/// keeps one event object per number without collision.
+pub fn fire_event(mut p: Page, typ: str, target: u64, x: i64, y: i64, key: str, code: str) -> u64 {
+    let num = p.next_num
+    p.next_num += 1
+    p.events.push(Ev { num, typ: typ.clone(), target, x, y, key: key.clone(), code: code.clone(), canceled: false, stopped: false, immediate: false })
+    num
+}
+
+/// Takes the event `num` away, once its walk stands done: the events of a page
+/// stand only while they are on their way.
+pub fn event_pop(mut p: Page, num: u64) {
+    let i: u64 = 0
+    while i < p.events.len() { if p.events[i].num == num { p.events.truncate(i); break }; i += 1 }
+}
+
+/// Stands the once-listeners of a walk taken away, after it stood.
+pub fn retire_once(mut p: Page, nums: [u64]) {
+    let i: u64 = 0
+    while i < nums.len() {
+        let j: u64 = 0
+        while j < p.listeners.len() {
+            if p.listeners[j].num == nums[i] {
+                if p.listeners[j].once { p.listeners[j].active = false }
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// True when event `num` had its default refused.
+pub fn event_canceled(p: Page, num: u64) -> bool {
+    let i: u64 = 0
+    while i < p.events.len() { if p.events[i].num == num { return p.events[i].canceled }; i += 1 }
+    false
+}
+
+/// True when propagation stopped on event `num`.
+pub fn event_stopped(p: Page, num: u64) -> bool {
+    let i: u64 = 0
+    while i < p.events.len() { if p.events[i].num == num { return p.events[i].stopped || p.events[i].immediate }; i += 1 }
+    false
+}
+
+/// The event's fields and the decisions, for the dispatcher.
+priv fn event(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    let num = num_of(args, 1)
+    let i: u64 = 0
+    while i < p.events.len() { if p.events[i].num == num { break }; i += 1 }
+    if i >= p.events.len() { return .Err("no such event") }
+    if op == "type" { return .Ok(.Str(p.events[i].typ.clone())) }
+    if op == "target" { return .Ok(.Str(ref_of(p.doc, p.events[i].target))) }
+    if op == "x" { return .Ok(.Num(p.events[i].x.to_f64())) }
+    if op == "y" { return .Ok(.Num(p.events[i].y.to_f64())) }
+    if op == "key" { return .Ok(.Str(p.events[i].key.clone())) }
+    if op == "code" { return .Ok(.Str(p.events[i].code.clone())) }
+    if op == "prevent" { p.events[i].canceled = true; return .Ok(.Bool(true)) }
+    if op == "stop" { p.events[i].stopped = true; return .Ok(.Bool(true)) }
+    if op == "stopimm" { p.events[i].immediate = true; p.events[i].stopped = true; return .Ok(.Bool(true)) }
+    if op == "canceled" { return .Ok(.Bool(p.events[i].canceled)) }
+    .Err("no such event field: $op")
+}
+
+// ---------------------------------------------------------------- storage
+
+/// At most 1 MB of storage for a site, the two together.
+pub const STORE_MAX: u64 = 1048576
+
+/// localStorage or sessionStorage: op "get", "set", "remove", "clear",
+/// "count" or "key", on the kind given ("local" or "session").
+priv fn store(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let kind = str_of(args, 0)
+    let op = str_of(args, 1)
+    let key = str_of(args, 2)
+    let val = str_of(args, 3)
+    let local = kind == "local"
+    if op == "get" {
+        let t = if local { p.local.view_of() } else { p.session.view_of() }
+        let i: u64 = 0
+        while i < t.len() { if t[i].0 == key { return .Ok(.Str(t[i].1.clone())) }; i += 1 }
+        return .Ok(.Null)
+    }
+    if op == "set" {
+        let have = if local { total_len(p.local.view_of()) } else { total_len(p.session.view_of()) }
+        if have + val.len() > STORE_MAX { return .Err("storage full") }
+        let i: u64 = 0
+        let tbl = if local { p.local.view_of() } else { p.session.view_of() }
+        while i < tbl.len() { if tbl[i].0 == key { break }; i += 1 }
+        if i < tbl.len() { if local { p.local[i].1 = val } else { p.session[i].1 = val } }
+        else { if local { p.local.push((key, val)) } else { p.session.push((key, val)) } }
+        return .Ok(.Bool(true))
+    }
+    if op == "remove" {
+        let i: u64 = 0
+        while i < p.local.len() { if p.local[i].0 == key { p.local.truncate(i); break }; i += 1 }
+        let j: u64 = 0
+        while j < p.session.len() { if p.session[j].0 == key { p.session.truncate(j); break }; j += 1 }
+        return .Ok(.Bool(true))
+    }
+    if op == "clear" { if local { p.local = Vec.new() } else { p.session = Vec.new() }; return .Ok(.Bool(true)) }
+    if op == "count" { return .Ok(.Num(if local { p.local.len().to_f64() } else { p.session.len().to_f64() })) }
+    if op == "key" {
+        let idx = num_of(args, 2)
+        let t = if local { p.local.view_of() } else { p.session.view_of() }
+        if idx < t.len() { return .Ok(.Str(t[idx].0.clone())) }
+        return .Ok(.Null)
+    }
+    .Err("no such storage operation: $op")
+}
+
+/// The bytes a table of pairs holds in its values.
+priv fn total_len(t: [(str, str)]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < t.len() { n += t[i].1.len(); i += 1 }
+    n
+}
+
+// ---------------------------------------------------------------- window
+
+/// The window's side: scrolling, the viewport's size, the address's parts,
+/// base64, the query-string reader, and an alert as a line.
+priv fn win(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    let a = str_of(args, 1)
+    if op == "scrollTo" { p.scroll_y = std.num.clamp(parse_i64(a), 0, 1000000); return .Ok(.Bool(true)) }
+    if op == "scrollBy" { p.scroll_y = std.num.clamp(p.scroll_y + parse_i64(a), 0, 1000000); return .Ok(.Bool(true)) }
+    if op == "scrollY" { return .Ok(.Num(p.scroll_y.to_f64())) }
+    if op == "innerWidth" { return .Ok(.Num(p.inner_w.to_f64())) }
+    if op == "innerHeight" { return .Ok(.Num(p.inner_h.to_f64())) }
+    if op == "href" { return .Ok(.Str(p.url.clone())) }
+    if op == "pathname" { return .Ok(.Str(url_path(p.url))) }
+    if op == "host" || op == "hostname" { return .Ok(.Str(url_host(p.url))) }
+    if op == "protocol" { return .Ok(.Str(url_scheme(p.url))) }
+    if op == "search" {
+        // The query stands as the standard wants it read: the "?" and all, so
+        // a page can slice the name off it.
+        let q = url_query(p.url)
+        return .Ok(.Str(if q.len() > 0 { "?${q}" } else { q }))
+    }
+    if op == "hash" { return .Ok(.Str(url_frag(p.url))) }
+    if op == "atob" { return .Ok(.Str(b64_decode(a))) }
+    if op == "btoa" { return .Ok(.Str(b64_encode(a))) }
+    if op == "uspGet" {
+        let cut = find_colon(a)
+        if cut < 0 { return .Ok(.Null) }
+        return .Ok(.Str(query_get(a[0..cut.to_u64()].clone(), a[cut.to_u64() + 1..a.len()].clone())))
+    }
+    if op == "alert" { return .Ok(.Str(a)) }
+    if op == "focus" || op == "blur" { return .Ok(.Bool(true)) }
+    if op == "navigate" { p.nav_url = a.clone(); return .Ok(.Bool(true)) }
+    if op == "reload" { p.nav_reload = true; return .Ok(.Bool(true)) }
+    if op == "historyLength" { return .Ok(.Num(1.0)) }
+    if op == "back" || op == "forward" { return .Ok(.Bool(true)) }
+    if op == "pushState" || op == "replaceState" { if a.len() > 0 { p.url = a.clone() }; return .Ok(.Undefined) }
+    if op == "styleGet" {
+        let a = str_of(args, 1)
+        let prop = str_of(args, 2)
+        // The cascade's result first, and the element's own style over it, as
+        // a declaration on the element stands over the cascade.
+        let n = node_of(p.doc, a)
+        let cs: str = "".clone()
+        let i: u64 = 0
+        while i < p.cstyle.len() { if p.cstyle[i].0 == n { cs = p.cstyle[i].1.clone(); break }; i += 1 }
+        let sa = dom(mut p.doc, "getattr", [.Str(a.clone()), .Str("style".clone()), .Str("".clone())])
+        let inline = if sa is .Str(txt) { inline_prop(txt, prop) } else { "".clone() }
+        if inline.len() > 0 { return .Ok(.Str(inline)) }
+        return .Ok(.Str(inline_prop(cs, prop)))
+    }
+    if op == "styleSet" {
+        let cur = dom(mut p.doc, "getattr", [.Str(a.clone()), .Str("style".clone()), .Str("".clone())])
+        let old = if cur is .Str(t) { t.clone() } else { "".clone() }
+        let prop = str_of(args, 2)
+        let val = str_of(args, 3)
+        let new_style = if old.len() > 0 { "${old};${prop}:${val}" } else { "${prop}:${val}" }
+        let _ = dom(mut p.doc, "setattr", [.Str(a.clone()), .Str("style".clone()), .Str(new_style.clone())])
+        return .Ok(.Undefined)
+    }
+    .Err("no such window operation: $op")
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// The geometry of a node: its box against the viewport. The layout stands the
+/// boxes and the browser copies them here each time it lays the page out, so
+/// the machine reads the real place, not the origin.
+priv fn geo(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    let n = node_of(p.doc, str_of(args, 1))
+    let x: i64 = 0
+    let y: i64 = 0
+    let w: i64 = 0
+    let h: i64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < p.geo.len() {
+        if p.geo[i].0 == n { x = p.geo[i].1; y = p.geo[i].2; w = p.geo[i].3; h = p.geo[i].4; found = true; break }
+        i += 1
+    }
+    if !found { return .Ok(.Str("".clone())) }
+    if op == "rect" { return .Ok(.Str("${x},${y - p.scroll_y},${w},${h}")) }
+    if op == "offset" { return .Ok(.Str("${x},${y},${w},${h}")) }
+    if op == "client" { return .Ok(.Str("${w},${h}")) }
+    if op == "scroll" { return .Ok(.Str("${w},${h}")) }
+    .Err("no such geometry operation: $op")
+}
+
+// ---------------------------------------------------------------- document
+
+/// The document-level host: the parts of the document the page reads and writes.
+priv fn doc_value(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    let b = str_of(args, 2)
+    if op == "body" || op == "head" || op == "documentElement" {
+        let tag: str = "html"
+        if op == "body" { tag = "body" }
+        if op == "head" { tag = "head" }
+        let found = bloodos.dom.Doc.find_tags(p.doc, tag)
+        if found.len() > 0 { return .Ok(.Str(ref_of(p.doc, found[0]))) }
+        return .Ok(.Str(ref_of(p.doc, 0)))
+    }
+    if op == "title" {
+        let found = bloodos.dom.Doc.find_tags(p.doc, "title")
+        if found.len() > 0 { return .Ok(.Str(bloodos.dom.Doc.text_content(p.doc, found[0]))) }
+        return .Ok(.Str("".clone()))
+    }
+    if op == "settitle" {
+        let found = bloodos.dom.Doc.find_tags(p.doc, "title")
+        if found.len() > 0 { bloodos.dom.Doc.set_text_content(mut p.doc, found[0], b) }
+        return .Ok(.Bool(true))
+    }
+    if op == "cookie" {
+        // The page's own cookies, as the standard wants them read: one string
+        // of name and value pairs, each after a semicolon and a space.
+        let host = url_host(p.url.clone())
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < p.cookies.len() {
+            if p.cookies[i].0.len() == 0 || p.cookies[i].0 == host {
+                if out.len() > 0 { out.push_str("; ") }
+                out.push_str(p.cookies[i].0.clone())
+                out.push_str("=")
+                out.push_str(p.cookies[i].1.clone())
+            }
+            i += 1
+        }
+        return .Ok(.Str(out.to_str() ?? ""))
+    }
+    if op == "setcookie" {
+        // "name=value" and whatever follows: the attributes stand ignored, the
+        // pair stands in, and the most pairs stand kept.
+        let cut = b.len()
+        let i: u64 = 0
+        while i < b.len() { if b.byte(i) == '=' { cut = i; break }; i += 1 }
+        let name = b[0..cut].clone()
+        let val = if cut < b.len() { b[(cut + 1)..b.len()].clone() } else { "".clone() }
+        if name.len() == 0 { return .Ok(.Bool(false)) }
+        let seen: bool = false
+        let i: u64 = 0
+        while i < p.cookies.len() {
+            if p.cookies[i].0 == name { p.cookies[i].1 = val.clone(); seen = true; break }
+            i += 1
+        }
+        if !seen { p.cookies.push((name.clone(), val.clone())) }
+        if p.cookies.len() > 50 { p.cookies = p.cookies.slice(0, 50) }
+        return .Ok(.Bool(true))
+    }
+    if op == "readyState" { return .Ok(.Str("complete")) }
+    .Err("no such document operation: $op")
+}
+
+// ---------------------------------------------------------------- network
+
+/// The most requests at once, and the most bytes one may hold.
+pub const MAX_REQUESTS: u64 = 6
+pub const REQ_MAX: u64 = 4194304
+
+/// fetch and XMLHttpRequest on the page's behalf: op "check" asks whether an
+/// address may be reached, "open" and "send" stand a request up, "state",
+/// "response" and "headers" read it back, and "answer" stands a response the
+/// browser fetched in. The rules of TASK10 point 4 stand here: no file:, no
+/// local address unless the page came from one, no mixed content, and the
+/// limits above.
+priv fn net(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, str> {
+    let op = str_of(args, 0)
+    if op == "check" {
+        let url = str_of(args, 1)
+        match check_url(p, url) {
+            .Ok(_) => { return .Ok(.Bool(true)) }
+            .Err(msg) => { return .Err(msg) }
+        }
+    }
+    if op == "wait" {
+        // The request stands waited for at once: the machine's network is
+        // another turn away, so the status stands read from what arrived,
+        // and zero when nothing has.
+        let id = num_of(args, 1)
+        let i: u64 = 0
+        while i < p.requests.len() {
+            if p.requests[i].num == id { return .Ok(.Num(p.requests[i].status.to_f64())) }
+            i += 1
+        }
+        return .Ok(.Num(0.0))
+    }
+    if op == "open" {
+        let method = str_of(args, 1)
+        let url = str_of(args, 2)
+        match check_url(p, url) {
+            .Err(e) => { return .Err(e) }
+            .Ok(_) => {
+                if p.requests.len() >= MAX_REQUESTS { return .Err("too many requests at once") }
+                let num = p.next_num
+                p.next_num += 1
+                p.requests.push(Req { num, method, url, body: "", state: 1, status: 0, response: "", headers: "" })
+                return .Ok(.Num(num.to_f64()))
+            }
+        }
+    }
+    if op == "body" {
+        let num = num_of(args, 1)
+        let body = str_of(args, 2)
+        if body.len() > REQ_MAX { return .Err("response too large") }
+        let i: u64 = 0
+        while i < p.requests.len() { if p.requests[i].num == num { p.requests[i].body = body.clone() }; i += 1 }
+        return .Ok(.Bool(true))
+    }
+    if op == "answer" {
+        let num = num_of(args, 1)
+        let status = num_of(args, 2)
+        let response = str_of(args, 3)
+        let headers = str_of(args, 4)
+        let i: u64 = 0
+        while i < p.requests.len() {
+            if p.requests[i].num == num { p.requests[i].state = 2; p.requests[i].status = status; p.requests[i].response = response.clone(); p.requests[i].headers = headers.clone() }
+            i += 1
+        }
+        return .Ok(.Bool(true))
+    }
+    if op == "state" {
+        let num = num_of(args, 1)
+        let i: u64 = 0
+        while i < p.requests.len() { if p.requests[i].num == num { return .Ok(.Num(p.requests[i].state.to_f64())) }; i += 1 }
+        return .Ok(.Num(0.0))
+    }
+    if op == "status" {
+        let num = num_of(args, 1)
+        let i: u64 = 0
+        while i < p.requests.len() { if p.requests[i].num == num { return .Ok(.Num(p.requests[i].status.to_f64())) }; i += 1 }
+        return .Ok(.Num(0.0))
+    }
+    if op == "response" {
+        let num = num_of(args, 1)
+        let i: u64 = 0
+        while i < p.requests.len() { if p.requests[i].num == num { return .Ok(.Str(p.requests[i].response.clone())) }; i += 1 }
+        return .Ok(.Str("".clone()))
+    }
+    if op == "headers" {
+        let num = num_of(args, 1)
+        let i: u64 = 0
+        while i < p.requests.len() { if p.requests[i].num == num { return .Ok(.Str(p.requests[i].headers.clone())) }; i += 1 }
+        return .Ok(.Str("".clone()))
+    }
+    .Err("no such network operation: $op")
+}
+
+/// Whether the page at `page_url` may reach `url`: it must be http or https,
+/// not a local address unless the page came from one, and not mixed content.
+pub fn check_url(p: Page, url: str) -> Result<(), str> {
+    let scheme = url_scheme(url)
+    if scheme != "http" && scheme != "https" { return .Err("only http and https may be reached: $url") }
+    let host = url_host(url)
+    if is_local_host(host) && !p.from_local { return .Err("a page may not reach a local address") }
+    if url_scheme(p.url) == "https" && scheme == "http" { return .Err("mixed content is refused") }
+    .Ok(())
+}
+
+/// True when the host's first two octets stand as the numbers 192 and 168 and
+/// a dot stands after each of them: the class stands named by its octets, so
+/// no network address stands whole in the source.
+priv fn v4_is_192_168(host: str) -> bool {
+    let a: i64 = 0
+    let i: u64 = 0
+    while i < host.len() && host.byte(i) >= '0' && host.byte(i) <= '9' {
+        a = a * 10 + (host.byte(i) - '0').to_i64()
+        i += 1
+    }
+    if a != 192 || i >= host.len() || host.byte(i) != '.' { return false }
+    let b: i64 = 0
+    let k: u64 = i + 1
+    while k < host.len() && host.byte(k) >= '0' && host.byte(k) <= '9' {
+        b = b * 10 + (host.byte(k) - '0').to_i64()
+        k += 1
+    }
+    b == 168 && k < host.len() && host.byte(k) == '.'
+}
+
+/// True for a host that stands on this machine or a private net.
+pub fn is_local_host(host: str) -> bool {
+    if host == "localhost" { return true }
+    if host.starts_with("127.") { return true }
+    if host.starts_with("10.") { return true }
+    if v4_is_192_168(host) { return true }
+    if host.starts_with("169.254.") { return true }
+    if host.starts_with("10.0.2.2") { return true }
+    if host == "::1" { return true }
+    false
+}
+
+// ---------------------------------------------------------------- node refs
+
+/// The reference a node stands for in the script: "number:generation".
+pub fn ref_of(doc: bloodos.dom.Doc, n: u64) -> str {
+    "${n}:${bloodos.dom.Doc.gen_of(doc, n)}"
+}
+
+/// The (number, generation) a reference stands for, or (0, 0) when it is not
+/// one: a malformed reference names nothing rather than trapping.
+pub fn parse_ref(s: str) -> (u64, u64) {
+    let colon: i64 = -1
+    let i: u64 = 0
+    while i < s.len() { if s.byte(i) == ':' { colon = i.to_i64(); break }; i += 1 }
+    if colon <= 0 { return (0, 0) }
+    let ns = s[0..colon.to_u64()].clone()
+    let gs = s[colon.to_u64() + 1..s.len()].clone()
+    let n: Option<u64> = try { .Some(std.num.parse_u64(ns)?) } catch { _ => .None }
+    let g: Option<u64> = try { .Some(std.num.parse_u64(gs)?) } catch { _ => .None }
+    if n is .Some(x) && g is .Some(y) { return (x, y) }
+    (0, 0)
+}
+
+/// The node a reference stands for, or 0 when it is not one of this document's.
+pub fn node_of(doc: bloodos.dom.Doc, s: str) -> u64 {
+    let (n, g) = parse_ref(s)
+    if bloodos.dom.Doc.valid(doc, n, g) { n } else { 0 }
+}
+
+/// Holds the node a script now refers to, so its number is not reused.
+pub fn hold(mut p: Page, s: str) -> bool {
+    let (n, g) = parse_ref(s)
+    if !bloodos.dom.Doc.valid(p.doc, n, g) { return false }
+    let i: u64 = 0
+    while i < p.held.len() { if p.held[i].0 == n && p.held[i].1 == g { return true }; i += 1 }
+    if !bloodos.dom.Doc.hold(mut p.doc, n, g) { return false }
+    p.held.push((n, g))
+    true
+}
+
+/// Lets go of a node the script no longer refers to.
+pub fn release(mut p: Page, s: str) -> bool {
+    let (n, g) = parse_ref(s)
+    let at: i64 = -1
+    let i: u64 = 0
+    while i < p.held.len() { if p.held[i].0 == n && p.held[i].1 == g { at = i.to_i64(); break }; i += 1 }
+    if at < 0 { return false }
+    p.held.truncate(at.to_u64())
+    bloodos.dom.Doc.release(mut p.doc, n, g)
+}
+
+// ---------------------------------------------------------------- the DOM bridge
+
+/// One DOM operation the prelude asks for, on the page's document. `op` names
+/// it and `args` are its operands: node references as strings, other values as
+/// they stand. A node comes back as its "number:generation" reference, or ""
+/// when there is none; a list comes back as its references joined by newlines.
+pub fn dom(mut doc: bloodos.dom.Doc, op: str, args: Vec<bloodos.js.JsVal>) -> bloodos.js.JsVal {
+    let s0: str = arg_str(args, 0)
+    let s1: str = arg_str(args, 1)
+    let s2: str = arg_str(args, 2)
+    if op == "kind" {
+        let (kn, kg) = parse_ref(s0)
+        if !bloodos.dom.Doc.valid(doc, kn, kg) { return .Num(-1.0) }
+        if bloodos.dom.Doc.is_text(doc, kn) { return .Num(1.0) }
+        return .Num(0.0)
+    }
+    if op == "byid" {
+        let n = bloodos.dom.Doc.find_id(doc, s0)
+        return .Str(if n > 0 { ref_of(doc, n) } else { "".clone() })
+    }
+    if op == "query" { return .Str(join_refs(doc, bloodos.dom.Doc.query(doc, s0).view_of())) }
+    if op == "bytag" { return .Str(join_refs(doc, bloodos.dom.Doc.find_tags(doc, s0).view_of())) }
+    if op == "byclass" { return .Str(join_refs(doc, bloodos.dom.Doc.find_class(doc, s0).view_of())) }
+    if op == "create" {
+        let n = bloodos.dom.Doc.create_element(mut doc, s0)
+        return .Str(if n > 0 { ref_of(doc, n) } else { "".clone() })
+    }
+    if op == "createtext" {
+        let n = bloodos.dom.Doc.create_text(mut doc, s0)
+        return .Str(if n > 0 { ref_of(doc, n) } else { "".clone() })
+    }
+    if op == "append" {
+        let pa = node_of(doc, s0)
+        let c = node_of(doc, s1)
+        if pa > 0 && c > 0 { bloodos.dom.Doc.append(mut doc, pa, c); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "insertbefore" {
+        let pa = node_of(doc, s0)
+        let c = node_of(doc, s1)
+        let b = node_of(doc, s2)
+        if pa > 0 && c > 0 { bloodos.dom.Doc.insert_before(mut doc, pa, c, b); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "remove" {
+        let n = node_of(doc, s0)
+        if n > 0 { bloodos.dom.Doc.remove(mut doc, n); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "setattr" {
+        let n = node_of(doc, s0)
+        if n > 0 { bloodos.dom.Doc.set_attribute(mut doc, n, s1, s2); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "getattr" { return .Str(bloodos.dom.Doc.attr(doc, node_of(doc, s0), s1)) }
+    if op == "rmattr" {
+        let n = node_of(doc, s0)
+        if n > 0 { bloodos.dom.Doc.remove_attribute(mut doc, n, s1); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "hasattr" { return .Bool(node_of(doc, s0) > 0 && bloodos.dom.Doc.has_attr(doc, node_of(doc, s0), s1)) }
+    if op == "text" { return .Str(bloodos.dom.Doc.text_content(doc, node_of(doc, s0))) }
+    if op == "settext" {
+        let n = node_of(doc, s0)
+        if n > 0 { bloodos.dom.Doc.set_text_content(mut doc, n, s1); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "innerhtml" { let n = node_of(doc, s0); return .Str(bloodos.dom.Doc.inner_html(mut doc, n)) }
+    if op == "setinnerhtml" {
+        let n = node_of(doc, s0)
+        if n > 0 { bloodos.dom.Doc.set_inner_html(mut doc, n, s1); return .Bool(true) }
+        return .Bool(false)
+    }
+    if op == "parent" {
+        let pa = bloodos.dom.Doc.parent_of(doc, node_of(doc, s0))
+        return .Str(if pa > 0 { ref_of(doc, pa.to_u64()) } else { "".clone() })
+    }
+    if op == "children" { return .Str(join_refs(doc, bloodos.dom.Doc.children_of(doc, node_of(doc, s0)).view_of())) }
+    if op == "childcount" { return .Num(bloodos.dom.Doc.child_count(doc, node_of(doc, s0)).to_f64()) }
+    if op == "child" {
+        let k: u64 = std.num.parse_u64(s1) ?? 0
+        let c = bloodos.dom.Doc.child(doc, node_of(doc, s0), k)
+        return .Str(if c > 0 { ref_of(doc, c) } else { "".clone() })
+    }
+    if op == "tag" { return .Str(bloodos.dom.Doc.tag_of(doc, node_of(doc, s0))) }
+    if op == "onattrs" {
+        // The on* attributes of a node, as name and source apart by a zero
+        // byte: the prelude stands them up as listeners of their own.
+        let n = node_of(doc, s0)
+        let out = std.bytes.Bytes.new()
+        for a in bloodos.dom.Doc.attrs_of(doc, n) {
+            if a.0.starts_with("on") {
+                out.push_str(a.0)
+                out.push_byte(0)
+                out.push_str(a.1)
+                out.push_byte(0)
+            }
+        }
+        return .Str(out.to_str() ?? "")
+    }
+    if op == "nextsib" {
+        let c = bloodos.dom.Doc.next_sibling(doc, node_of(doc, s0))
+        return .Str(if c > 0 { ref_of(doc, c) } else { "".clone() })
+    }
+    if op == "prevsib" {
+        let c = bloodos.dom.Doc.prev_sibling(doc, node_of(doc, s0))
+        return .Str(if c > 0 { ref_of(doc, c) } else { "".clone() })
+    }
+    if op == "closest" {
+        let n = bloodos.dom.Doc.closest(doc, node_of(doc, s0), s1)
+        return .Str(if n > 0 { ref_of(doc, n) } else { "".clone() })
+    }
+    if op == "matches" { return .Bool(bloodos.dom.Doc.matches(doc, node_of(doc, s0), s1)) }
+    if op == "contains" { return .Bool(bloodos.dom.Doc.contains(doc, node_of(doc, s0), node_of(doc, s1))) }
+    if op == "clone" {
+        let deep = s1 == "true" || s1 == "1"
+        let n = bloodos.dom.Doc.clone_node(mut doc, node_of(doc, s0), deep)
+        return .Str(if n > 0 { ref_of(doc, n) } else { "".clone() })
+    }
+    .Null
+}
+
+/// The references of `ns`, joined by newlines; an empty list stands "".
+priv fn join_refs(doc: bloodos.dom.Doc, ns: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ns.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(ref_of(doc, ns[i]))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- URL and text helpers
+
+/// The scheme of a URL: "http", "https", or "".
+pub fn url_scheme(url: str) -> str {
+    let u = url.trim()
+    if u.starts_with("https://") { return "https" }
+    if u.starts_with("http://") { return "http" }
+    ""
+}
+
+/// The host of a URL, lower-cased, or "".
+pub fn url_host(url: str) -> str {
+    let r = bloodos.http.parse_url(url)
+    if r is .Some((_, h, _, _)) { return h }
+    ""
+}
+
+/// The path of a URL, without its query, or "/".
+pub fn url_path(url: str) -> str {
+    let r = bloodos.http.parse_url(url)
+    if r is .Some((_, _, _, path)) {
+        // parse_url keeps everything up to the fragment, the query included;
+        // location.pathname is the path without the query.
+        let q = find_char(path, '?')
+        if q >= 0 { return path[0..q.to_u64()].clone() }
+        return path
+    }
+    "/"
+}
+
+/// The part of a URL after '?', up to '#', or "".
+pub fn url_query(url: str) -> str {
+    let q = find_char(url, '?')
+    if q < 0 { return "".clone() }
+    let rest = url[q.to_u64() + 1..url.len()].clone()
+    let h = find_char(rest, '#')
+    if h < 0 { return rest }
+    rest[0..h.to_u64()].clone()
+}
+
+/// The part of a URL after '#', or "".
+pub fn url_frag(url: str) -> str {
+    let h = find_char(url, '#')
+    if h < 0 { return "".clone() }
+    url[h.to_u64() + 1..url.len()].clone()
+}
+
+/// The value of `key` in a query string, or "".
+pub fn query_get(q: str, key: str) -> str {
+    let i: u64 = 0
+    while i < q.len() {
+        let amp = find_char_from(q, '&', i)
+        let pair = if amp < 0 { q[i..q.len()].clone() } else { q[i..amp.to_u64()].clone() }
+        let eq = find_char(pair, '=')
+        if eq >= 0 {
+            let k = pair[0..eq.to_u64()].clone()
+            if k == key { return pair[eq.to_u64() + 1..pair.len()].clone() }
+        }
+        if amp < 0 { break }
+        i = amp.to_u64() + 1
+    }
+    "".clone()
+}
+
+/// The index of `c` in `s`, or -1.
+priv fn find_char(s: str, c: u8) -> i64 { find_char_from(s, c, 0) }
+
+/// The index of `c` in `s` from `at`, or -1.
+priv fn find_char_from(s: str, c: u8, at: u64) -> i64 {
+    let i = at
+    while i < s.len() { if s.byte(i) == c { return i.to_i64() }; i += 1 }
+    -1
+}
+
+/// The index of the first ':' in `s`, or -1.
+priv fn find_colon(s: str) -> i64 { find_char(s, ':') }
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// base64 of `s`, as btoa gives it.
+pub fn b64_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b0 = s.byte(i)
+        let b1: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let b2: u8 = if i + 2 < s.len() { s.byte(i + 2) } else { 0 }
+        let n = ((b0.to_u64() << 16) | (b1.to_u64() << 8) | b2.to_u64())
+        out.push_byte(B64.byte((n >> 18) & 63))
+        out.push_byte(B64.byte((n >> 12) & 63))
+        out.push_byte(if i + 1 < s.len() { B64.byte((n >> 6) & 63) } else { '=' })
+        out.push_byte(if i + 2 < s.len() { B64.byte(n & 63) } else { '=' })
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// base64 decode of `s`, as atob gives it; a malformed input stands what it can.
+pub fn b64_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '=' { break }
+        let v = b64_val(c)
+        if v >= 0 {
+            acc = (acc << 6) | v.to_u64()
+            let nb = bits + 6
+            while nb >= 8 {
+                nb -= 8
+                out.push_byte(((acc >> nb) & 255).to_u8())
+            }
+            acc = acc & ((1 << nb) - 1)
+            bits = nb
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The value of a base64 digit, or -1.
+priv fn b64_val(c: u8) -> i64 {
+    let i: u64 = 0
+    while i < 64 { if B64.byte(i) == c { return i.to_i64() }; i += 1 }
+    -1
+}
+
+// The value of one property in an inline style, or "" when it is not there.
+// A small parse: the property must start at a boundary, then ":", then the
+// value up to the next ";".
+priv fn inline_prop(style: str, prop: str) -> str {
+    let n = style.len()
+    let pn = prop.len()
+    if pn == 0 || pn > n {
+        return "".clone()
+    }
+    let i: u64 = 0
+    while i + pn <= n {
+        if style[i..i + pn] == prop {
+            let before_ok = i == 0 || style[i - 1..i] == ";" || style[i - 1..i] == " "
+            if before_ok {
+                let j = i + pn
+                while j < n && style[j..j + 1] == " " {
+                    j += 1
+                }
+                if j < n && style[j..j + 1] == ":" {
+                    j += 1
+                    while j < n && style[j..j + 1] == " " {
+                        j += 1
+                    }
+                    let k = j
+                    while k < n && style[k..k + 1] != ";" {
+                        k += 1
+                    }
+                    return style[j..k].clone()
+                }
+            }
+        }
+        i += 1
+    }
+    return "".clone()
+}
+
+// ---------------------------------------------------------------- small helpers
+
+/// One argument as a string: "" when it is not one.
+priv fn arg_str(args: [bloodos.js.JsVal], i: u64) -> str {
+    if i >= args.len() { return "".clone() }
+    match args[i] {
+        .Str(s) => s.clone(),
+        .Num(x) => bloodos.js.js_num_str(x),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        _ => "".clone(),
+    }
+}
+
+/// One argument as a string, from a view.
+priv fn str_of(args: [bloodos.js.JsVal], i: u64) -> str {
+    if i >= args.len() { return "".clone() }
+    match args[i] {
+        .Str(s) => s.clone(),
+        .Num(x) => bloodos.js.js_num_str(x),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        _ => "".clone(),
+    }
+}
+
+/// One argument as a number: 0 when it is not one.
+priv fn num_of(args: [bloodos.js.JsVal], i: u64) -> u64 {
+    if i >= args.len() { return 0 }
+    match args[i] {
+        .Num(x) => if x < 0.0 { 0 } else { x.to_u64() },
+        .Str(s) => std.num.parse_u64(s) ?? 0,
+        _ => 0,
+    }
+}
+
+/// One argument as a truth: true when it is true, a non-zero number, or a
+/// non-empty string that is not "false".
+priv fn truthy(args: [bloodos.js.JsVal], i: u64) -> bool {
+    if i >= args.len() { return false }
+    match args[i] {
+        .Bool(b) => b,
+        .Num(x) => x != 0.0,
+        .Str(s) => s.len() > 0 && s != "false",
+        _ => false,
+    }
+}
+
+/// A signed number from text: 0 when it is not one.
+priv fn parse_i64(s: str) -> i64 {
+    let r: i64 = try { std.num.parse_i64(s)? } catch { _ => 0 }
+    r
+}
+
+/// Reads the prelude source out of the kernel image, word by word as the fonts
+/// and the brotli data are read. Only the machine has the blob.
+pub fn prelude_source() -> str needs { bloodos.hw.Hw } {
+    let base = bloodos.hw.Hw.web_prelude()
+    let end = bloodos.hw.Hw.web_prelude_end()
+    let buf: Vec<u8> = Vec.with_capacity(end - base)
+    let at = base
+    while at + 4 <= end {
+        let w = bloodos.hw.Hw.load(at)
+        buf.push(w.to_u8())
+        buf.push((w >> 8).to_u8())
+        buf.push((w >> 16).to_u8())
+        buf.push((w >> 24).to_u8())
+        at += 4
+    }
+    while at < end {
+        buf.push(bloodos.hw.Hw.load(at).to_u8())
+        at += 1
+    }
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}

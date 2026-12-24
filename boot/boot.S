@@ -33,6 +33,44 @@ _start:
     add $0x200000, %eax
     add $8, %edi
     loop 2b
+    // Split the 2 MiB page around the guard page into 4 KiB pages, and leave
+    // the guard page unmapped: a stack standing out of its room stands faulted
+    // on the guard, on the interrupt stack, with a clean line instead of a
+    // triple fault through the page tables that lie below it.
+    mov $guard_page, %eax
+    and $0xFFE00000, %eax
+    mov %eax, base_tmp
+    mov $guard_page, %eax
+    sub base_tmp, %eax
+    shr $12, %eax
+    mov %eax, guard_idx
+    mov $pd2, %edi
+    xor %ecx, %ecx
+3:  mov base_tmp, %edx
+    mov %ecx, %eax
+    shl $12, %eax
+    or %eax, %edx
+    or $3, %edx
+    mov guard_idx, %eax
+    cmp %eax, %ecx
+    je 4f
+    mov %edx, (%edi)
+    jmp 5f
+4:  movl $0, (%edi)
+5:  add $8, %edi
+    inc %ecx
+    cmp $512, %ecx
+    jb 3b
+    // The 2 MiB entry over the guard page stands replaced by pd2.
+    mov base_tmp, %eax
+    shr $21, %eax
+    mov $pd, %edi
+    mov %eax, %edx
+    shl $3, %edx
+    add %edx, %edi
+    mov $pd2, %edx
+    or $3, %edx
+    mov %edx, (%edi)
     mov $pml4, %eax
     mov %eax, %cr3
     mov %cr4, %eax
@@ -594,6 +632,8 @@ tss:
 ticks: .quad 0
 rdrand_slot: .quad 0
 stack_peak: .quad 0
+base_tmp: .long 0
+guard_idx: .long 0
 key_head: .long 0
 key_tail: .long 0
 mouse_head: .long 0
@@ -604,7 +644,9 @@ mouse_tail: .long 0
 pml4: .skip 4096
 pdpt: .skip 4096
 pd:   .skip 4096 * 4
-.skip 262144
+pd2:  .skip 4096
+guard_page: .skip 4096
+.skip 1048576
 stack_top:
 .skip 16384
 irq_stack_top:
@@ -683,5 +725,24 @@ br_dict_end:
 br_trans:
 .incbin "vendor/brotli/brotli-trans.bin"
 br_trans_end:
+
+// ---- the bundled web prelude for bloodos.web ---------------------------------
+// The JavaScript layer that stands the browser's objects -- document, window,
+// Element, Event, fetch and the rest -- embedded like the fonts. The function
+// hands Blood the first and the one-past-the-last byte, as for the others.
+.section .text.boot, "ax"
+.global hw_web_prelude, hw_web_prelude_end
+hw_web_prelude:
+    lea web_prelude(%rip), %rax
+    ret
+hw_web_prelude_end:
+    lea web_prelude_end(%rip), %rax
+    ret
+
+.section .rodata.web, "a"
+.align 8
+web_prelude:
+.incbin "kernel/web/prelude.js"
+web_prelude_end:
 
 .section .note.GNU-stack, "", @progbits

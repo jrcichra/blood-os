@@ -39,6 +39,12 @@ pub struct App {
     /// batch started, so its cost is measured like a picture's.
     pics_slot: u64 = 0
     pics_mark: u64 = 0
+    /// The clock's ticks per millisecond, measured once at the first turn.
+    rate: u64 = 0
+    /// The JavaScript setting, read from the file half a second at a time: a
+    /// read of the file every turn would cost more than the turn is worth.
+    st_at: u64 = 0
+    st_js: bool = false
 }
 
 /// A new program with nothing on its way in.
@@ -66,6 +72,8 @@ pub struct Wants {
 /// pictures, and the home page when the window is the Browser itself.
 pub fn start(name: str, fs: bloodos.fs.Fs, wm: bloodos.wm.WM, id: u64) -> bloodos.browser.Browser needs { bloodos.hw.Hw } {
     let nb = bloodos.browser.Browser.new()
+    // The prelude stands read once, for the window's pages to load.
+    nb.prelude = bloodos.web.prelude_source()
     bloodos.browser.set_room(mut nb, bloodos.hw.Hw.heap_free())
     if name == "Browser" {
         if bloodos.wm.WM.window(wm, id) is .Some(win) {
@@ -303,6 +311,33 @@ pub fn turn(mut app: App, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.W
                 }
                 bloodos.browser.wake_pics(mut s.browser)
                 if bloodos.browser.tick_anim(mut s.browser, now, vh, vis) { anim_draw = true }
+            }
+        }
+    }
+    // The page's scripts live between turns: the JavaScript setting decides
+    // whether a page's scripts run, and each browser window with an engine
+    // standing gets one slice of them, so the desktop keeps moving. The page's
+    // clock stands in milliseconds: the tick counter counts at HZ a second, so
+    // the ticks stand turned into milliseconds here, or the page's timers
+    // stand waiting a tenth of what they asked for. A page a timer changed
+    // stands drawn in this very turn: the change waits for no input.
+    if app.st_at == 0 || now - app.st_at > bloodos.hw.HZ / 2 {
+        app.st_js = bloodos.settings.Settings.load(fs).javascript
+        app.st_at = now
+    }
+    let tms = now * 1000 / bloodos.hw.HZ
+    if app.rate == 0 {
+        let a = bloodos.hw.Hw.tsc()
+        bloodos.hw.sleep(2)
+        let d = bloodos.hw.Hw.tsc() - a
+        app.rate = if d > 1 { d / 2 } else { 1 }
+    }
+    for s in mut slots {
+        if s.kind == .Browser {
+            s.browser.scripts_on = app.st_js
+            if app.st_js {
+                let _ = bloodos.browser.step_web(mut s.browser, tms, app.rate)
+                if bloodos.browser.web_dirty(s.browser) { changed = true }
             }
         }
     }
