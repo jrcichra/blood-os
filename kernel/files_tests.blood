@@ -1,0 +1,51 @@
+/// Tests for the file seam: the four calls answer from the machine's store
+/// in the kernel build, and the proposal for the program build is the one
+/// written down.
+namespace bloodos.files
+
+test "the seam writes and reads a whole file" {
+    let fs = bloodos.fs.Fs.new()
+    let made: bool = try { bloodos.files.write(mut fs, "/note.txt", "hello pages")?; true } catch { _ => false }
+    assert made
+    let text = bloodos.files.read(fs, "/note.txt") ?? "gone"
+    assert text == "hello pages"
+    // writing again replaces, not appends
+    let _ = try { bloodos.files.write(mut fs, "/note.txt", "again")? } catch { _ => () }
+    assert (bloodos.files.read(fs, "/note.txt") ?? "") == "again"
+}
+
+test "open creates for writing and checks for reading" {
+    let fs = bloodos.fs.Fs.new()
+    assert bloodos.files.open(mut fs, "/fresh.txt", true)
+    assert (bloodos.files.read(fs, "/fresh.txt") ?? "x") == ""
+    assert bloodos.files.open(mut fs, "/fresh.txt", false)
+    assert !bloodos.files.open(mut fs, "/nope.txt", false)
+}
+
+test "list gives one directory" {
+    let fs = bloodos.fs.Fs.new()
+    let _ = try { bloodos.files.write(mut fs, "/a.txt", "1")? } catch { _ => () }
+    let _ = try { bloodos.files.write(mut fs, "/b.txt", "2")? } catch { _ => () }
+    let entries = bloodos.files.list(fs, "/") ?? Vec.new()
+    let names: Vec<str> = Vec.new()
+    for e in move entries { names.push(e.name) }
+    assert names.len() == 2
+    assert names[0] == "a.txt"
+    assert names[1] == "b.txt"
+}
+
+test "a missing file fails the way the store says" {
+    let fs = bloodos.fs.Fs.new()
+    let r: Result<str, bloodos.fs.FsError> = try { .Ok(bloodos.files.read(fs, "/ghost.txt")?) } catch { e => .Err(e) }
+    assert (r is .Err(e)) && e == .NotFound
+}
+
+test "the kernel build answers directly, and the proposal is written down" {
+    assert MODE is .Direct
+    assert SYS_FILE_OPEN == 80
+    assert SYS_FILE_READ == 81
+    assert SYS_FILE_WRITE == 82
+    assert SYS_FILE_LIST == 83
+    // the file proposal starts after the network one
+    assert proposal_starts_at() > bloodos.sock.SYS_RANDOM
+}

@@ -307,10 +307,9 @@ pub enum Turn {
 
 /// The machine's network: a card and the stack that runs on it.
 pub struct Online {
-    nic: bloodos.nic.Nic
-    net: bloodos.net.Net
-    /// Frames the card refused last time, oldest first.
-    stalled: Vec<Vec<u8>> = Vec.new()
+    /// The one door to the machine: sockets, clock and random, through
+    /// bloodos.sock and nothing else of the kernel.
+    sock: bloodos.sock.Sock
     /// True once open has looked for a card.
     started: bool = false
     /// The load under way.
@@ -350,7 +349,7 @@ pub struct Online {
 
 /// An Online with no card yet; `open` looks for one.
 pub fn Online.new() -> Online {
-    Online { nic: bloodos.nic.Nic { base: 0, mac: Vec.new() }, net: bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) }
+    Online { sock: bloodos.sock.Sock.new() }
 }
 
 /// A `Load` with nothing under way.
@@ -359,67 +358,27 @@ priv fn Load.none() -> Load { Load {} }
 /// Opens the card if the machine has one and rebuilds the stack around its
 /// address; false when there is no usable card. The seed drives random ids.
 pub fn Online.open(mut o: Online, seed: u64) -> bool needs { bloodos.hw.Hw } {
-    let card = bloodos.nic.open()
-    let mac: [u8; 6] = [0, 0, 0, 0, 0, 0]
-    let usable = false
-    if card is .Some(n) {
-        usable = n.mac.len() == 6
-        if usable { mac = [n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]] }
-    }
-    if !usable { return false }
-    let .Some(nic) = card else { return false }
-    o.nic = nic
-    o.net = bloodos.net.Net.new(mac, seed)
-    o.started = true
-    true
+    let ok = o.sock.open(seed)
+    o.started = ok
+    ok
 }
+
+/// The address, mask, gateway and DNS in host order; 0 until known.
+pub fn Online.ip(o: Online) -> u32 { o.sock.ip() }
+pub fn Online.mask(o: Online) -> u32 { o.sock.mask() }
+pub fn Online.gateway(o: Online) -> u32 { o.sock.gateway() }
+pub fn Online.dns(o: Online) -> u32 { o.sock.dns() }
 
 /// True once the stack has an address.
-pub fn Online.has_address(o: Online) -> bool { o.net.ready() }
+pub fn Online.has_address(o: Online) -> bool { o.sock.ready() }
 
 /// The card's hardware address as "52:54:00:12:34:56"; "" without a card.
-pub fn Online.mac_text(o: Online) -> str {
-    if !o.started { return "" }
-    let m = o.nic.mac
-    if m.len() != 6 { return "" }
-    let b = std.bytes.Bytes.new()
-    let hex: str = "0123456789abcdef"
-    for i in 0..6 {
-        if i > 0 { b.push_str(":") }
-        b.push_byte(hex.byte((m[i] >> 4).to_u64()))
-        b.push_byte(hex.byte((m[i] & 15).to_u64()))
-    }
-    b.to_str() ?? ""
-}
+pub fn Online.mac_text(o: Online) -> str { o.sock.mac_text() }
 
 /// Moves frames in both directions and runs the stack's timers. Time comes
 /// from the timer tick, in milliseconds.
 pub fn Online.pump(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let now = o.now_ms()
-    // frames the card refused last time go out first
-    if o.stalled.len() > 0 {
-        let waiting = o.stalled.clone()
-        o.stalled.clear()
-        let kept: Vec<Vec<u8>> = Vec.new()
-        for f in move waiting {
-            if !o.nic.send(f) { kept.push(f) }
-        }
-        o.stalled = kept
-    }
-    // whatever the card received goes into the stack
-    let more = true
-    while more {
-        more = false
-        if o.nic.receive() is .Some(frame) {
-            o.net.receive(frame.view_of(), now)
-            more = true
-        }
-    }
-    // whatever the stack produced goes to the card
-    for f in move o.net.take_out() {
-        if !o.nic.send(f) { o.stalled.push(f) }
-    }
-    o.net.tick(now)
+    o.sock.poll(o.now_ms())
 }
 
 // ---- the blocking helpers, for the shell --------------------------------------
@@ -428,11 +387,11 @@ pub fn Online.pump(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
 /// does the timeout.
 pub fn Online.start(mut o: Online, mut keys: bloodos.keyboard.Keyboard) -> Result<(), str> needs { bloodos.hw.Hw, std.Unsafe } {
     let deadline = o.now_ms() + DHCP_TIMEOUT
-    o.net.dhcp(o.now_ms())
+    o.sock.dhcp(o.now_ms())
     loop {
         o.pump()
-        bloodos.hw.Hw.wait()
-        if o.net.ready() { return .Ok(()) }
+        o.sock.wait()
+        if o.sock.ready() { return .Ok(()) }
         if escape_waiting(mut keys) { return .Err("cancelled") }
         if o.now_ms() >= deadline { return .Err("dhcp timeout") }
     }
@@ -441,11 +400,11 @@ pub fn Online.start(mut o: Online, mut keys: bloodos.keyboard.Keyboard) -> Resul
 /// Resolves `name` to an address and waits for the answer; Escape cancels.
 pub fn Online.resolve(mut o: Online, name: str, mut keys: bloodos.keyboard.Keyboard) -> Result<u32, str> needs { bloodos.hw.Hw, std.Unsafe } {
     let deadline = o.now_ms() + DNS_TIMEOUT
-    o.net.lookup(name, o.now_ms())
+    o.sock.lookup(name, o.now_ms())
     loop {
         o.pump()
-        bloodos.hw.Hw.wait()
-        if o.net.lookup_result() is .Some(r) { return r }
+        o.sock.wait()
+        if o.sock.lookup_result() is .Some(r) { return r }
         if escape_waiting(mut keys) { return .Err("cancelled") }
         if o.now_ms() >= deadline { return .Err("dns timeout") }
     }
@@ -454,11 +413,11 @@ pub fn Online.resolve(mut o: Online, name: str, mut keys: bloodos.keyboard.Keybo
 /// Pings `ip` and waits for the round trip; Escape cancels.
 pub fn Online.ping(mut o: Online, ip: u32, mut keys: bloodos.keyboard.Keyboard) -> Result<u64, str> needs { bloodos.hw.Hw, std.Unsafe } {
     let deadline = o.now_ms() + PING_TIMEOUT
-    o.net.ping(ip, o.now_ms())
+    o.sock.ping(ip, o.now_ms())
     loop {
         o.pump()
-        bloodos.hw.Hw.wait()
-        if o.net.pong() is .Some(ms) { return .Ok(ms) }
+        o.sock.wait()
+        if o.sock.pong() is .Some(ms) { return .Ok(ms) }
         if escape_waiting(mut keys) { return .Err("cancelled") }
         if o.now_ms() >= deadline { return .Err("no answer") }
     }
@@ -475,7 +434,7 @@ pub fn Online.http_get(mut o: Online, url: str, mut keys: bloodos.keyboard.Keybo
         let st = o.stage()
         if st is .Done | .Failed | .Idle { break }
         o.step()
-        bloodos.hw.Hw.wait()
+        o.sock.wait()
         if escape_waiting(mut keys) { o.cancel() }
     }
     match o.take() {
@@ -573,7 +532,7 @@ pub fn Online.begin_with(mut o: Online, url: str, body: str) -> () needs { blood
 /// comes from memory, and nothing is asked about with an ETag or a date.
 pub fn Online.begin_with_force(mut o: Online, url: str, body: str, force: bool, top: bool) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.drop_connection()
-    if !o.started { let _ = o.open(bloodos.hw.Hw.tsc()) }
+    if !o.started { let _ = o.open(o.sock.tsc()) }
     if !o.started {
         o.load.reason = "this machine has no network card"
         o.load.blocked = false
@@ -613,7 +572,7 @@ pub fn Online.begin_with_force(mut o: Online, url: str, body: str, force: bool, 
     wipe(move old)
     // an answer already in memory, when Reload did not ask for the server
     if !force {
-        let (l, at) = bloodos.cache.look(o.cache, o.load.target.clone(), wall_now())
+        let (l, at) = bloodos.cache.look(o.cache, o.load.target.clone(), wall_now(o))
         if l is .Fresh && at < o.cache.entries.len() {
             let e = o.cache.entries[at]
             o.load.status = 200
@@ -686,7 +645,7 @@ pub fn Online.worst_step(o: Online) -> (u64, u64) { (o.worst_step_us, o.worst_tl
 
 /// Begins a pause: the stamp to hand to `paused` when the work is done. The
 /// picture decoding is the pause that matters: it happens between steps.
-pub fn Online.mark(o: Online) -> u64 needs { bloodos.hw.Hw } { bloodos.hw.Hw.tsc() }
+pub fn Online.mark(o: Online) -> u64 needs { bloodos.hw.Hw } { o.sock.tsc() }
 
 /// Notes the pause that began at `mark` and answers with how long it was, in
 /// microseconds. The longest one is kept, with what caused it.
@@ -736,7 +695,7 @@ pub fn Online.take(mut o: Online) -> Option<Answer> {
 /// machine between turns, so the pool can keep a warm session alive after the
 /// load that opened it is over.
 pub fn Online.step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let t0 = bloodos.hw.Hw.tsc()
+    let t0 = o.sock.tsc()
     let in_tls = o.load.stage is .Securing
     o.pump()
     if o.load.active {
@@ -773,14 +732,14 @@ priv fn Online.restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } 
     o.load.stage = .Resolving
     o.load.total_at = 0
     let now = o.now_ms()
-    if !o.net.ready() {
+    if !o.sock.ready() {
         o.load.dhcp = true
         o.load.deadline = now + DHCP_TIMEOUT
-        o.net.dhcp(now)
+        o.sock.dhcp(now)
         return
     }
     o.load.dhcp = false
-    o.net.lookup(o.load.host, now)
+    o.sock.lookup(o.load.host, now)
     o.load.deadline = now + DNS_TIMEOUT
 }
 
@@ -788,19 +747,19 @@ priv fn Online.restart(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } 
 priv fn Online.step_resolve(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let now = o.now_ms()
     if o.load.dhcp {
-        if o.net.ready() {
+        if o.sock.ready() {
             o.load.dhcp = false
-            o.net.lookup(o.load.host, now)
+            o.sock.lookup(o.load.host, now)
             o.load.deadline = now + DNS_TIMEOUT
             return
         }
         if now >= o.load.deadline { o.fail("the network never offered an address") }
         return
     }
-    let found = o.net.lookup_result()
+    let found = o.sock.lookup_result()
     if found is .Some(.Ok(ip)) {
         o.load.ip = ip
-        o.load.id = o.net.connect(ip, o.load.port, now)
+        o.load.id = o.sock.connect(ip, o.load.port, now)
         o.load.stage = .Connecting
         o.load.deadline = now + CONNECT_TIMEOUT
         return
@@ -812,7 +771,7 @@ priv fn Online.step_resolve(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
 /// One turn of connecting. Whatever session the load held is wiped: a session
 /// only exists once the handshake has started, and this is where it starts.
 priv fn Online.step_connect(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let st = o.net.state(o.load.id)
+    let st = o.sock.state(o.load.id)
     if st is .Open {
         let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
         wipe(move old)
@@ -862,7 +821,7 @@ priv fn Online.warm_walk(mut o: Online, host: str, port: u16, https: bool, now: 
     }
     let w = try { o.warm.pop()? } catch { NotFound => { o.warm_settle(); return .None } }
     if w.host == host && w.port == port && w.https == https && now < w.idle_at + POOL_KEEP_MS {
-        let held_open = o.net.state(w.id) is .Open
+        let held_open = o.sock.state(w.id) is .Open
         let sess_ok = !w.https || sess_open(w.session)
         if held_open && sess_ok {
             o.warm_settle()
@@ -871,7 +830,7 @@ priv fn Online.warm_walk(mut o: Online, host: str, port: u16, https: bool, now: 
         // dead or unusable: consume it
         let Warm { id, session } = w
         wipe(move session)
-        if id != 0 { o.net.forget(id) }
+        if id != 0 { o.sock.forget(id) }
         return o.warm_walk(host, port, https, now)
     }
     o.side.push(move w)
@@ -901,7 +860,7 @@ priv fn Online.warm_put(mut o: Online, host: str, port: u16, https: bool, ip: u3
     }
     // no room: the connection goes
     wipe(move session)
-    if id != 0 { o.net.forget(id) }
+    if id != 0 { o.sock.forget(id) }
 }
 
 /// Forgets every kept connection: the stack they rode has been rebuilt or is
@@ -911,7 +870,7 @@ priv fn Online.warm_drop_all(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         let w = try { o.warm.pop()? } catch { NotFound => break }
         let Warm { id, session } = w
         wipe(move session)
-        if id != 0 { o.net.forget(id) }
+        if id != 0 { o.sock.forget(id) }
     }
 }
 
@@ -921,8 +880,8 @@ pub fn wipe_session(move tls: Option<Sealed>) -> () {
 }
 
 /// The wall clock in unix seconds, never below zero.
-priv fn wall_now() -> u64 needs { bloodos.hw.Hw } {
-    let t = bloodos.hw.now_unix()
+priv fn wall_now(o: Online) -> u64 needs { bloodos.hw.Hw } {
+    let t = o.sock.now_unix()
     if t < 0 { 0 } else { t.to_u64() }
 }
 
@@ -937,42 +896,42 @@ priv fn path_of_url(u: str) -> str {
 /// The cookies worth keeping, written to the file; a file system that refuses
 /// costs the restart, not the machine.
 pub fn Online.save_cookies(mut o: Online, mut fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
-    let text = bloodos.cookies.text(o.jar, wall_now())
-    let _ = try { fs.write("/cookies.txt", text)? } catch { _ => () }
+    let text = bloodos.cookies.text(o.jar, wall_now(o))
+    let _ = try { bloodos.files.write(mut fs, "/cookies.txt", text)? } catch { _ => () }
 }
 
 /// Reads the kept cookies back; a damaged file costs cookies, not the machine.
 pub fn Online.load_cookies(mut o: Online, fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
-    let text = fs.read("/cookies.txt") ?? ""
-    bloodos.cookies.from_text(mut o.jar, text, wall_now())
+    let text = bloodos.files.read(fs, "/cookies.txt") ?? ""
+    bloodos.cookies.from_text(mut o.jar, text, wall_now(o))
 }
 
 /// The sites the jar holds and the names under each, for the cookies page.
 pub fn Online.cookie_sites(o: Online) -> Vec<(str, str)> needs { bloodos.hw.Hw } {
-    bloodos.cookies.sites(o.jar, wall_now())
+    bloodos.cookies.sites(o.jar, wall_now(o))
 }
 
 /// Every cookie goes, and the file goes with them.
 pub fn Online.clear_cookies(mut o: Online, mut fs: bloodos.fs.Fs) -> () needs { bloodos.hw.Hw } {
     bloodos.cookies.clear(mut o.jar)
-    let _ = try { fs.write("/cookies.txt", "")? } catch { _ => () }
+    let _ = try { bloodos.files.write(mut fs, "/cookies.txt", "")? } catch { _ => () }
 }
 
 /// Ends the network state for good: the load's session and every kept
 /// connection go with it. Nothing of the machine's is of use once the shell
 /// loop that owns it is over.
 pub fn online_end(move o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let Online { session, warm, side, net, pics, .. } = o
+    let Online { session, warm, side, sock, pics, .. } = o
     let Pics { session: psess, id, .. } = pics
     wipe(move psess)
-    if id != 0 { net.forget(id) }
+    if id != 0 { sock.forget(id) }
     wipe(move session)
     // every kept connection goes with the machine
     let ids: Vec<u64> = Vec.new()
     for w in warm { ids.push(w.id) }
     for w in side { ids.push(w.id) }
     for id in ids {
-        if id != 0 { net.forget(id) }
+        if id != 0 { sock.forget(id) }
     }
     Vec.drain_with(move warm) { move w => {
         let Warm { session } = w
@@ -1079,7 +1038,7 @@ pub fn Online.begin_pics(mut o: Online, move urls: Vec<str>) -> Vec<str> needs {
     }
     o.pics.stage = .Resolving
     o.pics.deadline = now + DNS_TIMEOUT
-    o.net.lookup(thost, now)
+    o.sock.lookup(thost, now)
     rest
 }
 
@@ -1140,7 +1099,7 @@ priv fn Online.pics_fail(mut o: Online, reason: str) -> () needs { bloodos.hw.Hw
     o.pics.next_ans = 0
     let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
     wipe(move old)
-    if o.pics.id != 0 { o.net.forget(o.pics.id); o.pics.id = 0 }
+    if o.pics.id != 0 { o.sock.forget(o.pics.id); o.pics.id = 0 }
     o.pics.reason = reason.clone()
     o.pics.stage = .Failed
 }
@@ -1162,7 +1121,7 @@ priv fn Online.pics_end(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe }
         }
         let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
         wipe(move old)
-        o.net.forget(o.pics.id)
+        o.sock.forget(o.pics.id)
         o.pics.id = 0
     }
     o.pics.stage = .Done
@@ -1195,11 +1154,11 @@ priv fn Online.pics_dead_retry(mut o: Online, reason: str) -> () needs { bloodos
         o.pics.parser = bloodos.http.Parser.new()
         let old = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
         wipe(move old)
-        if o.pics.id != 0 { o.net.forget(o.pics.id) }
+        if o.pics.id != 0 { o.sock.forget(o.pics.id) }
         o.pics.id = 0
         o.pics.stage = .Connecting
         o.pics.deadline = o.now_ms() + CONNECT_TIMEOUT
-        o.pics.id = o.net.connect(o.pics.ip, o.pics.port, o.now_ms())
+        o.pics.id = o.sock.connect(o.pics.ip, o.pics.port, o.now_ms())
         return
     }
     o.pics_fail(reason)
@@ -1212,10 +1171,10 @@ priv fn Online.pics_step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe 
     if stage is .Idle | .Done | .Failed { return }
     let now = o.now_ms()
     if stage is .Resolving {
-        let found = o.net.lookup_result()
+        let found = o.sock.lookup_result()
         if found is .Some(.Ok(ip)) {
             o.pics.ip = ip
-            o.pics.id = o.net.connect(ip, o.pics.port, now)
+            o.pics.id = o.sock.connect(ip, o.pics.port, now)
             o.pics.stage = .Connecting
             o.pics.deadline = now + CONNECT_TIMEOUT
             return
@@ -1225,19 +1184,19 @@ priv fn Online.pics_step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe 
         return
     }
     if stage is .Connecting {
-        let st = o.net.state(o.pics.id)
+        let st = o.sock.state(o.pics.id)
         if st is .Open {
             if !o.pics.https {
                 o.pics.stage = .Pipelining
                 o.pics.deadline = now + GET_TIMEOUT
                 return
             }
-            if !bloodos.hw.has_rdrand() { o.pics_fail("this CPU has no RDRAND; https refuses to start without it"); return }
-            let .Some(seed) = bloodos.hw.random32() else { o.pics_fail("RDRAND refused; https will not start without it"); return }
+            if !o.sock.has_rdrand() { o.pics_fail("this CPU has no RDRAND; https refuses to start without it"); return }
+            let .Some(seed) = o.sock.random32() else { o.pics_fail("RDRAND refused; https will not start without it"); return }
             let roots = roots_parse()
             match roots {
                 .Some(store) => {
-                    let ts = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
+                    let ts = std.time.Timestamp { ns: o.sock.now_unix() * 1000000000 }
                     let fresh: Option<Sealed> = if o.pics.tls12_tried {
                         .Some(Sealed.V12 { c: bloodos.tls12.start(o.pics.host.clone(), seed, ts, store, o.marker_ok) })
                     } else {
@@ -1266,7 +1225,7 @@ priv fn Online.pics_step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe 
 /// One turn of the batch's handshake, on the batch's own session.
 priv fn Online.pics_secure(mut o: Online, now: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let _ = now
-    let data = o.net.recv(o.pics.id)
+    let data = o.sock.recv(o.pics.id)
     let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
     let (back, session): (Option<Sealed>, Session) = match held {
         .Some(c) => {
@@ -1274,7 +1233,7 @@ priv fn Online.pics_secure(mut o: Online, now: u64) -> () needs { bloodos.hw.Hw,
             let c2 = sealed_feed(c, data.view_of())
             let wire = std.bytes.Bytes.new()
             let c3 = sealed_wire_into(c2, mut wire)
-            if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+            if wire.len() > 0 { o.sock.send(o.pics.id, wire.view_of(), o.now_ms()) }
             match sealed_state(c3) {
                 .Open => (Option.Some(c3), Session.Open),
                 .Handshaking => (Option.Some(c3), Session.Handshaking),
@@ -1287,11 +1246,11 @@ priv fn Online.pics_secure(mut o: Online, now: u64) -> () needs { bloodos.hw.Hw,
                         sealed_kill(c3)
                         o.pics.tls12_tried = true
                         o.marker_ok = Online.kind13(reason) == 2
-                        if o.pics.id != 0 { o.net.forget(o.pics.id) }
+                        if o.pics.id != 0 { o.sock.forget(o.pics.id) }
                         o.pics.id = 0
                         o.pics.stage = .Connecting
                         o.pics.deadline = o.now_ms() + CONNECT_TIMEOUT
-                        o.pics.id = o.net.connect(o.pics.ip, o.pics.port, o.now_ms())
+                        o.pics.id = o.sock.connect(o.pics.ip, o.pics.port, o.now_ms())
                         return
                     }
                     sealed_kill(c3)
@@ -1323,7 +1282,7 @@ priv fn Online.pics_unseal(mut o: Online, bytes: [u8], mut plain: std.bytes.Byte
             let c2 = sealed_plain_into(sealed_feed(c, bytes), mut plain)
             let wire = std.bytes.Bytes.new()
             let c3 = sealed_wire_into(c2, mut wire)
-            if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+            if wire.len() > 0 { o.sock.send(o.pics.id, wire.view_of(), o.now_ms()) }
             match sealed_state(c3) {
                 .Failed { reason } => { let why = reason.clone(); sealed_kill(c3); return why }
                 .Closed => { sealed_kill(c3); return "" }
@@ -1348,7 +1307,7 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         o.pics.todo = o.pics.todo.slice(1, o.pics.todo.len())
         let parsed = bloodos.http.parse_url(url)
         let path = if parsed is .Some(q) { q.3.clone() } else { "/" }
-        let ck = bloodos.cookies.header(o.jar, o.pics.host.clone(), path.clone(), o.pics.https, wall_now(), o.page_host.clone(), false, false)
+        let ck = bloodos.cookies.header(o.jar, o.pics.host.clone(), path.clone(), o.pics.https, wall_now(o), o.page_host.clone(), false, false)
         let req = bloodos.http.get_request(o.pics.host.clone(), o.pics.port, path, ck, "", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5")
         if o.pics.https {
             let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
@@ -1357,7 +1316,7 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
                     let c2 = sealed_send(c, req.view_of())
                     let wire = std.bytes.Bytes.new()
                     let c3 = sealed_wire_into(c2, mut wire)
-                    if wire.len() > 0 { o.net.send(o.pics.id, wire.view_of(), o.now_ms()) }
+                    if wire.len() > 0 { o.sock.send(o.pics.id, wire.view_of(), o.now_ms()) }
                     let put = std.mem.replace<Option<Sealed>>(mut o.pics.session, Option.Some(c3))
                     wipe(move put)
                 }
@@ -1373,9 +1332,9 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         o.pics.inflight.push(url)
         o.pics.sent_at.push(o.mark())
     }
-    if plain.len() > 0 { o.net.send(o.pics.id, plain.view_of(), o.now_ms()) }
-    let got = o.net.recv(o.pics.id)
-    let dead = o.net.state(o.pics.id) is .PeerClosed | .Closed | .Failed
+    if plain.len() > 0 { o.sock.send(o.pics.id, plain.view_of(), o.now_ms()) }
+    let got = o.sock.recv(o.pics.id)
+    let dead = o.sock.state(o.pics.id) is .PeerClosed | .Closed | .Failed
     let data = std.bytes.Bytes.new()
     if !o.pics.https { data.push_bytes(got.view_of()) } else {
         let why = o.pics_unseal(got.view_of(), mut data)
@@ -1426,7 +1385,7 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         }
         o.pics.last_reusable = keep
         let plines = bloodos.http.Parser.cookies(o.pics.parser)
-        let pnow = wall_now()
+        let pnow = wall_now(o)
         let pi = 0u64
         while pi < plines.len() {
             let _ = bloodos.cookies.store(mut o.jar, o.pics.host.clone(), path_of_url(url.clone()), o.pics.https, pnow, plines[pi].clone())
@@ -1487,12 +1446,12 @@ priv fn roots_parse() -> Option<tls.TrustStore> {
 /// Opens the TLS handshake for the connection that is up. The session stays in
 /// the machine between turns.
 priv fn Online.begin_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if !bloodos.hw.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return }
-    let .Some(seed) = bloodos.hw.random32() else { o.fail("RDRAND refused; https will not start without it"); return }
+    if !o.sock.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return }
+    let .Some(seed) = o.sock.random32() else { o.fail("RDRAND refused; https will not start without it"); return }
     let roots = roots_parse()
     match roots {
         .Some(store) => {
-            let now = std.time.Timestamp { ns: bloodos.hw.now_unix() * 1000000000 }
+            let now = std.time.Timestamp { ns: o.sock.now_unix() * 1000000000 }
             o.load.stage = .Securing
             o.load.deadline = o.now_ms() + TLS_TIMEOUT
             let fresh: Option<Sealed> = if o.load.tls12_tried {
@@ -1513,7 +1472,7 @@ priv fn Online.begin_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
 /// out, and the state decides where the load goes next. The session stays in the
 /// machine between turns.
 priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let data = o.net.recv(o.load.id)
+    let data = o.sock.recv(o.load.id)
     let held = std.mem.replace<Option<Sealed>>(mut o.session, .None)
     let (back, session): (Option<Sealed>, Session) = match held {
         .Some(s) => {
@@ -1525,7 +1484,7 @@ priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsaf
             let c2 = sealed_feed(s, data.view_of())
             let wire = std.bytes.Bytes.new()
             let c3 = sealed_wire_into(c2, mut wire)
-            if wire.len() > 0 { o.net.send(o.load.id, wire.view_of(), o.now_ms()) }
+            if wire.len() > 0 { o.sock.send(o.load.id, wire.view_of(), o.now_ms()) }
             match sealed_state(c3) {
                 .Open => (Option.Some(c3), Session.Open),
                 .Handshaking => (Option.Some(c3), Session.Handshaking),
@@ -1546,7 +1505,7 @@ priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsaf
                         o.drop_connection()
                         o.load.stage = .Connecting
                         o.load.deadline = o.now_ms() + CONNECT_TIMEOUT
-                        o.load.id = o.net.connect(o.load.ip, o.load.port, o.now_ms())
+                        o.load.id = o.sock.connect(o.load.ip, o.load.port, o.now_ms())
                         return
                     }
                     sealed_kill(c3)
@@ -1577,7 +1536,7 @@ priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsaf
         o.send_request()
         return
     }
-    if o.net.state(o.load.id) is .PeerClosed | .Closed | .Failed {
+    if o.sock.state(o.load.id) is .PeerClosed | .Closed | .Failed {
         o.fail("the connection ended during the handshake")
         return
     }
@@ -1589,7 +1548,7 @@ priv fn Online.step_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsaf
 priv fn Online.send_request(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // A form that sends a body goes out as a POST; anything else is a GET. The
     // cookies of this host ride along, and only of this host.
-    let ck = bloodos.cookies.header(o.jar, o.load.host.clone(), o.load.path.clone(), o.load.https, wall_now(), o.load.from_host.clone(), o.load.top_level, o.load.post.len() > 0)
+    let ck = bloodos.cookies.header(o.jar, o.load.host.clone(), o.load.path.clone(), o.load.https, wall_now(o), o.load.from_host.clone(), o.load.top_level, o.load.post.len() > 0)
     let rv = if o.load.cache_at >= 0 && !o.load.force {
         bloodos.cache.revalidate_header(o.cache.entries[o.load.cache_at.to_u64()])
     } else {
@@ -1604,7 +1563,7 @@ priv fn Online.send_request(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
         // a plain page has no sealed side: whatever came in is wiped
         let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
         wipe(move old)
-        o.net.send(o.load.id, req.view_of(), o.now_ms())
+        o.sock.send(o.load.id, req.view_of(), o.now_ms())
         o.load.stage = .Waiting
         o.load.deadline = o.now_ms() + GET_TIMEOUT
         o.load.total_at = o.now_ms() + GET_TOTAL
@@ -1617,7 +1576,7 @@ priv fn Online.send_request(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
             let c2 = sealed_send(c, req.view_of())
             let wire = std.bytes.Bytes.new()
             let c3 = sealed_wire_into(c2, mut wire)
-            if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
+            if wire.len() > 0 { o.sock.send(id, wire.view_of(), o.now_ms()) }
             let put = std.mem.replace<Option<Sealed>>(mut o.session, Option.Some(c3))
             wipe(move put)
         }
@@ -1638,8 +1597,8 @@ priv fn Online.step_body(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe 
 /// The plain side of one turn of the body.
 priv fn Online.body_plain(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let id = o.load.id
-    let data = o.net.recv(id)
-    let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
+    let data = o.sock.recv(id)
+    let dead = o.sock.state(id) is .PeerClosed | .Closed | .Failed
     let plain = std.bytes.Bytes.new()
     plain.push_bytes(data.view_of())
     o.body_after(plain, dead && data.len() == 0, false)
@@ -1648,8 +1607,8 @@ priv fn Online.body_plain(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe
 /// The sealed side of one turn of the body.
 priv fn Online.body_sealed(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let id = o.load.id
-    let data = o.net.recv(id)
-    let dead = o.net.state(id) is .PeerClosed | .Closed | .Failed
+    let data = o.sock.recv(id)
+    let dead = o.sock.state(id) is .PeerClosed | .Closed | .Failed
     let plain = std.bytes.Bytes.new()
     let held = std.mem.replace<Option<Sealed>>(mut o.session, .None)
     let (back, session): (Option<Sealed>, Session) = match held {
@@ -1658,7 +1617,7 @@ priv fn Online.body_sealed(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsaf
             let c3 = sealed_plain_into(c2, mut plain)
             let wire = std.bytes.Bytes.new()
             c3 = sealed_wire_into(c3, mut wire)
-            if wire.len() > 0 { o.net.send(id, wire.view_of(), o.now_ms()) }
+            if wire.len() > 0 { o.sock.send(id, wire.view_of(), o.now_ms()) }
             match sealed_state(c3) {
                 .Open => (Option.Some(c3), Session.Open),
                 .Handshaking => (Option.Some(c3), Session.Handshaking),
@@ -1799,7 +1758,7 @@ priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         if at < o.cache.entries.len() {
             let etag = bloodos.http.Parser.header(o.load.parser, "ETag") ?? ""
             let lm = bloodos.http.Parser.header(o.load.parser, "Last-Modified") ?? ""
-            let when = wall_now()
+            let when = wall_now(o)
             o.cache.entries[at].stored_at = when
             if etag.len() > 0 { o.cache.entries[at].etag = etag }
             if lm.len() > 0 { o.cache.entries[at].last_modified = lm }
@@ -1834,7 +1793,7 @@ priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     o.load.stage = .Done
     // whatever cookies the answer asked for, kept under this host only
     let lines = bloodos.http.Parser.cookies(o.load.parser)
-    let cnow = wall_now()
+    let cnow = wall_now(o)
     let ci = 0u64
     while ci < lines.len() {
         let _ = bloodos.cookies.store(mut o.jar, o.load.host.clone(), o.load.path.clone(), o.load.https, cnow, lines[ci].clone())
@@ -1848,7 +1807,7 @@ priv fn Online.finish(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     if bloodos.cache.keepable(status, o.load.post.len(), lines.len(), cc.0, cc.1, etag.len() > 0, lm.len() > 0) {
         let entry = bloodos.cache.Entry {
             url: o.load.target.clone(), ctype: ctype.clone(), body: body.clone(),
-            etag: etag, last_modified: lm, stored_at: wall_now(), max_age: cc.0,
+            etag: etag, last_modified: lm, stored_at: wall_now(o), max_age: cc.0,
             no_cache: cc.2, certified: o.load.certified,
         }
         let cap = bloodos.cache.cap_for(bloodos.hw.Hw.heap_free())
@@ -1870,7 +1829,7 @@ priv fn Online.finish_connection(mut o: Online, keep: bool) -> () needs { bloodo
         // a sealed side that ended with the answer cannot keep anything warm
         if https && !sess_is_open(sess) {
             wipe(move sess)
-            o.net.forget(id)
+            o.sock.forget(id)
             o.load.id = 0
             return
         }
@@ -1880,7 +1839,7 @@ priv fn Online.finish_connection(mut o: Online, keep: bool) -> () needs { bloodo
     }
     let old = std.mem.replace<Option<Sealed>>(mut o.session, .None)
     wipe(move old)
-    if o.load.id != 0 { o.net.forget(o.load.id) }
+    if o.load.id != 0 { o.sock.forget(o.load.id) }
     o.load.id = 0
 }
 
@@ -1904,19 +1863,19 @@ priv fn Online.fail_now(mut o: Online, reason: str, blocked: bool) -> () needs {
 
 /// Forgets the connection. Whatever seals it is the driver's to wipe.
 priv fn Online.drop_connection(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if o.load.id != 0 { o.net.forget(o.load.id); o.load.id = 0 }
+    if o.load.id != 0 { o.sock.forget(o.load.id); o.load.id = 0 }
 }
 
 
 /// The clock in milliseconds, from the timer tick.
 priv fn Online.now_ms(o: Online) -> u64 needs { bloodos.hw.Hw } {
-    bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+    o.sock.now_ms()
 }
 
 /// Microseconds between `tsc` and now, from the calibrated rate.
 priv fn Online.since_us(o: Online, tsc: u64) -> u64 needs { bloodos.hw.Hw } {
     if o.tsc_per_ms == 0 { return 0 }
-    let now = bloodos.hw.Hw.tsc()
+    let now = o.sock.tsc()
     let d = if now > tsc { now - tsc } else { 0 }
     (d * 1000) / o.tsc_per_ms
 }
@@ -1924,9 +1883,9 @@ priv fn Online.since_us(o: Online, tsc: u64) -> u64 needs { bloodos.hw.Hw } {
 /// Works out how many TSC ticks make a millisecond, once.
 priv fn Online.calibrate(mut o: Online) -> () needs { bloodos.hw.Hw } {
     if o.tsc_per_ms > 0 { return }
-    let a = bloodos.hw.Hw.tsc()
-    bloodos.hw.sleep(100)
-    let b = bloodos.hw.Hw.tsc()
+    let a = o.sock.tsc()
+    o.sock.sleep(100)
+    let b = o.sock.tsc()
     let d = if b > a { b - a } else { 0 }
     o.tsc_per_ms = d / 100
 }

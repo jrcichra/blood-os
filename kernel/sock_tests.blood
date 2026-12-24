@@ -1,0 +1,280 @@
+/// Tests for the network seam: the `.Sys` door answers sanely without a
+/// transport, and the `.Direct` door carries a whole DNS answer and a TCP
+/// conversation, driven by frames the fake peer sends — no hardware, no
+/// card, exactly what `Online` will see.
+namespace bloodos.sock
+
+const S_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2]
+const S_PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 3]
+const S_IP: u32 = 0x0A00_010A // 10.0.1.10
+const S_PEER_IP: u32 = 0x0A00_0114 // 10.0.1.20
+const S_MASK: u32 = 0xFFFF_FF00
+const S_GW: u32 = 0x0A00_0101
+const S_DNS: u32 = 0x0A00_0133
+
+// --- byte helpers for the fake peer (the same shapes net_tests uses) ---
+
+@overflow(wrap)
+priv fn s_wadd(a: u32, b: u32) -> u32 { a + b }
+
+priv fn s_cksum(v: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        let w = ((v[i].to_u16()) << 8) | v[i + 1].to_u16()
+        sum += w.to_u64()
+        i += 2
+    }
+    if i < v.len() { sum += v[i].to_u64() << 8 }
+    while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+    (0xFFFF ^ sum).to_u16()
+}
+
+priv fn s_push16(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+priv fn s_push32(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24).to_u8())
+    v.push((x >> 16).to_u8())
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+priv fn s_rd16(v: [u8], off: u64) -> u16 {
+    if off + 2 > v.len() { return 0 }
+    (v[off].to_u16() << 8) | v[off + 1].to_u16()
+}
+
+priv fn s_eth(dst: [u8; 6], src: [u8; 6], type_: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..6 { v.push(dst[i]) }
+    for i in 0..6 { v.push(src[i]) }
+    s_push16(mut v, type_)
+    for b in payload { v.push(b) }
+    v
+}
+
+priv fn s_ipv4(src: u32, dst: u32, proto: u8, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push(0x45)
+    v.push(0)
+    s_push16(mut v, (20 + payload.len()).to_u16())
+    s_push16(mut v, 0)
+    s_push16(mut v, 0x4000)
+    v.push(64)
+    v.push(proto)
+    s_push16(mut v, 0)
+    s_push32(mut v, src)
+    s_push32(mut v, dst)
+    let c = s_cksum(v.view_of())
+    v[10] = (c >> 8).to_u8()
+    v[11] = c.to_u8()
+    for b in payload { v.push(b) }
+    v
+}
+
+priv fn s_udp(sport: u16, dport: u16, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    s_push16(mut v, sport)
+    s_push16(mut v, dport)
+    s_push16(mut v, (8 + payload.len()).to_u16())
+    s_push16(mut v, 0)
+    for b in payload { v.push(b) }
+    v
+}
+
+priv fn s_tcp_seg(src: u32, dst: u32, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: [u8]) -> Vec<u8> {
+    let seg: Vec<u8> = Vec.new()
+    s_push16(mut seg, sport)
+    s_push16(mut seg, dport)
+    s_push32(mut seg, seq)
+    s_push32(mut seg, ack)
+    seg.push(0x50)
+    seg.push(flags)
+    s_push16(mut seg, 32768)
+    s_push16(mut seg, 0)
+    s_push16(mut seg, 0)
+    for b in payload { seg.push(b) }
+    let cs: Vec<u8> = Vec.new()
+    s_push32(mut cs, src)
+    s_push32(mut cs, dst)
+    cs.push(0)
+    cs.push(6)
+    s_push16(mut cs, (20 + payload.len()).to_u16())
+    for b in seg.view_of() { cs.push(b) }
+    let c = s_cksum(cs.view_of())
+    seg[16] = (c >> 8).to_u8()
+    seg[17] = c.to_u8()
+    s_eth(S_MAC, S_PEER_MAC, 0x0800, s_ipv4(src, dst, 6, seg.view_of()).view_of())
+}
+
+/// (sport, dport, seq, ack, flags, payload offset)
+priv fn s_tcp_parse(frame: [u8]) -> Option<(u16, u16, u32, u32, u8, u64)> {
+    if frame.len() < 14 + 20 + 20 { return .None }
+    let base = 14 + 20
+    .Some((
+        s_rd16(frame, base),
+        s_rd16(frame, base + 2),
+        (frame[base + 4].to_u32() << 24) | (frame[base + 5].to_u32() << 16) | (frame[base + 6].to_u32() << 8) | frame[base + 7].to_u32(),
+        (frame[base + 8].to_u32() << 24) | (frame[base + 9].to_u32() << 16) | (frame[base + 10].to_u32() << 8) | frame[base + 11].to_u32(),
+        frame[base + 13],
+        base + ((frame[base + 12] >> 4).to_u64() * 4),
+    ))
+}
+
+/// An ARP reply from the peer: "I am `from_ip`, my card is `from_mac`".
+priv fn s_arp_reply(from_ip: u32, from_mac: [u8; 6], target_ip: u32, to_mac: [u8; 6]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    s_push16(mut p, 1)
+    s_push16(mut p, 0x0800)
+    p.push(6)
+    p.push(4)
+    s_push16(mut p, 2)
+    for i in 0..6 { p.push(from_mac[i]) }
+    s_push32(mut p, from_ip)
+    for i in 0..6 { p.push(to_mac[i]) }
+    s_push32(mut p, target_ip)
+    s_eth(to_mac, from_mac, 0x0806, p.view_of())
+}
+
+priv fn s_dns_name_enc(name: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for label in name.split(".") {
+        if label.len() == 0 { continue }
+        v.push(label.len().to_u8())
+        for i in 0..label.len() { v.push(label.byte(i)) }
+    }
+    v.push(0)
+    v
+}
+
+priv fn s_dns_build_g(id: u16, flags: u16, qname: [u8], records: Vec<(Vec<u8>, u16, Vec<u8>)>) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    s_push16(mut v, id)
+    s_push16(mut v, flags)
+    s_push16(mut v, 1)
+    s_push16(mut v, records.len().to_u16())
+    s_push16(mut v, 0)
+    s_push16(mut v, 0)
+    for b in qname { v.push(b) }
+    s_push16(mut v, 1) // qtype A
+    s_push16(mut v, 1) // qclass IN
+    for (name, type_, rdata) in records {
+        for b in name.view_of() { v.push(b) }
+        s_push16(mut v, type_)
+        s_push16(mut v, 1)
+        s_push16(mut v, 4) // ttl, low half; the stack reads the low 32 bits
+        s_push16(mut v, 0)
+        s_push16(mut v, rdata.len().to_u16())
+        for b in rdata { v.push(b) }
+    }
+    v
+}
+
+priv fn s_dns_build(id: u16, qname: [u8], records: Vec<(Vec<u8>, u16, Vec<u8>)>) -> Vec<u8> {
+    s_dns_build_g(id, 0x8180, qname, records)
+}
+
+priv fn s_dns_wrap(sport: u16, msg: [u8]) -> Vec<u8> {
+    let udp = s_udp(53, sport, msg)
+    s_eth(S_MAC, S_PEER_MAC, 0x0800, s_ipv4(S_DNS, S_IP, 17, udp.view_of()).view_of())
+}
+
+priv fn s_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..s.len() { v.push(s.byte(i)) }
+    v
+}
+
+// --- the tests ---
+
+test "the prepared Sys door answers sanely and never traps" {
+    let s = Sock.sys()
+    assert s.ready() == false
+    assert s.mac_text() == ""
+    assert s.ip() == 0
+    assert s.connect(S_PEER_IP, 80, 0) == 0
+    assert s.state(7) == bloodos.net.TcpState.Closed
+    assert s.recv(7).len() == 0
+    assert s.lookup_result() == .None
+    assert s.pong() == .None
+    let s2 = s
+    s2.lookup("www.example.com", 0)
+    s2.send(3, s_bytes("x").view_of(), 0)
+    s2.close(3, 0)
+    s2.forget(3)
+    assert s2.feed(s_arp_reply(S_PEER_IP, S_PEER_MAC, S_IP, S_MAC).view_of(), 0).len() == 0
+}
+
+test "the door carries a DNS answer end to end" {
+    let s = Sock.stack(S_MAC, 5)
+    s.set_addr(S_IP, S_MASK, S_GW, S_DNS)
+    assert s.ready()
+    s.lookup("www.example.com", 0)
+    let frames = s.poll_out(0)
+    assert frames.len() == 1 // the ARP request for the DNS server
+    let arp = s_arp_reply(S_DNS, S_PEER_MAC, S_IP, S_MAC)
+    let frames = s.feed(arp.view_of(), 0)
+    assert frames.len() == 1 // the query
+    // the query: eth 14 + ip 20 + udp 8 + dns header 12, then the question
+    let base: u64 = 14 + 20 + 8 + 12
+    assert frames[0][base] == s_dns_name_enc("www.example.com")[0]
+    let sport = s_rd16(frames[0].view_of(), 14 + 20)
+    let id = s_rd16(frames[0].view_of(), 14 + 20 + 8)
+    let qname = s_dns_name_enc("www.example.com")
+    let ip_bytes: Vec<u8> = [93, 184, 216, 34]
+    let records: Vec<(Vec<u8>, u16, Vec<u8>)> = [(qname.clone(), 1, ip_bytes)]
+    let msg = s_dns_build(id, qname.view_of(), records)
+    let resp = s_dns_wrap(sport, msg.view_of())
+    s.feed(resp.view_of(), 10)
+    assert s.lookup_result() == .Some(.Ok(0x5DB8_D822))
+}
+
+test "the door carries a whole TCP conversation" {
+    let s = Sock.stack(S_MAC, 7)
+    s.set_addr(S_IP, S_MASK, S_GW, S_DNS)
+    let id = s.connect(S_PEER_IP, 80, 0)
+    assert id != 0
+    let frames = s.poll_out(0)
+    assert frames.len() == 1 // ARP for the peer
+    let arp = s_arp_reply(S_PEER_IP, S_PEER_MAC, S_IP, S_MAC)
+    let frames = s.feed(arp.view_of(), 0)
+    assert frames.len() == 1 // the SYN
+    let syn = s_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    let (sport, _dport, seq, _ack, flags, _poff) = syn
+    assert flags == 0x02
+    let synack = s_tcp_seg(S_PEER_IP, S_IP, 80, sport, 5001, s_wadd(seq, 1), 0x12, [])
+    let frames = s.feed(synack.view_of(), 1)
+    assert frames.len() == 1 // the ACK of the SYN-ACK
+    assert s.state(id) == bloodos.net.TcpState.Open
+    // the peer sends "hello"
+    let hello = s_bytes("hello")
+    let seg = s_tcp_seg(S_PEER_IP, S_IP, 80, sport, s_wadd(5001, 1), s_wadd(s_wadd(seq, 1), 1), 0x18, hello.view_of())
+    s.feed(seg.view_of(), 2)
+    assert s.recv(id) == hello
+    // we send "world"
+    let world = s_bytes("world")
+    s.send(id, world.view_of(), 3)
+    let frames = s.poll_out(3)
+    assert frames.len() == 1
+    let sent = s_tcp_parse(frames[0].view_of()) ?? (0, 0, 0, 0, 0, 0)
+    assert (sent.4 & 0x08) != 0 // PSH
+    // the peer FINs: the socket is peer-closed, and close says goodbye
+    let fin = s_tcp_seg(S_PEER_IP, S_IP, 80, sport, s_wadd(s_wadd(5001, 1), 5), s_wadd(s_wadd(seq, 1), 6), 0x11, [])
+    s.feed(fin.view_of(), 4)
+    assert s.state(id) == bloodos.net.TcpState.PeerClosed
+    s.close(id, 5)
+    assert s.poll_out(5).len() == 1 // our FIN
+    s.forget(id)
+}
+
+test "the kernel's limits are the ones the door promises" {
+    assert MAX_SOCKETS == 16
+    assert MAX_BUFFER == 262144
+    // the proposal starts where the plan's own calls end
+    assert SYS_NET_LOOKUP == 64
+    assert SYS_NET_CLOSE == 69
+    assert SYS_RANDOM == 72
+}

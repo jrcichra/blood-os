@@ -1,0 +1,81 @@
+/// The file seam: the small interface the page side uses for its files —
+/// cookies, the cache's kept entries, the settings, and, when they arrive,
+/// downloads and local storage — and nothing else.
+///
+/// Two implementations sit behind the four calls, as at the network seam
+/// (kernel/sock.blood):
+///
+///   .Direct  the kernel today: the answers come from `bloodos.fs.Fs`, the
+///            machine's file store, which the shell and the desktop own.
+///   .Sys     a program of its own: the same four calls as system calls —
+///            open, read, write, list are already in the plan (PROC-PLAN
+///            point 4) — prepared below, numbers in the proposal for
+///            kernel/abi.blood, which iso keeps.
+///
+/// The mode is a build constant, not a field: the page side takes the
+/// machine's store as a borrow (`mut fs: bloodos.fs.Fs`), and a borrow has
+/// no room for a mode of its own. A program build flips `MODE` and the
+/// same calls become the numbered ones; the kernel build never sees them.
+/// The network seam could not do this — Online owns one door with a mode —
+/// but the file seam rides the store it is given, so the build decides.
+namespace bloodos.files
+
+/// Which implementation this build answers with.
+pub enum Mode { Direct, Sys }
+
+/// The kernel build answers from the machine's store. A program build
+/// writes `.Sys` here and the calls below become system calls.
+pub const MODE: Mode = .Direct
+
+/// The proposal for kernel/abi.blood (numbers may move; iso keeps that
+/// file). The plan already carries open, read, write, close and list;
+/// these are the numbers they would get, six registers wide, i64 results,
+/// never a trap:
+///
+///     file_open(path_ptr, path_len, flags) -> i64  handle, or negative
+///     file_read(handle, buf_ptr, max)      -> i64  bytes read, or negative
+///     file_write(handle, buf_ptr, len)     -> i64  bytes written, or negative
+///     file_list(dir_ptr, dir_len, buf)     -> i64  entries, or negative
+///
+/// flags: 1 to create, 2 to truncate. A handle is a small number the
+/// kernel checks against the program's own table, never a pointer.
+pub const SYS_FILE_OPEN: u64 = 80
+pub const SYS_FILE_READ: u64 = 81
+pub const SYS_FILE_WRITE: u64 = 82
+pub const SYS_FILE_LIST: u64 = 83
+
+/// Opens `path`: with `write`, it exists afterwards, empty if it was not
+/// there; without, it must be there. `.Sys`: prepared — `file_open`.
+pub fn open(mut fs: bloodos.fs.Fs, path: str, write: bool) -> bool {
+    if MODE is .Sys { return false }
+    let there: bool = try { let _h = fs.head(path, 1)?; true } catch { _ => false }
+    if !write { return there }
+    if there { return true }
+    let made: bool = try { fs.write(path, "")?; true } catch { _ => false }
+    return made
+}
+
+/// The whole text of `path`. `.Sys`: prepared — `file_read` into a buffer
+/// that grows until the kernel says it stopped.
+pub fn read(fs: bloodos.fs.Fs, path: str) -> str fails { bloodos.fs.FsError } {
+    if MODE is .Sys { fail .NotFound }
+    let text = fs.read(path)?
+    text
+}
+
+/// Writes `text` to `path`, whole. `.Sys`: prepared — `file_write`.
+pub fn write(mut fs: bloodos.fs.Fs, path: str, text: str) -> () fails { bloodos.fs.FsError } {
+    if MODE is .Sys { fail .NotDir }
+    fs.write(path, text)?
+}
+
+/// One directory listing. `.Sys`: prepared — `file_list`.
+pub fn list(fs: bloodos.fs.Fs, path: str) -> Vec<bloodos.fs.Entry> fails { bloodos.fs.FsError } {
+    if MODE is .Sys { fail .NotFound }
+    let entries = fs.list(path)?
+    entries
+}
+
+/// The seam's promise, as a test can check it: the four calls are all the
+/// page side may use, and the proposal starts where the network one ends.
+pub fn proposal_starts_at() -> u64 { SYS_FILE_OPEN }

@@ -1,0 +1,425 @@
+/// The browser as a program of its own, on this computer: the same page side
+/// the kernel rides - browser.blood over the pure files it was built from -
+/// with the machine answered by the stand-in: the host's sockets for the
+/// network, the host's files for the disk, a font read from vendor/, and the
+/// window written out as a PNG instead of shown.
+///
+///     blood build userbrowser.main --emit exe -o build/browser   (at the root)
+///     ./build/browser file:///test/splitpages/p01.html out.png
+///     ./build/browser http://127.0.0.1:8931/p01.html out.png
+///
+/// Run from the repository root: the fonts and the pixel font are read from
+/// vendor/. An optional third argument is a file of events, one per line:
+/// `key a`, `click 300 200`, `move 300 200`, `enter` - applied after the
+/// first load, and the page side is fetched again after them, as the
+/// desktop would. `--debug` among the arguments prints what the window did:
+/// every fetch with its status, every picture, the layout and the queue.
+namespace userbrowser
+
+/// The stand-in's one door of its own: a GET over the host's sockets. The
+/// body goes to buf, the header block to hdr, NUL-terminated; the result is
+/// status << 48 | body length, or a negative error number. https is refused
+/// here; redirects are followed by this program, which has the URL helpers.
+extern service HostDoor {
+    fn http(url: [u8], buf: [u8], hdr: [u8]) -> i64 = "host_http";
+}
+
+/// The window the picture shows: the size a browser window opens at.
+const WIN_W: u64 = 800
+const WIN_H: u64 = 600
+
+/// How much of one answer is held: 4 MiB, as everywhere else.
+const BODY_CAP: u64 = 4194304
+
+/// The page side of the desktop's loop, one round at a time: what the window
+/// wants sent, then its pictures, until it wants nothing.
+priv fn fetch_round(mut b: bloodos.browser.Browser, r: bloodos.gfx.Rect, mut fs: bloodos.fs.Fs, debug: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio, HostDoor } fails { std.sys.IoError } {
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        if rounds > 300 { return rounds }
+        // decode the pictures that queued, a bite at a time, as the
+        // desktop's turn did; the last batch decodes on the round after
+        // the one that fetched it
+        if debug {
+            let m = std.bytes.Bytes.new()
+            m.push_str("TOP ${rounds}: todo=${b.todo.len()} pend=${b.pend.len()} skip=${b.picskip.len()} imgs=${b.page.images.len()}\n")
+            let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+        }
+        // the walk ends when the queue is dry and no job stands half done:
+        // a picture decodes a bite at a time, and the desktop's next turn
+        // was the next bite, so this is the next bite too
+        let guard = 0u64
+        while (b.pcq.len() > 0 || b.pstarted) && guard < 4096 {
+            let _ = bloodos.browser.step_pics(mut b, 49152)
+            guard += 1
+        }
+        let want = bloodos.browser.want_url(b)
+        if want.len() > 0 {
+            let a = fetch(want, mut fs)?
+            if debug {
+                let m = std.bytes.Bytes.new()
+                m.push_str("DBG ${want} status=${a.status} ctype=${a.ctype} len=${a.body.len()}\n")
+                let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+                let head = std.bytes.Bytes.new()
+                let n: u64 = 0
+                while n < a.body.len() && n < 80 { head.push_byte(a.body[n]); n += 1 }
+                let _ = try { std.sys.Stdio.write_out(head.to_str() ?? "?")? } catch { _ => () }
+                let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+            }
+            if bloodos.browser.is_pic(b) { bloodos.browser.pic_answer(mut b, a, r) }
+            else { bloodos.browser.finish(mut b, a, r) }
+            continue
+        }
+        let sheet = bloodos.browser.take_sheet(mut b)
+        if sheet.len() > 0 { continue }
+        let script = bloodos.browser.take_script(mut b)
+        if script.len() > 0 { continue }
+        // lazy pictures the view has come near join in, as the desktop's did
+        bloodos.browser.wake_pics(mut b)
+        let pics = bloodos.browser.take_pics(mut b, r, 4)
+        if debug {
+            let m = std.bytes.Bytes.new()
+            m.push_str("ROUND ${rounds}: todo=${b.todo.len()} pics_out=${pics.len()}\n")
+            let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+        }
+        if pics.len() == 0 { return rounds }
+        for u in pics {
+            let a = fetch(u, mut fs)?
+            if debug {
+                let m = std.bytes.Bytes.new()
+                m.push_str("PIC ${u} status=${a.status} ctype=${a.ctype} len=${a.body.len()}\n")
+                let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+            }
+            bloodos.browser.pic_answer(mut b, a, r)
+        }
+        if debug {
+            let m = std.bytes.Bytes.new()
+            m.push_str("QUEUED pcq=${b.pcq.len()} pend=${b.pend.len()} decoded=${b.decoded} pics=${b.pics.len()} skip=${b.picskip.len()} pstarted=${b.pstarted}\n")
+            let pk: u64 = 0
+            while pk < b.pics.len() {
+                let p = b.pics[pk]
+                m.push_str("  pic ${pk}: src=${p.src} gone=${p.gone} held=${p.held}\n")
+                pk += 1
+            }
+            let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+        }
+    }
+}
+
+/// Puts one file:/// address into the store the browser reads from: the
+/// directories on the way are made, and the host's file stands at the path
+/// the browser resolves to.
+priv fn fill_fs(mut fs: bloodos.fs.Fs, url: str) -> () needs { std.sys.Fs } {
+    let path = url[8..url.len()].clone()
+    for stop in ["?", "#"] {
+        let at: u64 = try { path.find(stop)? } catch { _ => path.len() }
+        if at < path.len() { path = path[0..at].clone() }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let resolved = bloodos.fs.resolve("/", path)
+    let segs: Vec<str> = Vec.new()
+    for seg in resolved.split("/") { if seg.len() > 0 { segs.push(seg.clone()) } }
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    while i + 1 < segs.len() {
+        cur.push_str("/")
+        cur.push_str(segs[i])
+        let _ = try { fs.mkdir(cur.to_str() ?? "/")? } catch { _ => () }
+        i += 1
+    }
+    let _ = try { fs.write(resolved, text)? } catch { _ => () }
+}
+
+/// One answer for one address: a file from the host's disk, or a GET over
+/// the host's sockets with its redirects followed.
+priv fn fetch(url: str, mut fs: bloodos.fs.Fs) -> bloodos.online.Answer needs { std.sys.Fs, HostDoor } fails { std.sys.IoError } {
+    if url.starts_with("file:///") {
+        fill_fs(mut fs, url)
+        let path = url[8..url.len()].clone()
+        // a query or a fragment is not part of a file's name
+        for stop in ["?", "#"] {
+            let at: u64 = try { path.find(stop)? } catch { _ => path.len() }
+            if at < path.len() { path = path[0..at].clone() }
+        }
+        // the bytes, not the text: a picture is not valid UTF-8
+        let found = false
+        let body = try { let b = std.sys.Fs.read(path)?; found = true; b } catch { _ => Vec.new() }
+        if !found {
+            return bloodos.online.Answer {
+                ok: false,
+                status: 404,
+                ctype: "text/plain",
+                body: std.bytes.of_str("not found: ${path}"),
+                url: url.clone(),
+                certified: false,
+                reason: "the file is not on this disk",
+                blocked: false,
+            }
+        }
+        return bloodos.online.Answer {
+            ok: true,
+            status: 200,
+            ctype: ctype_of(path),
+            body: body,
+            url: url.clone(),
+            certified: false,
+            reason: "",
+            blocked: false,
+        }
+    }
+    if !url.starts_with("http://") {
+        return bloodos.online.Answer { ok: false, status: 0, ctype: "", body: Vec.new(), url: url.clone(), certified: false, reason: "the stand-in fetches files and http", blocked: false }
+    }
+    // http, with the redirects followed here as the network always did
+    let at = url.clone()
+    let hops: u64 = 0
+    loop {
+        hops += 1
+        if hops > 6 {
+            return bloodos.online.Answer { ok: false, status: 0, ctype: "", body: Vec.new(), url: at.clone(), certified: false, reason: "too many redirects", blocked: false }
+        }
+        let buf: Vec<u8> = Vec.with_capacity(BODY_CAP)
+        for _ in 0..BODY_CAP { buf.push(0) }
+        let hdr: Vec<u8> = Vec.with_capacity(8192)
+        for _ in 0..8192 { hdr.push(0) }
+        let ub = std.bytes.of_str(at)
+        let r = HostDoor.http(ub.view_of(), buf.view_of(), hdr.view_of())
+        if r < 0 {
+            return bloodos.online.Answer { ok: false, status: 0, ctype: "", body: Vec.new(), url: at.clone(), certified: false, reason: "the network refused (${at})", blocked: false }
+        }
+        let status = (r >> 48).to_u16()
+        let blen = (r & 0xFFFF_FFFF_FFFF).to_u64()
+        let heads = header_block(hdr)
+        let ctype = header_of(heads, "Content-Type")
+        let body: Vec<u8> = Vec.new()
+        for i in 0..blen {
+            if i >= buf.len() { break }
+            body.push(buf[i])
+        }
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            let loc = header_of(heads, "Location")
+            if loc.len() > 0 {
+                at = resolve_at(at, loc)
+                continue
+            }
+        }
+        return bloodos.online.Answer { ok: status >= 200 && status < 400, status: status, ctype: ctype, body: body, url: at.clone(), certified: false, reason: "", blocked: false }
+    }
+}
+
+/// The header block up to its first NUL.
+priv fn header_block(hdr: Vec<u8>) -> str {
+    let n: u64 = 0
+    while n < hdr.len() {
+        if hdr[n] == 0 { break }
+        n += 1
+    }
+    let v: Vec<u8> = Vec.new()
+    for i in 0..n { v.push(hdr[i]) }
+    std.text.from_utf8_slice(v) ?? ""
+}
+
+/// One header's value, "" when it is not there.
+priv fn header_of(heads: str, name: str) -> str {
+    for line in heads.split("\n") {
+        let l = line.trim()
+        let cut: u64 = try { l.find(":")? } catch { _ => l.len() }
+        if cut >= l.len() { continue }
+        let i = cut
+        let k = l[0..i].trim()
+        if k.len() == name.len() && eq_ci(k, name) {
+            return l[i + 1..l.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = lower_byte(a.byte(i))
+        let y = lower_byte(b.byte(i))
+        if x != y { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { (c + 32) } else { c }
+}
+
+/// Where a Location points, resolved against the address it came from.
+priv fn resolve_at(at: str, loc: str) -> str {
+    if loc.starts_with("http://") || loc.starts_with("https://") { return loc.clone() }
+    let parsed = bloodos.http.parse_url(at)
+    if parsed is .None { return at.clone() }
+    let (https, host, port, path) = parsed.unwrap_or((false, "".clone(), 0, "/".clone()))
+    let scheme = if https { "https://" } else { "http://" }
+    let hostport = if (https && port == 443) || (!https && port == 80) { host.clone() } else { "${host}:${port}".clone() }
+    if loc.starts_with("/") { return "${scheme}${hostport}${loc}".clone() }
+    // a relative path against the directory of the current one
+    let q: u64 = try { path.find("?")? } catch { _ => path.len() }
+    let dir = if q < path.len() { path[0..q].clone() } else { path.clone() }
+    let slash: u64 = try { dir.rfind("/")? } catch { _ => dir.len() }
+    let base = if slash < dir.len() { dir[0..slash + 1].clone() } else { "/".clone() }
+    "${scheme}${hostport}${base}${loc}".clone()
+}
+
+/// The content type a file's name suggests.
+priv fn ctype_of(path: str) -> str {
+    let i: u64 = try { path.rfind(".")? } catch { _ => path.len() }
+    if i >= path.len() { return "text/html".clone() }
+    let ext = path[i + 1..path.len()].clone()
+    if ext == "html" || ext == "htm" { return "text/html".clone() }
+    if ext == "css" { return "text/css".clone() }
+    if ext == "js" { return "text/javascript".clone() }
+    if ext == "png" { return "image/png".clone() }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg".clone() }
+    if ext == "gif" { return "image/gif".clone() }
+    if ext == "txt" { return "text/plain".clone() }
+    "application/octet-stream".clone()
+}
+
+/// The events of an optional file, applied to the window as the desktop
+/// would apply them: a key, a click, a pointer move.
+priv fn apply_events(mut b: bloodos.browser.Browser, r: bloodos.gfx.Rect, fs: bloodos.fs.Fs, text: str) -> bool {
+    let changed = false
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.len() == 0 { continue }
+        let parts: Vec<str> = Vec.new()
+        for w in l.split(" ") { if w.len() > 0 { parts.push(w.clone()) } }
+        if parts.len() == 0 { continue }
+        if parts[0] == "key" && parts.len() > 1 {
+            let c = parts[1].byte(0)
+            let _ = bloodos.browser.key(mut b, bloodos.keyboard.Key.Char(c), r, fs)
+            changed = true
+        } else if parts[0] == "enter" {
+            let _ = bloodos.browser.key(mut b, bloodos.keyboard.Key.Enter, r, fs)
+            changed = true
+        } else if parts[0] == "click" && parts.len() > 2 {
+            let x = num_of(parts[1])
+            let y = num_of(parts[2])
+            let _ = bloodos.browser.click(mut b, r, x, y, fs)
+            changed = true
+        } else if parts[0] == "move" && parts.len() > 2 {
+            let x = num_of(parts[1])
+            let y = num_of(parts[2])
+            bloodos.browser.pointer_track(mut b, x, y)
+        }
+    }
+    changed
+}
+
+priv fn num_of(s: str) -> i64 {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { break }
+        n = n * 10 + (c - 48).to_i64()
+        i += 1
+    }
+    n
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, HostDoor, std.Unsafe } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            let _ = try { std.sys.Stdio.write_out("usage: browser URL OUT.png [EVENTS]\n")? } catch { _ => () }
+            return 2
+        }
+        let url = args[0].clone()
+        let out = args[1].clone()
+        let debug = false
+        for a in args { if a == "--debug" { debug = true } }
+
+        // The pixel font the page is drawn with, and the window.
+        let fb = try { std.sys.Fs.read("vendor/hostfont-8x16.bin")? } catch { _ => Vec.new() }
+        if fb.len() != 4096 {
+            let _ = try { std.sys.Stdio.write_out("browser(host): vendor/hostfont-8x16.bin is missing; run tools/mkhostfont.py\n")? } catch { _ => () }
+            return 3
+        }
+        let font = bloodos.gfx.Font.new(fb)
+        let r = bloodos.gfx.Rect { x: 0, y: 0, w: WIN_W.to_i64(), h: WIN_H.to_i64() }
+        let c = bloodos.gfx.Canvas.new(WIN_W, WIN_H)
+
+        // The page side, as the desktop starts it: room for the pictures,
+        // the TrueType faces from the vendor files - so the browser's own
+        // font loading stands down and the machine is never asked for -
+        // then the address. A file loads at once; http wants the network.
+        let fs = bloodos.fs.Fs.new()
+        let sans_b = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+        let mono_b = try { std.sys.Fs.read("vendor/fonts/mono-regular.ttf")? } catch { _ => Vec.new() }
+        let sans = match bloodos.type.Face.load(sans_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+        let mono = match bloodos.type.Face.load(mono_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+        let b = bloodos.browser.Browser.new()
+        b.fonts = bloodos.html.Fonts { sans: .Some(sans), mono: .Some(mono) }
+        bloodos.browser.set_room(mut b, 32 * 1024 * 1024)
+        // a file:// page is read from the host's disk into the store the
+        // browser reads from, at the path it resolves to
+        if url.starts_with("file:///") { fill_fs(mut fs, url) }
+        bloodos.browser.open(mut b, fs, url, r)
+        let _ = try { fetch_round(mut b, r, mut fs, debug)? } catch { e => { let _ = e; 0u64 } }
+
+        // The events of an optional file, and the page side after them.
+        if args.len() > 2 {
+            let ev = try { std.sys.Fs.read_text(args[2])? } catch { _ => "" }
+            if apply_events(mut b, r, fs, ev) {
+                if debug {
+                    let m = std.bytes.Bytes.new()
+                    m.push_str("EVENTS: url=${b.url} address=${b.address} editing=${b.editing}\n")
+                    let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+                }
+                // an address typed into the bar loads a file at once, before
+                // any fetch could put it in the store: the file stands there
+                // now, and the page is opened again on it
+                let now = bloodos.browser.page_url(b)
+                if now.starts_with("file:///") && now != url {
+                    fill_fs(mut fs, now)
+                    bloodos.browser.open(mut b, fs, now, r)
+                }
+                let _ = try { fetch_round(mut b, r, mut fs, debug)? } catch { e => { let _ = e; 0u64 } }
+            }
+        }
+
+        if debug {
+            let m = std.bytes.Bytes.new()
+            m.push_str("LAYOUT title=${b.page.title} items=${b.page.items.len()} fonts_on=${b.fonts.on()} todo=${b.todo.len()} pics=${b.page.images.len()} decoded=${b.decoded} queue=${b.pics.len()}\n")
+            let pi: u64 = 0
+            while pi < b.page.images.len() {
+                let im = b.page.images[pi]
+                m.push_str("  img ${pi}: src=${im.src} lazy=${im.lazy} y=${im.y} h=${im.h}\n")
+                pi += 1
+            }
+            let n: u64 = 0
+            while n < b.page.items.len() && n < 4 {
+                let it = b.page.items[n]
+                m.push_str("  item ${n}: scale=${it.scale} size=${it.size} text=${it.text}\n")
+                n += 1
+            }
+            let _ = try { std.sys.Stdio.write_out(m.to_str() ?? "?")? } catch { _ => () }
+        }
+        // Draw, as one frame of the desktop would; the layout is already
+        // done, the faces having come from the files and not the machine.
+        let drawn = b
+        bloodos.browser.draw(mut c, font, r, mut drawn)
+
+        // The window out as a PNG.
+        let px: Vec<u32> = Vec.new()
+        for p in c.px { px.push(p) }
+        let png = bloodos.png_out.encode(c.w, c.h, px.view_of())
+        let wrote: bool = try { std.sys.Fs.write(out, png)?; true } catch { _ => false }
+        if !wrote {
+            let _ = try { std.sys.Stdio.write_out("browser(host): cannot write ${out}\n")? } catch { _ => () }
+            return 4
+        }
+        let msg = "browser(host): ${out} (${url})\n"
+        let _ = try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+        return 0
+    }
+}

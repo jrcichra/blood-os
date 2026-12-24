@@ -1,0 +1,320 @@
+/// The network seam: one small door between the page side and the machine.
+///
+/// Online talks to this file and to nothing else of the kernel: the socket
+/// calls (lookup, connect, send, recv, state, close, forget), the clock and
+/// the random. Two implementations sit behind one interface:
+///
+///   .Direct  the kernel itself: the card and the TCP/IP stack right here,
+///            driven exactly as the browser always drove them.
+///   .Sys     a program of its own: the same calls as system numbers, the
+///            kernel owning the card and the stack. Prepared below; the
+///            numbers and layouts are a proposal for kernel/abi.blood,
+///            which iso keeps.
+///
+/// Why not `needs`/`provide`? `needs` is the right capability check and
+/// travels for free, but a Blood layer cannot rebind an `extern service`
+/// ("provided by the host at run time" — the compiler says so), and `Hw` is
+/// one. So the exchange is one `if` on `mode`, a field that stays in cache,
+/// and both implementations live in one binary. See NOTES-split.md.
+namespace bloodos.sock
+
+/// What the kernel must check for every program using this door:
+pub const MAX_SOCKETS: u64 = 16       // sockets open at once, per program
+pub const MAX_BUFFER: u64 = 262144    // 256 KiB of buffers, per socket
+// and every socket a program opened is closed when the program ends.
+
+/// The proposal for kernel/abi.blood (numbers may move; iso keeps that file).
+/// One trap-free door, six registers wide: pointers are host addresses, and
+/// every result is an i64 — a value or a negative error, never a trap.
+///
+///     net_lookup(name_ptr, name_len, wait_ms) -> i64  address, or negative
+///     net_connect(ip, port, wait_ms)          -> i64  socket id, or negative
+///     net_send(id, buf_ptr, len)              -> i64  bytes queued, or negative
+///     net_recv(id, buf_ptr, max)              -> i64  bytes read, -1 when none
+///                                                    yet, or negative
+///     net_state(id)                           -> i64  0 connecting, 1 open,
+///                                                    2 peer closed, 3 closed,
+///                                                    4 failed
+///     net_close(id)                           -> i64  0
+///
+/// `forget` is local book-keeping, not a call: the kernel drops a socket at
+/// close and closes all of a program's at exit, so a program never asks.
+/// Clock and random ride the same door — `time` and `yield` are already in
+/// the plan, random is new:
+///
+///     time(clock_ptr)      -> i64  unix seconds; the clock is ms since boot
+///     yield()              -> i64  0; give the slice back
+///     random(buf_ptr, len) -> i64  bytes; RDRAND when the CPU has it
+pub const SYS_NET_LOOKUP: u64 = 64
+pub const SYS_NET_CONNECT: u64 = 65
+pub const SYS_NET_SEND: u64 = 66
+pub const SYS_NET_RECV: u64 = 67
+pub const SYS_NET_STATE: u64 = 68
+pub const SYS_NET_CLOSE: u64 = 69
+pub const SYS_TIME: u64 = 70
+pub const SYS_YIELD: u64 = 71
+pub const SYS_RANDOM: u64 = 72
+
+/// Which implementation the door is wired to.
+pub enum Mode { Direct, Sys }
+
+/// One network door. In `.Direct` it owns the card and the stack; in `.Sys`
+/// it holds nothing but the mode, and every call is a proposal away from
+/// being a system call.
+pub struct Sock {
+    mode: Mode
+    /// True once open has looked for a card (`.Direct` only).
+    started: bool = false
+    /// Frames the card refused last time, oldest first (`.Direct` only).
+    stalled: Vec<Vec<u8>> = Vec.new()
+    nic: bloodos.nic.Nic
+    net: bloodos.net.Net
+}
+
+priv fn no_card() -> bloodos.nic.Nic { bloodos.nic.Nic { base: 0, mac: Vec.new() } }
+
+/// A door in `.Direct` with no card yet; `open` looks for one.
+pub fn Sock.new() -> Sock {
+    Sock { mode: .Direct, nic: no_card(), net: bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) }
+}
+
+/// A `.Direct` door around a stack with no card: for tests, and for the day
+/// the address is set by hand.
+pub fn Sock.stack(mac: [u8; 6], seed: u64) -> Sock {
+    Sock { mode: .Direct, started: true, nic: no_card(), net: bloodos.net.Net.new(mac, seed) }
+}
+
+/// A door wired to system calls: nothing to open, the kernel already gave
+/// the program its address. Prepared: no transport yet.
+pub fn Sock.sys() -> Sock { Sock { mode: .Sys, nic: no_card(), net: bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) } }
+
+/// Opens the card if the machine has one and rebuilds the stack around its
+/// address; false when there is no usable card. The seed drives random ids.
+/// `.Sys`: prepared — the kernel hands a program its network before it
+/// starts, and with no transport there is nothing to answer with yet.
+pub fn Sock.open(mut s: Sock, seed: u64) -> bool needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return false }
+    let card = bloodos.nic.open()
+    let mac: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    let usable = false
+    if card is .Some(n) {
+        usable = n.mac.len() == 6
+        if usable { mac = [n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]] }
+    }
+    if !usable { return false }
+    let .Some(nic) = card else { return false }
+    s.nic = nic
+    s.net = bloodos.net.Net.new(mac, seed)
+    s.started = true
+    true
+}
+
+/// True once the door has an address. `.Sys`: prepared — false until the
+/// transport answers `net_state`.
+pub fn Sock.ready(s: Sock) -> bool {
+    if s.mode is .Sys { return false }
+    s.net.ready()
+}
+
+/// The card's hardware address as "52:54:00:12:34:56"; "" without a card.
+pub fn Sock.mac_text(s: Sock) -> str {
+    if s.mode is .Sys { return "" }
+    if !s.started { return "" }
+    let m = s.nic.mac
+    if m.len() != 6 { return "" }
+    let b = std.bytes.Bytes.new()
+    let hex: str = "0123456789abcdef"
+    for i in 0..6 {
+        if i > 0 { b.push_str(":") }
+        b.push_byte(hex.byte((m[i] >> 4).to_u64()))
+        b.push_byte(hex.byte((m[i] & 15).to_u64()))
+    }
+    b.to_str() ?? ""
+}
+
+/// Sets the address by hand, for tests and for the day there is no DHCP.
+/// `.Sys`: prepared — the kernel configured the program before it started.
+pub fn Sock.set_addr(mut s: Sock, ip: u32, mask: u32, gateway: u32, dns: u32) {
+    if s.mode is .Sys { return }
+    s.net.ip = ip
+    s.net.mask = mask
+    s.net.gateway = gateway
+    s.net.dns = dns
+}
+
+/// The address, mask, gateway and DNS in host order; 0 until known.
+pub fn Sock.ip(s: Sock) -> u32 { s.net.ip }
+pub fn Sock.mask(s: Sock) -> u32 { s.net.mask }
+pub fn Sock.gateway(s: Sock) -> u32 { s.net.gateway }
+pub fn Sock.dns(s: Sock) -> u32 { s.net.dns }
+
+/// Moves frames in both directions and runs the stack's timers, exactly as
+/// `Online.pump` always did. `.Sys`: prepared — the kernel moves the frames;
+/// a program's data arrives through `net_recv`.
+pub fn Sock.poll(mut s: Sock, now: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if s.mode is .Sys { return }
+    // frames the card refused last time go out first
+    if s.stalled.len() > 0 {
+        let waiting = s.stalled.clone()
+        s.stalled.clear()
+        let kept: Vec<Vec<u8>> = Vec.new()
+        for f in move waiting {
+            if !s.nic.send(f) { kept.push(f) }
+        }
+        s.stalled = kept
+    }
+    // whatever the card received goes into the stack
+    let more = true
+    while more {
+        more = false
+        if s.nic.receive() is .Some(frame) {
+            s.net.receive(frame, now)
+            more = true
+        }
+    }
+    // whatever the stack produced goes to the card
+    for f in move s.net.take_out() {
+        if !s.nic.send(f) { s.stalled.push(f) }
+    }
+    s.net.tick(now)
+}
+
+/// Feeds one frame to the stack and gives back what it produced. This is the
+/// whole `.Direct` data path without a card: tests drive the door with it.
+pub fn Sock.feed(mut s: Sock, frame: [u8], now: u64) -> Vec<Vec<u8>> {
+    if s.mode is .Sys { return Vec.new() }
+    s.net.receive(frame, now)
+    s.net.tick(now)
+    s.net.take_out()
+}
+
+/// Runs the timers and gives back whatever the stack produced, without a
+/// frame coming in: the tests ask what would go out next.
+pub fn Sock.poll_out(mut s: Sock, now: u64) -> Vec<Vec<u8>> {
+    if s.mode is .Sys { return Vec.new() }
+    s.net.tick(now)
+    s.net.take_out()
+}
+
+/// Asks for an address with DHCP. `.Sys`: prepared — the kernel configured
+/// the program's network before it started.
+pub fn Sock.dhcp(mut s: Sock, now: u64) {
+    if s.mode is .Sys { return }
+    s.net.dhcp(now)
+}
+
+/// Asks the DNS about `name`; the answer comes from `lookup_result`.
+/// `.Sys`: prepared — `net_lookup(name_ptr, name_len, wait_ms)`.
+pub fn Sock.lookup(mut s: Sock, name: str, now: u64) {
+    if s.mode is .Sys { return }
+    s.net.lookup(name, now)
+}
+
+/// The DNS answer, once there is one. `.Sys`: prepared.
+pub fn Sock.lookup_result(s: Sock) -> Option<Result<u32, str>> {
+    if s.mode is .Sys { return .None }
+    s.net.lookup_result()
+}
+
+/// Starts a connection; 0 is "no socket". `.Sys`: prepared —
+/// `net_connect(ip, port, wait_ms)`, with the kernel checking the 16-socket
+/// and 256 KiB limits before it answers.
+pub fn Sock.connect(mut s: Sock, ip: u32, port: u16, now: u64) -> u64 {
+    if s.mode is .Sys { return 0 }
+    s.net.connect(ip, port, now)
+}
+
+/// Queues data on a socket. `.Sys`: prepared — `net_send(id, buf, len)`.
+pub fn Sock.send(mut s: Sock, id: u64, data: [u8], now: u64) {
+    if s.mode is .Sys { return }
+    s.net.send(id, data, now)
+}
+
+/// The data that arrived on a socket, oldest first. `.Sys`: prepared —
+/// `net_recv(id, buf, max)`, whose -1 is this empty answer.
+pub fn Sock.recv(mut s: Sock, id: u64) -> Vec<u8> {
+    if s.mode is .Sys { return Vec.new() }
+    s.net.recv(id)
+}
+
+/// Where a socket stands. `.Sys`: prepared — `net_state(id)`.
+pub fn Sock.state(s: Sock, id: u64) -> bloodos.net.TcpState {
+    if s.mode is .Sys { return bloodos.net.TcpState.Closed }
+    s.net.state(id)
+}
+
+/// Closes a socket; the stack says goodbye. `.Sys`: prepared —
+/// `net_close(id)`; the kernel also closes everything at program end.
+pub fn Sock.close(mut s: Sock, id: u64, now: u64) {
+    if s.mode is .Sys { return }
+    s.net.close(id, now)
+}
+
+/// Drops a socket from the book-keeping without a goodbye. `.Sys`:
+/// book-keeping is the program's own; the kernel needs no message.
+pub fn Sock.forget(mut s: Sock, id: u64) {
+    if s.mode is .Sys { return }
+    s.net.forget(id)
+}
+
+/// Pings an address. `.Sys`: prepared — a ping is a `net_connect` to the
+/// kernel's own helper, or a `net_send` of one ICMP byte; the proposal keeps
+/// the small set, so this stays `.Direct`-only for now.
+pub fn Sock.ping(mut s: Sock, ip: u32, now: u64) {
+    if s.mode is .Sys { return }
+    s.net.ping(ip, now)
+}
+
+/// The last round trip, in milliseconds. `.Sys`: prepared.
+pub fn Sock.pong(s: Sock) -> Option<u64> {
+    if s.mode is .Sys { return .None }
+    s.net.pong()
+}
+
+// ---- the clock and the random, through the same door ------------------------
+
+/// The clock in milliseconds, from the timer tick. `.Sys`: prepared —
+/// `time(clock_ptr)`, which the plan already carries.
+pub fn Sock.now_ms(s: Sock) -> u64 needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return 0 }
+    bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+}
+
+/// The raw time stamp, for measuring. `.Sys`: prepared — `time`.
+pub fn Sock.tsc(s: Sock) -> u64 needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return 0 }
+    bloodos.hw.Hw.tsc()
+}
+
+/// Waits for the next timer tick. `.Sys`: prepared — `yield()`.
+pub fn Sock.wait(s: Sock) -> () needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return }
+    bloodos.hw.Hw.wait()
+}
+
+/// Sleeps for `ms` milliseconds. `.Sys`: prepared — `yield` in a loop.
+pub fn Sock.sleep(s: Sock, ms: u64) -> () needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return }
+    bloodos.hw.sleep(ms)
+}
+
+/// The wall clock in unix seconds; negative before the clock is set.
+/// `.Sys`: prepared — `time(clock_ptr)`.
+pub fn Sock.now_unix(s: Sock) -> i64 needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return 0 }
+    bloodos.hw.now_unix()
+}
+
+/// True when the CPU produces random words. `.Sys`: prepared — the kernel
+/// answers `random(buf, len)` or refuses it.
+pub fn Sock.has_rdrand(s: Sock) -> bool needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return false }
+    bloodos.hw.has_rdrand()
+}
+
+/// Random words, or `.None` when the CPU has no RDRAND.
+/// `.Sys`: prepared — `random(buf_ptr, len)`.
+pub fn Sock.random32(s: Sock) -> Option<[u8; 32]> needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return .None }
+    bloodos.hw.random32()
+}

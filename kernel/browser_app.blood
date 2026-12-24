@@ -1,0 +1,528 @@
+/// The browser window as a program of its own: every place the desktop used
+/// to reach into the browser lives here, behind five calls — `start`,
+/// `event`, `turn`, `draw` and `wants` — and the desktop calls only these.
+///
+/// The blocks are the desktop's own, moved whole: the load machine that
+/// drives the network a window at a time, the picture batches, the room the
+/// decoder may spend, the refit on resize, the moving pictures, the cookie
+/// page, and the keys, clicks and pointer that belong to a page. What the
+/// desktop still knows is only that a browser window exists: it hands the
+/// slots, the window manager, the network and the files over, and takes back
+/// whether anything changed.
+namespace bloodos.browser_app
+
+/// How much room the picture decoder may spend in one turn, as it always did.
+const BITE: u64 = 49152
+
+/// Below this much heap left, a window behind gives its pictures back.
+const GIVE_TIGHT: u64 = 32 * 1024 * 1024
+
+/// An event that belongs to a browser window.
+pub enum Ev {
+    /// A key for the focused window.
+    Key(bloodos.keyboard.Key)
+    /// A press in the window `id`, at its screen place.
+    Click(u64, i64, i64)
+    /// The pointer, held on a scroll bar of a window that is dragging.
+    Move(i64, i64)
+    /// The pointer hovers: the place it stands is kept for the frame's mousemove.
+    Track(i64, i64)
+    /// Every window lets go of the pointer.
+    Up
+}
+
+/// The browser side of the desktop: which window is on its way in.
+pub struct App {
+    /// The window whose page is on its way in (0 when none).
+    loading: u64 = 0
+    /// The window whose pictures are on the wire as a batch, and when the
+    /// batch started, so its cost is measured like a picture's.
+    pics_slot: u64 = 0
+    pics_mark: u64 = 0
+}
+
+/// A new program with nothing on its way in.
+pub fn App.new() -> App { App {} }
+
+/// What the desktop asks after a turn: whether to redraw, and the answers
+/// the desktop's own keys and waits need.
+pub struct Wants {
+    /// The window whose page is on its way in (0 when none), and the one
+    /// whose pictures are a batch.
+    loading: u64
+    pics: u64
+    /// The window that has been waiting longest for something.
+    busy: u64
+    /// Escape belongs to the focused window's page: it is on its way in and
+    /// its address bar is not being edited.
+    stops_escape: bool
+    /// The focused browser window holds something Escape must close first.
+    inner_escape: bool
+}
+
+// ---- the five ----------------------------------------------------------------
+
+/// Starts a browser window's program: a fresh page state with room for its
+/// pictures, and the home page when the window is the Browser itself.
+pub fn start(name: str, fs: bloodos.fs.Fs, wm: bloodos.wm.WM, id: u64) -> bloodos.browser.Browser needs { bloodos.hw.Hw } {
+    let nb = bloodos.browser.Browser.new()
+    bloodos.browser.set_room(mut nb, bloodos.hw.Hw.heap_free())
+    if name == "Browser" {
+        if bloodos.wm.WM.window(wm, id) is .Some(win) {
+            bloodos.browser.open(mut nb, fs, "about:home", win.rect)
+        }
+    }
+    nb
+}
+
+/// One event for the browser windows. True when the desktop should redraw
+/// because of it; today the page takes its keys and clicks silently and the
+/// desktop's own loop already marks the frame.
+pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut online: bloodos.online.Online, fs: bloodos.fs.Fs) -> bool {
+    match e {
+        .Up => {
+            for s in mut slots {
+                if s.kind == .Browser { bloodos.browser.pointer_up(mut s.browser) }
+            }
+        }
+        .Move(x, y) => {
+            // A held browser scroll bar follows the pointer.
+            for s in mut slots {
+                if s.kind == .Browser && bloodos.browser.is_dragging(s.browser) {
+                    if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                        bloodos.browser.pointer_move(mut s.browser, win.rect, x, y)
+                    }
+                }
+            }
+        }
+        .Track(x, y) => {
+            // A hover over a browser window stands its place for the frame's
+            // one mousemove, fired when the window draws.
+            for s in mut slots {
+                if s.kind == .Browser {
+                    if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                        if win.rect.contains(x, y) {
+                            bloodos.browser.pointer_track(mut s.browser, x, y)
+                        }
+                    }
+                }
+            }
+        }
+        .Key(k) => {
+            let fid = bloodos.wm.WM.focused_id(wm)
+            if fid is .None { return false }
+            let id = fid.unwrap_or(0)
+            for s in mut slots {
+                if s.id == id && s.kind == .Browser {
+                    if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                        bloodos.browser.key(mut s.browser, k, win.rect, fs)
+                    }
+                }
+            }
+        }
+        .Click(id, x, y) => {
+            for s in mut slots {
+                if s.id == id && s.kind == .Browser {
+                    if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                        bloodos.browser.click(mut s.browser, win.rect, x, y, fs)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    false
+}
+
+/// One turn of the whole browser side, in the order the desktop ran it: the
+/// load machine first, then the room and the decode bite, the refit, and the
+/// moving pictures. True when anything changed, and whether a picture moved.
+pub fn turn(mut app: App, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut online: bloodos.online.Online, mut fs: bloodos.fs.Fs, now: u64, budget: u64) -> (bool, bool) needs { bloodos.hw.Hw, std.Unsafe } {
+    let changed = false
+    let anim_draw = false
+    // One page at a time: the window under way is stepped once, and the
+    // first window waiting gets its turn. The clock, the mouse and the other
+    // windows keep moving while a page is on its way in. The sealed side of
+    // an https load lives in the machine itself now, so a kept connection
+    // stays warm after the load that opened it is over.
+    if app.loading != 0 && !still_loading(slots, app.loading, online.wanted()) {
+        // the window was closed, stopped, or given another address
+        online.cancel()
+        app.loading = 0
+        changed = true
+    }
+    // The cookies page keeps its list fresh while it is on screen, and its
+    // button sends every cookie away, file and all.
+    for s in mut slots {
+        if s.kind != .Browser { continue }
+        if s.browser.cookie_delete {
+            s.browser.cookie_delete = false
+            online.clear_cookies(mut fs)
+            s.browser.cookie_sites = online.cookie_sites()
+            changed = true
+        }
+        if bloodos.browser.page_url(s.browser).starts_with("about:cookies") {
+            s.browser.cookie_sites = online.cookie_sites()
+        }
+    }
+    // A batch of pictures hands its answers over as they come, one a turn
+    // to decode; the window then asks again, nearest to the view now, and
+    // the batch takes them on. The batch stands until its last picture
+    // has its answer and its list is dry.
+    if app.pics_slot != 0 {
+        let ans = online.take_pics()
+        if ans.len() > 0 {
+            for a in ans {
+                let us = a.pause_us
+                let src = a.url.clone()
+                put_pic_answer(mut slots, wm, app.pics_slot, a)
+                note_picture(mut slots, app.pics_slot, src, us)
+            }
+            online.save_cookies(mut fs)
+            changed = true
+        }
+        let room = online.pics_room()
+        let asked = if room > 0 { next_pics(mut slots, wm, app.pics_slot, if room < 4 { room } else { 4 }) } else { Vec.new() }
+        let urls = local_pics(mut slots, wm, app.pics_slot, fs, asked)
+        if asked.len() > urls.len() { changed = true }
+        if urls.len() > 0 {
+            if online.pics_active() {
+                online.more_pics(move urls)
+            } else {
+                let rest = online.begin_pics(move urls)
+                if rest.len() > 0 { give_back_pics(mut slots, app.pics_slot, rest) }
+            }
+            changed = true
+        }
+        if !online.pics_active() {
+            app.pics_slot = 0
+            changed = true
+        }
+    }
+    if app.loading == 0 && app.pics_slot == 0 {
+        let id = first_waiting(slots)
+        if id != 0 {
+                let (url, body, force, from, top) = next_request(mut slots, id)
+            if url.len() > 0 {
+                online.page_host = from
+                online.begin_with_force(url, body, force, top)
+                app.loading = id
+                changed = true
+            } else {
+                // no page of its own: the pictures of the page on screen, up
+                // to four at a time over one connection
+                let asked = next_pics(mut slots, wm, id, bloodos.online.PICS_IN_FLIGHT)
+                let urls = local_pics(mut slots, wm, id, fs, asked)
+                if asked.len() > urls.len() { changed = true }
+                if urls.len() > 0 {
+                    // the pictures belong to the page on screen: a Lax
+                    // cookie of another site does not ride them
+                    online.page_host = pics_page_host(mut slots, id)
+                    app.pics_mark = online.mark()
+                    let rest = online.begin_pics(move urls)
+                    if rest.len() > 0 { give_back_pics(mut slots, id, rest) }
+                    app.pics_slot = id
+                    changed = true
+                }
+            }
+        }
+    }
+    if app.loading != 0 || app.pics_slot != 0 {
+        online.step()
+    }
+    if app.loading != 0 {
+        let st = online.stage()
+        if st is .Done | .Failed {
+            let id = app.loading
+            let was_pic = is_pic_slot(slots, id)
+            let src = online.wanted()
+            let mark = online.mark()
+            match online.take() {
+                .Some(answer) => {
+                    // A picture is decoded and the page laid out again with
+                    // its real size; the pause is measured, not guessed.
+                    put_answer(mut slots, wm, id, answer, was_pic)
+                    online.save_cookies(mut fs)
+                    if was_pic {
+                        let us = online.paused(mark, src.clone())
+                        note_picture(mut slots, id, src.clone(), us)
+                    }
+                    changed = true
+                }
+                .None => {},
+            }
+            app.loading = 0
+        } else if st is .Idle {
+            app.loading = 0
+        } else if set_status(mut slots, app.loading, online.state_text()) {
+            changed = true
+        }
+    }
+    if app.loading == 0 && app.pics_slot == 0 && picture_report(mut slots) { changed = true }
+    // The room each window may spend is the heap as it stands this pass.
+    let free = bloodos.mem.room()
+    for s in mut slots {
+        if s.kind == .Browser {
+            bloodos.browser.set_room(mut s.browser, free)
+            if free < GIVE_TIGHT && wm.focused != .Some(s.id) {
+                // Room is short: a window behind gives its pictures back
+                // and decodes none until there is room again.
+                if s.browser.pics.len() > 0 { s.browser.pics = Vec.new(); s.browser.decoded = 0; s.browser.anim_bytes = 0 }
+            } else if bloodos.browser.step_pics(mut s.browser, budget) {
+                // One picture decodes a turn, in a bite at a time where
+                // the decoder can stop and go on.
+                changed = true
+            }
+        }
+    }
+    // Browser pages re-lay out when their window was resized.
+    for s in mut slots {
+        if s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                bloodos.browser.refit(mut s.browser, win.rect)
+            }
+        }
+    }
+    // Moving GIFs: advance the frames that are due in windows on screen.
+    // A minimised window, or a picture scrolled out of view, waits its turn.
+    // A turn that only moved pictures redraws just their rectangles.
+    // While a batch of pictures is on the wire the loop's whole turn goes
+    // to it: a moving picture that is still arriving would only slow the
+    // answers down, and its first frame is due the moment it stands.
+    if app.pics_slot == 0 {
+        for s in mut slots {
+            if s.kind == .Browser {
+                let vis = false
+                let vh: i64 = 0
+                match bloodos.wm.WM.window(wm, s.id) {
+                    .Some(win) => {
+                        if !win.minimized { vis = true }
+                        vh = body_rect(win).h
+                    }
+                    .None => {}
+                }
+                bloodos.browser.wake_pics(mut s.browser)
+                if bloodos.browser.tick_anim(mut s.browser, now, vh, vis) { anim_draw = true }
+            }
+        }
+    }
+    (changed, anim_draw)
+}
+
+/// One browser window's page, drawn as the desktop draws it: the canvas and
+/// its clip are the caller's, the page state comes back for the slot.
+pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, move b: bloodos.browser.Browser) -> bloodos.browser.Browser {
+    bloodos.browser.draw(mut c, f, r, mut b)
+    b
+}
+
+/// What the desktop asks after the turn: whether to redraw and wait, and
+/// the answers its own Escape and menus need about the focused window.
+pub fn wants(slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, app: App = App.new()) -> Wants {
+    let stops = false
+    let inner = false
+    let fid = bloodos.wm.WM.focused_id(wm)
+    if fid is .Some(_) {
+        let id = fid.unwrap_or(0)
+        for s in slots {
+            if s.id != id { continue }
+            if s.kind == .Browser {
+                stops = bloodos.browser.is_loading(s.browser) && !bloodos.browser.is_editing(s.browser)
+                inner = bloodos.browser.is_editing(s.browser) || bloodos.browser.is_loading(s.browser)
+            }
+        }
+    }
+    Wants {
+        loading: app.loading,
+        pics: app.pics_slot,
+        busy: first_waiting(slots),
+        stops_escape: stops,
+        inner_escape: inner,
+    }
+}
+
+// ---- the moved helpers, over the slots ---------------------------------------
+
+/// True while the window `id` still wants the address that is on its way in:
+/// it is open, it is still loading, and it has not asked for another page.
+priv fn still_loading(slots: Vec<bloodos.desktop.Slot>, id: u64, wanted: str) -> bool {
+    for s in slots {
+        if s.id == id {
+            return s.kind == .Browser && bloodos.browser.is_loading(s.browser) && bloodos.browser.want_url(s.browser) == wanted
+        }
+    }
+    false
+}
+
+/// The window that has been waiting longest for something: a page of its own,
+/// or the next picture of the page it shows.
+priv fn first_waiting(slots: Vec<bloodos.desktop.Slot>) -> u64 {
+    for s in slots {
+        if s.kind == .Browser && bloodos.browser.is_busy(s.browser) { return s.id }
+    }
+    0
+}
+
+/// What window `id` wants sent next: the address of a page of its own, the
+/// body of a form when the page is sent with a POST rather than asked for, the
+/// host of the page a link, a form or a sheet comes from ("" for the address
+/// bar, Back and Reload), and whether the request is a top-level GET of its own.
+/// Its pictures are a batch, taken by `next_pics`.
+priv fn next_request(mut slots: Vec<bloodos.desktop.Slot>, id: u64) -> (str, str, bool, str, bool) {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.browser.want_url(s.browser).len() > 0 {
+                let force = bloodos.browser.take_force(mut s.browser)
+                let from = bloodos.browser.want_from_of(s.browser)
+                let top = bloodos.browser.want_top_level(s.browser)
+                return (bloodos.browser.want_url(s.browser), bloodos.browser.post_body(s.browser), force, from, top)
+            }
+            let sheet = bloodos.browser.take_sheet(mut s.browser)
+            if sheet.len() == 0 {
+                let script = bloodos.browser.take_script(mut s.browser)
+                if script.len() > 0 { return (script, "", false, bloodos.browser.want_from_of(s.browser), false) }
+            }
+            return (sheet, "", false, bloodos.browser.want_from_of(s.browser), false)
+        }
+    }
+    ("", "", false, "", true)
+}
+
+/// The host of the page window `id` shows: the pictures of a page are judged as
+/// coming from that page.
+priv fn pics_page_host(mut slots: Vec<bloodos.desktop.Slot>, id: u64) -> str {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            return bloodos.online.host_of_url(bloodos.browser.page_url(s.browser))
+        }
+    }
+    ""
+}
+
+/// What window `id` wants for its pictures: up to four addresses of one host,
+/// which go side by side over one connection.
+priv fn next_pics(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, n: u64) -> Vec<str> {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                // Lazy pictures the view has come near join in while others load.
+                bloodos.browser.wake_pics(mut s.browser)
+                return bloodos.browser.take_pics(mut s.browser, win.rect, n)
+            }
+            return Vec.new()
+        }
+    }
+    Vec.new()
+}
+
+/// Puts a picture answer in the window it was fetched for.
+priv fn put_pic_answer(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                bloodos.browser.pic_answer(mut s.browser, a, win.rect)
+            }
+        }
+    }
+}
+
+/// Answers the pictures that lie in the machine's own files, at once, and gives
+/// back the addresses that need the network. Only a page that is itself a file
+/// or an about: page reads files; a page from the web gets a refusal.
+priv fn local_pics(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, fs: bloodos.fs.Fs, urls: Vec<str>) -> Vec<str> {
+    let rest: Vec<str> = Vec.new()
+    for u in urls {
+        if !u.starts_with("file://") { rest.push(u.clone()); continue }
+        let page = page_of(slots, id)
+        let a = bloodos.online.Answer { url: u.clone(), reason: "no such file" }
+        if page.starts_with("file://") || page.starts_with("about:") {
+            let path = u[7..u.len()].clone()
+            let data = bloodos.fsbin.decode(fs.read(path) ?? "")
+            if data.len() > 0 {
+                a.ok = true
+                a.status = 200
+                a.body = data
+            }
+        }
+        put_pic_answer(mut slots, wm, id, a)
+    }
+    rest
+}
+
+/// The address of the page in window `id`, "" when there is no such window.
+priv fn page_of(slots: Vec<bloodos.desktop.Slot>, id: u64) -> str {
+    for s in slots {
+        if s.id == id && s.kind == .Browser { return bloodos.browser.page_url(s.browser) }
+    }
+    ""
+}
+
+/// Gives addresses a batch could not use back to the window's picture list.
+priv fn give_back_pics(mut slots: Vec<bloodos.desktop.Slot>, id: u64, urls: Vec<str>) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            bloodos.browser.requeue_pics(mut s.browser, urls)
+            return
+        }
+    }
+}
+
+/// Tells the window how long its picture took.
+priv fn note_picture(mut slots: Vec<bloodos.desktop.Slot>, id: u64, src: str, us: u64) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser { bloodos.browser.note_picture_pause(mut s.browser, src, us) }
+    }
+}
+
+/// True when what window `id` has on its way in is a picture.
+priv fn is_pic_slot(slots: Vec<bloodos.desktop.Slot>, id: u64) -> bool {
+    for s in slots {
+        if s.id == id && s.kind == .Browser { return bloodos.browser.is_pic(s.browser) }
+    }
+    false
+}
+
+/// The window's page needs no more pictures: say what they cost, once.
+priv fn picture_report(mut slots: Vec<bloodos.desktop.Slot>) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    for s in mut slots {
+        if s.kind != .Browser { continue }
+        let line = bloodos.browser.picture_report(s.browser)
+        if line.len() == 0 { continue }
+        let scr = bloodos.screen.Screen { serial: true }
+        scr.println(line)
+        s.browser.reported = true
+        return true
+    }
+    false
+}
+
+/// Writes what the load is doing into the window's status line; true when the
+/// line changed.
+priv fn set_status(mut slots: Vec<bloodos.desktop.Slot>, id: u64, text: str) -> bool {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if s.browser.status == text { return false }
+            s.browser.status = text.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Puts an answer in the window it was fetched for: a page, or the picture of
+/// the page it already shows.
+priv fn put_answer(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer, was_pic: bool) -> () {
+    for s in mut slots {
+        if s.id == id && s.kind == .Browser {
+            if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                if was_pic { bloodos.browser.pic_answer(mut s.browser, a, win.rect) }
+                else { bloodos.browser.finish(mut s.browser, a, win.rect) }
+            }
+        }
+    }
+}
+
+/// The body of a window, as the desktop measures it.
+priv fn body_rect(win: bloodos.wm.Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: win.rect.x + 1, y: win.rect.y + bloodos.wm.TITLE_H + 1, w: win.rect.w - 2, h: win.rect.h - bloodos.wm.TITLE_H - 2 }
+}
