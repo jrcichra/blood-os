@@ -1,0 +1,53 @@
+/// The frame allocator: 4 KiB pages carved out of one pool the kernel keeps for
+/// programs. Pure data - the pool itself is touched only when a frame is put to
+/// use - so the tests can run a thousand programs without a machine.
+namespace bloodos.frame
+
+pub const PAGE: u64 = 4096
+
+/// The pool as four things: every frame in address order, the frames handed
+/// back so far (a stack, walked by `top`), how far the fresh end has walked,
+/// and how deep the handed-back stack runs.
+pub struct Alloc {
+    all: Vec<u64>,
+    free: Vec<u64>,
+    next: u64,
+    top: u64,
+}
+
+/// The frames of `[base, base + size)`, rounded down to whole pages.
+pub fn new(base: u64, size: u64) -> Alloc {
+    let all: Vec<u64> = Vec.new()
+    let free: Vec<u64> = Vec.new()
+    let at = base
+    let end = base + (size / PAGE) * PAGE
+    while at < end {
+        all.push(at)
+        at += PAGE
+    }
+    Alloc { all, free, next: 0, top: 0 }
+}
+
+/// One frame, or `.None` when the pool is spent.
+pub fn alloc(mut a: Alloc) -> Option<u64> {
+    if a.top != 0 {
+        a.top -= 1
+        return .Some(a.free.pop() ?? 0)
+    }
+    if a.next >= a.all.len() { return .None }
+    let f = a.all[a.next]
+    a.next += 1
+    .Some(f)
+}
+
+/// A frame back onto the stack of handed-back frames.
+pub fn free(mut a: Alloc, f: u64) {
+    a.free.push(f)
+    a.top += 1
+}
+
+/// Frames out and not back yet.
+pub fn in_use(a: Alloc) -> u64 { a.next - a.top }
+
+/// Every frame the pool holds.
+pub fn total(a: Alloc) -> u64 { a.all.len() }

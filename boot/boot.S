@@ -38,9 +38,9 @@ _start:
     mov %cr4, %eax
     or $0x620, %eax                    // PAE | OSFXSR | OSXMMEXCPT
     mov %eax, %cr4
-    mov $0xC0000080, %ecx              // EFER.LME
+    mov $0xC0000080, %ecx              // EFER.LME | NXE: pages may be marked not executable
     rdmsr
-    or $0x100, %eax
+    or $0x900, %eax
     wrmsr
     mov %cr0, %eax
     and $0xFFFFFFFB, %eax              // clear EM
@@ -60,12 +60,14 @@ long_mode:
     mov $stack_top, %rsp
     // TSS: interrupts switch to their own stack (IST1), because compiled Blood
     // code may keep live data below %rsp (the red zone).
+    lea irq_stack_top(%rip), %rax
+    mov %rax, tss + 4                  // rsp0: ring 3 lands here
     mov $tss, %rax
     mov %ax, gdt_tss + 2
     shr $16, %rax
     mov %al, gdt_tss + 4
     mov %ah, gdt_tss + 7
-    mov $24, %ax
+    mov $40, %ax                         // the TSS descriptor: fifth entry now
     ltr %ax
     mov %esi, %edi
     mov %ebp, %esi
@@ -117,6 +119,10 @@ EXC 29,1
 EXC 30,1
 EXC 31,0
 exc_common:                            // vector, error code, rip are on the stack
+    // a fault from ring 3 is that program's own: name it and unwind, so the
+    // desktop closes one window and nothing else
+    testb $3, 24(%rsp)
+    jnz 2f
     mov 0(%rsp), %rdi
     mov 8(%rsp), %rsi
     mov 16(%rsp), %rdx
@@ -124,9 +130,67 @@ exc_common:                            // vector, error code, rip are on the sta
     and $-16, %rsp
     cld
     call kfault
-1:  cli
+    jmp 3f
+2:  mov 40(%rsp), %rax
+    mov %rax, fault_rsp(%rip)          // the stack the fault came on
+    mov 48(%rsp), %rax
+    mov %rax, fault_ss(%rip)           // and its segment
+
+    mov 0(%rsp), %rax
+    mov %rax, fault_vec(%rip)
+    mov 8(%rsp), %rax
+    mov %rax, fault_code(%rip)
+    mov 16(%rsp), %rax
+    mov %rax, fault_rip(%rip)
+    mov %cr2, %rax
+    mov %rax, fault_addr(%rip)
+    mov $2, %eax                       // fault: this program dies
+    mov %eax, slice_reason(%rip)
+    jmp slice_unwind
+3:  cli
     hlt
-    jmp 1b
+    jmp 3b
+
+.set SLOT,   4096
+.set O_JMP,  0
+.set O_FX,   64
+.set O_GP,   576
+.set O_RIP,  704
+.set O_RSP,  712
+.set O_FLAG, 720
+.set O_CR3,  736
+.set O_FS,   728
+.set O_KFS,  744
+
+// The interrupted program into its slot: %rsp points at the frame the CPU
+// left (rip, cs, rflags, rsp, ss) and every register is still the program's.
+.macro SAVE_USER
+    push %rdi
+    mov cur_slot(%rip), %rdi
+    mov %rax, O_GP + 0(%rdi)
+    mov %rcx, O_GP + 8(%rdi)
+    mov %rdx, O_GP + 16(%rdi)
+    mov %rbx, O_GP + 24(%rdi)
+    mov %rsi, O_GP + 32(%rdi)
+    pop %rax
+    mov %rax, O_GP + 40(%rdi)          // rdi
+    mov %rbp, O_GP + 48(%rdi)
+    mov %r8,  O_GP + 56(%rdi)
+    mov %r9,  O_GP + 64(%rdi)
+    mov %r10, O_GP + 72(%rdi)
+    mov %r11, O_GP + 80(%rdi)
+    mov %r12, O_GP + 88(%rdi)
+    mov %r13, O_GP + 96(%rdi)
+    mov %r14, O_GP + 104(%rdi)
+    mov %r15, O_GP + 112(%rdi)
+    mov 0(%rsp), %rax
+    mov %rax, O_RIP(%rdi)
+    mov 16(%rsp), %rax
+    mov %rax, O_FLAG(%rdi)
+    mov 24(%rsp), %rax
+    mov %rax, O_RSP(%rdi)
+    fxsave O_FX(%rdi)
+.endm
 
 irq_timer:
     push %rax
@@ -134,7 +198,17 @@ irq_timer:
     mov $0x20, %al
     outb %al, $0x20
     pop %rax
-    iretq
+    // a tick from ring 3 ends the slice when its time is out: the frame the
+    // CPU left holds the code segment, and ring 3 shows in its low bits
+    testb $3, 8(%rsp)
+    jz 1f
+    decq cur_slice(%rip)
+    jnz 1f
+    SAVE_USER
+    mov $3, %eax                      // tick: the slice is over
+    mov %eax, slice_reason(%rip)
+    jmp slice_unwind
+1:  iretq
 
 irq_keyboard:
     push %rax
@@ -174,6 +248,169 @@ irq_mouse:
     pop %rcx
     pop %rax
     iretq
+
+// ---- ring 3: a program's way in and out -----------------------------------
+// One slot per program: the setjmp frame the unwind restores, the SSE state,
+// the registers a syscall came with, and the iret frame a slice starts on.
+// hw_enter_user(slot, ticks): the kernel's callee-saved registers, SSE state
+// and thread pointer kept, the program's tables and registers loaded, iretq.
+.global hw_enter_user
+hw_enter_user:
+    cli
+    mov %rsi, cur_slice(%rip)
+    shl $12, %rdi
+    lea proc_slots(%rip), %rax
+    add %rax, %rdi
+    mov %rdi, cur_slot(%rip)
+    mov %rbx, O_JMP + 0(%rdi)
+    mov %rbp, O_JMP + 8(%rdi)
+    mov %r12, O_JMP + 16(%rdi)
+    mov %r13, O_JMP + 24(%rdi)
+    mov %r14, O_JMP + 32(%rdi)
+    mov %r15, O_JMP + 40(%rdi)
+    lea 8(%rsp), %rax
+    mov %rax, O_JMP + 48(%rdi)
+    mov (%rsp), %rax
+    mov %rax, O_JMP + 56(%rdi)
+    fxsave kernel_fx(%rip)
+    fxrstor O_FX(%rdi)
+    mov $0xC0000100, %ecx              // FS base: the thread pointer
+    rdmsr
+    mov %eax, O_KFS(%rdi)
+    mov %edx, O_KFS + 4(%rdi)
+    xor %eax, %eax                     // null selectors, so iretq leaves the base
+    mov %eax, %fs
+    mov %eax, %gs
+    mov O_FS(%rdi), %eax
+    mov O_FS + 4(%rdi), %edx
+    wrmsr
+    mov O_CR3(%rdi), %rax
+    mov %rax, %cr3
+    push $0x23                         // ss: user data, ring 3
+    push O_RSP(%rdi)
+    mov O_FLAG(%rdi), %rax
+    and $0xCD5, %eax                   // the arithmetic flags are the program's,
+    or $0x202, %eax                    // interrupts stay on, the rest stays off
+    push %rax
+    push $0x1B                         // cs: user code, ring 3
+    push O_RIP(%rdi)
+    mov O_GP + 0(%rdi), %rax
+    mov O_GP + 8(%rdi), %rcx
+    mov O_GP + 16(%rdi), %rdx
+    mov O_GP + 24(%rdi), %rbx
+    mov O_GP + 32(%rdi), %rsi
+    mov O_GP + 48(%rdi), %rbp
+    mov O_GP + 56(%rdi), %r8
+    mov O_GP + 64(%rdi), %r9
+    mov O_GP + 72(%rdi), %r10
+    mov O_GP + 80(%rdi), %r11
+    mov O_GP + 88(%rdi), %r12
+    mov O_GP + 96(%rdi), %r13
+    mov O_GP + 104(%rdi), %r14
+    mov O_GP + 112(%rdi), %r15
+    mov O_GP + 40(%rdi), %rdi
+    iretq
+
+// Every way out of a slice ends here, interrupts off, on the interrupt stack:
+// the kernel's own state comes back and hw_enter_user returns the reason.
+slice_unwind:
+    cld
+    lea pml4(%rip), %rax
+    mov %rax, %cr3
+    mov $0x10, %eax
+    mov %eax, %ss
+    fxrstor kernel_fx(%rip)
+    mov cur_slot(%rip), %rdi
+    mov $0xC0000100, %ecx
+    mov O_KFS(%rdi), %eax
+    mov O_KFS + 4(%rdi), %edx
+    wrmsr
+    mov O_JMP + 0(%rdi), %rbx
+    mov O_JMP + 8(%rdi), %rbp
+    mov O_JMP + 16(%rdi), %r12
+    mov O_JMP + 24(%rdi), %r13
+    mov O_JMP + 32(%rdi), %r14
+    mov O_JMP + 40(%rdi), %r15
+    mov O_JMP + 48(%rdi), %rsp
+    mov slice_reason(%rip), %eax
+    sti
+    jmp *O_JMP + 56(%rdi)
+
+// int 0x80 from a program: rax is the call, rbx rcx rdx rsi rdi r8 its
+// arguments. The slice ends here; the answer waits in the slot's rax.
+.global int80_entry
+int80_entry:
+    SAVE_USER
+    mov O_GP + 0(%rdi), %rax
+    mov %rax, sys_num(%rip)
+    mov O_GP + 24(%rdi), %rcx
+    mov %rcx, sys_args + 0(%rip)
+    mov O_GP + 8(%rdi), %rcx
+    mov %rcx, sys_args + 8(%rip)
+    mov O_GP + 16(%rdi), %rcx
+    mov %rcx, sys_args + 16(%rip)
+    mov O_GP + 32(%rdi), %rcx
+    mov %rcx, sys_args + 24(%rip)
+    mov O_GP + 40(%rdi), %rcx
+    mov %rcx, sys_args + 32(%rip)
+    mov O_GP + 56(%rdi), %rcx
+    mov %rcx, sys_args + 40(%rip)
+    mov O_GP + 24(%rdi), %rdx          // the exit code, when it is call 0
+    mov %rdx, exit_code(%rip)
+    mov $1, %ecx                       // a call to answer
+    test %rax, %rax
+    jnz 1f
+    mov $4, %ecx                       // call 0: the program is done
+1:  mov %ecx, slice_reason(%rip)
+    jmp slice_unwind
+
+// ---- the scratch the unwind and the calls use, read from Blood ------------
+.global hw_sys_num
+hw_sys_num: mov sys_num(%rip), %rax; ret
+.global hw_sys_arg
+hw_sys_arg: mov sys_args(,%rdi,8), %rax; ret
+.global hw_fault_vec
+hw_fault_vec: mov fault_vec(%rip), %rax; ret
+.global hw_fault_code
+hw_fault_code: mov fault_code(%rip), %rax; ret
+.global hw_fault_rip
+hw_fault_rip: mov fault_rip(%rip), %rax; ret
+.global hw_fault_addr
+hw_fault_addr: mov fault_addr(%rip), %rax; ret
+.global hw_kern_pml4
+hw_kern_pml4: mov $pml4, %rax
+    ret
+.global hw_proc_slots
+hw_proc_slots: lea proc_slots(%rip), %rax; ret
+.global hw_sys_ret
+hw_sys_ret:                             // the answer a syscall leaves in rax
+    mov cur_slot(%rip), %rdx
+    mov %rdi, O_GP + 0(%rdx)
+    ret
+.global hw_scratch
+hw_scratch: lea user_scratch(%rip), %rax; ret
+.global hw_fault_rsp
+hw_fault_rsp: mov fault_rsp(%rip), %rax; ret
+.global hw_fault_ss
+hw_fault_ss: mov fault_ss(%rip), %rax; ret
+.global hw_exit_code
+hw_exit_code: mov exit_code(%rip), %rax; ret
+// (dst, src, count): only the program's tables know its addresses, and they
+// carry the kernel's too, so the copy runs on them. The range is checked first.
+.global hw_copyin, hw_copyout
+hw_copyin:
+hw_copyout:
+    pushfq
+    cli
+    mov %rdx, %rcx
+    mov %cr3, %r8
+    mov cur_slot(%rip), %rax
+    mov O_CR3(%rax), %rax
+    mov %rax, %cr3
+    rep movsb
+    mov %r8, %cr3
+    popfq
+    ret
 
 irq_ignore:
     push %rax
@@ -246,12 +483,8 @@ hw_cpuid:                              // (leaf, reg 0..3 = eax ebx ecx edx)
     pop %rbx
     ret
 hw_vector:                             // address of the stub for vector %edi
-    cmp $48, %edi
-    jae 1f
     mov %edi, %edi
     mov vectors(,%rdi,8), %rax
-    ret
-1:  mov $irq_ignore, %eax
     ret
 hw_idt_load:                           // (table address): load it, enable interrupts
     sub $16, %rsp
@@ -316,6 +549,20 @@ vectors:
     .quad irq_ignore
     .endr
     .quad irq_mouse, irq_ignore, irq_ignore, irq_ignore
+    .rept 80
+    .quad irq_ignore
+    .endr
+    .quad int80_entry                  // vector 0x80: a program's call in
+    .rept 127
+    .quad irq_ignore
+    .endr
+    .rept 80
+    .quad irq_ignore
+    .endr
+    .quad int80_entry                  // vector 0x80: a program's call in
+    .rept 127
+    .quad irq_ignore
+    .endr
 
 .data
 .align 8
@@ -323,6 +570,8 @@ gdt:
     .quad 0
     .quad 0x00AF9A000000FFFF           // 64-bit code
     .quad 0x00CF92000000FFFF           // data
+    .quad 0x00AFFA000000FFFF           // 64-bit user code, ring 3
+    .quad 0x00CFF2000000FFFF           // user data, ring 3
 gdt_tss:
     .word 103, 0
     .byte 0, 0x89, 0, 0
@@ -353,8 +602,28 @@ pd:   .skip 4096 * 4
 stack_top:
 .skip 16384
 irq_stack_top:
+user_scratch: .space 65536
 key_ring: .skip 256
 mouse_ring: .skip 1024
+
+// ---- the program slots and the scratch the unwind and the calls use -------
+proc_slots:
+.space SLOT * 16
+cur_slot: .quad 0
+cur_slice: .quad 0
+slice_reason: .quad 0
+sys_num: .quad 0
+sys_args: .space 6 * 8
+fault_vec: .quad 0
+fault_code: .quad 0
+fault_rip: .quad 0
+fault_addr: .quad 0
+fault_rsp: .quad 0
+fault_ss: .quad 0
+exit_code: .quad 0
+.align 16
+kernel_fx:
+.space 512
 
 // ---- bundled fonts for bloodos.type ------------------------------------------
 // One blob in .rodata: each font behind its length as a little-endian u32, in the

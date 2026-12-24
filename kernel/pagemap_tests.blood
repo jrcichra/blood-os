@@ -1,0 +1,79 @@
+namespace bloodos.pagemap
+
+test "frame: the pool hands out every frame once and takes them back" {
+    let a = bloodos.frame.new(0x10_0000, 4096 * 4)
+    assert bloodos.frame.total(a) == 4
+    let f0 = bloodos.frame.alloc(mut a) ?? 0
+    let f1 = bloodos.frame.alloc(mut a) ?? 0
+    let f2 = bloodos.frame.alloc(mut a) ?? 0
+    let f3 = bloodos.frame.alloc(mut a) ?? 0
+    assert bloodos.frame.alloc(mut a) == .None
+    assert bloodos.frame.in_use(a) == 4
+    bloodos.frame.free(mut a, f1)
+    bloodos.frame.free(mut a, f0)
+    assert bloodos.frame.in_use(a) == 2
+    // handed back last comes out first
+    assert bloodos.frame.alloc(mut a) == .Some(f0)
+    assert bloodos.frame.alloc(mut a) == .Some(f1)
+    assert bloodos.frame.alloc(mut a) == .None
+    // four frames are out: two fresh and the two handed back and taken again
+    assert bloodos.frame.in_use(a) == 4
+}
+
+test "frame: a thousand programs start and end without losing a page" {
+    let a = bloodos.frame.new(0x20_0000, 4096 * 200)
+    for i in 0..1000u64 {
+        if bloodos.pagemap.layout(mut a, [0, 0, 0, 0], 8192, 4096, 8 << 20) is .Some(l) {
+            // two pages of text, one of data, sixty-four of stack
+            assert bloodos.frame.in_use(a) == 67
+            bloodos.pagemap.end(mut l, mut a)
+        } else { assert false }
+        assert bloodos.frame.in_use(a) == 0
+        assert bloodos.frame.total(a) == 200
+        assert i >= 0
+    }
+}
+
+test "pagemap: text is read-only and executable, data writable and not, guard and page 0 unmapped" {
+    let a = bloodos.frame.new(0x30_0000, 4096 * 200)
+    if bloodos.pagemap.layout(mut a, [0, 0, 0, 0], 4096, 4096, 8 << 20) is .Some(l) {
+        let s = bloodos.pagemap.tables(l)
+        let text = bloodos.pagemap.lookup(s, bloodos.pagemap.BASE) ?? 0
+        assert (text & bloodos.pagemap.P) != 0 && (text & bloodos.pagemap.U) != 0
+        assert (text & bloodos.pagemap.W) == 0 && (text & bloodos.pagemap.NX) == 0
+        let data = bloodos.pagemap.lookup(s, bloodos.pagemap.BASE + 4096) ?? 0
+        assert (data & bloodos.pagemap.W) != 0 && (data & bloodos.pagemap.NX) != 0
+        // the stack runs, and the page below it is a guard, not memory
+        assert bloodos.pagemap.lookup(s, bloodos.pagemap.STACK_LO) != .None
+        assert bloodos.pagemap.lookup(s, bloodos.pagemap.STACK_LO - 4096) == .None
+        // page 0 is the kernel's supervisor identity, never the program's
+        let at0 = bloodos.pagemap.lookup(s, 0) ?? 0
+        assert (at0 & bloodos.pagemap.U) == 0
+        assert bloodos.pagemap.may_read(s, bloodos.pagemap.BASE, 8192)
+        assert !bloodos.pagemap.may_write(s, bloodos.pagemap.BASE, 16)
+        assert bloodos.pagemap.may_write(s, bloodos.pagemap.BASE + 4096, 16)
+        assert !bloodos.pagemap.may_write(s, bloodos.pagemap.STACK_LO - 4096, 16)
+        assert !bloodos.pagemap.may_run(s, bloodos.pagemap.BASE + 4096)
+        assert bloodos.pagemap.may_run(s, bloodos.pagemap.BASE)
+        bloodos.pagemap.end(mut l, mut a)
+    } else { assert false }
+}
+
+test "pagemap: a pointer is checked for range, overflow and user pages" {
+    let a = bloodos.frame.new(0x40_0000, 4096 * 200)
+    if bloodos.pagemap.layout(mut a, [0, 0, 0, 0], 4096, 4096, 8 << 20) is .Some(l) {
+        let s = bloodos.pagemap.tables(l)
+        // a read that would wrap the address space is refused, not trapped on
+        assert !bloodos.pagemap.may_read(s, 0xFFFF_FFFF_FFFF_FFFF - 8, 32)
+        assert !bloodos.pagemap.may_write(s, 0xFFFF_FFFF_FFFF_FFFF - 8, 32)
+        // page 0 is never the program's
+        assert !bloodos.pagemap.may_read(s, 0, 16)
+        assert !bloodos.pagemap.may_write(s, 0, 16)
+        // the kernel's identity map is supervisor only, so a program pointer
+        // there is refused however present it looks
+        assert !bloodos.pagemap.may_read(s, 0x1000, 16)
+        // an empty read is always fine
+        assert bloodos.pagemap.may_read(s, bloodos.pagemap.BASE, 0)
+        bloodos.pagemap.end(mut l, mut a)
+    } else { assert false }
+}

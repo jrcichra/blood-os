@@ -8,17 +8,17 @@ CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-av
 FONTS := $(wildcard vendor/fonts/*)
 BROTLI_DATA := $(wildcard vendor/brotli/*)
 
-all: $(B)/bloodos.elf
+all: $(B)/bloodos.elf $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
 
 # Baseline x86-64: the boot code only turns on SSE, not AVX.
 $(B)/libbloodos.a: package.blood $(wildcard kernel/*.blood)
 	@mkdir -p $(B)
 	BLOOD_CPU=generic $(BLOOD) build bloodos --emit staticlib -o $@
 
-$(B)/bloodos64.elf: $(B)/libbloodos.a boot/boot.S boot/shim.c boot/linker.ld $(FONTS) $(BROTLI_DATA)
+$(B)/bloodos64.elf: $(B)/libbloodos.a $(B)/userprogs.o boot/boot.S boot/shim.c boot/linker.ld $(FONTS) $(BROTLI_DATA)
 	clang -c boot/boot.S -o $(B)/boot.o
 	clang -c $(CFLAGS) boot/shim.c -o $(B)/shim.o
-	ld -n -static --gc-sections -T boot/linker.ld -o $@ $(B)/boot.o $(B)/shim.o $(B)/libbloodos.a
+	ld -n -static --gc-sections -T boot/linker.ld -o $@ $(B)/boot.o $(B)/shim.o $(B)/userprogs.o $(B)/libbloodos.a
 
 # QEMU's -kernel loader wants a 32-bit ELF container; the code inside is 64-bit.
 $(B)/bloodos.elf: $(B)/bloodos64.elf
@@ -61,7 +61,34 @@ test: all
 	sh test/gifpage.sh
 	sh test/sound.sh
 	sh test/monkey.sh short
+	sh test/proc.sh
 	sh test/persist.sh
+
+# ---- the programs of their own --------------------------------------------------
+# Each is a Blood package with its own start, libc and layout, linked at the
+# program's base; the built ELFs are packed into the kernel as the /bin table.
+USER_PROGS := hello spin crash eat badcall compute exitc perf
+# every source of every program is a prerequisite of its ELF: make does not
+# carry staleness from the .a's own prerequisites up through it
+$(foreach p,$(USER_PROGS),$(eval $(B)/user-$(p).elf64: $(wildcard user/$(p)/*.blood) $(wildcard user/$(p)/package.blood)))
+
+$(B)/user-%.a: user/%/package.blood $(wildcard user/%/*.blood)
+	@mkdir -p $(B)
+	cd user/$* && BLOOD_CPU=generic $(BLOOD) build $* --emit staticlib -o ../../$(B)/user-$*.a
+
+# the package file is a prerequisite here too: make does not carry staleness
+# from the .a's own prerequisites up through it, and a program edited after
+# its link would otherwise stay stale in the image
+$(B)/user-%.elf64: $(B)/user-%.a user/start.S user/shim.c user/linker.ld user/%/package.blood
+	clang -c user/start.S -o $(B)/user-$*-start.o
+	clang -c $(CFLAGS) -mcmodel=large user/shim.c -o $(B)/user-$*-shim.o
+	ld -n -static -T user/linker.ld -o $@ $(B)/user-$*-start.o $(B)/user-$*-shim.o $(B)/user-$*.a
+
+$(B)/userprogs.c: $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
+	python3 tools/mkuserprog.py $(shell echo $(USER_PROGS) | tr ' ' ,) $(B)/userprogs.c
+
+$(B)/userprogs.o: $(B)/userprogs.c
+	clang -c $(CFLAGS) $(B)/userprogs.c -o $@
 
 # ---- boot images: our own loader on a CD or a USB stick -------------------------
 # Everything here is ours: no GRUB. The loader's geometry (where the kernel

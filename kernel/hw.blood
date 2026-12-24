@@ -43,6 +43,47 @@ extern service Hw {
     fn stack_reset() -> () = "hw_stack_reset";
     fn vector(n: u32) -> u64 = "hw_vector";
     fn idt_load(table: u64) -> () = "hw_idt_load";
+    /// Carves `want` bytes off the front of the heap as the frame pool the
+    /// programs map their pages out of; a small machine keeps a small pool.
+    fn pool_init(want: u64) -> () = "hw_pool_init";
+    fn pool_addr() -> u64 = "hw_pool_addr";
+    fn pool_size() -> u64 = "hw_pool_size";
+    /// The way in and out of ring 3: enter the program `pid` for `ticks`
+    /// ticks and come back with the reason: 1 a syscall, 2 a fault, 3 a tick
+    /// that ended the slice, 4 the program exited.
+    fn enter_user(pid: u64, ticks: u64) -> u64 = "hw_enter_user";
+    /// The kernel's own PML4 and PDPT, and the slot table the ring-3 side uses.
+    fn kern_pml4() -> u64 = "hw_kern_pml4";
+    fn proc_slots() -> u64 = "hw_proc_slots";
+    /// The call number the program left, and its arguments in ABI order.
+    fn sys_num() -> u64 = "hw_sys_num";
+    fn sys_arg(i: u64) -> u64 = "hw_sys_arg";
+    /// The fault the program took, if reason 2 came back.
+    fn fault_vec() -> u64 = "hw_fault_vec";
+    fn fault_code() -> u64 = "hw_fault_code";
+    fn fault_rip() -> u64 = "hw_fault_rip";
+    fn fault_addr() -> u64 = "hw_fault_addr";
+    /// Copies `count` bytes out of a program, SMAP flag and all. The caller
+    /// has checked the pages first; this only moves them.
+    fn copyin(to: u64, from: u64, count: u64) -> () = "hw_copyin";
+    /// The same the other way, for bytes a syscall hands back.
+    fn copyout(to: u64, from: u64, count: u64) -> () = "hw_copyout";
+    /// The answer a syscall leaves in the program's rax, and the kernel's
+    /// scratch buffer a syscall copies a program's bytes into first.
+    fn sys_ret(value: u64) -> () = "hw_sys_ret";
+    fn scratch() -> u64 = "hw_scratch";
+    /// The stack and segment the last fault came on, for the record.
+    fn fault_rsp() -> u64 = "hw_fault_rsp";
+    fn fault_stack(i: u64) -> u64 = "hw_fault_stack";
+    fn fault_ss() -> u64 = "hw_fault_ss";
+    /// The code a program exited with, the last time one did.
+    fn exit_code() -> u64 = "hw_exit_code";
+    /// The programs packed into the image under /bin: how many, and the bytes,
+    /// length and name of each.
+    fn user_count() -> u64 = "hw_user_count";
+    fn user_at(i: u64) -> u64 = "hw_user_at";
+    fn user_len(i: u64) -> u64 = "hw_user_len";
+    fn user_name(i: u64) -> u64 = "hw_user_name";
     fn heap_free() -> u64 = "hw_heap_free";
     fn heap_max() -> u64 = "hw_heap_max";
     /// The whole heap, the most bytes ever in use and the blocks out right now,
@@ -88,7 +129,9 @@ pub fn init() -> () needs { Hw, std.Unsafe } {
     for n in 0..256u64 {
         let at = Hw.vector(n.to_u32())
         // offset 0-15 | code selector 8 | stack 1 | interrupt gate | offset 16-31
-        idt.write_at(n * 2, (at & 0xFFFF) | (8 << 16) | (1 << 32) | (0x8E << 40) | (((at >> 16) & 0xFFFF) << 48))
+        // vector 0x80 is a program's gate: ring 3 may raise it, so its DPL is 3
+        let type_byte = if n == 0x80 { 0xEE } else { 0x8E }
+        idt.write_at(n * 2, (at & 0xFFFF) | (8 << 16) | (1 << 32) | (type_byte << 40) | (((at >> 16) & 0xFFFF) << 48))
         idt.write_at(n * 2 + 1, at >> 32)
     }
     Hw.idt_load(IDT)

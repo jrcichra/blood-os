@@ -1,0 +1,419 @@
+/// Programs of their own: ring-3 slices the desktop loop hands out one after
+/// another. A program is a store of page tables, a set of frames and a slot in
+/// boot.S; `run_slice` enters it and comes back with a reason, so the kernel
+/// stays one loop and no Blood code ever runs in an interrupt.
+namespace bloodos.proc
+
+/// Why a slice ended.
+pub enum Why {
+    Syscall,
+    Fault,
+    Tick,
+    Exit,
+}
+
+/// One program: its tables, its frames, its heap's room and its stack pointer.
+pub struct Proc {
+    pid: u64,
+    /// Which of the 16 slots in boot.S holds its registers.
+    slot: u64,
+    store: bloodos.pagemap.Store,
+    frames: Vec<u64>,
+    table_frames: Vec<u64>,
+    cr3: u64,
+    entry: u64,
+    rsp: u64,
+    heap_va: u64,
+    heap_limit: u64,
+    heap_used: u64,
+    alive: bool,
+    sleep_until: u64,
+    handles: Vec<str>,
+    handle_offs: Vec<u64>,
+    name: str,
+}
+
+pub fn pid_of(p: Proc) -> u64 { p.pid }
+pub fn name_of(p: Proc) -> str { p.name.clone() }
+pub fn store_of(p: Proc) -> bloodos.pagemap.Store { p.store.clone() }
+pub fn sleeping(p: Proc, now: u64) -> bool { now < p.sleep_until }
+/// The files a program has open, as paths and the offset each reads from.
+pub fn heap_room(p: Proc) -> u64 { p.heap_limit - p.heap_used }
+pub fn heap_used(p: Proc) -> u64 { p.heap_used }
+pub fn alive(p: Proc) -> bool { p.alive }
+pub fn count(t: Table) -> u64 { t.procs.len() }
+
+// The helpers the system calls use, reading a program's table in place: a
+// page table is tens of kilobytes and must not be copied per call.
+pub fn may_read(t: Table, i: u64, va: u64, len: u64) -> bool {
+    bloodos.pagemap.may_read(t.procs[i].store, va, len)
+}
+pub fn may_write(t: Table, i: u64, va: u64, len: u64) -> bool {
+    bloodos.pagemap.may_write(t.procs[i].store, va, len)
+}
+pub fn handle_count(t: Table, i: u64) -> u64 { t.procs[i].handles.len() }
+pub fn handle_live(t: Table, i: u64, h: u64) -> bool {
+    h >= 1 && h <= t.procs[i].handles.len() && t.procs[i].handles[h - 1] != ""
+}
+pub fn handle_path(t: Table, i: u64, h: u64) -> str { t.procs[i].handles[h - 1].clone() }
+pub fn handle_off(t: Table, i: u64, h: u64) -> u64 { t.procs[i].handle_offs[h - 1] }
+/// True when some program wants a slice now: the loop keeps turning for it.
+pub fn busy(t: Table) -> bool needs { bloodos.hw.Hw } {
+    let now = bloodos.hw.Hw.ticks()
+    for p in t.procs {
+        if p.alive && !sleeping(p, now) { return true }
+    }
+    false
+}
+pub fn get(t: Table, i: u64) -> view Proc from { t } { t.procs[i] }
+
+/// All the programs the machine holds, and the frame pool they live in.
+pub struct Table {
+    pub procs: Vec<Proc>,
+    pub frames: bloodos.frame.Alloc,
+    pub next_pid: u64,
+}
+
+pub fn table_new(base: u64, size: u64) -> Table {
+    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1 }
+}
+
+/// The kernel's four page directories, read out of its PML4 and its PDPT:
+/// every program's tables carry the identity map through them, supervisor
+/// only, so a program can walk its own addresses and never the kernel's.
+pub fn kernel_pds() -> [u64; 4] needs { bloodos.hw.Hw, std.Unsafe } {
+    let pml4 = std.ffi.MutPtr.from_raw<u64>(bloodos.hw.Hw.kern_pml4())
+    let pdpt = pml4.read_at(0) & 0xFFFF_FFFF_FFFF_F000
+    let d = std.ffi.MutPtr.from_raw<u64>(pdpt)
+    [d.read_at(0), d.read_at(1), d.read_at(2), d.read_at(3)]
+}
+
+/// Starts a program of `text` and `data` bytes entering at `entry`, with the
+/// heap allowed to grow to `heap_limit` and `argv` on its stack. The pid, or
+/// `.None` when the pool cannot hold it.
+pub fn dbg(s: str) -> () needs { bloodos.hw.Hw } {
+    for i in 0..s.len() {
+        loop { if bloodos.hw.Hw.inb(0x3FD) & 0x20 != 0 { break } }
+        bloodos.hw.Hw.outb(0x3F8, s.byte(i))
+    }
+}
+
+pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: [str], heap_limit: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    let slot = free_slot(t)?
+    let kern = kernel_pds()
+    let lay = bloodos.pagemap.layout(mut t.frames, kern, text.len(), data.len(), heap_limit)?
+    let p = Proc {
+        pid: t.next_pid, slot, store: bloodos.pagemap.tables(lay), frames: Vec.new(),
+        table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
+        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, alive: true, sleep_until: 0,
+        handles: Vec.new(), handle_offs: Vec.new(), name: name.clone(),
+    }
+    t.next_pid += 1
+    // the frames of text, data and stack, in the order the layout gave them
+    for i in 0..bloodos.pagemap.n_frames(lay) { p.frames.push(bloodos.pagemap.frame_at(lay, i)) }
+    for f in p.frames { clear_frame(f) }
+    fill_frames(p.frames, 0, text)
+    fill_frames(p.frames, bloodos.pagemap.text_pages(lay), data)
+    let stack_frames: Vec<u64> = Vec.new()
+    let sk = bloodos.pagemap.text_pages(lay) + bloodos.pagemap.data_pages(lay)
+    for k in 0..bloodos.pagemap.STACK_PAGES { stack_frames.push(bloodos.pagemap.frame_at(lay, sk + k)) }
+    stack_image(mut p, argv, stack_frames)
+    let pid = p.pid
+    t.procs.push(p)
+    let i = t.procs.len() - 1
+    if !sync_tables(mut t, i) {
+        // no room for the tables: every frame goes back to the pool
+        for f in t.procs[i].frames.clone() { bloodos.frame.free(mut t.frames, f) }
+        t.procs[i].frames = Vec.new()
+        t.procs[i].table_frames = Vec.new()
+        t.procs[i].alive = false
+        return .None
+    }
+    t.procs[i].cr3 = t.procs[i].table_frames[0]
+    write_slot(t.procs[i])
+    .Some(pid)
+}
+
+/// The first slot no living program holds.
+priv fn free_slot(t: Table) -> Option<u64> {
+    let k: u64 = 0
+    while k < 16 {
+        let taken = false
+        for p in t.procs { if p.alive && p.slot == k { taken = true } }
+        if !taken { return .Some(k) }
+        k += 1
+    }
+    .None
+}
+
+/// A page of nothing: no program sees what another left behind.
+priv fn clear_frame(f: u64) -> () needs { std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<u64>(f)
+    let i: u64 = 0
+    while i < 512 { m.write_at(i, 0); i += 1 }
+}
+
+/// `bytes` into the frames from the `first` on.
+priv fn fill_frames(frames: Vec<u64>, first: u64, bytes: [u8]) -> () needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < bytes.len() {
+        std.ffi.MutPtr.from_raw<u8>(frames[first + i / 4096]).write_at(i % 4096, bytes[i])
+        i += 1
+    }
+}
+
+/// The thread pointer of a program: any address below the middle of the space
+/// (one above would fault the kernel when it is loaded).
+pub fn set_fs(p: Proc, at: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    if at >= 0x7FFF_FFFF_F000 { return false }
+    // the thread pointer must land in pages the program owns and can write:
+    // a number from nowhere would fault the program's next TLS access
+    if !bloodos.pagemap.may_write(p.store, at, 4096) { return false }
+    std.ffi.MutPtr.from_raw<u64>(bloodos.hw.Hw.proc_slots() + p.slot * 4096).write_at(728 / 8, at)
+    true
+}
+
+/// The slot in boot.S: where the entry, the stack and the tables live.
+priv fn write_slot(p: Proc) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let slots = std.ffi.MutPtr.from_raw<u64>(bloodos.hw.Hw.proc_slots() + p.slot * 4096)
+    let i: u64 = 0
+    while i < 512 { slots.write_at(i, 0); i += 1 }
+    slots.write_at(64 / 8, 0x37F)             // the x87 and SSE state at rest
+    slots.write_at(64 / 8 + 3, 0x1F80)
+    slots.write_at(704 / 8, p.entry)
+    slots.write_at(712 / 8, p.rsp)
+    slots.write_at(720 / 8, 0x202)
+    slots.write_at(736 / 8, p.cr3)
+}
+
+/// Copies the store's tables into frames, giving a fresh frame to each table
+/// the store has grown since the last copy, and names the frames in the middle
+/// entries. Called at start and after every heap growth.
+/// False when a table found no frame: the caller gives back what it took.
+/// A table is never written to frame 0: that is the program's null page.
+pub fn sync_tables(mut t: Table, i: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let n_tables = bloodos.pagemap.len(t.procs[i].store) / 512
+    // first every table gets its frame, so a middle entry can name it
+    let n: u64 = 0
+    while n < n_tables {
+        if n >= t.procs[i].table_frames.len() {
+            match bloodos.frame.alloc(mut t.frames) {
+                .Some(f) => { t.procs[i].table_frames.push(f); t.procs[i].frames.push(f) },
+                .None => return false,
+            }
+        }
+        n += 1
+    }
+    copy_table(mut t, i, 0, 0)
+    true
+}
+
+/// The initial stack: the arguments and an empty environment as the ABI wants
+/// them, strings at the top and the arrays below, so a program's first look at
+/// its stack finds argc, argv and envp where a program expects them.
+/// One table into its frame: a middle entry names the table below by its
+/// frame, a leaf already names the frame it maps. `depth` says which level,
+/// so the leaves at the bottom are left alone.
+priv fn copy_table(mut t: Table, i: u64, n: u64, depth: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if n >= t.procs[i].table_frames.len() { return }
+    let dst = std.ffi.MutPtr.from_raw<u64>(t.procs[i].table_frames[n])
+    let k: u64 = 0
+    while k < 512 {
+        let e = bloodos.pagemap.at(t.procs[i].store, n * 512 + k)
+        let out = e
+        if depth < 3 && e & bloodos.pagemap.P != 0 {
+            // a middle entry points at a table below: name the frame
+            let child = e >> 12
+            if child < t.procs[i].table_frames.len() {
+                out = t.procs[i].table_frames[child] | (e & 0xFFF)
+                copy_table(mut t, i, child, depth + 1)
+            }
+        }
+        dst.write_at(k, out)
+        k += 1
+    }
+}
+
+/// The initial stack, written through its own frames: the kernel's tables do
+/// not cover the program's addresses, so the bytes go in by physical page.
+priv fn stack_image(mut p: Proc, argv: [str], frames: Vec<u64>) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let top_phys = frames[bloodos.pagemap.STACK_PAGES - 1] + bloodos.pagemap.PAGE
+    // frames need not lie side by side: the arguments get the top page only
+    let low_phys = frames[bloodos.pagemap.STACK_PAGES - 1] + 64
+    let top_va = bloodos.pagemap.STACK_LO + bloodos.pagemap.STACK_PAGES * bloodos.pagemap.PAGE
+    let at = top_phys
+    let ptrs: Vec<u64> = Vec.new()
+    for a in argv {
+        let len = a.len()
+        if at < low_phys + len + 1 + 8 * (ptrs.len() + 8) { return }
+        at -= len + 1
+        if at < low_phys { return }            // no room: the program finds none
+        let m = std.ffi.MutPtr.from_raw<u8>(at)
+        let i: u64 = 0
+        while i < len {
+            m.write_at(i, a.byte(i))
+            i += 1
+        }
+        m.write_at(len, 0)
+        ptrs.push(top_va - (top_phys - at))
+    }
+    at -= 16                                  // argc and the empty environment
+    at -= 8 * (ptrs.len() + 1)
+    at &= ~15
+    let argv_at = at
+    if argv_at < low_phys { return }
+    let m = std.ffi.MutPtr.from_raw<u64>(argv_at)
+    m.write_at(0, ptrs.len())
+    let i: u64 = 0
+    while i < ptrs.len() {
+        m.write_at(1 + i, ptrs[i])
+        i += 1
+    }
+    m.write_at(1 + ptrs.len(), 0)             // argv ends
+    m.write_at(2 + ptrs.len(), 0)             // and the environment is empty
+    p.rsp = top_va - (top_phys - argv_at)
+}
+
+/// Enters the program for `ticks` ticks and comes back with the reason.
+pub fn run_slice_raw(p: Proc, ticks: u64) -> u64 needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.enter_user(p.slot, ticks)
+}
+
+pub fn run_slice(p: Proc, ticks: u64) -> Why needs { bloodos.hw.Hw } {
+    let r = bloodos.hw.Hw.enter_user(p.slot, ticks)
+    match r {
+        1 => .Syscall,
+        2 => .Fault,
+        3 => .Tick,
+        _ => .Exit,
+    }
+}
+
+/// The reason as a number, for the prints that debug a run.
+pub fn why_num(w: Why) -> u64 {
+    match w { .Syscall => 1, .Fault => 2, .Tick => 3, .Exit => 4 }
+}
+
+/// The fault the last slice died on: vector, code, rip and address.
+pub fn fault_what() -> (u64, u64, u64, u64) needs { bloodos.hw.Hw } {
+    (bloodos.hw.Hw.fault_vec(), bloodos.hw.Hw.fault_code(),
+     bloodos.hw.Hw.fault_rip(), bloodos.hw.Hw.fault_addr())
+}
+
+/// Grows the program's heap by `pages` pages, or `.None` past its limit.
+pub fn grow(mut sys: bloodos.shell.System, i: u64, pages: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    let want = pages * bloodos.pagemap.PAGE
+    if want > sys.procs.procs[i].heap_limit - sys.procs.procs[i].heap_used { return .None }
+    // every frame first, so a failure gives back exactly what it took and
+    // leaves the program's memory as it was
+    let taken: Vec<u64> = Vec.new()
+    let k = 0
+    while k < pages {
+        match bloodos.frame.alloc(mut sys.procs.frames) {
+            .Some(f) => { taken.push(f); k += 1 },
+            .None => {
+                for f in taken { bloodos.frame.free(mut sys.procs.frames, f) }
+                return .None
+            },
+        }
+    }
+    let base = sys.procs.procs[i].heap_used
+    let k = 0
+    while k < pages {
+        clear_frame(taken[k])
+        sys.procs.procs[i].frames.push(taken[k])
+        bloodos.pagemap.map(mut sys.procs.procs[i].store, sys.procs.procs[i].heap_va + base + k * bloodos.pagemap.PAGE, taken[k], bloodos.pagemap.DATA)
+        k += 1
+    }
+    sys.procs.procs[i].heap_used += pages * bloodos.pagemap.PAGE
+    if !sync_tables(mut sys.procs, i) {
+        // the tables found no room: the mapping comes back down again
+        let k = 0
+        while k < pages {
+            bloodos.pagemap.unmap(mut sys.procs.procs[i].store, sys.procs.procs[i].heap_va + base + k * bloodos.pagemap.PAGE)
+            k += 1
+        }
+        sys.procs.procs[i].frames = sys.procs.procs[i].frames.slice(0, sys.procs.procs[i].frames.len() - pages)
+        for f in taken { bloodos.frame.free(mut sys.procs.frames, f) }
+        sys.procs.procs[i].heap_used = base
+        return .None
+    }
+    .Some(sys.procs.procs[i].heap_va + sys.procs.procs[i].heap_used)
+}
+
+/// Ends the program: every frame back to the pool.
+pub fn end(mut t: Table, i: u64) {
+    t.procs[i].alive = false
+    for f in t.procs[i].frames.clone() { bloodos.frame.free(mut t.frames, f) }
+}
+
+/// The mut helpers the system calls use: a program's own slot, by index.
+pub fn set_handle_off(mut sys: bloodos.shell.System, i: u64, h: u64, off: u64) {
+    sys.procs.procs[i].handle_offs[h - 1] = off
+}
+pub fn add_handle(mut sys: bloodos.shell.System, i: u64, move path: str) {
+    sys.procs.procs[i].handles.push(path)
+    sys.procs.procs[i].handle_offs.push(0)
+}
+pub fn drop_handle(mut sys: bloodos.shell.System, i: u64, h: u64) {
+    sys.procs.procs[i].handles[h - 1] = ""
+    sys.procs.procs[i].handle_offs[h - 1] = 0
+}
+pub fn set_sleep(mut sys: bloodos.shell.System, i: u64, until: u64) {
+    sys.procs.procs[i].sleep_until = until
+}
+
+/// The slot of `pid`, or `.None`.
+pub fn find(t: Table, pid: u64) -> Option<u64> {
+    let i = 0
+    while i < t.procs.len() {
+        if t.procs[i].alive && t.procs[i].pid == pid { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The ended programs leave the table. Their frames went back to the pool the
+/// moment they died; the entries themselves are copied out only when half the
+/// table is dead, so the copies are amortised and never on a hot path.
+pub fn remove_dead(mut t: Table) {
+    let dead: u64 = 0
+    for p in t.procs { if !p.alive { dead += 1 } }
+    if dead * 2 < t.procs.len() { return }
+    let keep: Vec<Proc> = Vec.new()
+    for i in 0..t.procs.len() {
+        if t.procs[i].alive { keep.push(t.procs[i].clone()) }
+    }
+    t.procs = keep
+}
+
+/// One slice each for every runnable program that is not in the foreground:
+/// the desktop keeps turning while the programs turn too.
+pub fn schedule(mut sys: bloodos.shell.System, ticks: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let now = bloodos.hw.Hw.ticks()
+    let i: u64 = 0
+    while i < count(sys.procs) {
+        let p = get(sys.procs, i)
+        let pid = pid_of(p)
+        let bg = pid != sys.fg_pid
+        if bg && alive(p) && !sleeping(p, now) {
+            match run_slice(p, ticks) {
+                .Exit => {
+                    let code = bloodos.hw.Hw.exit_code()
+                    end(mut sys.procs, i)
+                    sys.screen.println("program $pid ended: code $code")
+                },
+                .Fault => {
+                    let (v, c, rip, addr) = fault_what()
+                    end(mut sys.procs, i)
+                    sys.screen.color(.LightRed,
+                        "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+                },
+                .Syscall => bloodos.sys.dispatch(mut sys, pid),
+                .Tick => {},
+            }
+        }
+        i += 1
+    }
+    remove_dead(mut sys.procs)
+}

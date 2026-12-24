@@ -503,7 +503,8 @@ class Monkey:
                                "uptime", "mem", "cpu", "echo hi", "clear",
                                "write /a.txt hello", "rm /a.txt",
                                "mkdir /d", "basic /snd.bas", "beep",
-                               "play tone.wav", "help"])
+                               "play tone.wav", "help", "run crash",
+                               "run spin &", "ps", "kill 2"])
         if self.heavy and self.rng.randint(0, 1):
             # big files into the bag: fetched, read and edited through the
             # window, so the editor, the terminal and the downloads grow

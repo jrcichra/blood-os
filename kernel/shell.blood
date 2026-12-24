@@ -15,6 +15,21 @@ pub struct System {
     /// The disk to save to, and whether the tree changed since the last save.
     disk: bloodos.disk.State
     dirty: bool = false
+    /// The programs of their own: the table, the one in the foreground, and
+    /// how long a turn of the loop took last time, in cycles.
+    procs: bloodos.proc.Table
+    /// The line under way at the prompt, and how far back in the history.
+    in_line: str = ""
+    hist_at: u64 = 0
+    /// Ticks of the CPU clock per microsecond, and the last turn of the loop
+    /// while programs were turning, in cycles.
+    tsc_per_us: u64 = 1
+    busy_turn: u64 = 0
+    /// The tick at which the serial port is next looked at: a read of it is
+    /// dear while programs turn, so it is looked at once a tick at most.
+    serial_at: u64 = 0
+    fg_pid: u64 = 0
+    turn: u64 = 0
     /// The desktop's settings, loaded from the file system when the desktop
     /// starts; a damaged file means defaults.
     settings: bloodos.settings.Settings = bloodos.settings.Settings.default()
@@ -243,27 +258,77 @@ priv fn char(c: u8) -> str {
     b.to_str() ?? ""
 }
 
-/// Reads one line. Up and Down walk through `history`.
+/// One key into the line under way; `Some(line)` when Enter completes it.
+/// The line and the history place live in the System, so the loop can take a
+/// key here and there while programs turn between reads.
+pub fn System.step_key(mut sys: System, k: bloodos.keyboard.Key) -> Option<str> {
+    match k {
+        .Enter => {
+            let l = sys.in_line.clone()
+            sys.in_line = ""
+            sys.hist_at = sys.history.len()
+            .Some(l)
+        },
+        .Backspace => { sys.in_line = bloodos.utf8.cut_last(sys.in_line); .None },
+        .Char(c) => {
+            if sys.in_line.len() < 70 { sys.in_line = "${sys.in_line}${char(c)}" }
+            .None
+        },
+        .Up => {
+            if sys.hist_at > 0 { sys.hist_at -= 1 }
+            sys.in_line = sys.history.get_cloned(sys.hist_at) ?? ""
+            .None
+        },
+        .Down => {
+            sys.hist_at += 1
+            if sys.hist_at > sys.history.len() { sys.hist_at = sys.history.len() }
+            sys.in_line = sys.history.get_cloned(sys.hist_at) ?? ""
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// A line finished with a key already in the ring, or `.None`. The PS/2 ring
+/// is memory and always looked at; the serial port is looked at once a tick,
+/// since a read of it is dear while programs turn.
+pub fn System.poll_line(mut sys: System) -> Option<str> needs { bloodos.hw.Hw } {
+    let now = bloodos.hw.Hw.ticks()
+    if sys.serial_at <= now {
+        sys.serial_at = now + 1
+        match sys.keys.poll() { .Some(k) => sys.step_key(k), .None => .None }
+    } else {
+        match sys.keys.poll_ring() { .Some(k) => sys.step_key(k), .None => .None }
+    }
+}
+
+/// Reads one line. Up and Down walk through `history`. While a program wants
+/// a slice the loop keeps turning; only when everything sleeps does the
+/// machine halt until the next key.
 pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsafe } {
-    let line: str = ""
-    let at = sys.history.len()
+    let prev: str = ""
     while true {
-        let next = match sys.keys.next() {
-            .Enter => { sys.screen.print("\n"); return line }
-            .Backspace => bloodos.utf8.cut_last(line)
-            .Char(c) => if line.len() < 70 { "$line${char(c)}" } else { line.clone() }
-            .Up => { if at > 0 { at -= 1 }; sys.history.get_cloned(at) ?? "" }
-            .Down => { if at < sys.history.len() { at += 1 }; sys.history.get_cloned(at) ?? "" }
-            _ => line.clone(),
+        let next = match sys.keys.poll() {
+            .Some(k) => k,
+            .None => {
+                if !bloodos.proc.busy(sys.procs) { bloodos.hw.Hw.wait() }
+                continue
+            },
+        }
+        let done = sys.step_key(next)
+        if done is .Some(line) {
+            sys.screen.print("\n")
+            return line
         }
         // Repaint only what changed.
+        let line = sys.in_line.clone()
         let same: u64 = 0
-        while same < line.len() && same < next.len() && line.byte(same) == next.byte(same) { same += 1 }
-        for _ in same..line.len() { sys.screen.print("\x08") }
-        sys.screen.print(next[same..next.len()])
-        line = next
+        while same < prev.len() && same < line.len() && prev.byte(same) == line.byte(same) { same += 1 }
+        for _ in same..prev.len() { sys.screen.print("\x08") }
+        sys.screen.print(line[same..line.len()])
+        prev = line
     }
-    line
+    ""
 }
 
 /// The sound card, looked for once: true when there is one to play through.
@@ -401,6 +466,145 @@ pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.U
     if sys.dirty && cmd != "sync" && cmd != "off" && cmd != "reboot" { let _ = sys.save_tree() }
 }
 
+/// `run NAME [args...] [&]`: start a program of its own. In the background
+/// with `&`; in the foreground the shell waits for it, and Ctrl-C ends it.
+pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let words = rest.split(" ")
+    let toks: Vec<str> = Vec.new()
+    let background = false
+    for w in words {
+        if w.len() == 0 { continue }
+        if w == "&" { background = true; continue }
+        toks.push(w.clone())
+    }
+    if toks.len() == 0 { sys.screen.println("run: which program?"); return }
+    let name = toks[0].clone()
+    // argv[0] is the name the program was run by, as every C program expects
+    let args: Vec<str> = Vec.new()
+    args.push(name.clone())
+    let i = 1
+    while i < toks.len() { args.push(toks[i].clone()); i += 1 }
+    let at: u64 = 0
+    let len: u64 = 0
+    let found = false
+    let k = 0
+    while k < bloodos.hw.Hw.user_count() {
+        let np = bloodos.hw.Hw.user_name(k)
+        let m = std.ffi.MutPtr.from_raw<u8>(np)
+        let same = true
+        let i = 0
+        while i < name.len() {
+            if m.read_at(i) != name.byte(i) { same = false; break }
+            i += 1
+        }
+        if same && m.read_at(name.len()) == 0 { at = bloodos.hw.Hw.user_at(k); len = bloodos.hw.Hw.user_len(k); found = true; break }
+        k += 1
+    }
+    if !found { sys.screen.println("run: no such program: $name"); return }
+    let m = std.ffi.MutPtr.from_raw<u8>(at)
+    let bytes: Vec<u8> = Vec.new()
+    let i = 0
+    while i < len { bytes.push(m.read_at(i)); i += 1 }
+    let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return } }
+    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, 8 << 20) {
+        .Some(p) => p,
+        .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return },
+    }
+    if background { sys.screen.println("started $name, pid $pid"); return }
+    sys.fg_pid = pid
+    while true {
+        if sys.ctrl_c() {
+            match bloodos.proc.find(sys.procs, pid) {
+                .Some(i) => { bloodos.proc.end(mut sys.procs, i); bloodos.proc.remove_dead(mut sys.procs) },
+                .None => {},
+            }
+            sys.screen.println("interrupted")
+            break
+        }
+        match bloodos.proc.find(sys.procs, pid) {
+            .None => break,
+            .Some(i) => {
+                let why = bloodos.proc.run_slice(bloodos.proc.get(sys.procs, i), 1)
+                match why {
+                    .Exit => {
+                        sys.screen.println("program $pid ended: code ${bloodos.hw.Hw.exit_code()}")
+                        bloodos.proc.end(mut sys.procs, i)
+                        bloodos.proc.remove_dead(mut sys.procs)
+                        break
+                    },
+                    .Fault => {
+                        let (v, c, rip, addr) = bloodos.proc.fault_what()
+                        bloodos.proc.end(mut sys.procs, i)
+                        bloodos.proc.remove_dead(mut sys.procs)
+                        sys.screen.color(.LightRed,
+                            "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)},\n")
+                        break
+                    },
+                    .Syscall => bloodos.sys.dispatch(mut sys, pid),
+                    .Tick => {},
+                }
+            },
+        }
+    }
+    sys.fg_pid = 0
+}
+
+/// What the loader said about a program that would not load.
+pub fn elf_why(move e: bloodos.elf.ElfError) -> str {
+    match e { bloodos.elf.ElfError.Msg(m) => m }
+}
+
+/// The programs running, and how fast the loop turns.
+pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    sys.screen.println("pid  program            state")
+    let i = 0
+    while i < bloodos.proc.count(sys.procs) {
+        let p = bloodos.proc.get(sys.procs, i)
+        let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
+        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state")
+        i += 1
+    }
+    sys.screen.println("turn: ${sys.turn / sys.tsc_per_us} us, busy turn: ${sys.busy_turn / sys.tsc_per_us} us")
+}
+
+/// `kill PID`: the program leaves, its frames with it.
+pub fn System.kill_program(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let pid: u64 = 0
+    let i = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b >= 48 && b <= 57 { pid = pid * 10 + b.to_u64() - 48 }
+        i += 1
+    }
+    match bloodos.proc.find(sys.procs, pid) {
+        .None => sys.screen.println("kill: no such program"),
+        .Some(i) => {
+            bloodos.proc.end(mut sys.procs, i)
+            bloodos.proc.remove_dead(mut sys.procs)
+            sys.screen.println("killed $pid")
+        },
+    }
+}
+
+/// Ctrl-C ends the program in the foreground: on the serial line the single
+/// byte 3, on the PS/2 keyboard the ctrl scancode and then the c scancode.
+pub fn System.ctrl_c(mut sys: System) -> bool needs { bloodos.hw.Hw } {
+    if bloodos.hw.Hw.inb(0x3FD) & 1 != 0 {
+        let b = bloodos.hw.Hw.inb(0x3F8)
+        if b == 3 { return true }
+        // any other serial byte goes to the keyboard's own state, as poll would
+        let _ = bloodos.keyboard.Keyboard.serial(mut sys.keys, b)
+    }
+    let ctrl = false
+    loop {
+        let k = bloodos.hw.Hw.key()
+        if k < 0 { return ctrl }
+        if k == 0x1D { ctrl = true; continue }
+        if ctrl && k == 0x2E { return true }
+        ctrl = false
+    }
+}
+
 pub fn explain(e: bloodos.fs.FsError) -> str {
     match e {
         .NotFound => "no such file or directory",
@@ -417,6 +621,9 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
     let path = bloodos.fs.resolve(sys.cwd, rest)
     match cmd {
         "help" => sys.screen.print(HELP),
+        "run" => sys.run_program(rest),
+        "ps" => sys.ps(),
+        "kill" => sys.kill_program(rest),
         "echo" => sys.screen.println(rest),
         "clear" => sys.screen.clear(),
         "pwd" => { let d = sys.cwd.clone(); sys.screen.println(d) }

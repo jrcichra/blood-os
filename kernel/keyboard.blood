@@ -141,6 +141,17 @@ pub fn Keyboard.take_held(mut k: Keyboard) -> Option<Key> {
     .Some(key)
 }
 
+/// The PS/2 ring only: no serial port, for the loop that turns fast.
+pub fn Keyboard.poll_ring(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
+    if k.take_held() is .Some(key) { return .Some(key) }
+    loop {
+        let code = bloodos.hw.Hw.key()
+        if code < 0 { break }
+        if k.scancode(code.to_u8()) is .Some(key) { return .Some(key) }
+    }
+    k.lone_escape()
+}
+
 /// The next key press, if there is one. Keys held back by `hold` come first.
 pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
     if k.take_held() is .Some(key) { return .Some(key) }

@@ -1,0 +1,161 @@
+/// The loader: static ELF64 and nothing else, every field read as hostile.
+/// A damaged or lying file is refused with a line for the user, never a trap:
+/// the checks below are the whole defence, so each one exists.
+namespace bloodos.elf
+
+/// What a refused program says.
+pub enum ElfError {
+    Msg(str),
+}
+
+/// A loaded program: the text bytes, the data bytes (bss zeroed, segments in
+/// vaddr order), and where it enters.
+pub struct Load {
+    text: Vec<u8>,
+    data: Vec<u8>,
+    entry: u64,
+}
+
+pub fn text_of(l: Load) -> Vec<u8> { l.text.clone() }
+pub fn data_of(l: Load) -> Vec<u8> { l.data.clone() }
+pub fn entry_of(l: Load) -> u64 { l.entry }
+
+/// The whole image is refused when it is not a static 64-bit ELF for this
+/// machine with sane program headers: bounds, overlaps, alignment, the entry
+/// inside text, and a size the program's room can hold.
+pub fn load(bytes: [u8]) -> Load fails { ElfError } {
+    let len = bytes.len()
+    if len < 64 { refuse("too short")? }
+    if bytes[0] != 0x7F || bytes[1] != 0x45 || bytes[2] != 0x4C || bytes[3] != 0x46 { refuse("not ELF")? }
+    if bytes[4] != 2 { refuse("not 64-bit")? }
+    if bytes[5] != 1 { refuse("not little-endian")? }
+    if rd16(bytes, 16) != 2 { refuse("not an executable")? }
+    if rd16(bytes, 18) != 62 { refuse("not for x86-64")? }
+    if rd32(bytes, 20) != 1 { refuse("bad version")? }
+    let entry = rd64(bytes, 24)
+    let phoff = rd64(bytes, 32)
+    let phentsize = rd16(bytes, 54)
+    let phnum = rd16(bytes, 56)
+    if phoff < 64 || phoff > len { refuse("program headers outside the file")? }
+    if phentsize != 56 { refuse("bad program header size")? }
+    if phnum < 1 || phnum > 8 { refuse("program header count")? }
+    // the headers themselves, each read with bounds in hand
+    let offsets: Vec<u64> = Vec.new()
+    let sizes: Vec<u64> = Vec.new()
+    let vaddrs: Vec<u64> = Vec.new()
+    let exec: i64 = -1
+    let total = 0
+    let i = 0
+    while i < phnum {
+        let at = phoff + i * 56
+        if at + 56 > len { refuse("program header past the file")? }
+        // a header that is not a loadable segment - the TLS one, say - is not
+        // hostile, only none of the machine's business: passed over, with a
+        // zero placeholder so the indices stay in step
+        if rd32(bytes, at) != 1 { offsets.push(0); sizes.push(0); vaddrs.push(0); i += 1; continue }
+        let flags = rd32(bytes, at + 4)
+        let off = rd64(bytes, at + 8)
+        let vaddr = rd64(bytes, at + 16)
+        let filesz = rd64(bytes, at + 32)
+        let memsz = rd64(bytes, at + 40)
+        let align = rd64(bytes, at + 48)
+        if flags & 0xF == 0 || flags & 0xF != flags { refuse("segment flags")? }
+        if flags & 1 != 0 && flags & 2 != 0 { refuse("segment both writable and executable")? }
+        if memsz < filesz { refuse("segment memory smaller than its file bytes")? }
+        if memsz > 4 << 20 { refuse("segment too big")? }
+        if off < 64 || filesz > len || off > len - filesz { refuse("segment outside the file")? }
+        if align < 1 || align > 1 << 21 || align & (align - 1) != 0 { refuse("segment alignment")? }
+        if vaddr % align != off % align { refuse("segment alignment mismatch")? }
+        if vaddr < bloodos.pagemap.BASE || vaddr > bloodos.pagemap.BASE + (8 << 20) { refuse("segment outside the program room")? }
+        if flags & 1 != 0 {
+            if exec >= 0 { refuse("two text segments")? }
+            exec = i.to_i64()
+        }
+        total += (memsz + 4095) / 4096 * 4096
+        if total > 4 << 20 { refuse("program too big")? }
+        // no two segments share a byte of the file
+        let j = 0
+        while j < offsets.len() {
+            if ranges_overlap(offsets[j], sizes[j], off, filesz) { refuse("segments overlap in the file")? }
+            j += 1
+        }
+        offsets.push(off)
+        sizes.push(filesz)
+        vaddrs.push(vaddr)
+        i += 1
+    }
+    if exec < 0 { refuse("no text segment")? }
+    // the entry sits inside the text segment
+    if entry < vaddrs[exec.to_u64()] || entry >= vaddrs[exec.to_u64()] + sizes[exec.to_u64()] { refuse("entry outside text")? }
+    // and the text segment starts where a program starts
+    if vaddrs[exec.to_u64()] != bloodos.pagemap.BASE { refuse("text not at the program base")? }
+    // the other segments land page after page in vaddr order, which is the
+    // layout the program's linker script uses, so the bytes can be copied in
+    // by vaddr and the gaps left as the zeros bss wants
+    let order: Vec<u64> = Vec.new()
+    for i in 0..phnum { if i != exec.to_u64() && offsets[i] != 0 { order.push(i) } }
+    let tpages = (rd64(bytes, phoff + exec.to_u64() * 56 + 40) + 4095) / 4096
+    // data begins where the last page of text ends: `layout` maps it there
+    let from = bloodos.pagemap.BASE + tpages * 4096
+    let data: Vec<u8> = Vec.new()
+    for i in sort_by_vaddr(bytes, phoff, order) {
+        let vaddr = vaddrs[i]
+        if vaddr % 4096 != 0 { refuse("a segment not at the start of a page")? }
+        if vaddr < from + data.len() { refuse("segments overlap in memory")? }
+        if vaddr - from > 8 << 20 { refuse("segments too far apart")? }
+        while data.len() < vaddr - from { data.push(0) }
+        let k = 0
+        while k < sizes[i] {
+            data.push(bytes[offsets[i] + k])
+            k += 1
+        }
+        let end = vaddr - from + (rd64(bytes, phoff + i * 56 + 40) + 4095) / 4096 * 4096
+        while data.len() < end { data.push(0) }
+    }
+    let text: Vec<u8> = Vec.new()
+    while text.len() < tpages * 4096 { text.push(0) }
+    let tfilesz = sizes[exec.to_u64()]
+    let k = 0
+    while k < tfilesz {
+        text[k] = bytes[offsets[exec.to_u64()] + k]
+        k += 1
+    }
+    Load { text, data, entry }
+}
+
+priv fn refuse(why: str) fails { ElfError } {
+    fail .Msg(why.clone())
+}
+
+priv fn ranges_overlap(a: u64, an: u64, b: u64, bn: u64) -> bool {
+    if an == 0 || bn == 0 { return false }
+    a < b + bn && b < a + an
+}
+
+priv fn rd16(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+priv fn rd32(b: [u8], at: u64) -> u64 {
+    rd16(b, at) | (rd16(b, at + 2) << 16)
+}
+priv fn rd64(b: [u8], at: u64) -> u64 {
+    rd32(b, at) | (rd32(b, at + 4) << 32)
+}
+
+/// The non-text segments in vaddr order, insertion sort: at most eight of them.
+priv fn sort_by_vaddr(b: [u8], phoff: u64, order: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in order { out.push(i) }
+    let a = 1
+    while a < out.len() {
+        let cur = out[a]
+        let bidx = a
+        while bidx > 0 && rd64(b, phoff + out[bidx - 1] * 56 + 16) > rd64(b, phoff + cur * 56 + 16) {
+            out[bidx] = out[bidx - 1]
+            bidx -= 1
+        }
+        out[bidx] = cur
+        a += 1
+    }
+    out
+}

@@ -1,0 +1,43 @@
+namespace badcall
+
+extern service U {
+    fn u_call(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_call";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+priv fn xshift(s: u64) -> u64 {
+    let s = s ^ (s << 13)
+    let s = s ^ (s >> 7)
+    s ^ (s << 17)
+}
+
+/// A hundred thousand hostile calls: half with random numbers and pointers,
+/// half with arguments of the right shape - a readable page, a small length,
+/// a handle number this program does not hold - and every one of them must
+/// come back as a number, never as a trap and never as the machine.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let s: u64 = 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i < 100000 {
+        s = xshift(s)
+        let n = s % 11 + 1                 // 1..11: call 0 would end the program
+        if i % 2 == 0 {
+            // random: numbers from nowhere, pointers that point nowhere
+            let a = (s >> 8) % 0x10000
+            U.u_call(n, a, a, a, a, a, a)
+        } else {
+            // nearly right: the program's own text is readable and writable
+            // nowhere but readable, so a read of it is legal and a write is not
+            let a = 0x4000000000 + (s >> 8) % 0x1000
+            U.u_call(n, a, 8, a, 8, 1, 0)
+        }
+        i += 1
+    }
+    say("badcall: $i calls survived\n")
+    0
+}

@@ -80,6 +80,29 @@ static size_t heap_total, heap_free;
 // What the `mem` command reports: the most bytes ever in use and the blocks
 // handed out right now.
 static size_t heap_peak, heap_live;
+// ---- the frame pool for programs ------------------------------------------
+// A stretch of the heap, carved off the front at start and left to Blood's
+// frame allocator: programs map their pages out of it and nothing else does.
+static void *pool_at; static size_t pool_len;
+void hw_pool_init(size_t want) {
+  pool_at = 0; pool_len = 0;
+  size_t keep = 8 << 20;                       // the heap itself still needs room
+  if (heap_free < keep + (16 << 20)) return;   // a small machine gets a small pool
+  size_t old = ((block *)freelist)->size;
+  size_t take = want;
+  if (take > old - keep) take = old - keep;
+  take &= ~(size_t)4095;
+  if (old - take < 32) take = (old - 48) & ~(size_t)4095;
+  if (take == 0) return;
+  pool_at = freelist;
+  freelist = (block *)((char *)freelist + take);
+  freelist->size = old - take;
+  heap_free -= take;
+  heap_total -= take;
+  pool_len = take;
+}
+uint64_t hw_pool_addr(void) { return (uint64_t)(uintptr_t)pool_at; }
+uint64_t hw_pool_size(void) { return pool_len; }
 uint64_t hw_heap_free(void) { return heap_free; }
 // The largest single free block: a request bigger than this cannot be served
 // even when the sum of the free bytes would fit, because the free list is

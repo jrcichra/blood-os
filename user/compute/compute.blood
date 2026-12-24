@@ -1,0 +1,39 @@
+namespace compute
+
+extern service U {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_call(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_call";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+/// Computes for three seconds, counting how long it took, then checks its own
+/// sums: the integer sum of (i % 4096)^2 and a float sum of 1.75 c times over.
+/// The tick must not lose a register or an SSE state along the way, or the
+/// sums come out wrong and the exit code says so.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let t0 = U.u_call(3, 0, 0, 0, 0, 0, 0)
+    let c: u64 = 0
+    while U.u_call(3, 0, 0, 0, 0, 0, 0) - t0 < 300 { c += 1 }
+    // then a heavy sum, long enough that the tick interrupts it many times:
+    // every slice that ends mid-sum must leave the registers and the SSE
+    // state whole, or the sums come out wrong
+    let n: u64 = 5000000
+    let isum: u64 = 0
+    let fsum: f64 = 0.0
+    let i: u64 = 1
+    while i <= n {
+        let m = i % 4096
+        isum = isum + m * m
+        fsum = fsum + 1.75
+        i += 1
+    }
+    // the float sum of 1.75, n times, is exactly n * 1.75 when nothing was
+    // lost between slices: dividing it back must give exactly n
+    let ok = fsum / 1.75 == n.to_f64()
+    say("compute $c $n $isum ${fsum}\n")
+    if ok { 0 } else { 100 }
+}

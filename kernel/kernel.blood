@@ -10,8 +10,11 @@ pub fn kmain(magic: u32, info: u64, heap_bytes: u64) -> u32 {
 priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     bloodos.screen.init()
     bloodos.hw.init()
+    // the frame pool: a quarter of the heap for program pages
+    bloodos.hw.Hw.pool_init(heap / 4)
     let sys = bloodos.shell.System {
         screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
+        procs: bloodos.proc.table_new(bloodos.hw.Hw.pool_addr(), bloodos.hw.Hw.pool_size()),
         disk: bloodos.disk.State { sectors: 0, seq: 0, slot: 1, status: .NoDisk },
     }
     // The loop below never ends, but the machine's state is linear: a deferred
@@ -35,10 +38,34 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // the cookies a previous life kept, if the file is whole enough
     sys.online.load_cookies(sys.files)
     sys.screen.color(.LightGreen, "$note\n")
+    // the CPU clock against the tick: one tick is ten milliseconds, so ten of
+    // them are ten thousand microseconds, and a turn can be said in microseconds
+    let c0 = bloodos.hw.Hw.tsc()
+    let cend = bloodos.hw.Hw.ticks() + 10
+    while bloodos.hw.Hw.ticks() < cend { bloodos.hw.Hw.wait() }
+    let c1 = bloodos.hw.Hw.tsc()
+    sys.tsc_per_us = if c1 > c0 { (c1 - c0) / 100000 } else { 1 }
     while true {
+        // every runnable program gets a slice each turn, so the desktop and
+        // the programs turn together
+        let turn0 = bloodos.hw.Hw.tsc()
+        bloodos.proc.schedule(mut sys, 1)
+        if bloodos.proc.busy(sys.procs) {
+            // Programs want slices: turn for them, and take any line the user
+            // completes meanwhile. The prompt waits for a quiet moment, so it
+            // is not spammed while they turn.
+            match sys.poll_line() { .Some(l) => sys.run(l), .None => {} }
+            let turn1 = bloodos.hw.Hw.tsc()
+            let spent = if turn1 > turn0 { turn1 - turn0 } else { 0 }
+            sys.busy_turn = if sys.busy_turn == 0 { spent } else { (sys.busy_turn * 9 + spent) / 10 }
+            continue
+        }
         sys.screen.color(.LightGreen, "\n> ")
         let line = sys.read_line()
         sys.run(line)
+        let turn1 = bloodos.hw.Hw.tsc()
+        let spent = if turn1 > turn0 { turn1 - turn0 } else { 0 }
+        sys.turn = if sys.turn == 0 { spent } else { (sys.turn * 9 + spent) / 10 }
     }
 }
 

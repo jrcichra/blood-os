@@ -1,0 +1,217 @@
+/// Page tables for programs, kept as pure data so the tests can check every
+/// entry without a machine: a table is 512 entries, table 0 is the program's
+/// PML4, and every table below it is one the program owns. `install` (in
+/// proc.blood, stage 2) copies the store into real frames; nothing here touches
+/// memory.
+///
+/// A program lives at 0x40_0000_0000 and up. Its text is read-only and
+/// executable, everything else is writable and not executable, no page is both,
+/// page 0 is never mapped, and the stack has an unmapped page below it.
+namespace bloodos.pagemap
+
+pub const PAGE: u64 = 4096
+/// Where a program begins.
+pub const BASE: u64 = 0x40_0000_0000
+/// The stack: 256 KiB of it, with one unmapped page below for the guard.
+pub const STACK_PAGES: u64 = 64
+pub const STACK_LO: u64 = BASE + 0x4000_0000
+
+pub const P: u64 = 1
+pub const W: u64 = 2
+pub const U: u64 = 4
+pub const NX: u64 = 0x8000_0000_0000_0000
+
+/// Text: present, user, read-only, executable.
+pub const TEXT: u64 = P | U
+/// Data and stack: present, user, writable, not executable.
+pub const DATA: u64 = P | U | W | NX
+/// An entry pointing at a table the program owns: every level below CPL 3 must
+/// be able to walk it.
+pub const TABLE_U: u64 = P | W | U
+/// The kernel's own identity map, kept in every program as supervisor only.
+pub const KERNEL_TABLE: u64 = P | W
+
+/// The tables of one program: 512 entries per table, table 0 the PML4.
+pub struct Store { t: Vec<u64> }
+
+pub fn store_new() -> Store {
+    let t: Vec<u64> = Vec.new()
+    for _ in 0..512u64 { t.push(0) }
+    Store { t }
+}
+
+/// A fresh table below, as the index of the table.
+priv fn table_new(mut s: Store) -> u64 {
+    for _ in 0..512u64 { s.t.push(0) }
+    (s.t.len() / 512) - 1
+}
+
+/// The index of the level-`level` part of `va` (0 the PML4, 3 the page).
+priv fn index_of(va: u64, level: u64) -> u64 { (va >> (39 - 9 * level)) & 511 }
+
+/// Maps `va` to `phys` with `flags`, making the tables below as they are needed.
+/// A middle entry holds the number of the table below in its address bits, so
+/// `>> 12` walks it; the middle entries of a program's own tables are
+/// `TABLE_U`, and the entry at 0 belongs to the kernel, set by `set_kernel`.
+pub fn map(mut s: Store, va: u64, phys: u64, flags: u64) {
+    let table = 0
+    for level in 0..3u64 {
+        let idx = index_of(va, level)
+        let slot = table * 512 + idx
+        if s.t[slot] & P == 0 {
+            let below = table_new(mut s)
+            s.t[slot] = below * 4096 | TABLE_U
+            table = below
+            continue
+        }
+        let e = s.t[slot]
+        // a supervisor entry is the kernel's own table, living in real memory:
+        // the store holds only the program's, so the walk ends here
+        if e & U == 0 { return }
+        table = e >> 12
+    }
+    s.t[table * 512 + index_of(va, 3)] = phys | flags | P
+}
+
+/// The kernel's identity map into the program's PML4: slot 0 holds a PDPT of
+/// the program's own, user-traversable like every table below it, whose first
+/// four entries are the kernel's page directories, supervisor only, so the
+/// program can walk into its own addresses but never into the kernel's.
+pub fn set_kernel(mut s: Store, kern_pds: [u64; 4]) {
+    let below = table_new(mut s)
+    s.t[index_of(0, 0)] = below * 4096 | TABLE_U
+    let i: u64 = 0
+    while i < 4 {
+        s.t[below * 512 + i] = kern_pds[i] | KERNEL_TABLE
+        i += 1
+    }
+}
+
+/// The entry for `va`, or `.None` when any level is missing.
+pub fn lookup(s: Store, va: u64) -> Option<u64> {
+    let table = 0
+    for level in 0..3u64 {
+        let slot = table * 512 + index_of(va, level)
+        if s.t[slot] & P == 0 { return .None }
+        let e = s.t[slot]
+        // a supervisor entry is the kernel's own table, living in real memory:
+        // the store holds only the program's, so the walk ends here
+        if e & U == 0 { return .Some(e) }
+        table = e >> 12
+    }
+    let e = s.t[table * 512 + index_of(va, 3)]
+    if e & P == 0 { .None } else { .Some(e) }
+}
+
+/// May a program at `va` read `len` bytes? Every page in range has to be
+/// mapped, user and - for a write - writable, and never the kernel's identity
+/// map. The range is checked before the walk, so a pointer that would wrap is
+/// refused rather than trapping.
+pub fn may_read(s: Store, va: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    if va > 0xFFFF_FFFF_FFFF_FFFF - len { return false }
+    if va < PAGE || len > 0xFFFF_FFFF_FFFF_FFFF - PAGE { return false }
+    let pages = (len + PAGE - 1) / PAGE
+    for i in 0..pages {
+        match lookup(s, va + i * PAGE) {
+            .None => return false,
+            .Some(e) => { if e & U == 0 { return false } },
+        }
+    }
+    true
+}
+
+/// May a program at `va` write `len` bytes?
+pub fn may_write(s: Store, va: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    if va > 0xFFFF_FFFF_FFFF_FFFF - len { return false }
+    if va < PAGE || len > 0xFFFF_FFFF_FFFF_FFFF - PAGE { return false }
+    let pages = (len + PAGE - 1) / PAGE
+    for i in 0..pages {
+        match lookup(s, va + i * PAGE) {
+            .None => return false,
+            .Some(e) => { if e & U == 0 || e & W == 0 { return false } },
+        }
+    }
+    true
+}
+
+/// Takes a leaf entry back: used when a heap growth is refused half way and
+/// the mapping must go away again. A middle entry stays: other pages may use it.
+pub fn unmap(mut s: Store, va: u64) {
+    let table = 0
+    for level in 0..3u64 {
+        let slot = table * 512 + index_of(va, level)
+        if s.t[slot] & P == 0 { return }
+        let e = s.t[slot]
+        if e & U == 0 { return }
+        table = e >> 12
+    }
+    s.t[table * 512 + index_of(va, 3)] = 0
+}
+
+/// May a program run at `va`? Present, user and not NX.
+pub fn may_run(s: Store, va: u64) -> bool {
+    match lookup(s, va) {
+        .None => false,
+        .Some(e) => e & U != 0 && e & NX == 0,
+    }
+}
+/// One program's address space: text at BASE, data after it, the heap's room
+/// reserved above both (grown page by page by `more_heap`), and the stack with
+/// its guard page unmapped below.
+pub struct Layout {
+    store: Store,
+    used: Vec<u64>,
+    text_pages: u64,
+    data_pages: u64,
+    heap_va: u64,
+    heap_limit: u64,
+}
+
+/// Maps a program of `text_len` bytes of text and `data_len` of data, with the
+/// heap allowed to grow to `heap_limit`. `.None` when the pool is spent.
+pub fn layout(mut a: bloodos.frame.Alloc, kern_pds: [u64; 4], text_len: u64, data_len: u64, heap_limit: u64) -> Option<Layout> {
+    let s = store_new()
+    set_kernel(mut s, kern_pds)
+    let tp = (text_len + PAGE - 1) / PAGE
+    let dp = (data_len + PAGE - 1) / PAGE
+    let used: Vec<u64> = Vec.new()
+    let i = 0
+    while i < tp + dp {
+        let f = bloodos.frame.alloc(mut a) ?? 0
+        used.push(f)
+        let va = BASE + i * PAGE
+        if i < tp { map(mut s, va, f, TEXT) } else { map(mut s, va, f, DATA) }
+        i += 1
+    }
+    let k = 0
+    while k < STACK_PAGES {
+        let f = bloodos.frame.alloc(mut a)?
+        used.push(f)
+        map(mut s, STACK_LO + k * PAGE, f, DATA)
+        k += 1
+    }
+    .Some(Layout { store: s, used, text_pages: tp, data_pages: dp, heap_va: BASE + (tp + dp) * PAGE, heap_limit })
+}
+
+/// Every frame back, so a program that ends loses nothing.
+pub fn end(mut l: Layout, mut a: bloodos.frame.Alloc) {
+    for f in l.used { bloodos.frame.free(mut a, f) }
+}
+
+pub fn tables(l: Layout) -> Store { l.store.clone() }
+pub fn heap_va(l: Layout) -> u64 { l.heap_va }
+pub fn heap_limit(l: Layout) -> u64 { l.heap_limit }
+pub fn text_pages(l: Layout) -> u64 { l.text_pages }
+pub fn data_pages(l: Layout) -> u64 { l.data_pages }
+
+/// The store as the tests and the installer see it: how many entries, and the
+/// entry at an index.
+pub fn len(s: Store) -> u64 { s.t.len() }
+pub fn at(s: Store, i: u64) -> u64 { s.t[i] }
+
+/// The frames of a layout: how many, and the `i`th, in the order text, data
+/// and stack were mapped in.
+pub fn n_frames(l: Layout) -> u64 { l.used.len() }
+pub fn frame_at(l: Layout, i: u64) -> u64 { l.used[i] }
