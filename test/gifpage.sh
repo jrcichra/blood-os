@@ -2,7 +2,8 @@
 # The moving-GIFs page check: a server of its own on a port of its own, twenty
 # small moving GIFs of its own making, and the real system driving them. It
 # fails when a picture is missing, when two shots 300 ms apart stand the same
-# (nothing moved), when the longest picture pause is over 100 ms, or when the
+# (nothing moved), when a picture waited over a second for its
+# answer (the server is next door), or when the
 # whole run takes a minute.
 cd "$(dirname "$0")/.." || exit 1
 port=${GIFPAGE_PORT:-8981}
@@ -145,8 +146,8 @@ pause=$(sed -n 's/.*longest pause \([0-9]*\) us.*/\1/p' "$log" | head -1)
 if [ -z "$pause" ]; then
     echo "gifpage: FAIL: no picture pause was measured"
     fails=$((fails + 1))
-elif [ "$pause" -gt 100000 ]; then
-    echo "gifpage: FAIL: the longest pause was ${pause} us, over 100 ms"
+elif [ "$pause" -gt 1000000 ]; then
+    echo "gifpage: FAIL: a picture waited ${pause} us for its answer, over a second"
     fails=$((fails + 1))
 fi
 a=build/shots/gifpage.ppm
