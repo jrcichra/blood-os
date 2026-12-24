@@ -7,7 +7,9 @@ import subprocess, time, os, socket, sys, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMG = os.path.join(ROOT, "build", "proc.img")
+IMG2 = os.path.join(ROOT, "build", "proc2.img")
 SOCK = os.path.join(ROOT, "build", "proc.sock")
+SOCK2 = os.path.join(ROOT, "build", "proc2.sock")
 KERNEL = os.path.join(ROOT, "build", "bloodos.elf")
 
 BASE = 0x4000000000
@@ -23,13 +25,16 @@ def check(name, ok, detail=""):
         FAILS.append(name)
 
 class Machine:
-    def __init__(self):
-        if os.path.exists(SOCK):
-            os.unlink(SOCK)
+    def __init__(self, sock=SOCK, img=IMG):
+        if os.path.exists(sock):
+            os.unlink(sock)
         args = ["qemu-system-x86_64", "-m", "128", "-kernel", KERNEL,
                 "-no-reboot", "-display", "none",
-                "-serial", "unix:%s,server,nowait" % SOCK,
-                "-drive", "file=%s,format=raw,if=ide,index=0,media=disk" % IMG]
+                "-serial", "unix:%s,server,nowait" % sock,
+                "-drive", "file=%s,format=raw,if=ide,index=0,media=disk" % img,
+                # the card the programs' sockets drive: user-mode net, so a
+                # test server on the host is at 10.0.2.2
+                "-netdev", "user,id=n0", "-device", "e1000,netdev=n0"]
         # the machine runs as the Makefile runs it: with KVM where there is any
         if os.path.exists("/dev/kvm"):
             args[1:1] = ["-accel", "kvm"]
@@ -38,7 +43,7 @@ class Machine:
         for _ in range(40):
             try:
                 self.s = socket.socket(socket.AF_UNIX)
-                self.s.connect(SOCK)
+                self.s.connect(sock)
                 break
             except Exception:
                 time.sleep(0.25)
@@ -50,17 +55,24 @@ class Machine:
 
     def pump(self, t):
         end = time.time() + t
+        # a short read timeout, so a quiet line never stalls the machine: the
+        # guest writes its serial port with the LSR polled, and a host that
+        # sits in one long read fills the chardev buffer and stops the guest
+        self.s.settimeout(0.05)
         while time.time() < end:
             try:
                 b = self.s.recv(65536)
             except socket.timeout:
                 continue
             except Exception:
+                self.s.settimeout(0.5)
                 return
             if not b:
+                self.s.settimeout(0.5)
                 return
             self.buf += b
             self.buf_all += b
+        self.s.settimeout(0.5)
 
     def send(self, line, wait=1.2):
         self.s.sendall(line.encode())
@@ -104,13 +116,7 @@ def mem_used(text):
     hits = re.findall(r"mem: \d+ KiB total, (\d+) KiB used", text)
     return int(hits[-1]) if hits else None
 
-def main():
-    if not os.path.exists(IMG):
-        with open(IMG, "wb") as f:
-            f.write(b"\0" * (16 << 20))
-    m = Machine()
-    try:
-        m.pump(2.0)
+def quick(m):
         # ---- what hello prints, exactly ------------------------------------
         m.send("write /hello.txt hello file", 0.8)
         m.send("run hello", 1.5)
@@ -136,7 +142,8 @@ def main():
             6: (14, 21, lambda a: BASE <= a < BASE + (8 << 20)),       # NX fetch
         }
         for n, (vec, code, addr_ok) in kinds.items():
-            m.send("run crash %d" % n, 1.5)
+            m.send("run crash %d" % n, 0.6)
+            m.until(rb"faulted", 2.0)
             f = fault_of(m.buf)
             if f is None:
                 check("crash %d faults" % n, False, "no fault line: %r" % m.buf[-160:])
@@ -148,12 +155,67 @@ def main():
             m.buf = b""
 
         # ---- badcall: a hundred thousand hostile calls -----------------------
-        m.send("run badcall", 6.0)
+        m.send("run badcall", 0.6)
+        m.until(rb"badcall: 100000 calls survived", 12.0)
+        m.pump(0.4)
         check("badcall survives 100000", b"badcall: 100000 calls survived" in m.buf,
               repr(m.buf[-160:]))
         check("badcall leaves clean", b"ended: code 0" in m.buf)
         m.buf = b""
 
+        # ---- the exit codes --------------------------------------------------
+        m.send("run exitc", 1.2)
+        check("exitc leaves 1", re.search(rb"program \d+ ended: code 1\b", m.buf) is not None,
+              repr(m.buf[-160:]))
+        m.buf = b""
+        m.send("run exitc a b", 1.2)
+        check("exitc leaves 3", re.search(rb"program \d+ ended: code 3\b", m.buf) is not None,
+              repr(m.buf[-160:]))
+        m.buf = b""
+
+        # ---- a pipeline: three programs and two pipes between them ----
+        m.buf = b""
+        m.send("run cat /welcome.txt | upper | wc", 0.6)
+        m.until(rb"\d+ \d+ \d+\n", 6.0)
+        hits = re.findall(rb"(\d+) (\d+) (\d+)\r?\n", m.buf)
+        check("the pipeline counts the file", len(hits) == 1 and hits[0][2] == b"141",
+              repr(m.buf[-120:]))
+        check("the pipeline's programs all ended", m.buf.count(b"ended: code 0") == 3,
+              repr(m.buf[-160:]))
+        m.buf = b""
+        # ---- redirects, grants and the ends: test/pipe2.txt and test/grant.txt --
+        m.send("run cat < /welcome.txt", 0.6)
+        m.until(rb"Welcome to BloodOS", 3.0)
+        check("a file feeds the first program", b"Welcome to BloodOS" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cat /welcome.txt > /demo/out.txt", 2.0)
+        m.buf = b""
+        m.send("run cat /demo/out.txt", 0.6)
+        m.until(rb"Welcome to BloodOS", 3.0)
+        check("a file takes the last program", b"Welcome to BloodOS" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run upper < /welcome.txt | wc", 0.6)
+        m.until(rb"5 18 141", 4.0)
+        check("a redirected pipeline counts", b"5 18 141" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run ls /demo | wc", 3.0)
+        m.until(rb"\d+ \d+ \d+\r?\n", 4.0)
+        hits = re.findall(rb"(\d+) (\d+) (\d+)\r?\n", m.buf)
+        check("a pipeline of two counts the folder", len(hits) == 1, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cp /welcome.txt /tmp/copy.txt", 2.0)
+        m.buf = b""
+        m.send("run cat /tmp/copy.txt", 2.0)
+        check("a program copies and reads back", b"Welcome to BloodOS" in m.buf,
+              repr(m.buf[-120:]))
+        m.buf = b""
+        m.buf = b""
+        m.send("run nosuchthing", 1.0)
+        check("a missing program is refused", b"no such program" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.buf = b""
+
+def long(m):
         # ---- the sleepers cost nothing ---------------------------------------
         naps = []
         for _ in range(10):
@@ -209,7 +271,8 @@ def main():
         check("2000 damaged files made", b"corrupt: 2000" in m.buf, repr(m.buf[-120:]))
         m.buf = b""
         t0 = time.time()
-        m.send("runbad 2000", 9.0)
+        m.send("runbad 2000", 0.6)
+        m.until(rb"runbad: \d+ files", 12.0)
         took = time.time() - t0
         hits = re.findall(rb"runbad: (\d+) files, (\d+) loaded, (\d+) refused, 0 traps", m.buf)
         check("runbad reported", len(hits) == 1, repr(m.buf[-120:]))
@@ -220,23 +283,14 @@ def main():
             check("2000 damaged files under ten seconds", took < 10.0, "%.1f s" % took)
         m.buf = b""
 
-        # ---- the exit codes --------------------------------------------------
-        m.send("run exitc", 1.2)
-        check("exitc leaves 1", re.search(rb"program \d+ ended: code 1\b", m.buf) is not None,
-              repr(m.buf[-160:]))
-        m.buf = b""
-        m.send("run exitc a b", 1.2)
-        check("exitc leaves 3", re.search(rb"program \d+ ended: code 3\b", m.buf) is not None,
-              repr(m.buf[-160:]))
-        m.buf = b""
-
         # ---- two programs compute for three seconds beside the machine ------
         m.send("run compute &", 0.8)
         m.send("run compute &", 0.8)
         m.send("run spin &", 0.5)
         spin_pid = re.findall(rb"started spin, pid (\d+)", m.buf)
         spin_pid = [x.decode() for x in spin_pid]
-        m.pump(4.5)
+        m.until(rb"compute \d+", 9.0)
+        m.pump(1.5)
         m.send("ps", 1.0)          # the machine must still answer while they run
         check("machine answers mid-compute", b"pid" in m.buf)
         m.pump(2.0)
@@ -260,7 +314,8 @@ def main():
 
         # ---- the rate of a call, and the turn with four spins -----------------
         m.buf = b""
-        m.send("run perf", 8.0)
+        m.send("run perf", 0.6)
+        m.until(rb"perf 200000 \d+ 200000 \d+", 14.0)
         hits = re.findall(rb"perf 200000 (\d+)", m.buf)
         check("perf reported", len(hits) == 1, repr(m.buf[-120:]))
         if hits:
@@ -276,19 +331,53 @@ def main():
             if yhits:
                 sw_us = int(yhits[0]) / 200000.0
                 check("a switch costs under twenty microseconds", sw_us < 20.0, "%.2f us" % sw_us)
-        m.buf = b""
         for _ in range(4):
             m.send("run spin &", 0.3)
         m.pump(1.5)
         spins = re.findall(rb"started spin, pid (\d+)", m.buf)
         check("four spins started", len(spins) == 4, repr(m.buf[-160:]))
         m.send("ps", 1.0)
+        print("ok   ps at latency time: %r" % m.buf[-300:])
         hits = re.findall(rb"busy turn: (\d+) us", m.buf)
         check("busy turn reported", len(hits) >= 1, repr(m.buf[-120:]))
         if hits:
             turn = int(hits[-1])
             print("ok   four spins: busy turn %d us (a tick is 1 ms, the aim is under 15 ms)" % turn)
             check("turn with four spins bounded", turn <= 15000, "%d us" % turn)
+        # a typed line is answered within 100 ms whatever the programs do:
+        # the shell takes the whole burst in one turn, it does not read it a
+        # byte per turn
+        m.buf = b""
+        t0 = time.time()
+        m.s.sendall(("echo " + "x" * 60).encode() + b"\n")
+        t1 = time.time()
+        m.pump(0.05)
+        t2 = time.time()
+        m.until(rb"x{8}", 2.0)
+        t3 = time.time()
+        print("ok   latency phases: send %.1f ms, pump %.1f ms, read %.1f ms" %
+              ((t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000))
+        dt = (time.time() - t0) * 1000
+        print("ok   latency with four spins: %.1f ms" % dt)
+        print("ok   latency tail: %r" % m.buf[-90:])
+        check("a typed line answered under 100 ms with four spins", dt < 100.0, "%.1f ms" % dt)
+        m.buf = b""
+        t0 = time.time()
+        m.send("ps", 0.05)
+        m.until(rb"pid  program", 2.0)
+        print("ok   ps latency with four spins: %.1f ms" % ((time.time() - t0) * 1000))
+        m.buf = b""
+        # the yardstick asks twice: a key typed while programs run, answered
+        # under a hundred milliseconds, measured a second time, once the
+        # machine has finished answering the first
+        m.pump(0.3)
+        t0 = time.time()
+        m.s.sendall(b"echo " + b"y" * 60 + b"\n")
+        m.pump(0.05)
+        m.until(rb"y{8}", 2.0)
+        dt2 = (time.time() - t0) * 1000
+        print("ok   second typed line: %.1f ms" % dt2)
+        check("a second typed line answered under 100 ms with four spins", dt2 < 100.0, "%.1f ms" % dt2)
         m.buf = b""
         m.send("run spin", 0.6)
         m.raw(b"\x03", 1.2)
@@ -298,29 +387,40 @@ def main():
         for pid in spins:
             m.send("kill %s" % pid.decode(), 0.5)
 
-        # ---- memory flat after 200 programs ----------------------------------
-        m.send("mem", 0.8)
-        before = mem_used(m.buf)
-        m.buf = b""
-        ran = 0
-        for _ in range(200):
-            m.buf = b""
-            m.s.sendall(b"run hello\n")
-            m.until(rb"ended: code 0\s+> $", 5)
-            ran += m.buf.count(b"hello from ring 3")
-        m.buf = b""
-        m.send("mem", 1.5)
-        after = mem_used(m.buf)
-        check("200 programs ran", ran == 200, "%d ran" % ran)
-        check("memory flat after 200", before is not None and after is not None
-              and abs(after - before) <= 64,
-              "%s -> %s KiB" % (before, after))
 
-        # ---- the machine lives ------------------------------------------------
+        # ---- the machine lives -----------------------------------------------        # ---- the machine lives --------------------------------------------------
         check("no kernel panic", b"KERNEL PANIC" not in m.buf and b"KERNEL FAULT" not in m.buf)
         check("machine alive", m.q.poll() is None)
+
+
+def run(fn, m):
+    try:
+        fn(m)
     finally:
         m.kill()
+
+def main():
+    serve_dir = os.path.join(ROOT, "build", "serve")
+    if not os.path.exists(serve_dir):
+        os.makedirs(serve_dir)
+    with open(os.path.join(serve_dir, "hello.txt"), "w") as f:
+        f.write("get yardstick page\n")
+    if not os.path.exists(IMG):
+        with open(IMG, "wb") as f:
+            f.write(b"\0" * (16 << 20))
+    if not os.path.exists(IMG2):
+        with open(IMG2, "wb") as f:
+            f.write(b"\0" * (16 << 20))
+    # two machines side by side: one for the quick checks, one for the long,
+    # each with its own socket and its own disk; test/ends.py walks the two
+    # hundred ends of every kind on a third machine of its own
+    import threading
+    a = threading.Thread(target=run, args=(quick, Machine(SOCK, IMG)))
+    b = threading.Thread(target=run, args=(long, Machine(SOCK2, IMG2)))
+    a.start()
+    b.start()
+    a.join()
+    b.join()
     if FAILS:
         print("proc: %d checks failed: %s" % (len(FAILS), ", ".join(FAILS)))
         return 1

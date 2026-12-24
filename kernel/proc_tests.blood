@@ -1,25 +1,6 @@
 namespace bloodos.proc
 
-/// A program that waits for a reason costs nothing and comes back when the
-/// reason comes: block and wake, which the windows, the pipes and the
-/// sockets all wait on.
-pub test "proc: a blocked program waits for its reason and wakes on it" {
-    let t = table_new(0x1000, 4096)
-    let a = idle_proc(mut t)
-    let b = idle_proc(mut t)
-    assert !sleeping(get(t, a), 0)
-    block(mut t, pid_of(get(t, a)), BLOCK_PIPE)
-    block(mut t, pid_of(get(t, b)), BLOCK_EVENT)
-    assert sleeping(get(t, a), 5)
-    assert sleeping(get(t, b), 5)
-    // waking one reason leaves the other waiting
-    wake(mut t, BLOCK_PIPE)
-    assert !sleeping(get(t, a), 5)
-    assert sleeping(get(t, b), 5)
-    // a timer sleep carries no reason, so waking a reason leaves it alone
-    block(mut t, pid_of(get(t, a)), BLOCK_PIPE)
-    wake(mut t, 0)
-    assert sleeping(get(t, a), 5)
-    wake(mut t, BLOCK_PIPE)
-    assert !sleeping(get(t, a), 5)
-}
+// A waiter wakes by name: the pipe by its id, the program by its pid, the
+// window by its owner. The reason-only block and wake are gone from the tree:
+// waking every sleeper of one reason for a single key cost too much, and the
+// named wakes above are what the windows, the pipes and the sockets use.

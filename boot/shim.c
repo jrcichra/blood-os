@@ -120,6 +120,22 @@ uint64_t hw_heap_total(void) { return heap_total; }
 uint64_t hw_heap_peak(void) { return heap_peak; }
 uint64_t hw_heap_live(void) { return heap_live; }
 
+// how many pieces the free list is in, and the cycles 1000 small alloc+free
+// pairs take: a first-fit list of thousands of pieces makes every malloc walk
+uint64_t hw_free_blocks(void) {
+  uint64_t n = 0;
+  for (block *b = freelist; b; b = b->next) n++;
+  return n;
+}
+void *malloc(size_t);
+void free(void *);
+uint64_t hw_alloc_probe(void) {
+  unsigned long long t0 = __rdtsc();
+  for (int i = 0; i < 1000; i++) { void *p = malloc(64); free(p); }
+  unsigned long long t1 = __rdtsc();
+  return t1 - t0;
+}
+
 static void *take(size_t n, size_t align) {
   if (n > heap_total) { oom_note(n, __builtin_return_address(0)); return 0; }
   size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;

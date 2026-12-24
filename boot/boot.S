@@ -649,10 +649,11 @@ hw_font_blob_end:
     ret
 
 .section .rodata.fonts, "a"
-.align 8
+.align 4096          // programs map these pages whole, nothing else rides on them
 font_blob:
 .incbin "vendor/fonts/bloodos-fonts.bin"
 font_blob_end:
+.align 4096
 
 // ---- bundled brotli data for bloodos.brotli ----------------------------------
 // The RFC 7932 static dictionary and the 648-byte table of the 121 word

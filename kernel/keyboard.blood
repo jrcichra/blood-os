@@ -166,6 +166,20 @@ pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
     k.lone_escape()
 }
 
+/// Whether any key waits: the PS/2 ring drained, the held keys empty and the
+/// serial line quiet. The shell's line reader asks this to know when a typed
+/// burst has all been taken.
+pub fn Keyboard.quiet(mut k: Keyboard) -> bool needs { bloodos.hw.Hw } {
+    if k.held.len() > 0 { return false }
+    loop {
+        let code = bloodos.hw.Hw.key()
+        if code < 0 { break }
+        if k.scancode(code.to_u8()) is .Some(key) { k.hold(key) }
+    }
+    if k.held.len() > 0 { return false }
+    bloodos.hw.Hw.inb(0x3FD) & 1 == 0
+}
+
 /// What one key read while a blocking operation runs means: Escape and Ctrl-C
 /// cancel it, and every other key is held for the next line instead of being
 /// dropped. True when the operation should stop.

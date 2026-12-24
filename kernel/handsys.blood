@@ -1,0 +1,322 @@
+/// The system calls on files, folders, sockets, pipes and the clipboard: the
+/// bytes come in and go out here, `handles` does the rest. `true` when the call
+/// was one of these; the answer then waits in the program's rax.
+namespace bloodos.handsys
+
+/// The most one call moves; a program asks again for more.
+pub const MOST: u64 = 65536
+
+/// `len` bytes at `ptr` in the program, or `.None` when they are not its own.
+priv fn take(p: bloodos.proc.Proc, ptr: u64, len: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+    let n = if len < MOST { len } else { MOST }
+    if !bloodos.pagemap.may_read(bloodos.proc.store_of(p), ptr, n) { return .None }
+    let scratch = bloodos.hw.Hw.scratch()
+    bloodos.hw.Hw.copyin(scratch, ptr, n)
+    let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+    let out: Vec<u8> = Vec.new()
+    for i in 0..n { out.push(m.read_at(i)) }
+    .Some(out)
+}
+
+/// `bytes` to `ptr` in the program; how many, or an errno. The caller has asked
+/// for no more than the program has room for.
+priv fn give(p: bloodos.proc.Proc, ptr: u64, bytes: Vec<u8>) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    let n = bytes.len()
+    if n > MOST || !bloodos.pagemap.may_write(bloodos.proc.store_of(p), ptr, n) { return bloodos.abi.EBADADDR }
+    let scratch = bloodos.hw.Hw.scratch()
+    let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+    for i in 0..n { m.write_at(i, bytes[i]) }
+    bloodos.hw.Hw.copyout(ptr, scratch, n)
+    n
+}
+
+/// Bytes or the end of input arrived: every reader of `pipe_id` that is ready
+/// leaves the wait list, and the scheduler gives it its slice again.
+pub fn wake_readers(mut sys: bloodos.shell.System, pipe_id: u64) {
+    for w in bloodos.handles.waiting(sys.handles) {
+        if w.want != 0 { continue }
+        let its_pipe = bloodos.handles.pipe_of(sys.handles, w.pid, w.hnd)
+        if its_pipe is .None { continue }
+        if (its_pipe ?? 0) != pipe_id { continue }
+        if !bloodos.handles.ready(sys.handles, w.pid, w) { continue }
+        let k: u64 = 0
+        while k < bloodos.proc.count(sys.procs) {
+            let p = bloodos.proc.get(sys.procs, k)
+            if bloodos.proc.hid_of(p) == w.pid && bloodos.proc.waiting_on(p) {
+                bloodos.proc.clear_wait(mut sys.procs, k)
+            }
+            k += 1
+        }
+    }
+}
+
+/// Bytes to the serial port, one at a time, the way a lone program's lines go.
+priv fn say_serial(data: Vec<u8>) needs { bloodos.hw.Hw } {
+    let k: u64 = 0
+    while k < data.len() {
+        while bloodos.hw.Hw.inb(0x3FD) & 0x20 == 0 {}
+        bloodos.hw.Hw.outb(0x3F8, data[k])
+        k += 1
+    }
+}
+
+priv fn num(r: Result<u64, bloodos.handles.HErr>) -> u64 {
+    match r { .Ok(v) => v, .Err(e) => bloodos.handles.code(e) }
+}
+
+/// Calls 6 and 7 for now, the rest as they come: `true` when `num_` was one of
+/// them, the answer already left in the program's rax. The process lives in the
+/// handles world under `hid`, the pid its own tables gave it at spawn.
+pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let i = match bloodos.proc.find(sys.procs, pid) { .Some(i) => i, .None => return false }
+    let p: bloodos.proc.Proc = bloodos.proc.get(sys.procs, i).to_owned()
+    let hid = bloodos.proc.hid_of(p)
+    let a0 = bloodos.hw.Hw.sys_arg(0)
+    let a1 = bloodos.hw.Hw.sys_arg(1)
+    let a2 = bloodos.hw.Hw.sys_arg(2)
+    let a3 = bloodos.hw.Hw.sys_arg(3)
+    // only the handles world's own calls, and the fd calls a pipeline program
+    // makes on fd 0 and fd 1; the rest belong to sys.blood
+    // the clip numbers stay with winsys; a program with no pipe attached keeps
+    // its fd 0 and 1 on the serial line
+    let fd_in = bloodos.proc.fd_in_of(p)
+    let fd_out = bloodos.proc.fd_out_of(p)
+    let mine = (num_ >= 6 && num_ <= 29) || num_ == 40 || (num_ >= 64 && num_ <= 72)
+        || (num_ == bloodos.abi.SYS_READ && a0 == 0 && fd_in != 0)
+        || (num_ == bloodos.abi.SYS_WRITE_FILE && (a0 == 1 || a0 == 2) && fd_out != 0)
+    if !mine { return false }
+    if hid == 0 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return true }
+    if num_ == bloodos.abi.SYS_OPEN {
+        let mode = match a2 {
+            0 => bloodos.handles.OpenMode.Read,
+            1 => bloodos.handles.OpenMode.Write,
+            2 => bloodos.handles.OpenMode.Create,
+            _ => bloodos.handles.OpenMode.Append,
+        }
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let path = r ?? Vec.new()
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.open(mut sys.handles, mut sys.files, hid, path, mode)))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_READ && a0 != 0 {
+        let want = if a2 < MOST { a2 } else { MOST }
+        match bloodos.handles.read(mut sys.handles, mut sys.files, hid, a0, want) {
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_READ && a0 == 0 {
+        // fd 0 is the whole handle the shell attached as the standard input
+        let want = if a2 < MOST { a2 } else { MOST }
+        let in_hnd = bloodos.proc.fd_in_of(p)
+        if in_hnd == 0 {
+            // no pipe into it: the input is over at once, as any empty pipe is
+            bloodos.hw.Hw.sys_ret(0)
+            return true
+        }
+        match bloodos.handles.pipe_read(mut sys.handles, hid, in_hnd, want) {
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_WRITE_FILE {
+        let r = take(p, a1, a2)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let data = r ?? Vec.new()
+        if a0 == 1 || a0 == 2 {
+            // fd 1 and 2: the whole handle the shell attached as the standard output
+            let out_hnd = bloodos.proc.fd_out_of(p)
+            if out_hnd == 0 {
+                // no pipe: the bytes go out the serial line, as a lone program's
+                // debug lines have always gone
+                say_serial(data)
+                bloodos.hw.Hw.sys_ret(data.len())
+                return true
+            }
+            let r = bloodos.handles.pipe_write(mut sys.handles, hid, out_hnd, data)
+            if r is .Ok(_) { match bloodos.handles.pipe_of(sys.handles, hid, out_hnd) { .Some(id) => wake_readers(mut sys, id), .None => {} } }
+            bloodos.hw.Hw.sys_ret(num(r))
+            return true
+        }
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.write(mut sys.handles, mut sys.files, hid, a0, data)))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_CLOSE {
+        let r = bloodos.handles.close(mut sys.handles, mut sys.online.net, bloodos.hw.Hw.ticks(), hid, a0)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_LIST {
+        let want = if a2 < MOST { a2 } else { MOST }
+        match bloodos.handles.list(mut sys.handles, mut sys.files, hid, a0) {
+            .Ok(kids) => {
+                let b = std.bytes.Bytes.new()
+                for e in kids {
+                    b.push_str(e.name)
+                    b.push_byte('\t')
+                    b.push_str(if e.dir { "1" } else { "0" })
+                    b.push_byte('\t')
+                    b.push_str("${e.size}")
+                    b.push_byte('\n')
+                }
+                let all = b.to_str() ?? ""
+                let cut = if all.len() < want { all.len() } else { want }
+                let piece: Vec<u8> = Vec.new()
+                for i in 0..cut { piece.push(all.byte(i)) }
+                bloodos.hw.Hw.sys_ret(give(p, a1, piece))
+            },
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_SEEK {
+        let r = bloodos.handles.seek(mut sys.handles, mut sys.files, hid, a0, a1.to_i64(), a2)
+        bloodos.hw.Hw.sys_ret(num(r))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_SIZE {
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.size(mut sys.handles, mut sys.files, hid, a0)))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_TRUNCATE {
+        let r = bloodos.handles.truncate(mut sys.handles, mut sys.files, hid, a0, a1)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_MKDIR {
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let path = r ?? Vec.new()
+        let r = bloodos.handles.mkdir(mut sys.handles, mut sys.files, hid, path)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_REMOVE {
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let path = r ?? Vec.new()
+        let r = bloodos.handles.remove(mut sys.handles, mut sys.files, hid, path)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_RENAME {
+        let a3v = bloodos.hw.Hw.sys_arg(3)
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let from = r ?? Vec.new()
+        let r = take(p, a2, a3v)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let to = r ?? Vec.new()
+        let r = bloodos.handles.rename(mut sys.handles, mut sys.files, hid, from, to)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_STAT {
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let path = r ?? Vec.new()
+        match bloodos.handles.stat(mut sys.handles, mut sys.files, hid, path) {
+            .Ok(s) => {
+                let packed = if s.dir { s.size | 0x8000_0000_0000_0000 } else { s.size }
+                bloodos.hw.Hw.sys_ret(packed)
+            },
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_GRANT {
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let prefix = r ?? Vec.new()
+        let r = bloodos.handles.grant(mut sys.handles, hid, prefix, a2 != 0)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ >= 64 && num_ <= 72 {
+        let a4 = bloodos.hw.Hw.sys_arg(4)
+        let a5 = bloodos.hw.Hw.sys_arg(5)
+        let args: [u64; 6] = [a0, a1, a2, a3, a4, a5]
+        let src: Vec<u8> = Vec.new()
+        if num_ == bloodos.abi.NET_LOOKUP {
+            match take(p, a0, a1) {
+                .Some(b) => { for x in b { src.push(x) } },
+                .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true },
+            }
+        }
+        if num_ == bloodos.abi.NET_SEND {
+            match take(p, a1, a2) {
+                .Some(b) => { for x in b { src.push(x) } },
+                .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true },
+            }
+        }
+        let (code, out) = bloodos.netsys.net_call_b(mut sys.net, pid, num_, args, src.view_of())
+        let wrote: u64 = 0
+        if out.len() > 0 {
+            let ptr = if num_ == bloodos.abi.NET_RANDOM { a0 } else { a1 }
+            let w = give(p, ptr, out.clone())
+            if w.to_i64() < 0 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+            wrote = w
+        }
+        if num_ == bloodos.abi.NET_RECV && wrote > 0 {
+            bloodos.netsys.recv_taken(mut sys.net, pid, a0, wrote)
+        }
+        bloodos.hw.Hw.sys_ret(code.to_u64())
+        return true
+    }
+    if num_ == bloodos.abi.SYS_PIPE_CREATE {
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.pipe_make(mut sys.handles)))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_PIPE_ATTACH {
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.pipe_attach(mut sys.handles, hid, a0, a1)))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_PIPE_READ {
+        let want = if a2 < MOST { a2 } else { MOST }
+        match bloodos.handles.pipe_read(mut sys.handles, hid, a0, want) {
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_PIPE_WRITE {
+        let r = take(p, a1, a2)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let data = r ?? Vec.new()
+        let r = bloodos.handles.pipe_write(mut sys.handles, hid, a0, data)
+        if r is .Ok(_) { match bloodos.handles.pipe_of(sys.handles, hid, a0) { .Some(id) => wake_readers(mut sys, id), .None => {} } }
+        bloodos.hw.Hw.sys_ret(num(r))
+        return true
+    }
+    if num_ == bloodos.abi.SYS_CLIP_GET {
+        let want = if a1 < MOST { a1 } else { MOST }
+        match bloodos.handles.clip_get(sys.handles, want) {
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a0, bytes)),
+            .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
+        }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_CLIP_PUT {
+        let r = take(p, a0, a1)
+        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+        let text = r ?? Vec.new()
+        let r = bloodos.handles.clip_put(mut sys.handles, text)
+        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        return true
+    }
+    if num_ == bloodos.abi.SYS_WAIT {
+        // the wait list takes it; the scheduler gives no slice until ready or over time
+        // fd 0 and 1 and 2 stand for the ends the shell attached
+        let w = if a0 == 0 { bloodos.proc.fd_in_of(p) } else if a0 == 1 || a0 == 2 { bloodos.proc.fd_out_of(p) } else { a0 }
+        bloodos.handles.wait(mut sys.handles, hid, w, a1)
+        // the wait has a deadline: a wake that never comes cannot hold the
+        // program forever, and a minute is long enough for any pipe or socket
+        bloodos.proc.set_wait(mut sys.procs, i, w, a1, bloodos.hw.Hw.ticks() + 60 * bloodos.hw.HZ)
+        bloodos.hw.Hw.sys_ret(0)
+        return true
+    }
+    false
+}

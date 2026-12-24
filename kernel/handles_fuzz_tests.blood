@@ -125,44 +125,6 @@ fn fuzz_run(mut h: Handles, mut f: bloodos.fs.Fs, mut n: bloodos.net.Net, mut m:
                     assert k == code(.BadHandle) || k == code(.Acces) || k == code(.NoEnt) || k == code(.BadName)
                 },
             }
-        } else if what == 5 {
-            // a socket call on a random handle
-            if m.live.len() == 0 { c += 1; continue }
-            let pair = m.live[rnd(mut s, m.live.len())]
-            let hnd = pair.1
-            let r = sock_state(h, pair.0, hnd)
-            match r {
-                .Ok(_) => (),
-                .Err(e) => assert code(e) == code(.BadHandle),
-            }
-        } else if what == 6 {
-            // open a socket: resolves, queues, or refuses
-            let names: [str; 3] = ["10.1.2.3", "host.invalid", ""]
-            let r = sock_open(mut h, pid, b(names[rnd(mut s, 3)]))
-            match r {
-                .Ok(hnd) => {
-                    assert !model_has(m, pid, hnd)
-                    assert hkind(hnd) == KIND_SOCK
-                    model_add(mut m, pid, hnd)
-                },
-                .Err(e) => {
-                    let k = code(e)
-                    assert k == code(.NoEnt) || k == code(.BadName) || k == code(.NoSlot) || k == code(.NoMem) || k == code(.BadText)
-                },
-            }
-        } else if what == 7 {
-            // send on a random handle: a number or not yet, never a wait
-            if m.live.len() == 0 { c += 1; continue }
-            let pair = m.live[rnd(mut s, m.live.len())]
-            let hnd = pair.1
-            let r = sock_send(mut h, mut n, 0, pair.0, hnd, b("hi"))
-            match r {
-                .Ok(k) => assert k <= 2,
-                .Err(e) => {
-                    let kl = code(e)
-                    assert kl == code(.BadHandle) || kl == code(.WouldBlock) || kl == code(.Broken) || kl == code(.NotConn)
-                },
-            }
         } else if what == 8 {
             // a pipe write on a random handle
             if m.live.len() == 0 { c += 1; continue }
@@ -207,7 +169,6 @@ fn fuzz_run(mut h: Handles, mut f: bloodos.fs.Fs, mut n: bloodos.net.Net, mut m:
         c += 1
     }
     // and the tick runs over whatever is left, without a trap
-    sock_tick(mut h, mut n, 1000)
     let _ = m
 }
 
@@ -336,7 +297,6 @@ test "handles: a thousand processes open everything and die, memory flat" {
                     // open everything the tables hold: files, dirs, sockets, pipes
                     let _ = open(mut h, mut f, pid, b("/data"), .Read)
                     let _ = open(mut h, mut f, pid, b("/"), .Read)
-                    let _ = sock_open(mut h, pid, b("10.9.9.9"))
                     let id = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => 0 }
                     if id != 0 {
                         let _ = pipe_attach(mut h, pid, id, 0)

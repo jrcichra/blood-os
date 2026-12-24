@@ -12,6 +12,9 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
     let a2 = bloodos.hw.Hw.sys_arg(2)
     let a3 = bloodos.hw.Hw.sys_arg(3)
     let scratch = bloodos.hw.Hw.scratch()
+    // the handles' own calls, and the fd calls a pipeline program makes on a
+    // pipe: they answer themselves, and true means the answer is already in rax
+    if bloodos.handsys.dispatch(mut sys, pid, num) { return }
     match num {
         bloodos.abi.SYS_WRITE => {
             let n = if a2 < 4096 { a2 } else { 4096 }
@@ -45,89 +48,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             bloodos.proc.set_sleep(mut sys, i, bloodos.hw.Hw.ticks() + ms * bloodos.hw.HZ / 1000)
             bloodos.hw.Hw.sys_ret(0)
         },
-        // open/read/write_file/close/list below are this stage's own, and go
-        // away when the handles' dispatch (kernel/handsys.blood, NOTES-handles)
-        // is merged: the numbers 6..10 are already the handles' final ones
-        bloodos.abi.SYS_OPEN => {
-            match path_of(sys.procs, i, a0, a1, scratch) {
-                .Some(path) => {
-                    let listed = try { bloodos.fs.Fs.list(sys.files, path)? } catch { _ => Vec.new() }
-                    let whole = try { bloodos.fs.Fs.read(sys.files, path)? } catch { _ => "" }
-                    if sys.files.is_dir(path) || listed.len() != 0 || whole.len() != 0 {
-                        bloodos.proc.add_handle(mut sys, i, path)
-                        bloodos.hw.Hw.sys_ret(bloodos.proc.handle_count(sys.procs, i))
-                    } else { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT) }
-                },
-                .None => bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR),
-            }
-        },
-        bloodos.abi.SYS_READ => {
-            let h = a0
-            if !bloodos.proc.handle_live(sys.procs, i, h) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return }
-            let path = bloodos.proc.handle_path(sys.procs, i, h)
-            let n = if a2 < 4096 { a2 } else { 4096 }
-            let off = bloodos.proc.handle_off(sys.procs, i, h)
-            // off + n cannot wrap: the offset stays inside the file, which is
-            // at most 1 MiB, and n at most 4096 - checked, not assumed
-            if off > 0xFFFF_FFFF_FFFF_FFFF - n { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
-            let text = try { bloodos.fs.Fs.head(sys.files, path, off + n)? } catch { _ => "" }
-            let from = if off < text.len() { off } else { text.len() }
-            let room = text.len() - from
-            let take = if room < n { room } else { n }
-            let piece = text[from..from + take].clone()
-            let bytes = std.bytes.of_str(piece)
-            // the room is checked before the offset moves: a refused read must
-            // not skip the bytes it did not copy
-            if !bloodos.proc.may_write(sys.procs, i, a1, take) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
-            fill(scratch, bytes, take)
-            bloodos.proc.set_handle_off(mut sys, i, h, off + take)
-            bloodos.hw.Hw.copyout(a1, scratch, take)
-            bloodos.hw.Hw.sys_ret(take)
-        },
-        bloodos.abi.SYS_WRITE_FILE => {
-            let h = a0
-            if !bloodos.proc.handle_live(sys.procs, i, h) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return }
-            let path = bloodos.proc.handle_path(sys.procs, i, h)
-            let n = if a2 < 8192 { a2 } else { 8192 }
-            if !bloodos.proc.may_read(sys.procs, i, a1, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
-            bloodos.hw.Hw.copyin(scratch, a1, n)
-            let m = std.ffi.MutPtr.from_raw<u8>(scratch)
-            let piece: Vec<u8> = Vec.new()
-            let k = 0
-            while k < n {
-                piece.push(m.read_at(k))
-                k += 1
-            }
-            let bad = false
-            let text: str = try { std.text.from_utf8_slice(piece)? } catch { _ => { bad = true; "" } }
-            if bad { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return }
-            let old = try { bloodos.fs.Fs.read(sys.files, path)? } catch { _ => "" }
-            let r: u64 = try { bloodos.fs.Fs.write(mut sys.files, path, "${old}${text}")?; 0 } catch { _ => 1 }
-            bloodos.hw.Hw.sys_ret(if r == 0 { n } else { bloodos.abi.ENOMEM })
-        },
-        bloodos.abi.SYS_CLOSE => {
-            let h = a0
-            if h < 1 || h > bloodos.proc.handle_count(sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return }
-            bloodos.proc.drop_handle(mut sys, i, h)
-            bloodos.hw.Hw.sys_ret(0)
-        },
-        bloodos.abi.SYS_LIST => {
-            match path_of(sys.procs, i, a0, a1, scratch) {
-                .Some(dir) => {
-                    let kids = try { bloodos.fs.Fs.list(sys.files, dir)? } catch { _ => Vec.new() }
-                    let names: Vec<str> = Vec.new()
-                    for e in kids { names.push(e.name.clone()) }
-                    let bytes = std.bytes.of_str(std.text.join(names, "\n"))
-                    let room = if a3 < 65536 { a3 } else { 65536 }
-                    let n = if bytes.len() < room { bytes.len() } else { room }
-                    fill(scratch, bytes, n)
-                    if !bloodos.proc.may_write(sys.procs, i, a2, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
-                    bloodos.hw.Hw.copyout(a2, scratch, n)
-                    bloodos.hw.Hw.sys_ret(n)
-                },
-                .None => bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR),
-            }
-        },
+        bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
         _ => bloodos.hw.Hw.sys_ret(0xFFFF_FFFF_FFFF_FFFF - num),   // an unknown call: -1 - n
     }
 }

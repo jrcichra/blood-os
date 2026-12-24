@@ -1,0 +1,699 @@
+/// The network for programs, the kernel's side: calls 64-72 as `kernel/sock.blood`
+/// prepares them on the caller's side. One table per process, sixteen sockets each,
+/// 256 KiB of receive buffer each, a total over all processes, and every socket a
+/// process opened is closed when the process ends.
+///
+/// Every call here takes plain numbers and answers a value or an error number of
+/// NOTES-handles.md (-1..-13): nothing in this file may trap, whatever a program
+/// sends. Pointers and lengths are hostile until checked: a length is checked before
+/// any copy, and every copy goes through the one pair `copy_in`/`copy_out`, which
+/// iso's kernel will supply over a program's real pages; the stand-in below reads a
+/// window the table holds per process, so the logic is pure and testable today.
+///
+/// Nothing blocks. `net_connect` starts a connection and answers the socket's id at
+/// once; `net_recv` and a `net_lookup` still waiting answer EWOULDBLOCK (-9), and
+/// `net_ready` tells iso when a process has something to do again. iso's kernel
+/// drives the card and the stack and reports what happened through `net_deliver`,
+/// `net_note` and `net_resolved`; inside a process it calls `net_call`, `net_end`,
+/// `net_ready` and nothing else of this file.
+///
+/// Who may: a program reaches the outside only. There is no listening, no binding
+/// and no accepting here - a program can ask for an address, connect out, send,
+/// receive, ask where a socket stands, close it, and ask for random bytes. See
+/// NOTES-split.md for what a program can and cannot do.
+namespace bloodos.netsys
+
+// ---- the limits a program lives with -----------------------------------------
+
+/// Sockets a process may hold at once.
+pub const MAX_SOCKETS: u64 = 16
+/// The receive buffer one socket may hold, in bytes.
+pub const MAX_BUFFER: u64 = 262144
+/// The send queue one socket may hold, in bytes: buffers, send and receive alike.
+pub const MAX_SEND: u64 = 262144
+/// What one slot's bookkeeping counts as, in bytes, on top of its buffers.
+pub const SLOT_COST: u64 = 128
+/// Processes the kernel tracks at once.
+pub const MAX_PROCS: u64 = 256
+/// The total over all processes: sockets, so the whole machine cannot be filled
+/// socket by socket, and bytes, so the buffers of many stay inside one share.
+pub const MAX_TOTAL_SOCKETS: u64 = 1024
+pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024
+/// The longest name a lookup may carry, and the resolves one process may wait.
+pub const NAME_MAX: u64 = 253
+pub const RESOLVE_MAX: u64 = 16
+/// A slot's generation may not pass this: an older id then stays spent for good.
+pub const MAX_GEN: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+// ---- the call numbers, as kernel/abi.blood keeps them (the same numbers, written
+// as literals so they stand as patterns) ------------------------------------------------
+
+pub const NET_LOOKUP: u64 = 64
+pub const NET_CONNECT: u64 = 65
+pub const NET_SEND: u64 = 66
+pub const NET_RECV: u64 = 67
+pub const NET_STATE: u64 = 68
+pub const NET_CLOSE: u64 = 69
+/// Time and yield ride the kernel's own calls (abi 3 and 4), not this door;
+/// the numbers stand so a program that asks for them is refused by name.
+pub const NET_TIME: u64 = 70
+pub const NET_YIELD: u64 = 71
+pub const NET_RANDOM: u64 = 72
+
+// ---- the numbers a socket answers with -----------------------------------------
+
+/// Where a socket stands, as `net_state` answers it: the caller's five.
+@derive(Copy, Eq, Show)
+pub enum Phase { Connecting, Open, PeerClosed, Closed, Failed }
+
+pub fn phase_code(p: Phase) -> u64 {
+    match p {
+        .Connecting => 0
+        .Open => 1
+        .PeerClosed => 2
+        .Closed => 3
+        .Failed => 4
+    }
+}
+
+/// The wake reasons `net_ready` reports beside the readable sockets: the low
+/// sixteen bits are the slots with bytes to read; a slot's bit above them stands
+/// once for something the program has not been told about yet - its connection
+/// answered, its name resolved, or its peer gone.
+pub const WAKE_TOLD: u64 = 16
+
+/// One socket of one process.
+struct Slot {
+    live: bool = false
+    gen: u64 = 0
+    ip: u32 = 0
+    port: u16 = 0
+    phase: Phase = .Closed
+    /// The bytes that arrived and the process has not read yet.
+    rx: Vec<u8> = Vec.new()
+    /// The bytes the process sent and the stack has not taken yet.
+    tx: Vec<u8> = Vec.new()
+    /// True once something happened the program has not been told about.
+    told: bool = false
+    /// What this slot counts as right now, for the accounts.
+    charged: u64 = 0
+}
+
+/// A name one process waits for its DNS answer over.
+struct Resolve {
+    name: str = ""
+    ip: u32 = 0
+    done: bool = false
+}
+
+/// One process: its slots and the names it waits over.
+struct Proc {
+    pid: u64 = 0
+    slots: Vec<Slot> = Vec.new()
+    resolves: Vec<Resolve> = Vec.new()
+}
+
+/// The program's memory as the copies see it: iso's kernel will back
+/// `copy_in`/`copy_out` with the program's real pages; until then the table
+/// holds a window per process, and a pointer is a place inside it.
+pub struct ProgMem { base: u64 = 0, bytes: Vec<u8> = Vec.new() }
+
+/// The kernel's whole network world for programs: the processes, the totals,
+/// and the stand-in memory each process brings.
+pub struct NetSys {
+    procs: Vec<Proc> = Vec.new()
+    mems: Vec<ProgMem> = Vec.new()
+    /// Sockets open over all processes, and bytes they hold over all of them.
+    total_sockets: u64 = 0
+    total_bytes: u64 = 0
+    next_pid: u64 = 1
+    /// The random stream `net_random` draws from; iso's kernel may seed it with
+    /// what the CPU's RDRAND gave, and the stream stands in until then.
+    rng: u64 = 0x9E37_79B9_7F4A_7C15
+}
+
+/// A fresh world with no processes.
+pub fn NetSys.new() -> NetSys { NetSys {} }
+
+// ---- the one pair of copies ----------------------------------------------------
+
+/// The bytes at `ptr`, at most `cap` of them: a length is checked before any
+/// copy, a pointer that names no place inside the process's window is refused,
+/// and no arithmetic here can overflow: the window's length bounds both.
+pub fn copy_in(mem: ProgMem, ptr: u64, len: u64, cap: u64) -> Option<Vec<u8>> {
+    if len > cap { return .None }
+    if ptr < mem.base { return .None }
+    let off: u64 = ptr - mem.base
+    if off > mem.bytes.len() { return .None }
+    if len > mem.bytes.len() - off { return .None }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < len { out.push(mem.bytes[(off + i)]); i += 1 }
+    .Some(out)
+}
+
+/// The bytes to `ptr`, at most `cap`: the same checks, and the answer is how
+/// many bytes took - short is normal, nothing at all means the place is bad.
+pub fn copy_out(mut mem: ProgMem, ptr: u64, data: [u8], cap: u64) -> u64 {
+    let len = std.num.min(data.len(), cap)
+    if ptr < mem.base { return 0 }
+    let off: u64 = ptr - mem.base
+    if off > mem.bytes.len() { return 0 }
+    if len > mem.bytes.len() - off { return 0 }
+    let i = 0u64
+    while i < len { mem.bytes[(off + i)] = data[i]; i += 1 }
+    len
+}
+
+// ---- the process life ----------------------------------------------------------
+
+/// The index of the process with this pid, if any.
+pub fn proc_idx(t: NetSys, pid: u64) -> Option<u64> {
+    let i = 0u64
+    while i < t.procs.len() {
+        if t.procs[i].pid == pid { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Starts a process with an empty table under the kernel's own pid: the
+/// machine calls this at spawn, with the pid the program table gave it.
+pub fn spawn_pid(mut t: NetSys, pid: u64) -> Result<u64, bloodos.handles.HErr> {
+    if t.procs.len() >= MAX_PROCS { return .Err(bloodos.handles.HErr.NoSlot) }
+    if pid >= t.next_pid { t.next_pid = pid + 1 }
+    let slots: Vec<Slot> = Vec.new()
+    let i = 0u64
+    while i < MAX_SOCKETS { slots.push(Slot {}); i += 1 }
+    let resolves: Vec<Resolve> = Vec.new()
+    t.procs.push(Proc { pid: pid, slots: slots, resolves: resolves })
+    t.mems.push(ProgMem { base: 0, bytes: Vec.new() })
+    .Ok(pid)
+}
+
+/// Starts a process with an empty table and a pid of its own: the tests'
+/// door, where no program table hands the pid over.
+pub fn spawn(mut t: NetSys) -> Result<u64, bloodos.handles.HErr> {
+    if t.procs.len() >= MAX_PROCS { return .Err(bloodos.handles.HErr.NoSlot) }
+    let pid = t.next_pid
+    t.next_pid += 1
+    spawn_pid(mut t, pid)
+}
+
+/// Stands a process's memory window in for iso's real pages.
+pub fn set_mem(mut t: NetSys, pid: u64, base: u64, move bytes: Vec<u8>) -> bool {
+    let i = match proc_idx(t, pid) { .Some(i) => i, .None => return false }
+    t.mems[i].base = base
+    t.mems[i].bytes = bytes
+    true
+}
+
+/// Closes every live socket of process index `pi` and gives the bytes back:
+/// the answer is what the process held, so the accounts can be checked.
+priv fn close_all(mut t: NetSys, pi: u64) -> u64 {
+    let back = 0u64
+    let k = 0u64
+    while k < t.procs[pi].slots.len() {
+        if t.procs[pi].slots[k].live {
+            t.total_sockets -= 1
+            t.total_bytes -= t.procs[pi].slots[k].charged
+            back += t.procs[pi].slots[k].charged
+            t.procs[pi].slots[k].live = false
+            t.procs[pi].slots[k].rx.clear()
+            t.procs[pi].slots[k].tx.clear()
+            t.procs[pi].slots[k].phase = .Closed
+            t.procs[pi].slots[k].told = false
+            t.procs[pi].slots[k].charged = 0
+        }
+        k += 1
+    }
+    t.procs[pi].resolves.clear()
+    back
+}
+
+/// Ends a process: every socket it opened is closed and every byte it held goes
+/// back to the totals, and the names it waited over go with it.
+pub fn net_end(mut t: NetSys, pid: u64) -> u64 {
+    let i = match proc_idx(t, pid) { .Some(i) => i, .None => return 0 }
+    let back = close_all(mut t, i)
+    let _ = t.procs.try_remove(i)
+    let _ = t.mems.try_remove(i)
+    back
+}
+
+// ---- the sockets ----------------------------------------------------------------
+
+/// The index of the live slot a socket id names, in process index `pi`: an id
+/// of no live slot, or of another process's, names nothing here.
+priv fn slot_of(t: NetSys, pi: u64, id: u64) -> Option<u64> {
+    let si = id & 15
+    if si >= MAX_SOCKETS { return .None }
+    let gen = id >> 4
+    if !t.procs[pi].slots[si].live { return .None }
+    if t.procs[pi].slots[si].gen != gen { return .None }
+    .Some(si)
+}
+
+/// What a slot charges now: its bookkeeping and its two buffers.
+priv fn charge_of(rx: u64, tx: u64) -> u64 { SLOT_COST + rx + tx }
+
+/// The bytes the sockets of one process hold together.
+pub fn held_bytes(t: NetSys, pid: u64) -> u64 {
+    match proc_idx(t, pid) {
+        .None => 0
+        .Some(pi) => {
+            let sum = 0u64
+            let k = 0u64
+            while k < t.procs[pi].slots.len() {
+                if t.procs[pi].slots[k].live {
+                    sum += charge_of(t.procs[pi].slots[k].rx.len(), t.procs[pi].slots[k].tx.len())
+                }
+                k += 1
+            }
+            sum
+        }
+    }
+}
+
+/// The sockets open over all processes.
+pub fn total_sockets(t: NetSys) -> u64 { t.total_sockets }
+/// The bytes the sockets of all processes hold.
+pub fn total_bytes(t: NetSys) -> u64 { t.total_bytes }
+
+// ---- the calls -------------------------------------------------------------------
+/// The error as the number a call answers with: NOTES-handles.md's -1..-13,
+/// written as the negative numbers they are, so no conversion can trap.
+priv fn ec(e: bloodos.handles.HErr) -> i64 {
+    match e {
+        .NoMem => -1
+        .BadAddr => -2
+        .NoEnt => -3
+        .BadHandle => -4
+        .TooBig => -5
+        .Acces => -6
+        .BadName => -7
+        .NoSpace => -8
+        .WouldBlock => -9
+        .NotConn => -10
+        .Broken => -11
+        .NoSlot => -12
+        .BadText => -13
+    }
+}
+
+
+
+/// One call of a program over the stand-in door: the number in `nr`, the six
+/// registers in `args`, and the copies through the process's window. The
+/// machine's door is `net_call_b`, where the kernel has already copied the
+/// program's bytes over its real pages; both doors stand on the same logic.
+pub fn net_call(mut t: NetSys, pid: u64, nr: u64, args: [u64; 6]) -> i64 {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return ec(bloodos.handles.HErr.NoEnt) }
+    match nr {
+        NET_LOOKUP => {
+            let got = match copy_in(t.mems[pi], args[0], args[1], NAME_MAX) {
+                .Some(b) => b
+                .None => return ec(bloodos.handles.HErr.BadAddr)
+            }
+            lookup_at(mut t, pi, got.view_of())
+        },
+        NET_CONNECT => connect_at(mut t, pi, args[0].to_u32(), args[1].to_u16()),
+        NET_SEND => {
+            let got = match copy_in(t.mems[pi], args[1], args[2], MAX_SEND) {
+                .Some(b) => b
+                .None => return ec(bloodos.handles.HErr.BadAddr)
+            }
+            send_at(mut t, pi, args[0], got.view_of())
+        },
+        NET_RECV => {
+            let max = std.num.min(args[2], MAX_BUFFER)
+            let (code, out) = recv_at(t, pi, args[0], max)
+            if code < 0 { return code }
+            if out.len() == 0 { return code }
+            let wrote = copy_out(mut t.mems[pi], args[1], out.view_of(), max)
+            if wrote == 0 { return ec(bloodos.handles.HErr.BadAddr) }
+            recv_done(mut t, pi, args[0], wrote)
+            wrote.to_i64()
+        },
+        NET_STATE => state_at(mut t, pi, args[0]),
+        NET_CLOSE => close_at(mut t, pi, args[0]),
+        NET_RANDOM => {
+            let len = std.num.min(args[1], MAX_BUFFER)
+            let (code, out) = random_at(mut t, len)
+            if code < 0 { return code }
+            if out.len() == 0 { return code }
+            let wrote = copy_out(mut t.mems[pi], args[0], out.view_of(), len)
+            if wrote == 0 { return ec(bloodos.handles.HErr.BadAddr) }
+            wrote.to_i64()
+        },
+        _ => ec(bloodos.handles.HErr.BadName)
+    }
+}
+
+/// One call of a program over the machine's door: `kernel/sys.blood` has
+/// checked the program's pages and copied its bytes into `src` (the name of a
+/// lookup, the buffer of a send), and `args` carries the numbers as the
+/// program sent them. The answer comes back with the bytes the program should
+/// get (the read of a recv, the bytes of a random), for sys.blood to copy out
+/// over the program's real pages; the queues of a recv move only when that
+/// copy has succeeded, by `recv_taken`.
+pub fn net_call_b(mut t: NetSys, pid: u64, nr: u64, args: [u64; 6], src: [u8]) -> (i64, Vec<u8>) {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return (ec(bloodos.handles.HErr.NoEnt), Vec.new()) }
+    match nr {
+        NET_LOOKUP => (lookup_at(mut t, pi, src), Vec.new()),
+        NET_CONNECT => (connect_at(mut t, pi, args[0].to_u32(), args[1].to_u16()), Vec.new()),
+        NET_SEND => (send_at(mut t, pi, args[0], src), Vec.new()),
+        NET_RECV => {
+            let max = std.num.min(args[2], MAX_BUFFER)
+            recv_at(t, pi, args[0], max)
+        },
+        NET_STATE => (state_at(mut t, pi, args[0]), Vec.new()),
+        NET_CLOSE => (close_at(mut t, pi, args[0]), Vec.new()),
+        NET_RANDOM => {
+            let len = std.num.min(args[1], MAX_BUFFER)
+            random_at(mut t, len)
+        },
+        _ => (ec(bloodos.handles.HErr.BadName), Vec.new())
+    }
+}
+
+/// A recv that copied its bytes into the program: the queues move now, and
+/// the accounts move with them.
+pub fn recv_taken(mut t: NetSys, pid: u64, id: u64, wrote: u64) -> () {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return }
+    recv_done(mut t, pi, id, wrote)
+}
+
+/// `net_lookup(name_ptr, name_len, wait_ms)`: the address, or EWOULDBLOCK while
+/// the name is still on its way. The resolve stands by the name, so a second
+/// ask goes to the same one, and a process may wait over RESOLVE_MAX at once.
+priv fn lookup_at(mut t: NetSys, pi: u64, name_b: [u8]) -> i64 {
+    let name = match valid_name(name_b) { .Ok(s) => s, .Err(e) => return ec(e) }
+    // the same name stands for the same resolve
+    let k = 0u64
+    while k < t.procs[pi].resolves.len() {
+        if t.procs[pi].resolves[k].name == name {
+            if t.procs[pi].resolves[k].done { return t.procs[pi].resolves[k].ip.to_i64() }
+            return ec(bloodos.handles.HErr.WouldBlock)
+        }
+        k += 1
+    }
+    if t.procs[pi].resolves.len() >= RESOLVE_MAX {
+        return ec(bloodos.handles.HErr.NoSlot)
+    }
+    t.procs[pi].resolves.push(Resolve { name: name, ip: 0, done: false })
+    ec(bloodos.handles.HErr.WouldBlock)
+}
+
+/// `net_connect(ip, port, wait_ms)`: the socket's id at once - the connection
+/// itself is on its way, and `net_state` says where it stands.
+priv fn connect_at(mut t: NetSys, pi: u64, ip: u32, port: u16) -> i64 {
+    if t.total_sockets >= MAX_TOTAL_SOCKETS {
+        return ec(bloodos.handles.HErr.NoSlot)
+    }
+    let si = match free_slot(t, pi) { .Some(i) => i, .None => return ec(bloodos.handles.HErr.NoSlot) }
+    let gen = t.procs[pi].slots[si].gen
+    if gen >= MAX_GEN { return ec(bloodos.handles.HErr.NoSlot) }
+    t.procs[pi].slots[si].live = true
+    t.procs[pi].slots[si].gen = gen + 1
+    t.procs[pi].slots[si].ip = ip
+    t.procs[pi].slots[si].port = port
+    t.procs[pi].slots[si].phase = .Connecting
+    t.procs[pi].slots[si].rx.clear()
+    t.procs[pi].slots[si].tx.clear()
+    t.procs[pi].slots[si].told = false
+    t.procs[pi].slots[si].charged = charge_of(0, 0)
+    t.total_sockets += 1
+    t.total_bytes += t.procs[pi].slots[si].charged
+    ((gen + 1) << 4 | si).to_i64()
+}
+
+/// `net_send(id, buf_ptr, len)`: the bytes queued, short is normal; nothing at
+/// all means the queue is full or the socket is not open, and the process waits.
+priv fn send_at(mut t: NetSys, pi: u64, id: u64, got: [u8]) -> i64 {
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return ec(bloodos.handles.HErr.BadHandle) }
+    let phase = t.procs[pi].slots[si].phase
+    if phase != .Open {
+        if phase == .PeerClosed || phase == .Closed || phase == .Failed {
+            return ec(bloodos.handles.HErr.Broken)
+        }
+        return ec(bloodos.handles.HErr.WouldBlock)
+    }
+    let has = t.procs[pi].slots[si].tx.len()
+    let room = if has < MAX_SEND { MAX_SEND - has } else { 0 }
+    // the totals first: the bytes may not push the machine past its share
+    let room_t = if t.total_bytes < MAX_TOTAL_BYTES { MAX_TOTAL_BYTES - t.total_bytes } else { 0 }
+    let take = std.num.min(std.num.min(got.len(), room), room_t)
+    if take == 0 { return ec(bloodos.handles.HErr.WouldBlock) }
+    let before = t.procs[pi].slots[si].charged
+    let i = 0u64
+    while i < take { t.procs[pi].slots[si].tx.push(got[i]); i += 1 }
+    t.procs[pi].slots[si].charged = charge_of(t.procs[pi].slots[si].rx.len(), t.procs[pi].slots[si].tx.len())
+    t.total_bytes += t.procs[pi].slots[si].charged - before
+    take.to_i64()
+}
+
+/// `net_recv(id, buf_ptr, max)`: what the program would read, and the bytes
+/// themselves: EWOULDBLOCK when nothing has arrived yet, 0 when a peer that
+/// is gone has nothing left, and never a block, never a trap. Pure - the
+/// queues move only when the copy has succeeded, by `recv_done`.
+priv fn recv_at(t: NetSys, pi: u64, id: u64, max: u64) -> (i64, Vec<u8>) {
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return (ec(bloodos.handles.HErr.BadHandle), Vec.new()) }
+    let phase = t.procs[pi].slots[si].phase
+    if phase == .Closed || phase == .Failed { return (ec(bloodos.handles.HErr.Broken), Vec.new()) }
+    if t.procs[pi].slots[si].rx.len() == 0 {
+        if phase == .PeerClosed { return (0, Vec.new()) }
+        return (ec(bloodos.handles.HErr.WouldBlock), Vec.new())
+    }
+    if max == 0 { return (ec(bloodos.handles.HErr.BadAddr), Vec.new()) }
+    let n = t.procs[pi].slots[si].rx.len()
+    let take = std.num.min(max, n)
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < take { out.push(t.procs[pi].slots[si].rx[i]); i += 1 }
+    (take.to_i64(), out)
+}
+
+/// The bytes a recv took: the slot's receive buffer gives up what was copied
+/// and the accounts move with it; a peer gone with the buffer empty then reads
+/// as closed.
+priv fn recv_done(mut t: NetSys, pi: u64, id: u64, wrote: u64) -> () {
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return }
+    let n = t.procs[pi].slots[si].rx.len()
+    let cut = if wrote < n { wrote } else { n }
+    let before = t.procs[pi].slots[si].charged
+    t.procs[pi].slots[si].rx = t.procs[pi].slots[si].rx.slice(cut, n)
+    t.procs[pi].slots[si].charged = charge_of(t.procs[pi].slots[si].rx.len(), t.procs[pi].slots[si].tx.len())
+    t.total_bytes -= before - t.procs[pi].slots[si].charged
+    if t.procs[pi].slots[si].rx.len() == 0 && t.procs[pi].slots[si].phase == .PeerClosed {
+        t.procs[pi].slots[si].phase = .Closed
+    }
+}
+
+/// `net_state(id)`: where the socket stands - the caller's five numbers. Asking
+/// is also how the program takes notice: the wake stands cleared.
+priv fn state_at(mut t: NetSys, pi: u64, id: u64) -> i64 {
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return ec(bloodos.handles.HErr.BadHandle) }
+    t.procs[pi].slots[si].told = false
+    phase_code(t.procs[pi].slots[si].phase).to_i64()
+}
+
+/// `net_close(id)`: the socket is spent, its generation moves up, and the bytes
+/// go back to the accounts. An id that names no live slot is refused; one that
+/// named a spent socket was refused the moment it was spent.
+priv fn close_at(mut t: NetSys, pi: u64, id: u64) -> i64 {
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return ec(bloodos.handles.HErr.BadHandle) }
+    t.total_sockets -= 1
+    t.total_bytes -= t.procs[pi].slots[si].charged
+    t.procs[pi].slots[si].live = false
+    t.procs[pi].slots[si].rx.clear()
+    t.procs[pi].slots[si].tx.clear()
+    t.procs[pi].slots[si].phase = .Closed
+    t.procs[pi].slots[si].told = false
+    t.procs[pi].slots[si].charged = 0
+    0
+}
+
+/// `net_random(buf_ptr, len)`: bytes from the stream, cut at what one call may
+/// carry. The CPU's RDRAND, when the kernel has it, seeds the stream; the
+/// stand-in here is the stream itself.
+priv fn random_at(mut t: NetSys, len: u64) -> (i64, Vec<u8>) {
+    if len == 0 { return (0, Vec.new()) }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < len {
+        // one xorshift step per byte: enough for ids and tokens, and the
+        // kernel may feed the stream with what the CPU's RDRAND gave
+        t.rng ^= t.rng << 13
+        t.rng ^= t.rng >> 7
+        t.rng ^= t.rng << 17
+        out.push(t.rng.to_u8())
+        i += 1
+    }
+    (len.to_i64(), out)
+}
+
+// ---- what the pump reads ----------------------------------------------------------
+
+/// The pids the kernel has registered, oldest first.
+pub fn pids(t: NetSys) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for p in t.procs { out.push(p.pid) }
+    out
+}
+
+/// The live sockets of a process, as (id, ip, port, phase code): what the pump
+/// drives over the stack.
+pub fn live_slots(t: NetSys, pid: u64) -> Vec<(u64, u32, u16, u64)> {
+    let out: Vec<(u64, u32, u16, u64)> = Vec.new()
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return out }
+    let k = 0u64
+    while k < t.procs[pi].slots.len() {
+        if t.procs[pi].slots[k].live {
+            let id = (t.procs[pi].slots[k].gen << 4) | k
+            out.push((id, t.procs[pi].slots[k].ip, t.procs[pi].slots[k].port, phase_code(t.procs[pi].slots[k].phase)))
+        }
+        k += 1
+    }
+    out
+}
+
+/// Where a socket stands, by its id; -1 when no live slot answers to it.
+pub fn phase_of(t: NetSys, pid: u64, id: u64) -> i64 {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return -1 }
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return -1 }
+    phase_code(t.procs[pi].slots[si].phase).to_i64()
+}
+
+/// True when a live slot still answers to this id.
+pub fn slot_alive(t: NetSys, pid: u64, id: u64) -> bool {
+    match proc_idx(t, pid) {
+        .None => false
+        .Some(pi) => match slot_of(t, pi, id) { .None => false, .Some(_) => true }
+    }
+}
+
+/// The names a process waits over that have no answer yet.
+pub fn waiting_names(t: NetSys, pid: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return out }
+    let k = 0u64
+    while k < t.procs[pi].resolves.len() {
+        if !t.procs[pi].resolves[k].done { out.push(t.procs[pi].resolves[k].name.clone()) }
+        k += 1
+    }
+    out
+}
+
+/// The bytes a slot has queued to send, at most `max` of them: they leave the
+/// queue and the accounts move with them, so the pump can hand them to the
+/// stack and nothing counts them twice.
+pub fn take_tx(mut t: NetSys, pid: u64, id: u64, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return out }
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return out }
+    let n = t.procs[pi].slots[si].tx.len()
+    let take = if max < n { max } else { n }
+    if take == 0 { return out }
+    let before = t.procs[pi].slots[si].charged
+    let i = 0u64
+    while i < take { out.push(t.procs[pi].slots[si].tx[i]); i += 1 }
+    t.procs[pi].slots[si].tx = t.procs[pi].slots[si].tx.slice(take, n)
+    t.procs[pi].slots[si].charged = charge_of(t.procs[pi].slots[si].rx.len(), t.procs[pi].slots[si].tx.len())
+    t.total_bytes -= before - t.procs[pi].slots[si].charged
+    out
+}
+
+// ---- what iso's kernel reports ----------------------------------------------------
+
+/// Bytes that arrived on a socket: they stand in the slot's receive buffer up
+/// to its share, and the answer is how many took - the rest waits for the
+/// process to read and the kernel to send again.
+pub fn net_deliver(mut t: NetSys, pid: u64, id: u64, data: [u8]) -> u64 {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return 0 }
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return 0 }
+    if t.procs[pi].slots[si].phase == .Closed || t.procs[pi].slots[si].phase == .Failed { return 0 }
+    let has = t.procs[pi].slots[si].rx.len()
+    let room = if has < MAX_BUFFER { MAX_BUFFER - has } else { 0 }
+    let room_t = if t.total_bytes < MAX_TOTAL_BYTES { MAX_TOTAL_BYTES - t.total_bytes } else { 0 }
+    let take = std.num.min(std.num.min(data.len(), room), room_t)
+    if take == 0 { return 0 }
+    let before = t.procs[pi].slots[si].charged
+    let i = 0u64
+    while i < take { t.procs[pi].slots[si].rx.push(data[i]); i += 1 }
+    t.procs[pi].slots[si].charged = charge_of(t.procs[pi].slots[si].rx.len(), t.procs[pi].slots[si].tx.len())
+    t.total_bytes += t.procs[pi].slots[si].charged - before
+    t.procs[pi].slots[si].told = true
+    take
+}
+
+/// Where the stack moved a socket: the caller's numbers (0 connecting, 1 open,
+/// 2 peer closed, 4 failed). A move the program has not been told about wakes
+/// it, so `net_ready` says so.
+pub fn net_note(mut t: NetSys, pid: u64, id: u64, what: u64) -> () {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return }
+    let si = match slot_of(t, pi, id) { .Some(i) => i, .None => return }
+    if what == 0 { t.procs[pi].slots[si].phase = .Connecting }
+    if what == 1 { t.procs[pi].slots[si].phase = .Open }
+    if what == 2 { t.procs[pi].slots[si].phase = .PeerClosed }
+    if what == 4 { t.procs[pi].slots[si].phase = .Failed }
+    t.procs[pi].slots[si].told = true
+}
+
+/// The DNS answer for a name a process waited over: the resolve stands done,
+/// and `net_lookup` of that name answers the address from then on.
+pub fn net_resolved(mut t: NetSys, pid: u64, name: str, ip: u32) -> () {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return }
+    let k = 0u64
+    while k < t.procs[pi].resolves.len() {
+        if t.procs[pi].resolves[k].name == name {
+            t.procs[pi].resolves[k].ip = ip
+            t.procs[pi].resolves[k].done = true
+            return
+        }
+        k += 1
+    }
+}
+
+/// When a process has something to do: the low bits are the slots with bytes
+/// to read, and a slot's bit above them stands once for something it has not
+/// been told about yet. iso's kernel wakes a sleeper when this is not zero.
+pub fn net_ready(t: NetSys, pid: u64) -> u64 {
+    let pi = match proc_idx(t, pid) { .Some(i) => i, .None => return 0 }
+    let mask = 0u64
+    let k = 0u64
+    while k < MAX_SOCKETS && k < t.procs[pi].slots.len() {
+        if t.procs[pi].slots[k].live && t.procs[pi].slots[k].rx.len() > 0 { mask |= 1 << k }
+        if t.procs[pi].slots[k].live && t.procs[pi].slots[k].told { mask |= 1 << (WAKE_TOLD + k) }
+        k += 1
+    }
+    mask
+}
+
+// ---- the small checks ----------------------------------------------------------------
+
+/// A name a lookup may carry: no NUL, no control, no space, at most NAME_MAX.
+priv fn valid_name(b: [u8]) -> Result<str, bloodos.handles.HErr> {
+    if b.len() == 0 { return .Err(bloodos.handles.HErr.BadName) }
+    if b.len() > NAME_MAX { return .Err(bloodos.handles.HErr.BadName) }
+    let s = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 33 || c > 126 { return .Err(bloodos.handles.HErr.BadName) }
+        s.push_byte(c)
+        i += 1
+    }
+    let x: str = try { s.to_str()? } catch { _ => return .Err(bloodos.handles.HErr.BadText) }
+    .Ok(x)
+}
+
+/// The first free slot of process index `pi`, if the table has one.
+priv fn free_slot(t: NetSys, pi: u64) -> Option<u64> {
+    let i = 0u64
+    while i < t.procs[pi].slots.len() {
+        if !t.procs[pi].slots[i].live { return .Some(i) }
+        i += 1
+    }
+    .None
+}

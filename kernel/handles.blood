@@ -63,8 +63,6 @@ pub fn code(e: HErr) -> u64 {
 
 /// Slots per kind, except sockets, which are capped lower (SOCK_SLOTS).
 pub const SLOTS: u64 = 64
-/// Sockets a process may hold at once.
-pub const SOCK_SLOTS: u64 = 16
 /// Processes the kernel tracks at once.
 pub const MAX_PROCS: u64 = 256
 /// The longest path or name a program may pass.
@@ -73,13 +71,8 @@ pub const PATH_MAX: u64 = 4096
 pub const SLOT_COST: u64 = 128
 /// The pipe capacity, in bytes.
 pub const PIPE_CAP: u64 = 65536
-/// The buffers a socket may hold for its process, in bytes, send and receive alike.
-pub const SOCK_CAP: u64 = 262144
 /// The clipboard holds this much text.
 pub const CLIP_MAX: u64 = 1048576
-/// Names waiting for their DNS answer at once; more than this and a new socket
-/// is refused, so the queue never grows past a scan's reach.
-pub const DNS_MAX: u64 = 64
 /// The heap snapshot before the kernel refreshes it: treat as unlimited.
 pub const DEFAULT_HEAP: u64 = 1 << 40
 /// A slot's generation may not pass this: an older handle then stays invalid forever.
@@ -87,7 +80,6 @@ pub const MAX_GEN: u64 = 0x00FF_FFFF_FFFF_FFFF
 
 pub const KIND_FILE: u64 = 0
 pub const KIND_DIR: u64 = 1
-pub const KIND_SOCK: u64 = 2
 pub const KIND_PIPE: u64 = 3
 
 /// How a handle number is packed: slot in the low six bits, kind in the next two,
@@ -103,27 +95,11 @@ pub fn hgen(h: u64) -> u64 { h >> 8 }
 @derive(Copy, Eq, Show)
 pub enum OpenMode { Read, Write, Create, Append }
 
-@derive(Copy, Eq, Show)
 pub enum SockPhase { Lookup, Resolved, Connecting, Open, PeerClosed, Closed, Failed }
 
 /// One slot of the files or dirs table.
 struct FileSlot { live: bool = false, gen: u64 = 0, path: str = "", mode: OpenMode = .Read, pos: u64 = 0 }
 
-/// One slot of the sockets table.
-struct SockSlot {
-    live: bool = false
-    gen: u64 = 0
-    name: str = ""
-    ip: u32 = 0
-    port: u16 = 0
-    phase: SockPhase = .Lookup
-    /// The connection id in the network stack; 0 while there is no connection.
-    conn: u64 = 0
-    /// Received bytes the program has not read yet.
-    recv_buf: Vec<u8> = Vec.new()
-    /// What this slot counts as right now, for the process's memory account.
-    charged: u64 = 0
-}
 
 /// One slot of the pipes table: which pipe, and which end.
 struct PipeSlot { live: bool = false, gen: u64 = 0, pipe: u64 = 0, end: u64 = 0 }
@@ -135,10 +111,7 @@ struct Grant { prefix: str = "", write: bool = false }
 struct Pipe { id: u64 = 0, buf: Vec<u8> = Vec.new(), readers: u64 = 0, writers: u64 = 0, live: bool = false }
 
 /// A process waiting on a handle: want 0 to read, 1 to write.
-struct Waiter { pid: u64 = 0, hnd: u64 = 0, want: u64 = 0 }
-
-/// A name waiting for its DNS answer, oldest first.
-struct DnsWait { pid: u64 = 0, hnd: u64 = 0, name: str = "" }
+pub struct Waiter { pub pid: u64 = 0, pub hnd: u64 = 0, pub want: u64 = 0 }
 
 /// What stat answers.
 pub struct Stat { pub dir: bool = false, pub size: u64 = 0 }
@@ -155,7 +128,6 @@ struct Proc {
     used: u64 = 0
     files: Vec<FileSlot> = Vec.new()
     dirs: Vec<FileSlot> = Vec.new()
-    socks: Vec<SockSlot> = Vec.new()
     pipes: Vec<PipeSlot> = Vec.new()
 }
 
@@ -166,7 +138,6 @@ pub struct Handles {
     pipes: Vec<Pipe>
     clip: str = ""
     waits: Vec<Waiter>
-    dns_q: Vec<DnsWait>
     dns_busy: bool = false
     /// The heap snapshot `set_heap` keeps; `room` is what may still be taken.
     free: u64 = DEFAULT_HEAP
@@ -181,8 +152,7 @@ pub fn Handles.new() -> Handles {
     let procs: Vec<Proc> = Vec.new()
     let pipes: Vec<Pipe> = Vec.new()
     let waits: Vec<Waiter> = Vec.new()
-    let dns_q: Vec<DnsWait> = Vec.new()
-    Handles { procs: procs, pipes: pipes, waits: waits, dns_q: dns_q }
+    Handles { procs: procs, pipes: pipes, waits: waits }
 }
 
 /// The index of the process with this pid, if any.
@@ -203,13 +173,11 @@ pub fn spawn(mut h: Handles) -> Result<u64, HErr> {
     grants.push(Grant { prefix: "/", write: false })
     let files: Vec<FileSlot> = Vec.new()
     let dirs: Vec<FileSlot> = Vec.new()
-    let socks: Vec<SockSlot> = Vec.new()
     let pipes: Vec<PipeSlot> = Vec.new()
     for _ in 0..SLOTS { files.push(FileSlot {}) }
     for _ in 0..SLOTS { dirs.push(FileSlot {}) }
-    for _ in 0..SOCK_SLOTS { socks.push(SockSlot {}) }
     for _ in 0..SLOTS { pipes.push(PipeSlot {}) }
-    h.procs.push(Proc { pid: pid, cwd: "/", grants: grants, used: 0, files: files, dirs: dirs, socks: socks, pipes: pipes })
+    h.procs.push(Proc { pid: pid, cwd: "/", grants: grants, used: 0, files: files, dirs: dirs, pipes: pipes })
     .Ok(pid)
 }
 
@@ -232,8 +200,22 @@ pub fn permitted(h: Handles, pid: u64, path: [u8], write: bool) -> bool {
     allowed(h.procs[pi].grants, full, write)
 }
 
-/// True when one of the grants covers `path` for this access.
+/// programs and its settings. Reading them is fine; that is what they are for.
+pub const NEVER_WRITE: [str; 2] = ["/bin", "/settings.txt"]
+
+/// True when no grant may ever cover `path` for writing.
+pub fn forbidden(path: str) -> bool {
+    for p in NEVER_WRITE {
+        if prefix_match(p, path) { return true }
+        if path == p { return true }
+    }
+    false
+}
+
+/// True when one of the grants covers `path` for this access. The paths the
+/// kernel keeps to itself are never writable, grant or no grant.
 fn allowed(grants: Vec<Grant>, path: str, write: bool) -> bool {
+    if write && forbidden(path) { return false }
     for g in grants {
         if write && !g.write { continue }
         if prefix_match(g.prefix, path) { return true }
@@ -241,20 +223,24 @@ fn allowed(grants: Vec<Grant>, path: str, write: bool) -> bool {
     false
 }
 
+/// The grants of a program the shell starts: it may read everything, and write
+/// under `home`, `tmp` and the folder the shell stands in. The paths the kernel
+/// keeps to itself stay out whatever the shell asks for.
+pub fn shell_grants(mut h: Handles, pid: u64, cwd: str) -> () {
+    let i: u64 = 0
+    while i < 3 {
+        let p = if i == 0 { "/home" } else { if i == 1 { "/tmp" } else { cwd } }
+        if p.len() > 0 && !forbidden(p) {
+            match grant(mut h, pid, std.bytes.of_str(p), true) { .Ok(_) => {}, .Err(_) => {} }
+        }
+        i += 1
+    }
+}
+
 /// Ends a process: every handle it held is closed and every byte it counted for
 /// goes back. The network connections of its sockets are forgotten with it.
 pub fn kill(mut h: Handles, mut n: bloodos.net.Net, pid: u64) -> Result<(), HErr> {
     let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return .Err(.NoEnt) }
-    // sockets first: their connections go with the process
-    let sc = h.procs[pi].socks.len()
-    for i in 0..sc {
-        if h.procs[pi].socks[i].live && h.procs[pi].socks[i].conn != 0 {
-            n.forget(h.procs[pi].socks[i].conn)
-        }
-        if h.procs[pi].socks[i].live {
-            h.procs[pi].used -= h.procs[pi].socks[i].charged
-        }
-    }
     let fc = h.procs[pi].files.len()
     for i in 0..fc {
         if h.procs[pi].files[i].live { h.procs[pi].used -= SLOT_COST + h.procs[pi].files[i].path.len() }
@@ -330,12 +316,6 @@ fn find(h: Handles, pid: u64, hnd: u64) -> Option<(u64, u64)> {
         if slot >= h.procs[pi].dirs.len() { return .None }
         if !h.procs[pi].dirs[slot].live { return .None }
         if h.procs[pi].dirs[slot].gen != gen { return .None }
-        return .Some((pi, slot))
-    }
-    if kind == KIND_SOCK {
-        if slot >= h.procs[pi].socks.len() { return .None }
-        if !h.procs[pi].socks[slot].live { return .None }
-        if h.procs[pi].socks[slot].gen != gen { return .None }
         return .Some((pi, slot))
     }
     if slot >= h.procs[pi].pipes.len() { return .None }
@@ -430,13 +410,6 @@ pub fn close(mut h: Handles, mut n: bloodos.net.Net, now: u64, pid: u64, hnd: u6
         } else {
             h.procs[pi].dirs[si].live = false
         }
-        return .Ok(())
-    }
-    if kind == KIND_SOCK {
-        h.procs[pi].used -= h.procs[pi].socks[si].charged
-        h.procs[pi].socks[si].charged = 0
-        h.procs[pi].socks[si].live = false
-        h.procs[pi].socks[si].recv_buf.clear()
         return .Ok(())
     }
     pipe_drop(mut h, pi, si)
@@ -650,173 +623,12 @@ pub fn stat(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, path: [u8]) -> Resul
     }
 }
 
-// ---- sockets -----------------------------------------------------------------
-
-/// The (process, slot) of a live socket handle, with its name and buffers.
-fn sock_slot(h: Handles, pid: u64, hnd: u64) -> Result<(u64, u64), HErr> {
-    let f = match find(h, pid, hnd) { .Some(t) => t, .None => return .Err(.BadHandle) }
-    if hkind(hnd) != KIND_SOCK { return .Err(.BadHandle) }
-    .Ok((f.0, f.1))
-}
-
-/// What the slot counts for right now: its name plus the bytes it holds.
-fn sock_charge(h: Handles, pi: u64, si: u64) -> u64 {
-    SLOT_COST + h.procs[pi].socks[si].name.len() + h.procs[pi].socks[si].recv_buf.len()
-}
-
-/// Opens a socket handle for the process and starts looking up `name`: a dotted
-/// quad resolves at once, anything else waits in the DNS queue and the tick
-/// drives it. At most SOCK_SLOTS of them for each process.
-pub fn sock_open(mut h: Handles, pid: u64, name: [u8]) -> Result<u64, HErr> {
-    let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return .Err(.NoEnt) }
-    if name.len() > 253 { return .Err(.BadName) }
-    // the queue is capped before a slot is taken, so a full one refuses cleanly
-    if h.dns_q.len() >= DNS_MAX { return .Err(.NoSlot) }
-    let label = match valid_path(name) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    // find a free slot; the table is SOCK_SLOTS deep
-    let sc = h.procs[pi].socks.len()
-    let i: u64 = 0
-    let si: u64 = 0
-    let have: bool = false
-    while i < sc {
-        if !h.procs[pi].socks[i].live { si = i; have = true; break }
-        i += 1
-    }
-    if !have { return .Err(.NoSlot) }
-    let cost = SLOT_COST + label.len()
-    if cost > bloodos.mem.room_of(h.free, h.maxblk) { return .Err(.NoMem) }
-    let gen = h.procs[pi].socks[si].gen
-    if gen >= MAX_GEN { return .Err(.NoSlot) }
-    let ng = gen + 1
-    h.procs[pi].socks[si].live = true
-    h.procs[pi].socks[si].gen = ng
-    h.procs[pi].socks[si].name = label.clone()
-    h.procs[pi].socks[si].ip = 0
-    h.procs[pi].socks[si].port = 0
-    h.procs[pi].socks[si].phase = .Lookup
-    h.procs[pi].socks[si].conn = 0
-    h.procs[pi].socks[si].recv_buf.clear()
-    h.procs[pi].socks[si].charged = cost
-    h.procs[pi].used += cost
-    // start the lookup: the queue is drained by the tick, one at a time
-    let k: u64 = 0
-    while k < h.dns_q.len() {
-        if h.dns_q[k].pid == pid && h.dns_q[k].hnd == encode(KIND_SOCK, si, ng) {
-            let _ = h.dns_q.try_remove(k)
-        } else { k += 1 }
-    }
-    h.dns_q.push(DnsWait { pid: pid, hnd: encode(KIND_SOCK, si, ng), name: label })
-    .Ok(encode(KIND_SOCK, si, ng))
-}
-
-/// Starts a connection from the socket to `ip:port`; the name must have resolved.
-/// The SYN goes out on the next tick, and the phase moves on as the peer answers.
-pub fn sock_connect(mut h: Handles, mut n: bloodos.net.Net, now: u64, pid: u64, hnd: u64, ip: u32, port: u16) -> Result<(), HErr> {
-    let t = match sock_slot(h, pid, hnd) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let pi = t.0
-    let si = t.1
-    if h.procs[pi].socks[si].phase != .Resolved { return .Err(.NotConn) }
-    if h.procs[pi].socks[si].conn != 0 { return .Err(.BadName) }
-    let id = n.connect(ip, port, now)
-    h.procs[pi].socks[si].conn = id
-    h.procs[pi].socks[si].ip = ip
-    h.procs[pi].socks[si].port = port
-    h.procs[pi].socks[si].phase = .Connecting
-    .Ok(())
-}
-
-/// Queues `data` on the socket. Never blocks: as much as fits in the slot's share
-/// of SOCK_CAP goes, and the answer is how much took; nothing at all means the
-/// buffer is full and the process must wait for a wake.
-pub fn sock_send(mut h: Handles, mut n: bloodos.net.Net, now: u64, pid: u64, hnd: u64, data: [u8]) -> Result<u64, HErr> {
-    let t = match sock_slot(h, pid, hnd) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let pi = t.0
-    let si = t.1
-    let phase = h.procs[pi].socks[si].phase
-    if phase == .Open {
-        // hand what the connection can take straight to the stack
-        let held = sock_charge(h, pi, si)
-        let room = if SOCK_CAP > held { SOCK_CAP - held } else { 0 }
-        let take = std.num.min(data.len(), room)
-        let chunk: Vec<u8> = Vec.new()
-        for i in 0..take { chunk.push(data[i]) }
-        if take > 0 { n.send(h.procs[pi].socks[si].conn, chunk.view_of(), now) }
-        return .Ok(take)
-    }
-    if phase == .PeerClosed || phase == .Closed || phase == .Failed { return .Err(.Broken) }
-    .Err(.WouldBlock)
-}
-
-/// Whatever the socket has received and the process has not read yet, up to `max`
-/// bytes; nothing at all answers WouldBlock, so the process can wait for a wake.
-pub fn sock_recv(mut h: Handles, mut n: bloodos.net.Net, pid: u64, hnd: u64, max: u64) -> Result<Vec<u8>, HErr> {
-    let t = match sock_slot(h, pid, hnd) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let pi = t.0
-    let si = t.1
-    let phase = h.procs[pi].socks[si].phase
-    if phase == .PeerClosed || phase == .Closed || phase == .Failed { return .Err(.Broken) }
-    let buf = h.procs[pi].socks[si].recv_buf.clone()
-    if buf.len() == 0 { return .Err(.WouldBlock) }
-    let take = std.num.min(max, buf.len())
-    let out: Vec<u8> = Vec.new()
-    for i in 0..take { out.push(buf[i]) }
-    let rest: Vec<u8> = Vec.new()
-    for i in take..buf.len() { rest.push(buf[i]) }
-    h.procs[pi].socks[si].recv_buf = rest
-    // the bytes left the process's account
-    let charged = sock_charge(h, pi, si)
-    let old = h.procs[pi].socks[si].charged
-    if old > charged { h.procs[pi].used -= old - charged }
-    h.procs[pi].socks[si].charged = charged
-    .Ok(out)
-}
-
-/// The phase of the socket: what the process asks to know before it reads or waits.
-pub fn sock_state(h: Handles, pid: u64, hnd: u64) -> Result<SockPhase, HErr> {
-    let t = match sock_slot(h, pid, hnd) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    .Ok(h.procs[t.0].socks[t.1].phase)
-}
-
-/// Closes the socket: the connection goes with it and every byte it held leaves
-/// the process's account.
-pub fn sock_close(mut h: Handles, mut n: bloodos.net.Net, now: u64, pid: u64, hnd: u64) -> Result<(), HErr> {
-    let t = match sock_slot(h, pid, hnd) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let pi = t.0
-    let si = t.1
-    let charged = h.procs[pi].socks[si].charged
-    if h.procs[pi].socks[si].conn != 0 {
-        n.forget(h.procs[pi].socks[si].conn)
-    }
-    h.procs[pi].used -= charged
-    h.procs[pi].socks[si].charged = 0
-    h.procs[pi].socks[si].live = false
-    h.procs[pi].socks[si].conn = 0
-    h.procs[pi].socks[si].recv_buf.clear()
-    // a queued lookup of this handle is spent
-    let q = h.dns_q.len()
-    let k: u64 = 0
-    while k < h.dns_q.len() {
-        if h.dns_q[k].hnd == hnd {
-            let _ = h.dns_q.try_remove(k)
-        } else { k += 1 }
-    }
-    .Ok(())
-}
-
-/// True when the handle has something to do now: bytes to read, or room to write.
-/// This is what the scheduler asks about a process on the wait list.
+/// True when a pipe end can do what its waiter wants: reading with bytes in
+/// the pipe or every writer gone; writing with room left and a reader there.
 pub fn ready(h: Handles, pid: u64, w: Waiter) -> bool {
     let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return false }
     let f = match find(h, pid, w.hnd) { .Some(t) => t, .None => return false }
     let si = f.1
-    if hkind(w.hnd) == KIND_SOCK {
-        let phase = h.procs[pi].socks[si].phase
-        if w.want == 0 {
-            return h.procs[pi].socks[si].recv_buf.len() > 0 || phase == .PeerClosed || phase == .Closed || phase == .Failed
-        }
-        let held = sock_charge(h, pi, si)
-        return held < SOCK_CAP && (phase == .Open || phase == .Resolved)
-    }
     if hkind(w.hnd) == KIND_PIPE { return pipe_ready(h, pi, si, w.want) }
     false
 }
@@ -933,6 +745,25 @@ fn pipe_drop(mut h: Handles, pi: u64, si: u64) {
 
 /// Writes `data` into the pipe at the handle's end, as much as fits: the answer
 /// is how much took, and a pipe with no reader left is Broken.
+/// The pipe a pipe handle belongs to, and every pipe a process holds an end
+/// of: the shell wakes readers with these when bytes or the end of input arrive.
+pub fn pipe_of(h: Handles, pid: u64, hnd: u64) -> Option<u64> {
+    let f = match find(h, pid, hnd) { .Some(t) => t, .None => return .None }
+    if hkind(hnd) != KIND_PIPE { return .None }
+    .Some(h.procs[f.0].pipes[f.1].pipe)
+}
+
+pub fn pipes_of(h: Handles, pid: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return out }
+    let k: u64 = 0
+    while k < h.procs[pi].pipes.len() {
+        if h.procs[pi].pipes[k].live { out.push(h.procs[pi].pipes[k].pipe) }
+        k += 1
+    }
+    out
+}
+
 pub fn pipe_write(mut h: Handles, pid: u64, hnd: u64, data: [u8]) -> Result<u64, HErr> {
     let f = match find(h, pid, hnd) { .Some(t) => t, .None => return .Err(.BadHandle) }
     if hkind(hnd) != KIND_PIPE { return .Err(.BadHandle) }
@@ -941,6 +772,8 @@ pub fn pipe_write(mut h: Handles, pid: u64, hnd: u64, data: [u8]) -> Result<u64,
     let pidx = match pipe_idx(h, ps.pipe) { .Some(i) => i, .None => return .Err(.Broken) }
     if h.pipes[pidx].readers == 0 { return .Err(.Broken) }
     let room = PIPE_CAP - h.pipes[pidx].buf.len()
+    // nothing left: the writer waits for room, it does not lose the bytes
+    if room == 0 { return .Err(.WouldBlock) }
     let take = std.num.min(data.len(), room)
     let i: u64 = 0
     while i < take {
@@ -951,8 +784,9 @@ pub fn pipe_write(mut h: Handles, pid: u64, hnd: u64, data: [u8]) -> Result<u64,
 }
 
 /// Reads up to `max` bytes from the pipe at the handle's end. An empty pipe with
-/// every writer gone is Broken; an empty pipe with a writer left answers
-/// WouldBlock, so the process waits for a wake.
+/// every writer gone is the end of the input and answers no bytes at all, so a
+/// reader that never waited learns its input is over; an empty pipe with a writer
+/// left answers WouldBlock, so the process waits for a wake.
 pub fn pipe_read(mut h: Handles, pid: u64, hnd: u64, max: u64) -> Result<Vec<u8>, HErr> {
     let f = match find(h, pid, hnd) { .Some(t) => t, .None => return .Err(.BadHandle) }
     if hkind(hnd) != KIND_PIPE { return .Err(.BadHandle) }
@@ -960,7 +794,7 @@ pub fn pipe_read(mut h: Handles, pid: u64, hnd: u64, max: u64) -> Result<Vec<u8>
     if ps.end != 0 { return .Err(.BadHandle) }
     let pidx = match pipe_idx(h, ps.pipe) { .Some(i) => i, .None => return .Err(.Broken) }
     if h.pipes[pidx].buf.len() == 0 {
-        if h.pipes[pidx].writers == 0 { return .Err(.Broken) }
+        if h.pipes[pidx].writers == 0 { return .Ok(Vec.new()) }
         return .Err(.WouldBlock)
     }
     let take = std.num.min(max, h.pipes[pidx].buf.len())
@@ -987,6 +821,22 @@ pub fn stdio(mut h: Handles, child: u64, parent: u64) -> Result<Stdio, HErr> {
     let parent_feed = match pipe_attach(mut h, parent, in_pipe, 1) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let parent_drain = match pipe_attach(mut h, parent, out_pipe, 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
     .Ok(Stdio { child_in: child_in, child_out: child_out, parent_feed: parent_feed, parent_drain: parent_drain })
+}
+
+/// Closes one end of a pipe: the shell does this with the ends it feeds and
+/// drains, so the programs on the other side see the end of their input or
+/// output. The pipe itself goes when its last end goes.
+pub fn pipe_release(mut h: Handles, pid: u64, hnd: u64) {
+    let f = match find(h, pid, hnd) { .Some(t) => t, .None => return }
+    if hkind(hnd) != KIND_PIPE { return }
+    pipe_drop(mut h, f.0, f.1)
+}
+
+/// How many ends of a pipe are still open, as (readers, writers). The shell asks
+/// this to know whether a pipeline has left a pipe behind.
+pub fn pipe_ends(h: Handles, pipe_id: u64) -> (u64, u64) {
+    let pidx = match pipe_idx(h, pipe_id) { .Some(i) => i, .None => return (0, 0) }
+    (h.pipes[pidx].readers, h.pipes[pidx].writers)
 }
 
 // ---- the clipboard -------------------------------------------------------------
@@ -1017,77 +867,3 @@ pub fn clip_empty(h: Handles) -> bool { h.clip.len() == 0 }
 
 // ---- the tick ------------------------------------------------------------------
 
-/// One turn of the kernel's socket work: drains the DNS queue one lookup at a
-/// time, moves whatever the connections received into the slots' buffers within
-/// each slot's share of SOCK_CAP, and moves the connection states on. Never
-/// blocks: everything answers now, and the wait list tells the scheduler who has
-/// something to do.
-pub fn sock_tick(mut h: Handles, mut n: bloodos.net.Net, now: u64) {
-    // one DNS lookup at a time, the way the stack keeps it
-    if !h.dns_busy && h.dns_q.len() > 0 {
-        let w = h.dns_q[0].clone()
-        n.lookup(w.name, now)
-        h.dns_busy = true
-    }
-    if h.dns_busy {
-        let res = n.lookup_result()
-        if res is .Some(inner) {
-            let w = h.dns_q[0].clone()
-            let _ = h.dns_q.try_remove(0)
-            h.dns_busy = false
-            if proc_idx(h, w.pid) is .Some(pi) {
-                if find(h, w.pid, w.hnd) is .Some(f) {
-                    let si = f.1
-                    if h.procs[pi].socks[si].phase == .Lookup {
-                        if inner is .Ok(ip) {
-                            h.procs[pi].socks[si].ip = ip
-                            h.procs[pi].socks[si].phase = .Resolved
-                        } else {
-                            h.procs[pi].socks[si].phase = .Failed
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // every live socket: received bytes in, states on
-    let np = h.procs.len()
-    let pi: u64 = 0
-    while pi < np {
-        let sc = h.procs[pi].socks.len()
-        let si: u64 = 0
-        while si < sc {
-            let s: SockSlot = h.procs[pi].socks[si].clone()
-            if s.live && s.conn != 0 {
-                let st = n.state(s.conn)
-                match st {
-                    .Open => { if s.phase == .Connecting { h.procs[pi].socks[si].phase = .Open } },
-                    .PeerClosed => h.procs[pi].socks[si].phase = .PeerClosed,
-                    .Closed => h.procs[pi].socks[si].phase = .Closed,
-                    .Failed => h.procs[pi].socks[si].phase = .Failed,
-                    .Connecting => (),
-                }
-                let phase = h.procs[pi].socks[si].phase
-                if phase == .Open || phase == .PeerClosed {
-                    let got = n.recv(s.conn)
-                    if got.len() > 0 {
-                        let held = sock_charge(h, pi, si)
-                        let room = if SOCK_CAP > held { SOCK_CAP - held } else { 0 }
-                        let take = std.num.min(got.len(), room)
-                        let old = h.procs[pi].socks[si].charged
-                        let i: u64 = 0
-                        while i < take {
-                            h.procs[pi].socks[si].recv_buf.push(got[i])
-                            i += 1
-                        }
-                        let charged = sock_charge(h, pi, si)
-                        h.procs[pi].used += charged - old
-                        h.procs[pi].socks[si].charged = charged
-                    }
-                }
-            }
-            si += 1
-        }
-        pi += 1
-    }
-}

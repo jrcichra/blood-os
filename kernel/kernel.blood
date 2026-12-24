@@ -35,6 +35,10 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         .Foreign => "foreign disk; files are memory only",
     }
     match loaded { .Some(f) => { sys.files = f }, .None => {} }
+    // a disk saved before /home was part of the machine does not carry it
+    if !sys.files.exists("/home") { let _ = try { sys.files.mkdir("/home")? } catch { _ => () } }
+    // the grants name /tmp as a folder a program may write in; it stands too
+    if !sys.files.exists("/tmp") { let _ = try { sys.files.mkdir("/tmp")? } catch { _ => () } }
     // the cookies a previous life kept, if the file is whole enough
     sys.online.load_cookies(sys.files)
     sys.screen.color(.LightGreen, "$note\n")
@@ -52,12 +56,22 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         // the programs turn together
         let turn0 = bloodos.hw.Hw.tsc()
         bloodos.proc.schedule(mut sys, 1)
+        bloodos.netprog.pump(mut sys)
+        // the foreground that gave the machine back can still be interrupted
+        if sys.fg_pid != 0 && sys.ctrl_c() {
+            match bloodos.proc.find(sys.procs, sys.fg_pid) {
+                .Some(i) => { sys.reap(i); bloodos.proc.remove_dead(mut sys.procs) },
+                .None => {},
+            }
+            sys.screen.println("interrupted")
+            sys.fg_pid = 0
+        }
         if bloodos.proc.busy(sys.procs) {
             // Programs want slices: turn for them, and take any line the user
             // completes meanwhile. The prompt waits for a quiet moment, so it
             // is not spammed while they turn.
             sys.busy_passes += 1
-            match sys.poll_line() { .Some(l) => sys.run(l), .None => {} }
+            match sys.drain_line() { .Some(l) => sys.run(l), .None => {} }
             let turn1 = bloodos.hw.Hw.tsc()
             let spent = if turn1 > turn0 { turn1 - turn0 } else { 0 }
             sys.busy_turn = if sys.busy_turn == 0 { spent } else { (sys.busy_turn * 9 + spent) / 10 }

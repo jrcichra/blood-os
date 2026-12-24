@@ -5,6 +5,19 @@ pub struct System {
     screen: bloodos.screen.Screen
     keys: bloodos.keyboard.Keyboard
     files: bloodos.fs.Fs
+    /// Files, pipes, sockets and the clipboard for the programs, by handle.
+    handles: bloodos.handles.Handles = bloodos.handles.Handles.new()
+    /// The programs' network: one table of sockets over every process.
+    net: bloodos.netsys.NetSys = bloodos.netsys.NetSys.new()
+    /// The pump that moves the card once a turn.
+    netpump: bloodos.netprog.Pump = bloodos.netprog.Pump.new()
+    /// The shell's own place in the handles world: it feeds and drains pipelines.
+    shid: u64 = 0
+    /// The key path on the machine clock: when the first key of a line was
+    /// taken, when the line was answered, and the lag between them, so where
+    /// a slow answer goes can be read out of ps instead of guessed.
+    k_in_t: u64 = 0
+    k_out_t: u64 = 0
     online: bloodos.online.Online = bloodos.online.Online.new()
     cwd: str = "/"
     /// Earlier command lines, oldest first.
@@ -35,6 +48,11 @@ pub struct System {
     busy_passes: u64 = 0
     fg_pid: u64 = 0
     turn: u64 = 0
+    /// The windows of the programs: an empty table (max_w 0) until the
+    /// desktop or the windemo batch fills it, and the text the programs share
+    /// through the clipboard.
+    wins: bloodos.progwin.Table = bloodos.progwin.Table.new(0, 0)
+    wins_clip: str = ""
     /// The desktop's settings, loaded from the file system when the desktop
     /// starts; a damaged file means defaults.
     settings: bloodos.settings.Settings = bloodos.settings.Settings.default()
@@ -69,6 +87,7 @@ const HELP: str = """
   format                                 take a foreign or damaged disk over
   chaos                                  heartbeat to serial, for the monkey test
   windemo                                the desktop with the built-in window demo
+  windemo N                              N programs with windows, one after another
   crash  reboot  off
 """
 
@@ -164,6 +183,7 @@ pub fn demo_files() -> bloodos.fs.Fs {
     try {
         f.write("/welcome.txt", WELCOME)?
         f.mkdir("/demo")?
+        f.mkdir("/home")?
         f.write("/demo/primes.bas", PRIMES)?
         f.write("/demo/unicode.html", UNICODE_PAGE)?
         // A short tone and a 3-second rising sweep as 8-bit mono 8 kHz WAVs,
@@ -307,6 +327,24 @@ pub fn System.poll_line(mut sys: System) -> Option<str> needs { bloodos.hw.Hw } 
     }
 }
 
+/// Takes every key that is already waiting, PS/2 and serial alike, so a line
+/// typed while programs turn lands in one turn and is answered at once.
+pub fn System.drain_line(mut sys: System) -> Option<str> needs { bloodos.hw.Hw } {
+    loop {
+        match sys.keys.poll() {
+            .Some(k) => {
+                if sys.in_line.len() == 0 { sys.k_in_t = bloodos.hw.Hw.ticks() }
+                if sys.step_key(k) is .Some(l) {
+                    sys.k_out_t = bloodos.hw.Hw.ticks()
+                    return .Some(l)
+                }
+            },
+            .None => { if sys.keys.quiet() { return .None } },
+        }
+    }
+    .None
+}
+
 /// Reads one line. Up and Down walk through `history`. While a program wants
 /// a slice the loop keeps turning; only when everything sleeps does the
 /// machine halt until the next key.
@@ -327,8 +365,10 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
                 continue
             },
         }
+        if sys.in_line.len() == 0 { sys.k_in_t = bloodos.hw.Hw.ticks() }
         let done = sys.step_key(next)
         if done is .Some(line) {
+            sys.k_out_t = bloodos.hw.Hw.ticks()
             sys.screen.print("\n")
             return line
         }
@@ -623,9 +663,104 @@ pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.U
     if sys.dirty && cmd != "sync" && cmd != "off" && cmd != "reboot" { let _ = sys.save_tree() }
 }
 
+/// `windemo`: the desktop with the built-in demo; `windemo N`: N programs with
+/// windows one after another inside the machine, each started, run until its
+/// window is up, ended, frames and all — with the memory before and after.
+pub fn System.windemo_cmd(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let n: Option<u64> = try { .Some(std.num.parse_u64(rest.trim())?) } catch { _ => .None }
+    match n {
+        .Some(k) if k > 0 => sys.windemo_batch(k),
+        _ => { sys.windemo = true; bloodos.desktop.desktop(mut sys) },
+    }
+}
+
+pub fn System.windemo_batch(mut sys: System, n: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
+    let heap0 = bloodos.hw.Hw.heap_free()
+    let pool0 = bloodos.frame.in_use(sys.procs.frames)
+    sys.screen.println("windemo: $n programs with windows, one after another")
+    sys.screen.println("windemo: before ${heap0 / 1024} KiB heap free, ${pool0} frames in use")
+    // the image, the load and the loop live in one scope: their blocks are
+    // given back before the after line is read, so the line says what the
+    // heap holds, not what the batch still holds in its own hands
+    let bad: u64 = 0
+    {
+    let image = match user_image("windemo") { .Some(b) => b, .None => { sys.screen.color(.LightRed, "windemo: no such program\n"); return } }
+    let load = try { bloodos.elf.load(image)? } catch { e => { sys.screen.color(.LightRed, "windemo: ${elf_why(e)}\n"); return } }
+    let i: u64 = 0
+    while i < n {
+        let pid = match bloodos.proc.start(mut sys.procs, "windemo", bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), ["windemo"], 8 << 20) {
+            .Some(p) => p,
+            .None => { sys.screen.color(.LightRed, "windemo: not enough memory at $i\n"); bad += 1; i += 1; continue },
+        }
+        // Run until the window is up: one slice at a time, a syscall answered,
+        // a fault counted, the sleep of win_event the end of its turn.
+        let guard: u64 = 0
+        let done = false
+        while !done && guard < 400 {
+            guard += 1
+            match bloodos.proc.find(sys.procs, pid) {
+                .None => done = true,
+                .Some(j) => {
+                    let p = bloodos.proc.get(sys.procs, j)
+                    if !bloodos.proc.alive(p) || bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) {
+                        done = true
+                    } else {
+                        match bloodos.proc.run_slice(p, 1) {
+                            .Exit => done = true,
+                            .Fault => { bad += 1; done = true },
+                            .Syscall => bloodos.sys.dispatch(mut sys, pid),
+                            .Tick => {},
+                        }
+                    }
+                },
+            }
+        }
+        // The end of the program: its frames back, its window closed.
+        bloodos.winsys.end_process(mut sys, pid)
+        i += 1
+    }
+    }
+    let heap1 = bloodos.hw.Hw.heap_free()
+    let pool1 = bloodos.frame.in_use(sys.procs.frames)
+    sys.screen.println("windemo: after ${heap1 / 1024} KiB heap free, ${pool1} frames in use")
+    if pool1 == pool0 && heap1 + 2048 >= heap0 {
+        sys.screen.println("windemo: memory flat, ${bad} bad")
+    } else {
+        sys.screen.color(.LightRed, "windemo: memory moved, ${bad} bad\n")
+    }
+}
+
+/// The image of a user program, as `run` finds it.
+pub fn user_image(name: str) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+    let at: u64 = 0
+    let len: u64 = 0
+    let found = false
+    let k = 0
+    while k < bloodos.hw.Hw.user_count() {
+        let np = bloodos.hw.Hw.user_name(k)
+        let m = std.ffi.MutPtr.from_raw<u8>(np)
+        let same = true
+        let i = 0
+        while i < name.len() {
+            if m.read_at(i) != name.byte(i) { same = false; break }
+            i += 1
+        }
+        if same && m.read_at(name.len()) == 0 { at = bloodos.hw.Hw.user_at(k); len = bloodos.hw.Hw.user_len(k); found = true; break }
+        k += 1
+    }
+    if !found { return .None }
+    let m = std.ffi.MutPtr.from_raw<u8>(at)
+    let bytes: Vec<u8> = Vec.new()
+    let i = 0
+    while i < len { bytes.push(m.read_at(i)); i += 1 }
+    .Some(bytes)
+}
+
 /// `run NAME [args...] [&]`: start a program of its own. In the background
 /// with `&`; in the foreground the shell waits for it, and Ctrl-C ends it.
 pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if rest.contains("|") || rest.contains("<") || rest.contains(">") { sys.run_pipeline(rest); return }
     let words = rest.split(" ")
     let toks: Vec<str> = Vec.new()
     let background = false
@@ -645,19 +780,74 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
         .Ok(b) => b,
         .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); return },
     }
+    // The window table belongs to the machine, not to the desktop: a program
+    // started from the shell before the desktop has one must still open.
+    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
     let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return } }
     let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
         .Some(p) => p,
         .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return },
     }
+    let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
+    let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
+    // the shell's grants: read everything, write under home, tmp and cwd
+    if hid != 0 { bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd) }
+    if hid != 0 {
+        match bloodos.proc.find(sys.procs, pid) {
+            .Some(i) => bloodos.proc.set_stdio(mut sys.procs, i, hid, 0, 0),
+            .None => {},
+        }
+    }
     if background { sys.screen.println("started $name, pid $pid"); return }
+    sys.run_fg(pid)
+}
+
+/// One end for every kind: exit, fault, kill, closed window or full memory
+/// all come here, and the program's handles, pipes, sockets and frames go
+/// back together, with its place on the wait lists.
+pub fn System.reap(mut sys: System, i: u64) -> () {
+    sys.forget_handles(i)
+    bloodos.proc.end(mut sys.procs, i)
+}
+
+/// The handles world forgets a program: its files, pipes and sockets go, and
+/// so do its ends of every pipe, so the other side sees the end of its input.
+pub fn System.forget_handles(mut sys: System, i: u64) {
+    let hid = bloodos.proc.hid_of(bloodos.proc.get(sys.procs, i))
+    if hid != 0 {
+        let pipes = bloodos.handles.pipes_of(sys.handles, hid)
+        let _ = bloodos.handles.kill(mut sys.handles, mut sys.online.net, hid)
+        let pid = bloodos.proc.pid_of(bloodos.proc.get(sys.procs, i))
+        let _ = bloodos.netsys.net_end(mut sys.net, pid)
+        // the ends went with it: readers of its pipes see the end of input
+        for id in pipes { bloodos.handsys.wake_readers(mut sys, id) }
+    }
+}
+
+/// The foreground of one program: its slices until it ends, Ctrl-C ends it,
+/// and the handles world forgets it when it does.
+pub fn System.run_fg(mut sys: System, pid: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     sys.fg_pid = pid
     let t0 = bloodos.hw.Hw.tsc()
     let first = true
     while true {
+        // a foreground program that waits gives its turn to the rest: the
+        // pipeline behind it cannot move while it holds the machine
+        let waiting = match bloodos.proc.find(sys.procs, pid) {
+            .Some(i) => bloodos.proc.waiting_on(bloodos.proc.get(sys.procs, i)),
+            .None => false,
+        }
+        // A program that waits gives the machine back: the main loop keeps
+        // turning, answers the keys and moves the card, and the schedule runs
+        // the waiter again when its wake comes or its deadline passes.
+        if waiting { return }
+        bloodos.netprog.pump(mut sys)
         if sys.ctrl_c() {
             match bloodos.proc.find(sys.procs, pid) {
-                .Some(i) => { bloodos.proc.end(mut sys.procs, i); bloodos.proc.remove_dead(mut sys.procs) },
+                .Some(i) => {
+                    sys.reap(i)
+                    bloodos.proc.remove_dead(mut sys.procs)
+                },
                 .None => {},
             }
             sys.screen.println("interrupted")
@@ -676,13 +866,13 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
                 match why {
                     .Exit => {
                         sys.screen.println("program $pid ended: code ${bloodos.hw.Hw.exit_code()}")
-                        bloodos.proc.end(mut sys.procs, i)
+                        sys.reap(i)
                         bloodos.proc.remove_dead(mut sys.procs)
                         break
                     },
                     .Fault => {
                         let (v, c, rip, addr) = bloodos.proc.fault_what()
-                        bloodos.proc.end(mut sys.procs, i)
+                        sys.reap(i)
                         bloodos.proc.remove_dead(mut sys.procs)
                         sys.screen.color(.LightRed,
                             "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)},\n")
@@ -697,6 +887,279 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
     sys.fg_pid = 0
 }
 
+/// `run A x | B | C [&]`: every stage a program of its own, the gaps pipes
+/// between them. A stage reads fd 0 and writes fd 1 by call; the last stage
+/// The pieces of `rest` split on `|`, each trimmed.
+priv fn pipe_split(rest: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let acc: Vec<u8> = Vec.new()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '|' {
+            let s = std.text.from_utf8_slice(acc) ?? ""
+            out.push(s.trim().clone())
+            acc = Vec.new()
+        } else {
+            acc.push(c)
+        }
+    }
+    let s = std.text.from_utf8_slice(acc) ?? ""
+    out.push(s.trim().clone())
+    out
+}
+
+/// A pipeline: `cat /a | upper | wc`, with `< file` feeding the first and
+/// `> file` taking the last. Every program gets its two ends of the handles
+/// world — the input first, so it is the handle 448, the output second, so
+/// 449 — and the shell feeds and drains the ends the programs do not hold.
+/// Ctrl-C ends the whole pipe.
+pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let segs = pipe_split(rest)
+    // the redirects: `<` on the first segment, `>` on the last
+    let feed_file: str = ""
+    let sink_file: str = ""
+    let clean: Vec<Vec<str>> = Vec.new()
+    let i: u64 = 0
+    while i < segs.len() {
+        let toks: Vec<str> = Vec.new()
+        let words = segs[i].split(" ")
+        let skip: bool = false
+        for w in words {
+            if skip { skip = false; continue }
+            if w == "<" && i == 0 { skip = true; continue }
+            if w == ">" && i == segs.len() - 1 { skip = true; continue }
+            if w.len() == 0 { continue }
+            toks.push(w.clone())
+        }
+        // the file after a mark
+        let at: u64 = 0
+        let ws2 = segs[i].split(" ")
+        while at < ws2.len() {
+            if (ws2[at] == "<" && i == 0 || ws2[at] == ">" && i == segs.len() - 1) && at + 1 < ws2.len() {
+                let f = ws2[at + 1].clone()
+                if ws2[at] == "<" { feed_file = f } else { sink_file = f }
+            }
+            at += 1
+        }
+        if toks.len() > 0 { clean.push(toks) }
+        i += 1
+    }
+    if clean.len() == 0 { sys.screen.println("run: which program?"); return }
+    // the shell's own place in the handles world
+    if sys.shid == 0 {
+        match bloodos.handles.spawn(mut sys.handles) {
+            .Ok(p) => sys.shid = p,
+            .Err(_) => { sys.screen.color(.LightRed, "run: no room for the handles world\n"); return },
+        }
+    }
+    // the pipes: one between each pair, one in and one out for the shell
+    let pipes: Vec<u64> = Vec.new()
+    let in0 = match bloodos.handles.pipe_make(mut sys.handles) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
+    let out_last = match bloodos.handles.pipe_make(mut sys.handles) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
+    let j: u64 = 0
+    while j + 1 < clean.len() {
+        match bloodos.handles.pipe_make(mut sys.handles) {
+            .Ok(x) => pipes.push(x),
+            .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return },
+        }
+        j += 1
+    }
+    // start every stage, with its two ends
+    let pids: Vec<u64> = Vec.new()
+    let hids: Vec<u64> = Vec.new()
+    let ok: bool = true
+    let s: u64 = 0
+    while s < clean.len() && ok {
+        let toks: Vec<str> = clean[s].clone()
+        let name = toks[0].clone()
+        let args: Vec<str> = Vec.new()
+        args.push(name.clone())
+        let a: u64 = 1
+        while a < toks.len() { args.push(toks[a].clone()); a += 1 }
+        let body = match program_bytes(mut sys, name) {
+            .Ok(b) => b,
+            .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); ok = false; break },
+        }
+        let l = try { bloodos.elf.load(body)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); ok = false; break } }
+        let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(l), bloodos.elf.text_of(l), bloodos.elf.data_of(l), args, sys.procs.heap_limit) {
+            .Some(p) => p,
+            .None => { sys.screen.color(.LightRed, "run: not enough memory\n"); ok = false; break },
+        }
+        let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
+        let hid = match bloodos.handles.spawn(mut sys.handles) {
+            .Ok(x) => x,
+            .Err(_) => { sys.screen.color(.LightRed, "run: no room for the handles of this program\n"); ok = false; break },
+        }
+        bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd)
+        let in_pipe = if s == 0 { in0 } else { pipes[s - 1] }
+        let out_pipe = if s == clean.len() - 1 { out_last } else { pipes[s] }
+        // the two ends: the whole handles `pipe_attach` gave, so the generation
+        // is right and a slot reused later cannot be mistaken for this one
+        let a0 = bloodos.handles.pipe_attach(mut sys.handles, hid, in_pipe, 0)
+        let a1 = bloodos.handles.pipe_attach(mut sys.handles, hid, out_pipe, 1)
+        let in_hnd = match a0 { .Ok(x) => x, .Err(_) => 0 }
+        let out_hnd = match a1 { .Ok(x) => x, .Err(_) => 0 }
+        match bloodos.proc.find(sys.procs, pid) { .Some(k) => bloodos.proc.set_stdio(mut sys.procs, k, hid, in_hnd, out_hnd), .None => {} }
+        pids.push(pid)
+        hids.push(hid)
+        s += 1
+    }
+    if !ok {
+        let q: u64 = 0
+        while q < pids.len() {
+            match bloodos.proc.find(sys.procs, pids[q]) {
+                .Some(i) => sys.reap(i),
+                .None => {},
+            }
+            q += 1
+        }
+        bloodos.proc.remove_dead(mut sys.procs)
+        return
+    }
+    // the shell's ends: feed into the first, drain out of the last
+    // the feed end only when a file feeds: with none, the first program sees
+    // a pipe with no writer and takes that for the end of its input
+    let feed = if feed_file.len() > 0 { match bloodos.handles.pipe_attach(mut sys.handles, sys.shid, in0, 1) { .Ok(x) => x, .Err(_) => 0 } } else { 0 }
+    let drain_r = bloodos.handles.pipe_attach(mut sys.handles, sys.shid, out_last, 0)
+    let drain = match drain_r { .Ok(x) => x, .Err(_) => 0 }
+    if drain == 0 {
+        // no drain end: nothing can be read back, so every program ends and the
+        // shell's own feed end goes too, rather than leave a pipe behind
+        let q = 0
+        while q < pids.len() {
+            match bloodos.proc.find(sys.procs, pids[q]) {
+                .Some(i) => sys.reap(i),
+                .None => {},
+            }
+            q += 1
+        }
+        if feed != 0 { bloodos.handles.pipe_release(mut sys.handles, sys.shid, feed) }
+        bloodos.proc.remove_dead(mut sys.procs)
+        sys.screen.color(.LightRed, "run: cannot attach the output of the pipe\n")
+        return
+    }
+    let source: Vec<u8> = if feed_file.len() == 0 { Vec.new() } else { std.bytes.of_str(try { sys.files.read(bloodos.fs.resolve(sys.cwd, feed_file.clone()))? } catch { _ => "" }) }
+    let fed: u64 = 0
+    let sink: Vec<u8> = Vec.new()
+    while true {
+        if sys.ctrl_c() {
+            sys.screen.println("interrupted")
+            break
+        }
+        // feed what the first program can take; once the file is all in, the
+        // writing end goes, so the reader sees the end of its input
+        if fed < source.len() && feed != 0 {
+            let room = 65536
+            let want = if source.len() - fed < room { source.len() - fed } else { room }
+            let chunk: Vec<u8> = Vec.new()
+            let k = fed
+            while k < fed + want { chunk.push(source[k]); k += 1 }
+            match bloodos.handles.pipe_write(mut sys.handles, sys.shid, feed, chunk) {
+                .Ok(t) => {
+                    fed += t
+                    if fed >= source.len() {
+                        bloodos.handles.pipe_release(mut sys.handles, sys.shid, feed)
+                        feed = 0
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        // the programs' sockets and wait lists move on their own
+        // the card moves and the sockets' news wake their programs, once a turn
+        bloodos.netprog.pump(mut sys)
+        // drain what the last program wrote
+        if drain != 0 {
+            match bloodos.handles.pipe_read(mut sys.handles, sys.shid, drain, 65536) {
+                .Ok(bytes) => {
+                    if bytes.len() > 0 {
+                        if sink_file.len() == 0 {
+                            let t = std.text.from_utf8_slice(bytes) ?? ""
+                            sys.screen.print(t)
+                        } else {
+                            let k: u64 = 0
+                            while k < bytes.len() { sink.push(bytes[k]); k += 1 }
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        // one slice for every program still alive
+        let alive: bool = false
+        let q: u64 = 0
+        while q < pids.len() {
+            match bloodos.proc.find(sys.procs, pids[q]) {
+                .None => {},
+                .Some(i) => {
+                    if bloodos.proc.alive(bloodos.proc.get(sys.procs, i)) {
+                        alive = true
+                        let why = bloodos.proc.run_slice(bloodos.proc.get(sys.procs, i), 1)
+                        match why {
+                            .Exit => {
+                                sys.screen.println("program ${pids[q]} ended: code ${bloodos.hw.Hw.exit_code()}")
+                                sys.reap(i)
+                                pids[q] = 0
+                            },
+                            .Fault => {
+                                let (v, c, rip, addr) = bloodos.proc.fault_what()
+                                sys.reap(i)
+                                sys.screen.color(.LightRed, "program ${pids[q]} faulted: vector $v at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+                                pids[q] = 0
+                            },
+                            .Syscall => bloodos.sys.dispatch(mut sys, pids[q]),
+                            .Tick => {},
+                        }
+                    }
+                },
+            }
+            q += 1
+        }
+        if !alive { break }
+    }
+    // every program has ended: the last bytes it wrote are still in the pipe,
+    // so drain what is left before the loop is left
+    if drain != 0 {
+        let more = true
+        while more {
+            match bloodos.handles.pipe_read(mut sys.handles, sys.shid, drain, 65536) {
+                .Ok(bytes) => {
+                    if bytes.len() == 0 { more = false; continue }
+                    if sink_file.len() == 0 {
+                        let t = std.text.from_utf8_slice(bytes) ?? ""
+                        sys.screen.print(t)
+                    } else {
+                        let k: u64 = 0
+                        while k < bytes.len() { sink.push(bytes[k]); k += 1 }
+                    }
+                },
+                .Err(_) => { more = false },
+            }
+        }
+    }
+    // Ctrl-C or the end: whatever still lives, ends, and the shell's own ends of
+    // the pipes go with them, so no pipeline leaves a pipe behind
+    let q = 0
+    while q < pids.len() {
+        match bloodos.proc.find(sys.procs, pids[q]) {
+            .Some(i) => sys.reap(i),
+            .None => {},
+        }
+        q += 1
+    }
+    if feed != 0 { bloodos.handles.pipe_release(mut sys.handles, sys.shid, feed) }
+    if drain != 0 { bloodos.handles.pipe_release(mut sys.handles, sys.shid, drain) }
+    bloodos.proc.remove_dead(mut sys.procs)
+    sys.fg_pid = 0
+    if sink_file.len() > 0 {
+        let t = std.text.from_utf8_slice(sink) ?? ""
+        let p = bloodos.fs.resolve(sys.cwd, sink_file.clone())
+        let r: u64 = try { bloodos.fs.Fs.write(mut sys.files, p, t)?; 0 } catch { _ => 1 }
+        if r != 0 { sys.screen.color(.LightRed, "run: cannot write $sink_file\n") }
+        sys.dirty = r == 0
+    }
+}
+
 /// What the loader said about a program that would not load.
 pub fn elf_why(move e: bloodos.elf.ElfError) -> str {
     match e { bloodos.elf.ElfError.Msg(m) => m }
@@ -709,14 +1172,40 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     while i < bloodos.proc.count(sys.procs) {
         let p = bloodos.proc.get(sys.procs, i)
         let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
-        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state")
+        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap")
         i += 1
     }
     sys.screen.println("turn: ${sys.turn / sys.tsc_per_us} us, busy turn: ${sys.busy_turn / sys.tsc_per_us} us")
+    sys.screen.println("pool: ${bloodos.frame.in_use(sys.procs.frames)} frames in use")
     let now = bloodos.hw.Hw.ticks()
     let idle = if now == 0 { 100 } else { sys.halt_ticks * 100 / now }
     let _ = now
+    let blocks = bloodos.hw.Hw.free_blocks()
+    sys.screen.println("kernel heap: ${bloodos.hw.Hw.heap_free() / 1024} KiB free, ${bloodos.hw.Hw.heap_total() / 1024} KiB total")
+    let probe_us = bloodos.hw.Hw.alloc_probe() / (sys.tsc_per_us * 1000)
     sys.screen.println("wakes ${sys.procs.wakes} idle: $idle% halt ${sys.halt_ticks} ticks $now passes ${sys.busy_passes}")
+    sys.screen.println("free list: $blocks pieces, 1000 small allocs: $probe_us us")
+    let kl = if sys.k_out_t > sys.k_in_t { sys.k_out_t - sys.k_in_t } else { 0 }
+    sys.screen.println("key lag: $kl ticks from first key to line")
+}
+
+/// `killall NAME`: every program of that name leaves, its frames with it:
+/// the end of a kind of program is asked for by name, not by a number read
+/// off a screen that splits its own lines.
+pub fn System.kill_all(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let name = rest.trim()
+    let killed: u64 = 0
+    let i: u64 = 0
+    while i < bloodos.proc.count(sys.procs) {
+        let p = bloodos.proc.get(sys.procs, i)
+        if bloodos.proc.alive(p) && bloodos.proc.name_of(p) == name {
+            sys.reap(i)
+            killed += 1
+        }
+        i += 1
+    }
+    bloodos.proc.remove_dead(mut sys.procs)
+    sys.screen.println("killed $killed programs")
 }
 
 /// `kill PID`: the program leaves, its frames with it.
@@ -731,8 +1220,9 @@ pub fn System.kill_program(mut sys: System, rest: str) -> () needs { bloodos.hw.
     match bloodos.proc.find(sys.procs, pid) {
         .None => sys.screen.println("kill: no such program"),
         .Some(i) => {
-            bloodos.proc.end(mut sys.procs, i)
+            sys.reap(i)
             bloodos.proc.remove_dead(mut sys.procs)
+            let _ = bloodos.winsys.reap(mut sys)
             sys.screen.println("killed $pid")
         },
     }
@@ -781,6 +1271,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         "runbad" => sys.run_bad(rest),
         "ps" => sys.ps(),
         "kill" => sys.kill_program(rest),
+        "killall" => sys.kill_all(rest),
         "echo" => sys.screen.println(rest),
         "clear" => sys.screen.clear(),
         "pwd" => { let d = sys.cwd.clone(); sys.screen.println(d) }
@@ -952,7 +1443,17 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         }
         "cpu" => sys.screen.println(cpu_name()),
         "chaos" => { sys.chaos = true; sys.screen.println("chaos on") }
-        "windemo" => { sys.windemo = true; bloodos.desktop.desktop(mut sys) }
+        "windemo" => sys.windemo_cmd(rest),
+        "apps" => {
+            // apps programs | apps builtin: whether the menu starts the
+            // programs of their own; the answer goes to /settings.txt.
+            let w = rest.trim()
+            if w == "programs" { sys.settings.apps_programs = true }
+            else if w == "builtin" { sys.settings.apps_programs = false }
+            else { sys.screen.println("apps: programs or builtin"); return }
+            let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
+            sys.screen.println("apps: $w")
+        },
         "crash" => {
             let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)
             sys.screen.println("read ${p.read()}")

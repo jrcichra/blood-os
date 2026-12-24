@@ -1,0 +1,51 @@
+/// upper: the standard input, or a file when one is named, in capitals.
+namespace upper
+
+extern service U {
+    fn u_open(path: [u8], mode: u64) -> u64 = "u_open";
+    fn u_read(h: u64, mut buf: [u8]) -> u64 = "u_read";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_write_file(h: u64, buf: [u8]) -> u64 = "u_write_file";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+    fn u_wait(h: u64, want: u64) -> u64 = "u_wait";
+}
+
+const IN: u64 = 0
+const OUT: u64 = 1
+
+priv fn emit(out: Vec<u8>) -> () needs { U } {
+    let n = out.len()
+    if n == 0 { return }
+    let _ = U.u_write_file(OUT, out)
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let path: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { path.push(0) }
+    let named = U.u_arg_str(argv, 1, mut path)
+    let h: u64 = if named.to_i64() > 0 { U.u_open(path, 0) } else { IN }
+    if h.to_i64() < 0 {
+        let s = "upper: no such file\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512u64 { buf.push(0) }
+    while true {
+        let r = U.u_read(h, mut buf)
+        let v = r.to_i64()
+        if v == 0 || v > 512 { break }
+        if v == -9 { let _ = U.u_wait(h, 0); continue }
+        if v < 0 { break }
+        let out: Vec<u8> = Vec.new()
+        for i in 0..r {
+            let b = buf[i]
+            if b >= 97 && b <= 122 { out.push(b - 32) } else { out.push(b) }
+        }
+        emit(out)
+    }
+    if named.to_i64() > 0 { let _ = U.u_close(h) }
+    0
+}

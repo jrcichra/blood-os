@@ -1,0 +1,51 @@
+/// cp: copy a file onto another, making or emptying the one named second.
+namespace cp
+
+extern service U {
+    fn u_open(path: [u8], mode: u64) -> u64 = "u_open";
+    fn u_read(h: u64, mut buf: [u8]) -> u64 = "u_read";
+    fn u_write_file(h: u64, buf: [u8]) -> u64 = "u_write_file";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let from: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { from.push(0) }
+    let to: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { to.push(0) }
+    let fn_ = U.u_arg_str(argv, 1, mut from)
+    let tn = U.u_arg_str(argv, 2, mut to)
+    if fn_.to_i64() <= 0 || tn.to_i64() <= 0 {
+        let s = "cp: want FROM TO\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let src = U.u_open(from, 0)
+    if src.to_i64() < 0 {
+        let s = "cp: no such file\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let dst = U.u_open(to, 2)
+    if dst.to_i64() < 0 {
+        let s = "cp: cannot write the target\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512u64 { buf.push(0) }
+    while true {
+        let r = U.u_read(src, mut buf)
+        if r == 0 || r > 512 { break }
+        let piece: Vec<u8> = Vec.new()
+        for i in 0..r { piece.push(buf[i]) }
+        let w = U.u_write_file(dst, piece)
+        if w.to_i64() < 0 { break }
+    }
+    let _ = U.u_close(src)
+    let _ = U.u_close(dst)
+    0
+}

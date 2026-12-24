@@ -1,0 +1,50 @@
+/// ls: the names of a folder, one per line with its kind and size; the folder
+/// is the one named, or /.
+namespace ls
+
+extern service U {
+    fn u_open(path: [u8], mode: u64) -> u64 = "u_open";
+    fn u_list(h: u64, mut buf: [u8]) -> u64 = "u_list";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_write_file(h: u64, buf: [u8]) -> u64 = "u_write_file";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+}
+
+const OUT: u64 = 1
+
+priv fn emit(out: Vec<u8>) -> () needs { U } {
+    let n = out.len()
+    if n == 0 { return }
+    let _ = U.u_write_file(OUT, out)
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let path: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { path.push(0) }
+    let named = U.u_arg_str(argv, 1, mut path)
+    if named.to_i64() <= 0 {
+        path[0] = 47                                   // '/'
+        path[1] = 0
+    }
+    let h = U.u_open(path, 0)
+    if h.to_i64() < 0 {
+        let s = "ls: no such folder\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096u64 { buf.push(0) }
+    let n = U.u_list(h, mut buf)
+    if n.to_i64() < 0 {
+        let s = "ls: cannot list\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..n { out.push(buf[i]) }
+    emit(out)
+    let _ = U.u_close(h)
+    0
+}

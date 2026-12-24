@@ -1,0 +1,169 @@
+namespace windemo
+
+/// The window demo: a ball that moves by timer, follows the mouse on a
+/// click, shows typed text, and asks to close. It runs with
+/// `run windemo &` and twice at the same time.
+extern service U {
+    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
+    fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
+    fn u_win_event(wait: u64) -> u64 = "u_win_event";
+    fn u_ev_kind() -> u64 = "u_ev_kind";
+    fn u_ev_a() -> i64 = "u_ev_a";
+    fn u_ev_b() -> i64 = "u_ev_b";
+    fn u_win_timer(ms: u64) -> u64 = "u_win_timer";
+    fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_crash(n: u64) -> u64 = "u_crash";
+    fn u_get8(a: u64) -> u64 = "u_get8";
+    fn u_get64(a: u64) -> u64 = "u_get64";
+}
+
+const W: u64 = 640
+const H: u64 = 400
+const BG: u64 = 0x0021_1B26
+const BALL: u64 = 0x00FF_AC23
+const INK: u64 = 0x00E8_E0EC
+const ASK: u64 = 0x00FF_D75F
+/// Anything at or above this is a negative errno.
+const ERR: u64 = 0xFFFF_FFFF_FFFF_FFF0
+
+const FONT: [u64; 95] = [
+    0x0000, 0x2482, 0x5A00, 0x5F7D, 0x3CDE, 0x52A5, 0x2AAB, 0x2400,
+    0x1491, 0x4494, 0x55D5, 0x05D0, 0x0014, 0x01C0, 0x0002, 0x12A4,
+    0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7292,
+    0x7BEF, 0x7BCF, 0x0410, 0x0414, 0x1511, 0x0E38, 0x4454, 0x7282,
+    0x2BE3, 0x2BED, 0x6BAE, 0x3923, 0x6B6E, 0x79A7, 0x79A4, 0x396B,
+    0x5BED, 0x7497, 0x126A, 0x5BAD, 0x4927, 0x5FED, 0x5FFD, 0x2B6A,
+    0x6BA4, 0x2B7B, 0x6BAD, 0x388E, 0x7492, 0x5B6F, 0x5B6A, 0x5BFD,
+    0x5AAD, 0x5A92, 0x72A7, 0x3493, 0x4889, 0x6496, 0x2A00, 0x0007,
+    0x2200, 0x077D, 0x49EF, 0x0723, 0x12EB, 0x0F73, 0x39E4, 0x075E,
+    0x49ED, 0x2197, 0x106A, 0x4975, 0x6497, 0x0FED, 0x0D6D, 0x056A,
+    0x0D74, 0x0759, 0x0BA4, 0x070E, 0x2EAB, 0x0B6B, 0x0B6A, 0x0B7D,
+    0x0A95, 0x0BCE, 0x0E57, 0x1591, 0x2492, 0x44D4, 0x0548
+]
+
+/// One pixel of the buffer, checked against the window.
+priv fn put(base: u64, x: i64, y: i64, color: u64) -> () needs { U } {
+    if x < 0 || y < 0 || x.to_u64() >= W || y.to_u64() >= H { return }
+    let _ = U.u_put32(base + (y.to_u64() * W + x.to_u64()) * 4, color)
+}
+
+/// One glyph, 3 by 5, at `x, y`.
+priv fn glyph(base: u64, x: i64, y: i64, ch: u64, color: u64) -> () needs { U } {
+    let i = if ch >= 32 && ch <= 126 { ch - 32 } else { 0 }
+    let g = FONT[i]
+    let r: u64 = 0
+    while r < 5 {
+        let bits = (g >> ((4 - r) * 3)) & 7
+        let cx: u64 = 0
+        while cx < 3 {
+            if (bits >> (2 - cx)) & 1 != 0 { put(base, x + cx.to_i64(), y + r.to_i64(), color) }
+            cx += 1
+        }
+        r += 1
+    }
+}
+
+/// A word of glyphs, four pixels a character.
+priv fn word(base: u64, x: i64, y: i64, text: str, color: u64) -> () needs { U } {
+    let i: u64 = 0
+    while i < text.len() {
+        glyph(base, x + i.to_i64() * 4, y, text.byte(i).to_u64(), color)
+        i += 1
+    }
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let title: str = "Windemo"
+    let id = U.u_win_open(title, W, H)
+    if id >= ERR { return 1 }
+    let _ = U.u_win_timer(16)
+    let bx: i64 = 120
+    let by: i64 = 100
+    let vx: i64 = 3
+    let vy: i64 = 2
+    let track = false
+    let tx: i64 = 0
+    let ty: i64 = 0
+    let asked = false
+    let typed: str = ""
+    // `run windemo crash &` opens its window, draws a few frames, and dies.
+    let crashy = false
+    if argc >= 2 {
+        let p = U.u_get64(argv + 8)
+        if U.u_get8(p) == 99 && U.u_get8(p + 1) == 114 { crashy = true }
+    }
+    let turns: u64 = 0
+    while true {
+        let base = U.u_win_buffer(id)
+        if base >= ERR { return 2 }
+        // The whole window every frame: the background, the ball, the text.
+        let n: u64 = 0
+        while n < W * H {
+            U.u_put32(base + n * 4, BG)
+            n += 1
+        }
+        let yy: i64 = 0
+        while yy < 16 {
+            let xx: i64 = 0
+            while xx < 16 {
+                put(base, bx + xx, by + yy, BALL)
+                xx += 1
+            }
+            yy += 1
+        }
+        word(base, 8, 8, typed, INK)
+        if asked { word(base, 8, 22, "close? click the close button again", ASK) }
+        let _ = U.u_win_present(id, 0, 0, W, H)
+        if crashy && turns >= 5 { U.u_crash(1) }
+        turns += 1
+        // One event at a time, sleeping past the wait; the desktop wakes the
+        // program when an event, the timer or the wait is over.
+        let got = U.u_win_event(8)
+        if got == 1 {
+            let kind = U.u_ev_kind()
+            let a = U.u_ev_a()
+            let b = U.u_ev_b()
+            if kind == 9 {
+                // The timer: the ball moves, or follows the pointer.
+                if track {
+                    bx = tx - 8
+                    by = ty - 8
+                } else {
+                    bx += vx
+                    by += vy
+                    if bx < 0 { bx = 0; vx = -vx }
+                    if by < 0 { by = 0; vy = -vy }
+                    if bx + 16 > W.to_i64() { bx = W.to_i64() - 16; vx = -vx }
+                    if by + 16 > H.to_i64() { by = H.to_i64() - 16; vy = -vy }
+                }
+            } else if kind == 3 {
+                // A press: the ball follows the pointer.
+                track = true
+                tx = a
+                ty = b
+            } else if kind == 4 {
+                // The release: the ball keeps its way.
+                track = false
+                if vx == 0 { vx = 3 }
+                if vy == 0 { vy = 2 }
+            } else if kind == 1 {
+                // A key: the text shows it.
+                let ch = b
+                if ch > 31 && ch < 127 && typed.len() < 80 {
+                    let v: Vec<u8> = Vec.new()
+                    v.push(ch.to_u8())
+                    let piece = std.text.from_utf8_slice(v) ?? ""
+                    typed = "${typed}${piece}"
+                }
+            } else if kind == 8 {
+                // Close asked: the first time it asks, the next one ends it.
+                if asked { return 0 }
+                asked = true
+            }
+        }
+    }
+    0
+}

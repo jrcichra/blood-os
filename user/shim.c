@@ -25,54 +25,110 @@ void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 void *memmove(void *d, const void *s, size_t n);
 
-// ---- the heap: more_heap pages, bump handed out ------------------------------
-static uintptr_t cur, end;
+// ---- the heap: more_heap pages, a real free list -----------------------------
+// The same shape as boot/shim.c: one address-ordered free list with
+// coalescing, so a program that allocates and frees for an hour stays flat
+// instead of growing. Pages come from more_heap; a block spans the pages a
+// grow handed over and joins the list in address order.
+typedef struct block { size_t size; struct block *next; } block; // size includes header
+static block *freelist;
+static size_t heap_total, heap_free, heap_peak, heap_live;
+static uintptr_t end;
+
+static block *link(block *b) {
+  block **pp = &freelist;
+  while (*pp && *pp < b) pp = &(*pp)->next;
+  b->next = *pp;
+  *pp = b;
+  return b;
+}
 static uintptr_t more(uintptr_t n) {
   uintptr_t pages = (n + 4095) / 4096;
   long r = sys(2, (long)pages, 0, 0, 0, 0, 0);
   if (r < 0) return 0;
+  uintptr_t at = (uintptr_t)r - pages * 4096;
   end = (uintptr_t)r;
-  if (!cur) cur = end - pages * 4096;
+  block *b = (block *)at;
+  b->size = end - at;
+  b->next = 0;
+  link(b);
+  heap_total += b->size;
+  heap_free += b->size;
   return end;
 }
-void *malloc(size_t n) {
-  size_t need = (n + 15) & ~(size_t)15;
-  if (!need) need = 16;
-  return take(need, 16);
-}
-static void *take(size_t need, size_t align) {
-  uintptr_t at = (cur + 16 + align - 1) & ~(uintptr_t)(align - 1);
-  if (at + need > end) {
-    if (!more(16 + need)) return 0;
-    at = (cur + 16 + align - 1) & ~(uintptr_t)(align - 1);
+static void *take(size_t n, size_t align) {
+  size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;
+  for (block **pp = &freelist; *pp; pp = &(*pp)->next) {
+    block *b = *pp;
+    uintptr_t start = (uintptr_t)b + 16, at = (start + align - 1) & ~(uintptr_t)(align - 1);
+    size_t skip = at - start;
+    if (b->size < skip + need) continue;
+    if (skip) {
+      block *c = (block *)(at - 16);
+      c->size = b->size - skip; c->next = b->next;
+      b->size = skip; b->next = c; pp = &b->next; b = c;
+    }
+    if (b->size - need >= 32) {
+      block *rest = (block *)((char *)b + need);
+      rest->size = b->size - need; rest->next = b->next;
+      b->size = need; *pp = rest;
+    } else *pp = b->next;
+    heap_free -= b->size;
+    size_t used = heap_total - heap_free;
+    if (used > heap_peak) heap_peak = used;
+    heap_live++;
+    return (char *)b + 16;
   }
-  *(size_t *)(at - 16) = need;
-  cur = at + need;
-  return (void *)at;
+  if (n > 1 << 30) return 0;
+  if (!more(need)) return 0;
+  return take(need, align);
 }
-void free(void *p) { (void)p; }
+void *malloc(size_t n) { return take(n, 16); }
+void free(void *p) {
+  if (!p) return;
+  block *b = (block *)((char *)p - 16), *prev = 0, *n = freelist;
+  heap_free += b->size;
+  heap_live--;
+  while (n && n < b) { prev = n; n = n->next; }
+  if (n && (char *)b + b->size == (char *)n) { b->size += n->size; n = n->next; }
+  b->next = n;
+  if (prev && (char *)prev + prev->size == (char *)b) { prev->size += b->size; prev->next = b->next; }
+  else if (prev) prev->next = b;
+  else freelist = b;
+}
+long u_heap(long what) {
+  switch (what) {
+  case 0: return (long)heap_free;
+  case 1: return (long)heap_total;
+  case 2: return (long)heap_peak;
+  case 3: return (long)heap_live;
+  default: return 0;
+  }
+}
 void *calloc(size_t a, size_t b) {
   size_t n; if (__builtin_mul_overflow(a, b, &n)) return 0;
   void *p = malloc(n); if (p) memset(p, 0, n); return p;
 }
 void *realloc(void *p, size_t n) {
   if (!p) return malloc(n);
-  size_t old = ((size_t *)p)[-1];
-  if (old >= n + 16) return p;
-  void *q = malloc(n); if (q) { memcpy(q, p, old - 16); } return q;
+  size_t old = ((block *)((char *)p - 16))->size - 16;
+  if (old >= n) return p;
+  void *q = malloc(n); if (q) { memcpy(q, p, old); free(p); } return q;
 }
 int posix_memalign(void **out, size_t align, size_t n) {
   if (align < 16) align = 16;
-  size_t need = (n + 15) & ~(size_t)15;
-  if (!need) need = 16;
-  void *p = take(need, align); if (!p) return 12; *out = p; return 0;
+  void *p = take((n + 15) & ~(size_t)15, align); if (!p) return 12; *out = p; return 0;
 }
 void *mmap(void *a, size_t n, int prot, int flags, int fd, long off) {
   (void)a; (void)prot; (void)flags; (void)off;
   void *p = malloc((n + 4095) & ~4095UL);
   return p ? p : (void *)-1;
 }
-int munmap(void *p, size_t n) { (void)p; (void)n; return 0; }
+int munmap(void *p, size_t n) {
+  block *b = (block *)((char *)p - 16);
+  if (b->size == ((n + 4095) & ~4095UL) + 16) free(p);
+  return 0;
+}
 int mprotect(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
 int madvise(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
 
@@ -199,12 +255,44 @@ void u_crash(int n) {
   }
 }
 long u_puts(const char *s, long len) { return sys(1, 1, (long)s, len, 0, 0, 0); }
+// The pipe buffer: where a program's read and write calls move bytes. One page
+// of it in, one page of it out, so a program never needs a pointer of its own.
+static unsigned char iobuf[131072];
+uint64_t u_buf(void) { return (uint64_t)(uintptr_t)iobuf; }
+unsigned char u_buf_get(uint64_t i) { return iobuf[i & 131071]; }
+void u_buf_put(uint64_t i, unsigned char b) { iobuf[i & 131071] = b; }
+uint64_t u_arg_len(uint64_t argv, uint64_t i) {
+  const char *s = ((const char *const *)(uintptr_t)argv)[i];
+  uint64_t n = 0;
+  while (s[n]) n++;
+  return n;
+}
 long u_more(long pages) {
   long r = sys(2, pages, 0, 0, 0, 0, 0);
   return r < 0 ? 0 : r;                 // 0 when the machine refused: the room
 }                                      // left, or none, and the errno is not
                                        // something a program can test for
 long u_sleep(long ms) { return sys(5, ms, 0, 0, 0, 0, 0); }
+// The handles calls by name: open, read, write, close, and an argument as a
+// string in the program's own buffer.
+// The path arrives as the buffer the program filled, and the buffer is
+// longer than the name in it: the length that counts is the name's own.
+long u_open(char *s, long n, long mode) { return sys(6, (long)s, (long)strlen(s), mode, 0, 0, 0); }
+long u_read(long h, char *buf) { return sys(7, h, (long)buf, 512, 0, 0, 0); }
+long u_write_file(long h, char *buf) { return sys(8, h, (long)buf, (long)strlen(buf), 0, 0, 0); }
+long u_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
+long u_wait(long h, long want) { return sys(40, h, want, 0, 0, 0, 0); }
+long u_pipe_write(long h, char *buf, long n) { return sys(29, h, (long)buf, n, 0, 0, 0); }
+long u_net_send(long h, char *buf, long n) { return sys(66, h, (long)buf, n, 0, 0, 0); }
+long u_net_recv(long h, char *buf, long n) { return sys(67, h, (long)buf, n, 0, 0, 0); }
+long u_list(long h, char *buf) { return sys(10, h, (long)buf, 512, 0, 0, 0); }
+uint64_t u_arg_str(uint64_t argv, uint64_t i, char *buf) {
+  const char *s = ((const char *const *)(uintptr_t)argv)[i];
+  uint64_t n = 0;
+  while (s[n]) { buf[n] = s[n]; n++; }
+  buf[n] = 0;
+  return n;
+}
 long u_call(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
   return sys(n, a0, a1, a2, a3, a4, a5);
 }
@@ -217,6 +305,43 @@ long u_arg_num(uint64_t argc, uint64_t argv, uint64_t i, long dflt) {
   while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; any = 1; }
   return any ? v : dflt;
 }
+// The window calls of WIN-ABI, for the programs that draw (32 to 39).
+static char evbuf[32];
+long u_win_open(const char *t, long tlen, long w, long h) { return sys(32, (long)t, tlen, w, h, 0, 0); }
+long u_win_buffer(long id) { return sys(33, id, 0, 0, 0, 0, 0); }
+long u_win_present(long id, long x, long y, long w, long h) { return sys(34, id, x, y, w, h, 0); }
+long u_win_event(long wait) { return sys(35, (long)evbuf, wait, 0, 0, 0, 0); }
+long u_ev_kind() { unsigned v; __builtin_memcpy(&v, evbuf, 4); return (long)v; }
+long u_ev_a() { int v; __builtin_memcpy(&v, evbuf + 4, 4); return (long)v; }
+long u_ev_b() { int v; __builtin_memcpy(&v, evbuf + 8, 4); return (long)v; }
+long u_ev_c() { int v; __builtin_memcpy(&v, evbuf + 12, 4); return (long)v; }
+long u_win_timer(long ms) { return sys(37, ms, 0, 0, 0, 0, 0); }
+void u_put32(long a, unsigned v) { *(volatile unsigned *)a = v; }
+long u_get8(long a) { return (long)*(volatile unsigned char *)a; }
+long u_get64(long a) { return (long)*(volatile unsigned long *)a; }
+// ---- the library's own calls: the same numbers as kernel/abi.blood ----------
+// The library (user/lib/mach.blood) reaches these; the buffers live here so a
+// program never needs a raw pointer of its own: it asks for one and reads or
+// fills it a byte at a time.
+static char lbuf[65536];
+static char wbuf[8192];
+static char cbuf[4096];
+long sys_exit(int c) { exit_code(c); __builtin_unreachable(); }
+long u_win_title(const char *t, long l) { return sys(36, (long)t, l, 0, 0, 0, 0); }
+long sys_font_map(long i) { return sys(42, i, 0, 0, 0, 0, 0); }
+long sys_time(void) { return sys(3, 0, 0, 0, 0, 0, 0); }
+long sys_open(const char *p, long l) { return sys(6, (long)p, l, 0, 0, 0, 0); }
+long sys_read(long h, char *out, long n) { return sys(7, h, (long)out, n, 0, 0, 0); }
+long sys_write_file(long h, const char *p, long n) { return sys(8, h, (long)p, n, 0, 0, 0); }
+long sys_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
+long sys_list(const char *d, long dl, char *out, long cap) { return sys(10, (long)d, dl, (long)out, cap, 0, 0); }
+long sys_clip_get(char *out, long cap) { return sys(38, (long)out, cap, 0, 0, 0, 0); }
+long sys_clip_put(const char *p, long n) { return sys(39, (long)p, n, 0, 0, 0, 0); }
+long sys_alloc_buf(long n) { return (n <= 65536) ? (long)lbuf : 0; }
+long sys_wbuf(void) { return (long)wbuf; }
+long sys_cbuf(void) { return (long)cbuf; }
+void sys_put8(long a, long v) { *(volatile unsigned char *)a = (unsigned char)v; }
+
 long u_read_file(const char *src, long len) {
   char path[256];
   if (len > 255) len = 255;

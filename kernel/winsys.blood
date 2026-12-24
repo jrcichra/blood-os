@@ -1,0 +1,435 @@
+/// The window system calls of kernel/abi.blood, 32 to 39, on the window
+/// table: every pointer a program hands over is checked against ITS pages and
+/// copied through the kernel's scratch, and every failure is a negative
+/// number, never a trap. The table lives in `System.wins`; the frames of a
+/// program's window come from the program pool, mapped into the program at
+/// 0x50_0000_0000 and up, writable and not executable.
+namespace bloodos.winsys
+
+/// Where the two buffers of a program's window are mapped.
+pub const WIN_VA: u64 = 0x0050_0000_0000
+/// The bytes of one packed event, and the longest wait a program may ask.
+const EV_BYTES: u64 = 32
+const WAIT_MAX_MS: u64 = 60000
+const TIMER_MAX_MS: u64 = 3600_000
+
+/// One window system call, from the one line in sys.dispatch.
+pub fn dispatch(mut sys: bloodos.shell.System, i: u64, num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let pid = bloodos.proc.pid_of(bloodos.proc.get(sys.procs, i))
+    let a4 = bloodos.hw.Hw.sys_arg(4)
+    match num {
+        bloodos.abi.SYS_WIN_OPEN => win_open(mut sys, i, pid, a0, a1, a2, a3),
+        bloodos.abi.SYS_WIN_BUFFER => win_buffer(mut sys, i, pid, a0),
+        bloodos.abi.SYS_WIN_PRESENT => win_present(mut sys, i, pid, a0, a1, a2, a3, a4),
+        bloodos.abi.SYS_WIN_EVENT => win_event(mut sys, i, pid, a0, a1),
+        bloodos.abi.SYS_WIN_TITLE => win_title(mut sys, i, pid, a0, a1),
+        bloodos.abi.SYS_WIN_TIMER => win_timer(mut sys, i, pid, a0),
+        bloodos.abi.SYS_CLIP_GET => clip_get(mut sys, i, a0, a1),
+        bloodos.abi.SYS_CLIP_PUT => clip_put(mut sys, i, a0, a1),
+        bloodos.abi.SYS_FONT_MAP => font_map(mut sys, i, a0),   // FONT_MAP: the fonts' one read-only copy
+        _ => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM),
+    }
+}
+
+/// The window of `pid`, or 0: one window for each program for now.
+priv fn win_id_of(t: bloodos.progwin.Table, pid: u64) -> u64 {
+    match bloodos.progwin.Table.id_of_owner(t, pid) { .Some(id) => id, .None => 0 }
+}
+
+/// The pages a buffer of `w` by `h` pixels takes: four bytes a pixel, rounded
+/// up. Sizes the table refuses stay far below any overflow.
+priv fn pages_of(w: u64, h: u64) -> u64 {
+    let room = w * 4 * h
+    (room + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+}
+
+/// `win_open(title_ptr, title_len, w, h)`: a window of its own, the two
+/// buffers cleared and mapped at the fixed place.
+priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let title = match title_of(sys, i, ptr, len) { .Some(t) => t, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return } }
+    let pages = pages_of(w, h)
+    // The frames first, so a table that refuses the size costs nothing.
+    let frames: Vec<u64> = Vec.new()
+    let k = 0
+    let bad = false
+    while k < 2 * pages {
+        match bloodos.frame.alloc(mut sys.procs.frames) {
+            .Some(f) => { clear_frame(f); frames.push(f) },
+            .None => { bad = true; break },
+        }
+        k += 1
+    }
+    if bad {
+        for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }
+        bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
+        return
+    }
+    let open_r = bloodos.progwin.Table.open_frames(mut sys.wins, pid, title, w, h, frames.clone(), pages)
+    let id = match open_r { .Ok(id) => id, .Err(_) => 0 }
+    if id == 0 {
+        for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }
+        bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
+        return
+    }
+    // The mapping: the front buffer at the fixed place, the back one above
+    // it, both writable and not executable.
+    let store = bloodos.proc.store_of(bloodos.proc.get(sys.procs, i))
+    let n = 0
+    while n < 2 * pages {
+        bloodos.pagemap.map(mut store, WIN_VA + n * bloodos.pagemap.PAGE, frames[n], bloodos.pagemap.DATA)
+        n += 1
+    }
+    sys.procs.procs[i].store = store
+    if !bloodos.proc.sync_tables(mut sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM); return }
+    bloodos.hw.Hw.sys_ret(id)
+}
+
+/// `win_buffer(id)`: the address of the buffer the program draws into — the
+/// one not shown — at the fixed place. The frames a resize left behind go
+/// back to the pool now: the program asks for the address again.
+priv fn win_buffer(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64) -> () needs { bloodos.hw.Hw } {
+    let wid = if id == 0 { win_id_of(sys.wins, pid) } else { id }
+    for f in bloodos.progwin.Table.take_old(mut sys.wins, wid) { bloodos.frame.free(mut sys.procs.frames, f) }
+    match bloodos.progwin.Table.info(sys.wins, wid) {
+        .None => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT),
+        .Some(inf) => {
+            if inf.owner != pid { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return }
+            if !inf.frame { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let at = if inf.shown { WIN_VA + inf.pages_a * bloodos.pagemap.PAGE } else { WIN_VA }
+            bloodos.hw.Hw.sys_ret(at)
+        },
+    }
+}
+
+/// `win_present(id, x, y, w, h)`.
+priv fn win_present(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64, x: u64, y: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw } {
+    let wid = if id == 0 { win_id_of(sys.wins, pid) } else { id }
+    let r = bloodos.progwin.Table.present(mut sys.wins, wid, pid, x, y, w, h)
+    match r {
+        .Ok(_) => bloodos.hw.Hw.sys_ret(0),
+        .Err(e) => bloodos.hw.Hw.sys_ret(errno_of(e)),
+    }
+}
+
+/// `win_event(out_ptr, wait_ms)`: the next event packed into 32 bytes and 1,
+/// or 0 — and with a wait, the program sleeps (no slice at all) until an
+/// event, its timer or the end of the wait wakes it.
+priv fn win_event(mut sys: bloodos.shell.System, i: u64, pid: u64, out: u64, wait: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let wid = win_id_of(sys.wins, pid)
+    let r = bloodos.progwin.Table.fetch(mut sys.wins, wid, pid)
+    match r {
+        .Ok(.Some(ev)) => {
+            let bytes = bloodos.progwin.Event.pack(ev)
+            if !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), out, EV_BYTES) {
+                bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+                return
+            }
+            fill_scratch(bytes, EV_BYTES)
+            bloodos.hw.Hw.copyout(out, bloodos.hw.Hw.scratch(), EV_BYTES)
+            bloodos.hw.Hw.sys_ret(1)
+        },
+        .Ok(.None) => {
+            // Nothing yet: with a wait, sleep past any slice until the desktop
+            // wakes the program with an event, the timer fires, or the wait
+            // is over — then the program calls again.
+            let w = if wait > WAIT_MAX_MS { WAIT_MAX_MS } else { wait }
+            // A wait rounds up to whole ticks: it never ends before the wait.
+            if w > 0 { bloodos.proc.set_sleep(mut sys, i, bloodos.hw.Hw.ticks() + (w * bloodos.hw.HZ + 999) / 1000) }
+            bloodos.hw.Hw.sys_ret(0)
+        },
+        .Err(e) => bloodos.hw.Hw.sys_ret(errno_of(e)),
+    }
+}
+
+/// `win_title(ptr, len)`: the title into the program's memory.
+priv fn win_title(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let wid = win_id_of(sys.wins, pid)
+    let text = match bloodos.progwin.Table.title(sys.wins, wid, pid) { .Ok(t) => t.clone(), .Err(_) => "" }
+    let bytes = std.bytes.of_str(text)
+    let n = if bytes.len() < len { bytes.len() } else { len }
+    if n > 0 && !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+        return
+    }
+    fill_scratch(bytes, n)
+    bloodos.hw.Hw.copyout(ptr, bloodos.hw.Hw.scratch(), n)
+    bloodos.hw.Hw.sys_ret(n)
+}
+
+/// `win_timer(ms)`.
+priv fn win_timer(mut sys: bloodos.shell.System, i: u64, pid: u64, ms: u64) -> () needs { bloodos.hw.Hw } {
+    let wid = win_id_of(sys.wins, pid)
+    let m = if ms > TIMER_MAX_MS { TIMER_MAX_MS } else { ms }
+    let r = bloodos.progwin.Table.set_timer(mut sys.wins, wid, pid, m)
+    match r {
+        .Ok(_) => bloodos.hw.Hw.sys_ret(0),
+        .Err(e) => bloodos.hw.Hw.sys_ret(errno_of(e)),
+    }
+}
+
+/// `clip_get(ptr, len)` and `clip_put(ptr, len)`: the desktop's clipboard.
+priv fn clip_get(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let text = sys.wins_clip.clone()
+    let bytes = std.bytes.of_str(text)
+    let n = if bytes.len() < len { bytes.len() } else { len }
+    if n > 0 && !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+        return
+    }
+    fill_scratch(bytes, n)
+    bloodos.hw.Hw.copyout(ptr, bloodos.hw.Hw.scratch(), n)
+    bloodos.hw.Hw.sys_ret(n)
+}
+
+priv fn clip_put(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let n = if len < 4096 { len } else { 4096 }
+    if n == 0 { bloodos.hw.Hw.sys_ret(0); return }
+    if !bloodos.pagemap.may_read(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+        return
+    }
+    bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
+    let m = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.scratch())
+    let bytes: Vec<u8> = Vec.new()
+    let k = 0
+    while k < n { bytes.push(m.read_at(k)); k += 1 }
+    sys.wins_clip = std.text.from_utf8_slice(bytes) ?? ""
+    bloodos.hw.Hw.sys_ret(0)
+}
+
+/// Where the fonts ride in a program: read-only and not executable, one copy
+/// in memory for all of them, the kernel's own blob.
+pub const FONT_VA: u64 = 0x0051_0000_0000
+
+/// `font_map(index)`: the address of one bundled font's bytes in the shared
+/// mapping, with its length in the top bits. The blob is a list of records
+/// (a little-endian length and the bytes), so the answer walks to the record.
+priv fn font_map(mut sys: bloodos.shell.System, i: u64, index: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if index > 3 { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+    let base = bloodos.hw.Hw.font_blob()
+    let end = bloodos.hw.Hw.font_blob_end()
+    if end <= base { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+    let pos: u64 = 0
+    let len: u64 = 0
+    let k: u64 = 0
+    while k <= index {
+        let w = bloodos.hw.Hw.load(base + pos)
+        len = w.to_u64()
+        if pos + 4 + len > end { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+        pos += 4 + len
+        k += 1
+    }
+    // The whole blob, once: read-only, not executable, the same pages in every
+    // program that asks.
+    let store = bloodos.proc.store_of(bloodos.proc.get(sys.procs, i))
+    let pages = (end - base + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+    let n = 0
+    while n < pages {
+        bloodos.pagemap.map(mut store, FONT_VA + n * bloodos.pagemap.PAGE, base + n * bloodos.pagemap.PAGE, bloodos.pagemap.P | bloodos.pagemap.U | bloodos.pagemap.NX)
+        n += 1
+    }
+    sys.procs.procs[i].store = store
+    if !bloodos.proc.sync_tables(mut sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM); return }
+    let at = pos - len
+    bloodos.hw.Hw.sys_ret(FONT_VA + at | (len << 40))
+}
+
+/// Bytes into the scratch, as sys.blood does.
+priv fn fill_scratch(bytes: Vec<u8>, n: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let scratch = bloodos.hw.Hw.scratch()
+    let k = 0
+    while k < n {
+        std.ffi.MutPtr.from_raw<u8>(scratch + k).write_at(0, bytes[k])
+        k += 1
+    }
+}
+
+/// A title a program handed over: checked, copied, and none when it lies.
+priv fn title_of(sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
+    let n = if len < 256 { len } else { 256 }
+    if n == 0 { return .None }
+    if !bloodos.pagemap.may_read(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) { return .None }
+    bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
+    let m = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.scratch())
+    let bytes: Vec<u8> = Vec.new()
+    let k = 0
+    while k < n {
+        let b = m.read_at(k)
+        if b == 0 { break }
+        bytes.push(b)
+        k += 1
+    }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { _ => .None }
+}
+
+/// A page of nothing, by physical address.
+priv fn clear_frame(f: u64) -> () needs { std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<u64>(f)
+    let i: u64 = 0
+    while i < 512 { m.write_at(i, 0); i += 1 }
+}
+
+/// The table's errors as the ABI's negative numbers.
+priv fn errno_of(e: bloodos.progwin.Error) -> u64 {
+    // The table's numbers are the ABI's: -1 full, -2 bad rect, -3 no window,
+    // -4 not the owner, -5 bad size, in the same two's complement.
+    e.errno().to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// The end of a program, and the doors the desktop uses: the table lives in
+// `System.wins`, and only these carry a mutation of it, so no copy drifts.
+// ---------------------------------------------------------------------------
+
+/// Wakes the programs that wait for an event and now have one: a program
+/// that slept in win_event takes no slice at all, so the desktop calls this
+/// every pass, after the events went on the queues.
+pub fn wake_waiters(mut sys: bloodos.shell.System) needs { bloodos.hw.Hw } {
+    for id in bloodos.progwin.Table.ids(sys.wins) {
+        match win_info(sys, id) {
+            .Some(inf) if inf.queued > 0 => {
+                match bloodos.proc.find(sys.procs, inf.owner) {
+                    .Some(j) => bloodos.proc.set_sleep(mut sys, j, 0),
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The clock of the program windows, then the waiters it wakes.
+pub fn tick_wins(mut sys: bloodos.shell.System, tms: u64) needs { bloodos.hw.Hw } {
+    bloodos.progwin.Table.tick(mut sys.wins, tms)
+    wake_waiters(mut sys)
+}
+
+/// The ids of the program windows.
+pub fn ids(mut sys: bloodos.shell.System) -> Vec<u64> {
+    bloodos.progwin.Table.ids(sys.wins)
+}
+
+/// The state of window `id`, or none.
+pub fn win_info(sys: bloodos.shell.System, id: u64) -> Option<bloodos.progwin.Info> {
+    bloodos.progwin.Table.info(sys.wins, id)
+}
+
+/// The name of the program that owns window `id`, or "".
+pub fn owner_name(mut sys: bloodos.shell.System, id: u64) -> str {
+    match win_info(sys, id) {
+        .Some(inf) => match bloodos.proc.find(sys.procs, inf.owner) {
+            .Some(j) => bloodos.proc.name_of(bloodos.proc.get(sys.procs, j)),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// The end the title bar asked for, once.
+pub fn take_end_wins(mut sys: bloodos.shell.System) -> u64 {
+    bloodos.progwin.Table.take_end(mut sys.wins)
+}
+
+/// True when `id` has not fetched for five seconds.
+pub fn not_resp_wins(sys: bloodos.shell.System, id: u64) -> bool {
+    bloodos.progwin.Table.not_responding(sys.wins, id)
+}
+
+/// The close ask, the end ask, the focus ask, the keys and the pointer.
+pub fn post_close_wins(mut sys: bloodos.shell.System, id: u64) -> bool {
+    bloodos.progwin.Table.post_close(mut sys.wins, id)
+}
+pub fn request_end_wins(mut sys: bloodos.shell.System, id: u64) {
+    bloodos.progwin.Table.request_end(mut sys.wins, id)
+}
+pub fn sync_focus_wins(mut sys: bloodos.shell.System, id: u64, on: bool) {
+    bloodos.progwin.Table.sync_focus(mut sys.wins, id, on)
+}
+pub fn post_key_wins(mut sys: bloodos.shell.System, id: u64, key: i64, ch: i64, mods: i64) -> bool {
+    bloodos.progwin.Table.post_key(mut sys.wins, id, key, ch, mods)
+}
+pub fn post_move_wins(mut sys: bloodos.shell.System, id: u64, x: i64, y: i64) -> bool {
+    bloodos.progwin.Table.post_move(mut sys.wins, id, x, y)
+}
+pub fn post_button_wins(mut sys: bloodos.shell.System, id: u64, down: bool, x: i64, y: i64, button: i64) -> bool {
+    bloodos.progwin.Table.post_button(mut sys.wins, id, down, x, y, button)
+}
+
+/// The windows of a program that is gone: its frames back to the pool, the
+/// windows closed. Answers the ids that closed, so the desktop can drop
+/// their slots and say the name has stopped.
+pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw } {
+    let closed: Vec<u64> = Vec.new()
+    for id in ids(mut sys) {
+        let gone = match win_info(sys, id) {
+            .Some(inf) => match bloodos.proc.find(sys.procs, inf.owner) { .Some(_) => false, .None => true },
+            .None => false,
+        }
+        if gone {
+            for f in all_frames(mut sys, id) { bloodos.frame.free(mut sys.procs.frames, f) }
+            let owner = match win_info(sys, id) { .Some(inf) => inf.owner, .None => 0 }
+            let _ = bloodos.progwin.Table.close(mut sys.wins, id, owner)
+            closed.push(id)
+        }
+    }
+    closed
+}
+
+/// The end of a process that the desktop asked for ("end it" at the title
+/// bar): the program ends, its frames go back, its windows close.
+pub fn end_process(mut sys: bloodos.shell.System, owner: u64) needs { bloodos.hw.Hw } {
+    match bloodos.proc.find(sys.procs, owner) {
+        .Some(i) => { sys.reap(i); bloodos.proc.remove_dead(mut sys.procs) },
+        .None => {},
+    }
+    for id in ids(mut sys) {
+        let mine = match win_info(sys, id) { .Some(inf) if inf.owner == owner => true, _ => false }
+        if mine { for f in all_frames(mut sys, id) { bloodos.frame.free(mut sys.procs.frames, f) } }
+    }
+    let _ = bloodos.progwin.Table.close_owner(mut sys.wins, owner)
+}
+
+/// Every frame of window `id`, the ones a resize left behind too.
+priv fn all_frames(mut sys: bloodos.shell.System, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    match bloodos.progwin.Table.frames_of(sys.wins, id) {
+        .Some((frames, _)) => { for f in frames { out.push(f) } },
+        .None => {},
+    }
+    for f in bloodos.progwin.Table.take_old(mut sys.wins, id) { out.push(f) }
+    out
+}
+
+/// The desktop's resize of a program window: new frames, mapped over the old
+/// at the fixed place, the old ones freed when the program asks for the
+/// address again. False when the program is gone or the pool is empty.
+pub fn resize_wins(mut sys: bloodos.shell.System, id: u64, w: u64, h: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let inf = match win_info(sys, id) { .Some(inf) => inf, .None => return false }
+    if inf.w == w && inf.h == h { return true }
+    let i = match bloodos.proc.find(sys.procs, inf.owner) { .Some(i) => i, .None => return false }
+    let pages = pages_of(w, h)
+    let frames: Vec<u64> = Vec.new()
+    let k = 0
+    let bad = false
+    while k < 2 * pages {
+        match bloodos.frame.alloc(mut sys.procs.frames) {
+            .Some(f) => { clear_frame(f); frames.push(f) },
+            .None => { bad = true; break },
+        }
+        k += 1
+    }
+    if bad { for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }; return false }
+    let r = bloodos.progwin.Table.set_frames(mut sys.wins, id, w, h, frames.clone(), pages)
+    let ok = match r { .Ok(_) => true, .Err(_) => false }
+    if !ok { for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }; return false }
+    // The new frames take the fixed place; the old ones wait for take_old.
+    let store = bloodos.proc.store_of(bloodos.proc.get(sys.procs, i))
+    let n = 0
+    while n < 2 * pages {
+        bloodos.pagemap.map(mut store, WIN_VA + n * bloodos.pagemap.PAGE, frames[n], bloodos.pagemap.DATA)
+        n += 1
+    }
+    sys.procs.procs[i].store = store
+    bloodos.proc.sync_tables(mut sys.procs, i)
+    true
+}

@@ -1,0 +1,229 @@
+namespace bloodos.mach
+
+/// The machine side of the library: the same functions as user/lib/sys.blood,
+/// over int 0x80 (user/start.S, user/shim.c, user/linker.ld, the way of
+/// user/hello and user/windemo) instead of on Host. One source for both sides:
+/// the library's logic rides these names, the stand-in rides the Host ones,
+/// and each build calls the side it is. The window calls are the ones
+/// kernel/winsys.blood answers: buffers at the fixed place, events packed in
+/// 32 bytes, and a wait that sleeps the program so an idle one costs nothing.
+extern service M {
+    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
+    fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
+    fn u_win_event(wait: u64) -> u64 = "u_win_event";
+    fn u_ev_kind() -> u64 = "u_ev_kind";
+    fn u_ev_a() -> i64 = "u_ev_a";
+    fn u_ev_b() -> i64 = "u_ev_b";
+    fn u_ev_c() -> i64 = "u_ev_c";
+    fn u_win_timer(ms: u64) -> u64 = "u_win_timer";
+    fn u_win_title(t: [u8]) -> u64 = "u_win_title";
+    fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
+    fn sys_exit(code: u64) -> u64 = "sys_exit";
+    fn sys_time() -> u64 = "sys_time";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn sys_open(p: [u8]) -> u64 = "sys_open";
+    fn sys_read(h: u64, out: u64, n: u64) -> u64 = "sys_read";
+    fn sys_write_file(h: u64, p: u64, n: u64) -> u64 = "sys_write_file";
+    fn sys_close(h: u64) -> u64 = "sys_close";
+    fn sys_list(d: [u8], out: u64, cap: u64) -> u64 = "sys_list";
+    fn sys_clip_get(out: u64, cap: u64) -> u64 = "sys_clip_get";
+    fn sys_clip_put(p: [u8]) -> u64 = "sys_clip_put";
+    fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
+    fn sys_wbuf() -> u64 = "sys_wbuf";
+    fn sys_cbuf() -> u64 = "sys_cbuf";
+    fn sys_put8(a: u64, v: u64) -> u64 = "sys_put8";
+    fn u_get8(a: u64) -> u64 = "u_get8";
+    fn u_more(pages: u64) -> u64 = "u_more";
+    fn sys_font_map(index: u64) -> u64 = "sys_font_map";
+    fn u_heap(what: u64) -> u64 = "u_heap";
+    fn u_get64(a: u64) -> u64 = "u_get64";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+}
+
+/// Anything at or above this is a negative errno.
+pub const ERR: u64 = 0xFFFF_FFFF_FFFF_F000
+
+/// One event, the 32 bytes the kernel packs, as the library's Event.
+pub struct Ev { pub kind: u64, pub a: i64, pub b: i64, pub c: i64 }
+
+pub fn do_exit(code: u64) -> () needs { M } {
+    let _ = M.sys_exit(code)
+}
+
+pub fn ticks() -> u64 needs { M } { M.sys_time() }
+
+pub fn sleep(ms: u64) -> () needs { M } {
+    let _ = M.u_sleep(ms)
+}
+
+/// The window call's answer as it comes, for the tests that watch it fail.
+pub fn raw_open(title: str, w: u64, h: u64) -> u64 needs { M } {
+    M.u_win_open(title, w, h)
+}
+
+/// A window of its own, or 0: the title, the width and the height.
+pub fn win_open(title: str, w: u64, h: u64) -> u64 needs { M } {
+    let r = M.u_win_open(title, w, h)
+    if r >= ERR { 0 } else { r }
+}
+
+/// The address of the buffer a program draws into: the shared pages at the
+/// fixed place, drawn into through u_put32, no canvas of its own beside it
+/// when the shared draw can ride them (it cannot: `Canvas` keeps its pixels in
+/// a `Vec`, so a frame is drawn in one and blitted here in one pass).
+pub fn win_buffer(id: u64) -> u64 needs { M } {
+    let r = M.u_win_buffer(id)
+    if r >= ERR { 0 } else { r }
+}
+
+pub fn win_present(id: u64, x: i64, y: i64, w: u64, h: u64) -> () needs { M } {
+    let _ = M.u_win_present(id, x.to_u64(), y.to_u64(), w, h)
+}
+
+pub fn win_timer(ms: u64) -> () needs { M } {
+    let _ = M.u_win_timer(ms)
+}
+
+pub fn win_title(title: str) -> () needs { M } {
+    let _ = M.u_win_title(title)
+}
+
+/// The next event, sleeping past the wait: an idle program takes no slice.
+pub fn win_event(wait_ms: u64) -> Option<Ev> needs { M } {
+    let got = M.u_win_event(wait_ms)
+    if got != 1 { return .None }
+    .Some(Ev { kind: M.u_ev_kind(), a: M.u_ev_a(), b: M.u_ev_b(), c: M.u_ev_c() })
+}
+
+/// One pixel of a buffer, at `base + i * 4`.
+pub fn put32(base: u64, i: u64, color: u64) -> () needs { M } {
+    let _ = M.u_put32(base + i * 4, color)
+}
+
+/// A whole buffer in one pass: the frame the shared draw made, into the pages.
+pub fn blit(base: u64, px: Vec<u32>, n: u64) -> () needs { M } {
+    let i: u64 = 0
+    while i < n {
+        put32(base, i, px[i].to_u64())
+        i += 1
+    }
+}
+
+/// The clipboard, as text.
+pub fn clip_get(cap: u64) -> str needs { M } {
+    let buf = M.sys_alloc_buf(cap)
+    if buf == 0 { return "" }
+    let n = M.sys_clip_get(M.sys_cbuf(), cap)
+    if n >= ERR || n == 0 { return "" }
+    let k: u64 = 0
+    let out: Vec<u8> = Vec.new()
+    while k < n {
+        let b = M.u_get8(buf + k)
+        if b == 0 { break }
+        out.push(b.to_u8())
+        k += 1
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+pub fn clip_put(text: str) -> () needs { M } {
+    let buf = M.sys_wbuf()
+    let k: u64 = 0
+    let n = if text.len() < 4096 { text.len() } else { 4096 }
+    while k < n {
+        M.sys_put8(buf + k, text.byte(k).to_u64())
+        k += 1
+    }
+    let _ = M.sys_clip_put(text)
+}
+
+/// The bytes of one file, or none: open, read, close.
+pub fn read_file(path: str, cap: u64) -> Option<Vec<u8>> needs { M } {
+    let h = M.sys_open(path)
+    if h >= ERR { return .None }
+    let buf = M.sys_alloc_buf(cap)
+    if buf == 0 {
+        let _ = M.sys_close(h)
+        return .None
+    }
+    let n = M.sys_read(h, buf, cap)
+    let _ = M.sys_close(h)
+    if n >= ERR { return .None }
+    let out: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < n {
+        out.push(M.u_get8(buf + k).to_u8())
+        k += 1
+    }
+    .Some(out)
+}
+
+/// Writes a file: the kernel's write call appends, so this opens the handle
+/// and hands the bytes over in one call (a replace needs a truncate the
+/// contract does not have yet: listed in NOTES-apps.md).
+pub fn write_file(path: str, body: Vec<u8>) -> bool needs { M } {
+    let h = M.sys_open(path)
+    if h >= ERR { return false }
+    let buf = M.sys_wbuf()
+    let n = if body.len() < 8192 { body.len() } else { 8192 }
+    let k: u64 = 0
+    while k < n {
+        M.sys_put8(buf + k, body[k].to_u64())
+        k += 1
+    }
+    let w = M.sys_write_file(h, M.sys_wbuf(), n)
+    let _ = M.sys_close(h)
+    w >= 0 && w < ERR
+}
+
+/// The names of one directory, newline apart as the kernel answers.
+pub fn list_dir(dir: str, cap: u64) -> Vec<str> needs { M } {
+    let buf = M.sys_alloc_buf(cap)
+    if buf == 0 { return Vec.new() }
+    let n = M.sys_list(dir, buf, cap)
+    if n >= ERR { return Vec.new() }
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k <= n {
+        let b = if k < n { M.u_get8(buf + k) } else { 10 }
+        if b == 10 {
+            if cur.len() != 0 { out.push(std.text.from_utf8_slice(cur.clone()) ?? "") }
+            cur = Vec.new()
+        } else {
+            cur.push(b.to_u8())
+        }
+        k += 1
+    }
+    out
+}
+/// Two pages of heap, for the tests that watch the heap answer.
+pub fn more2() -> u64 needs { M } { M.u_more(2) }
+
+/// One bundled font's bytes, from the shared mapping: the address carries the
+/// length in its top bits, and the bytes ride read-only pages for all.
+pub fn font_bytes(index: u64) -> Vec<u8> needs { M } {
+    let r = M.sys_font_map(index)
+    if r >= ERR { return Vec.new() }
+    let len = r >> 40
+    let at = r & 0xFFFF_FFFF_FF
+    let out: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < len {
+        out.push(M.u_get8(at + k).to_u8())
+        k += 1
+    }
+    out
+}
+
+/// The heap the program lives in: free, total, peak and live blocks.
+pub fn heap_free() -> u64 needs { M } { M.u_heap(0) }
+pub fn heap_total() -> u64 needs { M } { M.u_heap(1) }
+pub fn heap_peak() -> u64 needs { M } { M.u_heap(2) }
+pub fn heap_live() -> u64 needs { M } { M.u_heap(3) }
+
+/// One line to the serial, the way hello says its line.
+pub fn puts(line: str) -> () needs { M } {
+    let _ = M.u_puts(line, line.len())
+}

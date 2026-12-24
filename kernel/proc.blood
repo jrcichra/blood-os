@@ -4,11 +4,6 @@
 /// stays one loop and no Blood code ever runs in an interrupt.
 namespace bloodos.proc
 
-/// What a program can wait for: a window event, a pipe, a socket.
-pub const BLOCK_EVENT: u64 = 1
-pub const BLOCK_PIPE: u64 = 2
-pub const BLOCK_SOCKET: u64 = 3
-
 /// Why a slice ended.
 pub enum Why {
     Syscall,
@@ -39,8 +34,15 @@ pub struct Proc {
     /// Was asleep at the last look at the table: a sleeper that wakes is the
     /// only one of them that costs the machine anything.
     was_sleeping: bool,
-    handles: Vec<str>,
-    handle_offs: Vec<u64>,
+    /// The identity in the handles world, and the two ends the shell attached.
+    hid: u64,
+    fd_in: u64,
+    fd_out: u64,
+    /// What a program waits for on a handle: the handle, what it wants (0 read,
+    /// 1 write) and the deadline after which it runs whatever happens.
+    wait_hnd: u64,
+    wait_want: u64,
+    wait_until: u64,
     name: str,
 }
 
@@ -62,12 +64,16 @@ pub fn may_read(t: Table, i: u64, va: u64, len: u64) -> bool {
 pub fn may_write(t: Table, i: u64, va: u64, len: u64) -> bool {
     bloodos.pagemap.may_write(t.procs[i].store, va, len)
 }
-pub fn handle_count(t: Table, i: u64) -> u64 { t.procs[i].handles.len() }
-pub fn handle_live(t: Table, i: u64, h: u64) -> bool {
-    h >= 1 && h <= t.procs[i].handles.len() && t.procs[i].handles[h - 1] != ""
+pub fn hid_of(p: Proc) -> u64 { p.hid }
+pub fn fd_in_of(p: Proc) -> u64 { p.fd_in }
+pub fn fd_out_of(p: Proc) -> u64 { p.fd_out }
+pub fn waiting_on(p: Proc) -> bool { p.wait_hnd != 0 }
+/// The handles identity and the two ends the shell attached, by table index.
+pub fn set_stdio(mut t: Table, i: u64, hid: u64, fd_in: u64, fd_out: u64) {
+    t.procs[i].hid = hid
+    t.procs[i].fd_in = fd_in
+    t.procs[i].fd_out = fd_out
 }
-pub fn handle_path(t: Table, i: u64, h: u64) -> str { t.procs[i].handles[h - 1].clone() }
-pub fn handle_off(t: Table, i: u64, h: u64) -> u64 { t.procs[i].handle_offs[h - 1] }
 /// True when some program wants a slice now: the loop keeps turning for it.
 pub fn busy(t: Table) -> bool needs { bloodos.hw.Hw } {
     let now = bloodos.hw.Hw.ticks()
@@ -128,7 +134,7 @@ pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: 
         table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
         heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, alive: true,
         sleep_until: 0, sleep_reason: 0, was_sleeping: false,
-        handles: Vec.new(), handle_offs: Vec.new(), name: name.clone(),
+        hid: 0, fd_in: 0, fd_out: 0, wait_hnd: 0, wait_want: 0, wait_until: 0, name: name.clone(),
     }
     t.next_pid += 1
     // the frames of text, data and stack, in the order the layout gave them
@@ -279,6 +285,9 @@ priv fn stack_image(mut p: Proc, argv: [str], frames: Vec<u64>) -> () needs { bl
         m.write_at(len, 0)
         ptrs.push(top_va - (top_phys - at))
     }
+    at -= 1                                   // an empty string, so a read past
+    at -= 8                                   // argc lands on "" and not on NULL
+    let empty_at = at
     at -= 16                                  // argc and the empty environment
     at -= 8 * (ptrs.len() + 1)
     at &= ~15
@@ -291,7 +300,9 @@ priv fn stack_image(mut p: Proc, argv: [str], frames: Vec<u64>) -> () needs { bl
         m.write_at(1 + i, ptrs[i])
         i += 1
     }
-    m.write_at(1 + ptrs.len(), 0)             // argv ends
+    let m8 = std.ffi.MutPtr.from_raw<u8>(empty_at)
+    m8.write_at(0, 0)
+    m.write_at(1 + ptrs.len(), top_va - (top_phys - empty_at))
     m.write_at(2 + ptrs.len(), 0)             // and the environment is empty
     p.rsp = top_va - (top_phys - argv_at)
 }
@@ -370,45 +381,20 @@ pub fn end(mut t: Table, i: u64) {
 }
 
 /// The mut helpers the system calls use: a program's own slot, by index.
-pub fn set_handle_off(mut sys: bloodos.shell.System, i: u64, h: u64, off: u64) {
-    sys.procs.procs[i].handle_offs[h - 1] = off
+/// Puts a program on the wait list for a handle: the scheduler gives it no
+/// slice until `ready` says so or `until` passes.
+pub fn set_wait(mut t: Table, i: u64, hnd: u64, want: u64, until: u64) {
+    t.procs[i].wait_hnd = hnd
+    t.procs[i].wait_want = want
+    t.procs[i].wait_until = until
 }
-pub fn add_handle(mut sys: bloodos.shell.System, i: u64, move path: str) {
-    sys.procs.procs[i].handles.push(path)
-    sys.procs.procs[i].handle_offs.push(0)
+pub fn clear_wait(mut t: Table, i: u64) {
+    t.procs[i].wait_hnd = 0
 }
-pub fn drop_handle(mut sys: bloodos.shell.System, i: u64, h: u64) {
-    sys.procs.procs[i].handles[h - 1] = ""
-    sys.procs.procs[i].handle_offs[h - 1] = 0
-}
+
 pub fn set_sleep(mut sys: bloodos.shell.System, i: u64, until: u64) {
     sys.procs.procs[i].sleep_until = until
     sys.procs.procs[i].sleep_reason = 0
-}
-
-/// A program waits for `reason` until `wake` says it came: it costs nothing
-/// while it waits, and the machine halts when nobody else wants to run.
-pub fn block(mut t: Table, pid: u64, reason: u64) {
-    let i = 0
-    while i < t.procs.len() {
-        if t.procs[i].alive && t.procs[i].pid == pid {
-            t.procs[i].sleep_until = 0xFFFF_FFFF_FFFF_FFFF
-            t.procs[i].sleep_reason = reason
-        }
-        i += 1
-    }
-}
-
-/// Whatever waits for `reason` may run again.
-pub fn wake(mut t: Table, reason: u64) {
-    let i = 0
-    while i < t.procs.len() {
-        if t.procs[i].sleep_reason == reason {
-            t.procs[i].sleep_until = 0
-            t.procs[i].sleep_reason = 0
-        }
-        i += 1
-    }
 }
 
 /// Looks at a program at `now`: true when it was asleep and now is awake.
@@ -424,7 +410,7 @@ pub fn idle_proc(mut t: Table) -> u64 {
         pid: t.next_pid, slot: 0, store: bloodos.pagemap.store_new(), frames: Vec.new(),
         table_frames: Vec.new(), cr3: 0, entry: 0, rsp: 0,
         heap_va: 0, heap_limit: 0, heap_used: 0, alive: true,
-        sleep_until: 0, sleep_reason: 0, was_sleeping: false, handles: Vec.new(), handle_offs: Vec.new(), name: "idle",
+        sleep_until: 0, sleep_reason: 0, was_sleeping: false, hid: 0, fd_in: 0, fd_out: 0, wait_hnd: 0, wait_want: 0, wait_until: 0, name: "idle",
     }
     t.next_pid += 1
     t.procs.push(p)
@@ -464,13 +450,21 @@ pub fn schedule(mut sys: bloodos.shell.System, ticks: u64) -> () needs { bloodos
         match find(sys.procs, sys.fg_pid) {
             .Some(i) => {
                 let p = get(sys.procs, i)
-                if alive(p) && !sleeping(p, now) { run_one(mut sys, i, pid_of(p), ticks) }
+                let fgp = pid_of(p)
+                if alive(p) && !sleeping(p, now) && !waiting_on(p) { run_one(mut sys, i, fgp, ticks) }
             },
             .None => {},
         }
     }
     // then the rest, from the rotor on, so the one that waited longest runs
     // next and nobody starves
+    // a wait carries a deadline: past it the program runs whatever happened,
+    // so a wake that never comes cannot hold a program forever
+    let d: u64 = 0
+    while d < sys.procs.procs.len() {
+        if waiting_on(get(sys.procs, d)) && now >= sys.procs.procs[d].wait_until { clear_wait(mut sys.procs, d) }
+        d += 1
+    }
     let n = count(sys.procs)
     let start = if n == 0 { 0 } else { sys.procs.rotor % n }
     let k: u64 = 0
@@ -481,7 +475,7 @@ pub fn schedule(mut sys: bloodos.shell.System, ticks: u64) -> () needs { bloodos
         let alive_now = alive(p)
         let bg = pid != sys.fg_pid
         let sl = sleeping(p, now)
-        if bg && alive_now && !sl {
+        if bg && alive_now && !sl && !waiting_on(p) {
             sys.procs.rotor = i + 1
             run_one(mut sys, i, pid, ticks)
         }
@@ -498,12 +492,13 @@ priv fn run_one(mut sys: bloodos.shell.System, i: u64, pid: u64, ticks: u64) -> 
     match run_slice(p, ticks) {
         .Exit => {
             let code = bloodos.hw.Hw.exit_code()
-            end(mut sys.procs, i)
+            // one end for every kind: handles, pipes, sockets and frames
+            sys.reap(i)
             sys.screen.println("program $pid ended: code $code")
         },
         .Fault => {
             let (v, c, rip, addr) = fault_what()
-            end(mut sys.procs, i)
+            sys.reap(i)
             sys.screen.color(.LightRed,
                 "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
         },

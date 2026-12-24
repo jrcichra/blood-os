@@ -1,0 +1,45 @@
+/// The programs' network table on its own: no card and no stack, just the
+/// numbers a program sends and the bytes that come back.
+namespace bloodos
+
+test "netsys: a delivered byte arrives at the socket that asked for it" {
+    let t = bloodos.netsys.NetSys.new()
+    let no_src: Vec<u8> = Vec.new()
+    let pid: u64 = 7
+    match bloodos.netsys.spawn_pid(mut t, pid) { .Ok(_) => (), .Err(_) => assert false }
+    // 65 is connect: the address in one number, the port in the next
+    let args: [u64; 6] = [0x0A00_0005, 9, 0, 0, 0, 0]
+    let (code, _none) = bloodos.netsys.net_call_b(mut t, pid, 65, args, no_src.view_of())
+    assert code >= 0
+    let id = code.to_u64()
+    let got = bloodos.netsys.net_deliver(mut t, pid, id, [65])
+    assert got == 1
+    // 67 is recv: one byte, the one the card brought
+    let (r, out) = bloodos.netsys.net_call_b(mut t, pid, 67, [id, 0, 64, 0, 0, 0], no_src.view_of())
+    assert r == 1
+    assert out.len() == 1 && out[0] == 65
+    // the queue moves once the bytes have landed in the program
+    bloodos.netsys.recv_taken(mut t, pid, id, 1)
+    let (r2, _none2) = bloodos.netsys.net_call_b(mut t, pid, 67, [id, 0, 64, 0, 0, 0], no_src.view_of())
+    // -9 is EWOULDBLOCK: nothing left, and the socket lives
+    assert r2 == -9
+}
+
+test "netsys: a close spends the socket for good" {
+    let t = bloodos.netsys.NetSys.new()
+    let no_src: Vec<u8> = Vec.new()
+    let pid: u64 = 3
+    match bloodos.netsys.spawn_pid(mut t, pid) { .Ok(_) => (), .Err(_) => assert false }
+    let args: [u64; 6] = [0x0A00_0005, 9, 0, 0, 0, 0]
+    let (code, _none) = bloodos.netsys.net_call_b(mut t, pid, 65, args, no_src.view_of())
+    assert code >= 0
+    let id = code.to_u64()
+    let (c, _none2) = bloodos.netsys.net_call_b(mut t, pid, 69, [id, 0, 0, 0, 0, 0], no_src.view_of())
+    assert c == 0
+    // reading after the close is broken, and the old id is spent
+    let (r, _none3) = bloodos.netsys.net_call_b(mut t, pid, 67, [id, 0, 64, 0, 0, 0], no_src.view_of())
+    assert r < 0
+    let (again, _none4) = bloodos.netsys.net_call_b(mut t, pid, 65, args, no_src.view_of())
+    assert again >= 0
+    assert again.to_u64() != id
+}

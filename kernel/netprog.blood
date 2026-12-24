@@ -1,0 +1,208 @@
+/// The pump of the programs' network: once a turn of the loop, the card's
+/// frames move, every live socket of every program is driven over the
+/// kernel's own stack, the DNS is asked one name at a time, and the programs
+/// that have news wake from their sleep. Nothing here blocks and nothing here
+/// trusts a program: the numbers come from kernel/netsys.blood, which has
+/// already checked them, and the card is sys.online's, pumped once for all.
+namespace bloodos.netprog
+
+/// The most bytes one slot hands the stack in one turn.
+pub const TX_BATCH: u64 = 65536
+/// How long a failed DNS name waits before it is asked again, in milliseconds.
+pub const DNS_COOL: u64 = 2000
+
+/// One program socket and the stack connection behind it.
+struct Link {
+    pid: u64
+    id: u64
+    sid: u64
+}
+
+/// The pump's own book-keeping, kept on the machine between turns.
+pub struct Pump {
+    links: Vec<Link> = Vec.new()
+    /// The name the DNS is asked about now, and the process that waits over it.
+    dns_pid: u64 = 0
+    dns_name: str = ""
+    /// Milliseconds until a failed name may be asked again.
+    dns_cool: u64 = 0
+    /// True once the card has been looked for: hardware does not appear late.
+    tried_open: bool = false
+    /// True once DHCP has been kicked; the stack retries on its own timers.
+    dhcp_kicked: bool = false
+}
+
+/// A pump with nothing under way.
+pub fn Pump.new() -> Pump { Pump {} }
+
+/// The clock the stack keeps: milliseconds since boot, as bloodos.sock reads it.
+priv fn now_ms() -> u64 needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+}
+
+/// One turn of the pump for every program at once: the card moves its frames,
+/// the sockets of every process are driven over the stack, and the sleepers
+/// with news wake. Called once a turn by the loop, and by the foreground's own
+/// slice loop, so a program in the foreground turns with the rest.
+pub fn pump(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let t = now_ms()
+    // the card: looked for once, an address asked for once, and the stack
+    // retries DHCP on its own timers after that
+    if !sys.online.started && !sys.netpump.tried_open {
+        sys.netpump.tried_open = true
+        let _ = bloodos.online.Online.open(mut sys.online, bloodos.hw.Hw.tsc())
+    }
+    if sys.online.started && !bloodos.online.Online.has_address(sys.online) && !sys.netpump.dhcp_kicked {
+        sys.netpump.dhcp_kicked = true
+        sys.online.sock.dhcp(t)
+    }
+    // the frames move, and the stack's timers run
+    bloodos.online.Online.pump(mut sys.online)
+    drive_dns(mut sys, t)
+    drive_slots(mut sys, t)
+    wake_listeners(mut sys)
+}
+
+/// True when a link stands for this socket of this process.
+priv fn has_link(p: bloodos.netprog.Pump, pid: u64, id: u64) -> bool {
+    for l in p.links { if l.pid == pid && l.id == id { return true } }
+    false
+}
+
+/// The DNS, one name at a time: the stack keeps a single query, so the pump
+/// asks for one name, waits for its answer, and only then asks for the next.
+/// A name that fails waits DNS_COOL before it is asked again.
+priv fn drive_dns(mut sys: bloodos.shell.System, t: u64) -> () needs { bloodos.hw.Hw } {
+    if sys.netpump.dns_name.len() > 0 {
+        match sys.online.sock.lookup_result() {
+            .None => return, // still on its way
+            .Some(.Ok(ip)) => {
+                let pid = sys.netpump.dns_pid
+                let name = sys.netpump.dns_name.clone()
+                sys.netpump.dns_name = ""
+                sys.netpump.dns_pid = 0
+                bloodos.netsys.net_resolved(mut sys.net, pid, name, ip)
+            },
+            .Some(.Err(_)) => {
+                sys.netpump.dns_name = ""
+                sys.netpump.dns_pid = 0
+                sys.netpump.dns_cool = t + DNS_COOL
+            },
+        }
+        return
+    }
+    if t < sys.netpump.dns_cool { return }
+    // the first name any program waits over
+    let ps = bloodos.netsys.pids(sys.net)
+    let i = 0u64
+    while i < ps.len() {
+        let names = bloodos.netsys.waiting_names(sys.net, ps[i])
+        if names.len() > 0 {
+            let name = names[0].clone()
+            sys.online.sock.lookup(name, t)
+            sys.netpump.dns_name = name
+            sys.netpump.dns_pid = ps[i]
+            return
+        }
+        i += 1
+    }
+}
+
+/// Every live socket of every program: the connection behind it is begun, its
+/// state is carried to the program, and its bytes are carried to and from the
+/// stack. A socket whose program has ended or whose slot has closed is
+/// forgotten by the stack without a goodbye; a finished connection is told to
+/// the program as failed, and the stack forgets it.
+priv fn drive_slots(mut sys: bloodos.shell.System, t: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    // the links go out by hand and come back as the kept ones: a Vec behind a
+    // borrow is moved, never copied out
+    let links = sys.netpump.links.clone()
+    sys.netpump.links = Vec.new()
+    let keep: Vec<Link> = Vec.new()
+    for l in move links {
+        if !bloodos.netsys.slot_alive(sys.net, l.pid, l.id) {
+            sys.online.sock.forget(l.sid)
+            continue
+        }
+        let st = sys.online.sock.state(l.sid)
+        if st is bloodos.net.TcpState.Closed || st is bloodos.net.TcpState.Failed {
+            sys.online.sock.forget(l.sid)
+            bloodos.netsys.net_note(mut sys.net, l.pid, l.id, 4)
+            continue
+        }
+        // the state the program sees, when it differs from the stack's
+        let want: i64 = match st {
+            bloodos.net.TcpState.Connecting => 0,
+            bloodos.net.TcpState.Open => 1,
+            bloodos.net.TcpState.PeerClosed => 2,
+            _ => 4,
+        }
+        if bloodos.netsys.phase_of(sys.net, l.pid, l.id) != want {
+            // the codes stand 0 to 4: no negative can reach the note
+            bloodos.netsys.net_note(mut sys.net, l.pid, l.id, want.to_u64())
+        }
+        // what arrived goes into the slot's receive buffer
+        let got = sys.online.sock.recv(l.sid)
+        if got.len() > 0 {
+            let _ = bloodos.netsys.net_deliver(mut sys.net, l.pid, l.id, got.view_of())
+        }
+        // what the program queued goes to the stack, when it is open
+        if st is bloodos.net.TcpState.Open {
+            let tx = bloodos.netsys.take_tx(mut sys.net, l.pid, l.id, TX_BATCH)
+            if tx.len() > 0 {
+                sys.online.sock.send(l.sid, tx.view_of(), t)
+            }
+        }
+        keep.push(l)
+    }
+    sys.netpump.links = keep
+    // a socket in connecting with no link behind it: the stack begins one -
+    // and with no card at all, a socket that waits cannot connect, so it fails
+    let ps = bloodos.netsys.pids(sys.net)
+    let i = 0u64
+    while i < ps.len() {
+        let slots = bloodos.netsys.live_slots(sys.net, ps[i])
+        let k = 0u64
+        while k < slots.len() {
+            let (id, ip, port, phase) = slots[k]
+            if phase == 0 && !has_link(sys.netpump, ps[i], id) {
+                if !sys.online.started {
+                    bloodos.netsys.net_note(mut sys.net, ps[i], id, 4)
+                } else {
+                    let sid = sys.online.sock.connect(ip, port, t)
+                    if sid != 0 {
+                        sys.netpump.links.push(Link { pid: ps[i], id: id, sid: sid })
+                    } else {
+                        bloodos.netsys.net_note(mut sys.net, ps[i], id, 4)
+                    }
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+/// The programs that have news wake: a sleeper whose sockets have bytes or
+/// something to tell stops sleeping, and the loop turns for it.
+priv fn wake_listeners(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw } {
+    let now = bloodos.hw.Hw.ticks()
+    let ps = bloodos.netsys.pids(sys.net)
+    let i = 0u64
+    while i < ps.len() {
+        if bloodos.netsys.net_ready(sys.net, ps[i]) != 0 {
+            match bloodos.proc.find(sys.procs, ps[i]) {
+                .Some(j) => {
+                    let p = bloodos.proc.get(sys.procs, j)
+                    let was_sleeping = bloodos.proc.sleeping(p, now)
+                    // a program waiting on a socket runs again when it has news
+                    let was_waiting = bloodos.proc.waiting_on(p)
+                    if was_sleeping { bloodos.proc.set_sleep(mut sys, j, 0) }
+                    if was_waiting { bloodos.proc.clear_wait(mut sys.procs, j) }
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+}

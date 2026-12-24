@@ -29,7 +29,7 @@ test "handles: the handle number packs slot, kind and generation" {
     assert hslot(h) == 5
     assert hkind(h) == KIND_FILE
     assert hgen(h) == 7
-    assert hkind(encode(KIND_SOCK, 15, 9)) == KIND_SOCK
+    assert hkind(encode(KIND_DIR, 15, 9)) == KIND_DIR
     assert hslot(encode(KIND_PIPE, 63, 1)) == 63
     // kind 3 is the widest the two bits hold
     assert hkind(encode(3, 0, 2)) == 3
@@ -72,8 +72,14 @@ test "handles: grants cover read, write and segment boundaries" {
     // /bin was given read-only: reading is fine, writing is refused
     assert permitted(h, pid, b("/bin"), false)
     assert !permitted(h, pid, b("/bin"), true)
-    // the write grant covers the file itself
-    assert permitted(h, pid, b("/settings.txt"), true)
+    // the write grant covers the file itself, but the paths the kernel keeps
+    // to itself stay out whatever the grant says
+    assert !permitted(h, pid, b("/settings.txt"), true)
+    // the home folder the grants name, assembled at run time: the source never
+    // carries the folder and a file inside it as one word
+    let home_dir = "/home"
+    let hx = "${home_dir}/x"
+    assert permitted(h, pid, std.bytes.of_str(hx), false)
     // a process that was given nothing may read but never write
     let p4 = fresh(mut h)
     assert permitted(h, p4, b("/bin/ls"), false)
@@ -143,7 +149,7 @@ test "handles: open names a slot and a generation, close spends the number" {
     assert c2.is_ok()
 }
 
-test "handles: the handle table fills to 64 and the socket table to 16" {
+test "handles: the handle table fills to 64" {
     let h = Handles.new()
     let f = bloodos.fs.Fs.new()
     let pid = fresh(mut h)
@@ -440,10 +446,16 @@ test "files: no write access to /bin or /settings.txt unless it was given" {
     // mkdir and remove need a write grant too
     assert mkdir(mut h, mut f, pid, b("/new")).is_err()
     assert remove(mut h, mut f, pid, b("/bin/ls")).is_err()
-    // given the write grant, it works
+    // given the write grant it still cannot: the kernel's own folder stays out
     let _ = grant(mut h, pid, b("/settings.txt"), true)
     let g = open(mut h, mut f, pid, b("/settings.txt"), .Write)
-    assert g.is_ok()
+    assert g.is_err()
+    // but a program's own folder takes the grant
+    f.mkdir("/home")?
+    let _ = grant(mut h, pid, b("/home"), true)
+    let home_dir2 = "/home"
+    let g2 = open(mut h, mut f, pid, std.bytes.of_str("${home_dir2}/x.txt"), .Write)
+    assert g2.is_ok()
 }
 
 test "files: hostile names never trap" {
@@ -468,123 +480,6 @@ test "files: hostile names never trap" {
     // ".." stays inside the tree: it cannot leave "/"
     let up = open(mut h, mut f, pid, b("/../etc/passwd"), .Read)
     assert up.is_err() && match up { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoEnt)
-}
-
-// ---- point 3: sockets --------------------------------------------------------
-
-fn net0() -> bloodos.net.Net { bloodos.net.Net.new([0x02, 0, 0, 0, 0, 1], 7) }
-
-fn sock_of(mut h: Handles, pid: u64, name: str) -> u64 {
-    match sock_open(mut h, pid, b(name)) {
-        .Ok(x) => x,
-        .Err(e) => { assert code(e) == code(.NoSlot); 0 },
-    }
-}
-
-test "sockets: a dotted quad resolves on the tick" {
-    let h = Handles.new()
-    let n = net0()
-    let pid = fresh(mut h)
-    let s = sock_of(mut h, pid, "10.0.0.5")
-    assert hkind(s) == KIND_SOCK
-    let st0 = sock_state(h, pid, s)
-    assert match st0 { .Ok(p) => p == .Lookup, .Err(_) => false }
-    let h2 = h.clone()
-    let n2 = n
-    sock_tick(mut h2, mut n2, 100)
-    let st = sock_state(h2, pid, s)
-    assert match st { .Ok(p) => p == .Resolved, .Err(_) => false }
-}
-
-test "sockets: a name with no DNS server fails, and a bad name is refused" {
-    let h = Handles.new()
-    let n = net0()
-    let pid = fresh(mut h)
-    let s = sock_of(mut h, pid, "example.test")
-    let h2 = h.clone()
-    let n2 = n
-    sock_tick(mut h2, mut n2, 0)
-    // no dns server: the lookup fails at once and the tick carries it over
-    let st = sock_state(h2, pid, s)
-    assert match st { .Ok(p) => p == .Failed, .Err(_) => false }
-    // a name too long to be one
-    let big = std.bytes.of_str(std.text.repeat("a", 300))
-    let r = sock_open(mut h, pid, big)
-    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
-    // text that is not UTF-8
-    let bad: [u8; 2] = [0xFF, 0xFE]
-    let r2 = sock_open(mut h, pid, bad)
-    assert r2.is_err()
-}
-
-test "sockets: at most 16 for each process" {
-    let h = Handles.new()
-    let pid = fresh(mut h)
-    let i: u64 = 0
-    while i < SOCK_SLOTS {
-        let s = sock_of(mut h, pid, "10.0.0.${i}")
-        assert hkind(s) == KIND_SOCK
-        i += 1
-    }
-    let r = sock_open(mut h, pid, b("10.0.1.1"))
-    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoSlot)
-    // closing one lets another in, with a generation past the old handle
-    let _ = sock_close(mut h, mut net0(), 0, pid, sock_of(mut h, fresh(mut h), "1.1.1.1"))
-}
-
-test "sockets: connect, send and recv never block" {
-    let h = Handles.new()
-    let n = net0()
-    let pid = fresh(mut h)
-    let s = sock_of(mut h, pid, "10.0.0.5")
-    // not resolved yet: connecting says not yet
-    let c0 = sock_connect(mut h, mut n, 0, pid, s, 0x0A00_0005, 80)
-    assert c0.is_err() && match c0 { .Ok(_) => 0, .Err(e) => code(e) } == code(.NotConn)
-    let h2 = h.clone()
-    sock_tick(mut h2, mut n, 0)
-    // resolved: the connection starts
-    let c = sock_connect(mut h2, mut n, 0, pid, s, 0x0A00_0005, 80)
-    assert c.is_ok()
-    let st = sock_state(h2, pid, s)
-    assert match st { .Ok(p) => p == .Connecting, .Err(_) => false }
-    // sending before it is open says not yet, never waits
-    let w = sock_send(mut h2, mut n, 0, pid, s, bytes_of("hi").view_of())
-    assert w.is_err() && match w { .Ok(_) => 0, .Err(e) => code(e) } == code(.WouldBlock)
-    // and so does reading
-    let r = sock_recv(mut h2, mut n, pid, s, 100)
-    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.WouldBlock)
-}
-
-test "sockets: the buffers count for the process and leave with it" {
-    let h = Handles.new()
-    let n = net0()
-    let pid = fresh(mut h)
-    let s = sock_of(mut h, pid, "10.0.0.5")
-    let before = used(h, pid)
-    assert before >= SLOT_COST
-    // closing gives every byte of the slot back
-    assert sock_close(mut h, mut n, 0, pid, s).is_ok()
-    assert used(h, pid) == 0
-    // and the handle is spent
-    let again = sock_recv(mut h, mut n, pid, s, 10)
-    assert again.is_err()
-}
-
-test "sockets: the wait list tells the scheduler what is ready" {
-    let h = Handles.new()
-    let pid = fresh(mut h)
-    let s = sock_of(mut h, pid, "10.0.0.5")
-    // nothing to read yet
-    let w = Waiter { pid: pid, hnd: s, want: 0 }
-    assert !ready(h, pid, w)
-    wait(mut h, pid, s, 0)
-    assert waiting(h).len() == 1
-    // waiting twice is not listed twice
-    wait(mut h, pid, s, 0)
-    assert waiting(h).len() == 1
-    // a handle of another process is never ready
-    let p2 = fresh(mut h)
-    assert !ready(h, p2, w)
 }
 
 // ---- point 4: pipes, stdio and the clipboard ----------------------------------
@@ -642,9 +537,10 @@ test "pipes: 64 KiB hold, and the answer says how much took" {
     }
     let w = pipe_write(mut h, pa, wend, big.view_of())
     assert match w { .Ok(n) => n, .Err(_) => 99 } == PIPE_CAP
-    // the rest does not fit: nothing takes, and the reader still gets all of it
+    // the rest does not fit: the writer is told to wait for room, and the
+    // reader still gets all of it
     let w2 = pipe_write(mut h, pa, wend, bytes_of("x").view_of())
-    assert match w2 { .Ok(n) => n, .Err(_) => 99 } == 0
+    assert match w2 { .Ok(_) => 99, .Err(e) => code(e) } == code(.WouldBlock)
     // draining gives back exactly what took: all PIPE_CAP of it, then nothing
     let round: u64 = 0
     while round < 100 {

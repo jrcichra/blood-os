@@ -58,6 +58,60 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>, seed: u64)
     }
 }
 
+/// The machine's entry, `run mines` in the kernel's shell: the same state and
+/// the same draw, the events from the machine's window with a wait, and the
+/// frame into the shared pages in one pass.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Mines", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(16)
+    let g = bloodos.mines.Game.new(42)
+    let g = g
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let f = bloodos.user.font(fb)
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let first = true
+    let first = first
+    while true {
+        let drew = first
+        let drew = drew
+        let stop = false
+        let stop = stop
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            let ue = bloodos.user.Event { kind: ev.kind.to_u32(), a: ev.a, b: ev.b, c: ev.c, time: 0 }
+            if ev.kind == bloodos.user.KEY { g.key(bloodos.user.key_of(ue)) }
+            if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, 0) }
+            if ev.kind == bloodos.user.TIMER { let _ = g.tick() }
+            if ev.kind == bloodos.user.CLOSE { stop = true }
+            drew = true
+        }
+        if drew {
+            cv.reset_clip()
+            cv.fill(r, bloodos.user.WIN_BG)
+            bloodos.mines.draw(mut cv, f, mut tf, r, g)
+            let base = bloodos.mach.win_buffer(id)
+            if base == 0 { return 2 }
+            let y = 0i64
+            while y < H.to_i64() {
+                let x = 0i64
+                while x < W.to_i64() {
+                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
+                    x += 1
+                }
+                y += 1
+            }
+            bloodos.mach.win_present(id, 0, 0, W, H)
+        }
+        if stop { return 0 }
+    }
+    0
+}
+
 pub fn main() -> u8 {
     let h = bloodos.user.Host.new()
     run(mut h, Vec.new(), 7)

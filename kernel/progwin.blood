@@ -90,6 +90,12 @@ pub struct Info {
     pub h: u64
     pub not_resp: bool
     pub queued: u64
+    /// True when the buffers are frames from the program pool.
+    pub frame: bool
+    /// True when the first buffer is the one shown.
+    pub shown: bool
+    /// The pages of one buffer, when the buffers are frames.
+    pub pages_a: u64
 }
 
 /// One window of the table. Ids run from 1 and never come back, so a window
@@ -119,6 +125,13 @@ struct Win {
     last_fetch: u64
     focus: bool
     nr: bool
+    /// A program's window: the frames that hold the two buffers, the front's
+    /// first, `pages_a` frames each. Empty for the built-in windows.
+    frames: Vec<u64>
+    pages_a: u64
+    /// The frames a resize replaced, freed when the program asks for the
+    /// address again.
+    old_frames: Vec<u64>
 }
 
 /// The table of program windows. `now` is milliseconds from a clock the
@@ -264,9 +277,102 @@ pub fn Table.open(mut t: Table, owner: u64, title: str, w: u64, h: u64) -> Resul
         last_fetch: t.now,
         focus: false,
         nr: false,
+        frames: Vec.new(),
+        pages_a: 0,
+        old_frames: Vec.new(),
     })
     t.next_id += 1
     .Ok(id)
+}
+
+/// A program's window: `frames` are the frames of the two buffers, the
+/// front's first, `pages_a` frames each; the caller clears and maps them.
+pub fn Table.open_frames(mut t: Table, owner: u64, title: str, w: u64, h: u64, move frames: Vec<u64>, pages_a: u64) -> Result<u64, Error> {
+    if owner == 0 { return .Err(.NotOwner) }
+    if w < 1 || w > t.max_w || h < 1 || h > t.max_h { return .Err(.BadSize) }
+    if t.wins.len() >= MAX_WINS { return .Err(.Full) }
+    let id = t.next_id
+    t.wins.push(Win {
+        id: id,
+        owner: owner,
+        title: title.clone(),
+        w: w,
+        h: h,
+        shown: false,
+        front: Vec.new(),
+        back: Vec.new(),
+        dx: 0,
+        dy: 0,
+        dw: 0,
+        dh: 0,
+        events: Vec.new(),
+        timer_ms: 0,
+        last_fire: t.now,
+        last_fetch: t.now,
+        focus: false,
+        nr: false,
+        frames: frames,
+        pages_a: pages_a,
+        old_frames: Vec.new(),
+    })
+    t.next_id += 1
+    .Ok(id)
+}
+
+/// The frames of window `id`: both buffers, the front's first, and the
+/// pages of one buffer. For the kernel that maps, frees and reads them.
+pub fn Table.frames_of(t: Table, id: u64) -> Option<(Vec<u64>, u64)> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    if t.wins[i].frames.len() == 0 { return .None }
+    .Some((t.wins[i].frames.clone(), t.wins[i].pages_a))
+}
+
+/// The frames a resize replaced, once: the program has asked for the address
+/// again by now, so they can go back to the pool.
+pub fn Table.take_old(mut t: Table, id: u64) -> Vec<u64> {
+    let .Some(i) = index_of(t, id) else { return Vec.new() }
+    let old = t.wins[i].old_frames.clone()
+    t.wins[i].old_frames = Vec.new()
+    old
+}
+
+/// A program window changed size: the new frames take the place of the old,
+/// which wait in `take_old` for the program to ask for the address again.
+pub fn Table.set_frames(mut t: Table, id: u64, w: u64, h: u64, move frames: Vec<u64>, pages_a: u64) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if w < 1 || w > t.max_w || h < 1 || h > t.max_h { return .Err(.BadSize) }
+    let ow = t.wins[i].w
+    let oh = t.wins[i].h
+    if ow == w && oh == h { return .Ok(()) }
+    let old = t.wins[i].frames.clone()
+    for f in t.wins[i].old_frames.clone() { t.wins[i].old_frames.push(f) }
+    t.wins[i].old_frames = old
+    t.wins[i].frames = frames
+    t.wins[i].pages_a = pages_a
+    t.wins[i].w = w
+    t.wins[i].h = h
+    t.wins[i].shown = false
+    t.wins[i].dx = 0
+    t.wins[i].dy = 0
+    t.wins[i].dw = w
+    t.wins[i].dh = h
+    let _ = push_ev(mut t, i, Event.new(EV_RESIZE, w.to_i64(), h.to_i64(), 0, t.now))
+    .Ok(())
+}
+
+/// The pixel at `at` of the shown buffer, from the frames or the Vec.
+priv fn px_at(t: Table, i: u64, at: u64) -> u32 needs { std.Unsafe } {
+    if t.wins[i].frames.len() == 0 {
+        let px = if t.wins[i].shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+        return if at < px.len() { px[at] } else { BG }
+    }
+    // Frames need not lie side by side: read the page by page.
+    let shown = t.wins[i].shown
+    let base = if shown { 0 } else { t.wins[i].pages_a }
+    let page = at / bloodos.pagemap.PAGE
+    let off = (at % bloodos.pagemap.PAGE) * 4
+    let f = t.wins[i].frames[base + page]
+    std.ffi.MutPtr.from_raw<u32>(f + off).read_at(0)
 }
 
 /// The window `id` for `owner`, or an error.
@@ -476,6 +582,9 @@ pub fn Table.info(t: Table, id: u64) -> Option<Info> {
         h: t.wins[i].h,
         not_resp: t.wins[i].nr,
         queued: t.wins[i].events.len(),
+        frame: t.wins[i].frames.len() != 0,
+        shown: t.wins[i].shown,
+        pages_a: t.wins[i].pages_a,
     })
 }
 
@@ -498,6 +607,22 @@ pub fn Table.take_dirty(mut t: Table, id: u64) -> Option<bloodos.gfx.Rect> {
 
 /// The number of windows in the table.
 pub fn Table.count(t: Table) -> u64 { t.wins.len() }
+
+/// The ids of all the windows, in the order they were opened.
+pub fn Table.ids(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for w in t.wins { out.push(w.id) }
+    out
+}
+
+/// The window of `owner`, or `None`: the calls of WIN-ABI.md that take no id
+/// find it by the process.
+pub fn Table.id_of_owner(t: Table, owner: u64) -> Option<u64> {
+    for w in t.wins {
+        if w.owner == owner { return .Some(w.id) }
+    }
+    .None
+}
 
 /// The process the desktop should end, once: 0 when none was asked for. The
 /// hook iso fills in: whoever holds the processes carries it out, and the
@@ -559,9 +684,8 @@ pub fn key_char(k: bloodos.keyboard.Key) -> i64 {
 /// into the canvas at the body's top-left, clipped to the body and the canvas.
 /// True when anything was copied. The changed mark is left alone; the desktop
 /// clears it with `Table.take_dirty` after drawing.
-pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect) -> bool {
+pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect) -> bool needs { std.Unsafe } {
     let .Some(i) = index_of(t, id) else { return false }
-    let shown = t.wins[i].shown
     let win_w = t.wins[i].w
     let win_h = t.wins[i].h
     // The rectangle to copy: the changed one, or the whole window.
@@ -581,7 +705,6 @@ pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect
     let bx1 = std.num.min(rx + cw, bw)
     let by1 = std.num.min(ry + ch, bh)
     if bx1 <= rx || by1 <= ry { return false }
-    let px = if shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
     let copied = false
     for y in ry..by1 {
         let dy = body.y + (y - ry).to_i64()
@@ -591,9 +714,9 @@ pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect
             let dx = body.x + (x - rx).to_i64()
             if dx < 0 || dx >= c.w.to_i64() { continue }
             let at = row + (x - rx)
-            if at < px.len() {
-                let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
-                if base < c.px.len() { c.px[base] = px[at] }
+            let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
+            if base < c.px.len() {
+                c.px[base] = px_at(t, i, at)
                 copied = true
             }
         }

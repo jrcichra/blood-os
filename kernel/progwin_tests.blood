@@ -321,7 +321,7 @@ test "progwin: blit copies only the changed rectangle" {
         i += 1
     }
     ok(t.present(id, 1, 0, 0, 8, 8))
-    assert blit(mut c, t, id, body)
+    provide { std.Unsafe } { assert blit(mut c, t, id, body) }
     assert c.get(100, 50) == 0x1100_0000u32
     assert c.get(107, 57) == 0x1100_003Fu32
     // The desktop clears the mark after copying.
@@ -341,7 +341,7 @@ test "progwin: blit copies only the changed rectangle" {
         while x < 200 { c2.px[y * 200 + x] = 0x9999_9999u32; x += 1 }
         y += 1
     }
-    assert blit(mut c2, t, id, body)
+    provide { std.Unsafe } { assert blit(mut c2, t, id, body) }
     assert c2.get(100, 50) == 0x0000_0000u32
     assert c2.get(101, 50) == 0x00AB_CDEFu32
     assert c2.get(100, 51) == 0x1234_5678u32
@@ -354,15 +354,15 @@ test "progwin: blit copies only the changed rectangle" {
     let edge = bloodos.gfx.Rect { x: 198, y: 198, w: 8, h: 8 }
     // The window's mark is rows 0..2, columns 0..2: at (198,198) all four of
     // its pixels are still on the canvas.
-    assert blit(mut c4, t, id, edge)
+    provide { std.Unsafe } { assert blit(mut c4, t, id, edge) }
     assert c4.get(198, 198) == 0x0000_0000u32
     assert c4.get(199, 199) == 0x0000_0000u32
     // A body wholly past the canvas copies nothing.
     let c5 = bloodos.gfx.Canvas.new(200, 200)
     let off = bloodos.gfx.Rect { x: 300, y: 300, w: 8, h: 8 }
-    assert !blit(mut c5, t, id, off)
+    provide { std.Unsafe } { assert !blit(mut c5, t, id, off) }
     // An unknown window copies nothing.
-    assert !blit(mut c5, t, 999, off)
+    provide { std.Unsafe } { assert !blit(mut c5, t, 999, off) }
 }
 
 // A fake program: it draws, fetches its events, stops answering, and dies.
@@ -561,7 +561,7 @@ test "progwin: 60 presents a second of 720x480 leave room to spare" {
         Table.tick(mut t, now)
         let act = d.step(mut t, now)
         if act is .None {
-            if blit(mut c, t, id, body) { let _ = Table.take_dirty(mut t, id) }
+            provide { std.Unsafe } { if blit(mut c, t, id, body) { let _ = Table.take_dirty(mut t, id) } }
             frames += 1
         } else { break }
     }
