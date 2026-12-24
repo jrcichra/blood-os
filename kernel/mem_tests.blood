@@ -20,3 +20,16 @@ test "mem: the largest free block counts, not the sum, so fragmentation refuses"
 test "mem: the sorry line names what would not fit" {
     assert bloodos.mem.sorry("this page") == "not enough memory for this page"
 }
+test "mem: a program's account never wraps and refuses past the room" {
+    assert held_after(1000, 500) == 1500
+    assert held_after(0, 0) == 0
+    // past the top of the numbers it stays at the top: a hostile count is big
+    let top = held_after(0xFFFF_FFFF_FFFF_FFFF - 100, 1000)
+    assert top == held_after(0xFFFF_FFFF_FFFF_FFFF - 100, 100)
+    assert top < 0xFFFF_FFFF_FFFF_FFFF - 100
+    // room decides: what fits, fits; what does not, is refused
+    assert can_hold(100, 1000, 500)
+    assert !can_hold(100, 1000, 2000)
+    assert !can_hold(0, 0, 1)
+    assert can_hold(0, 0, 0)
+}

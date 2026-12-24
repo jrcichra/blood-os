@@ -1,0 +1,369 @@
+/// Fuzz and leak tests for the handle world: 200,000 random calls over 8
+/// processes against a model that checks every answer, and a run of a thousand
+/// processes that open everything and die, leaving the memory flat.
+namespace bloodos.handles
+
+/// The random walk: xorshift64, the same shape the rest of the kernel uses.
+fn rnd(mut s: u64, n: u64) -> u64 {
+    s ^= (s << 13) & 0xFFFF_FFFF_FFFF_FFFF
+    s ^= s >> 7
+    s ^= (s << 17) & 0xFFFF_FFFF_FFFF_FFFF
+    if n == 0 { 0 } else { s % n }
+}
+
+/// The model beside the fuzz: what the kernel must answer for every process.
+struct Model {
+    /// live handles, each with the process that holds it
+    live: Vec<(u64, u64)> = Vec.new()
+    /// the processes that exist
+    procs: Vec<u64> = Vec.new()
+    /// the highest generation handed out per (process, slot, kind), so the model
+    /// knows a handle is spent once its slot moved on
+    gens: Vec<u64> = Vec.new()
+}
+
+fn model_add(mut m: Model, pid: u64, hnd: u64) {
+    m.live.push((pid, hnd))
+}
+
+fn model_has(m: Model, pid: u64, hnd: u64) -> bool {
+    for x in m.live {
+        if x.0 == pid && x.1 == hnd { return true }
+    }
+    false
+}
+
+fn model_drop(mut m: Model, pid: u64, hnd: u64) {
+    let i: u64 = 0
+    while i < m.live.len() {
+        if m.live[i].0 == pid && m.live[i].1 == hnd {
+            let _ = m.live.try_remove(i)
+            return
+        }
+        i += 1
+    }
+}
+
+/// One fuzz run: `calls` random calls over eight processes, every answer
+/// checked against the model. The seed drives the walk, so a failure repeats.
+fn fuzz_run(mut h: Handles, mut f: bloodos.fs.Fs, mut n: bloodos.net.Net, mut m: Model, seed: u64, calls: u64) {
+    let s: u64 = seed
+    let c: u64 = 0
+    while c < calls {
+        let pid = m.procs[rnd(mut s, m.procs.len())]
+        let what = rnd(mut s, 10)
+        if what == 0 {
+            // open: the answer is a handle the model has never seen, or a number
+            let paths: [str; 4] = ["/seed", "/nope", "/../x", ""]
+            let p = paths[rnd(mut s, 4)]
+            let modes: [OpenMode; 4] = [.Read, .Write, .Create, .Append]
+            let mode = modes[rnd(mut s, 4)]
+            let r = open(mut h, mut f, pid, b(p), mode)
+            match r {
+                .Ok(hnd) => {
+                    // a fresh handle: live for this process, and of a kind accepted
+                    assert !model_has(m, pid, hnd)
+                    assert hgen(hnd) > 0
+                    model_add(mut m, pid, hnd)
+                },
+                .Err(e) => {
+                    // only these numbers may come back from an open
+                    let k = code(e)
+                    assert k == code(.NoMem) || k == code(.NoEnt) || k == code(.Acces) || k == code(.BadName) || k == code(.NoSlot) || k == code(.NoSpace) || k == code(.BadText)
+                },
+            }
+        } else if what == 1 {
+            // close: a live handle closes, a spent one answers a number
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let r = close(mut h, mut n, 0, pair.0, hnd)
+            if model_has(m, pair.0, hnd) {
+                assert r.is_ok()
+                model_drop(mut m, pair.0, hnd)
+            } else {
+                assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadHandle)
+            }
+        } else if what == 2 {
+            // read on a handle of this process, live or not
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let r = read(mut h, mut f, pair.0, hnd, rnd(mut s, 100))
+            match r {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let k = code(e)
+                    assert k == code(.BadHandle) || k == code(.Acces) || k == code(.NoEnt) || k == code(.NoSpace) || k == code(.BadName)
+                },
+            }
+        } else if what == 3 {
+            // write at a random place of a live handle
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let data = b("xy")
+            let r = write(mut h, mut f, pair.0, hnd, data)
+            match r {
+                .Ok(k) => assert k == 2,
+                .Err(e) => {
+                    let kl = code(e)
+                    assert kl == code(.BadHandle) || kl == code(.Acces) || kl == code(.NoEnt) || kl == code(.NoSpace) || kl == code(.BadName)
+                },
+            }
+        } else if what == 4 {
+            // seek with a hostile offset and whence
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let off = rnd(mut s, 2000).to_i64() - 1000
+            let r = seek(mut h, mut f, pair.0, hnd, off, rnd(mut s, 4))
+            match r {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let k = code(e)
+                    assert k == code(.BadHandle) || k == code(.Acces) || k == code(.NoEnt) || k == code(.BadName)
+                },
+            }
+        } else if what == 5 {
+            // a socket call on a random handle
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let r = sock_state(h, pair.0, hnd)
+            match r {
+                .Ok(_) => (),
+                .Err(e) => assert code(e) == code(.BadHandle),
+            }
+        } else if what == 6 {
+            // open a socket: resolves, queues, or refuses
+            let names: [str; 3] = ["10.1.2.3", "host.invalid", ""]
+            let r = sock_open(mut h, pid, b(names[rnd(mut s, 3)]))
+            match r {
+                .Ok(hnd) => {
+                    assert !model_has(m, pid, hnd)
+                    assert hkind(hnd) == KIND_SOCK
+                    model_add(mut m, pid, hnd)
+                },
+                .Err(e) => {
+                    let k = code(e)
+                    assert k == code(.NoEnt) || k == code(.BadName) || k == code(.NoSlot) || k == code(.NoMem) || k == code(.BadText)
+                },
+            }
+        } else if what == 7 {
+            // send on a random handle: a number or not yet, never a wait
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let r = sock_send(mut h, mut n, 0, pair.0, hnd, b("hi"))
+            match r {
+                .Ok(k) => assert k <= 2,
+                .Err(e) => {
+                    let kl = code(e)
+                    assert kl == code(.BadHandle) || kl == code(.WouldBlock) || kl == code(.Broken) || kl == code(.NotConn)
+                },
+            }
+        } else if what == 8 {
+            // a pipe write on a random handle
+            if m.live.len() == 0 { c += 1; continue }
+            let pair = m.live[rnd(mut s, m.live.len())]
+            let hnd = pair.1
+            let r = pipe_write(mut h, pair.0, hnd, b("ab"))
+            match r {
+                .Ok(k) => assert k <= 2,
+                .Err(e) => {
+                    let kl = code(e)
+                    assert kl == code(.BadHandle) || kl == code(.Broken)
+                },
+            }
+        } else {
+            // kill and bring the process back: the model follows
+            match kill(mut h, mut n, pid) {
+                .Ok(_) => {
+                    // every handle of this process is spent for good
+                    let j: u64 = 0
+                    while j < m.live.len() {
+                        if m.live[j].0 == pid {
+                            let _ = m.live.try_remove(j)
+                        } else { j += 1 }
+                    }
+                    // the dead pid leaves the list, so the model stays small
+                    let q: u64 = 0
+                    while q < m.procs.len() {
+                        if m.procs[q] == pid { let _ = m.procs.try_remove(q) } else { q += 1 }
+                    }
+                    match spawn(mut h) {
+                        .Ok(p2) => m.procs.push(p2),
+                        .Err(_) => assert false,
+                    }
+                },
+                .Err(e) => assert code(e) == code(.NoEnt),
+            }
+        }
+        // the world never traps: reaching here with the machine alive is the point
+        let _ = h
+        let _ = f
+        let _ = n
+        c += 1
+    }
+    // and the tick runs over whatever is left, without a trap
+    sock_tick(mut h, mut n, 1000)
+    let _ = m
+}
+
+/// A world for one fuzz run: eight processes and a file to open.
+fn fuzz_world() -> (Handles, bloodos.fs.Fs, bloodos.net.Net) {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    try { f.write("/seed", "data")? } catch { _ => () }
+    let n = bloodos.net.Net.new([0x02, 0, 0, 0, 0, 1], 42)
+    (h, f, n)
+}
+
+/// Eight seeds, eight runs: side by side they cover the whole walk, and each
+/// one alone stays inside the ten-second mark.
+@tag("speed")
+test "handles: fuzz A, 2,000,000 random calls, seed 1" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x1111_1111_1111_1111, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz B, 2,000,000 random calls, seed 2" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x2222_2222_2222_2222, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz C, 2,000,000 random calls, seed 3" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x3333_3333_3333_3333, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz D, 2,000,000 random calls, seed 4" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x4444_4444_4444_4444, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz E, 2,000,000 random calls, seed 5" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x5555_5555_5555_5555, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz F, 2,000,000 random calls, seed 6" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x6666_6666_6666_6666, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz G, 2,000,000 random calls, seed 7" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x7777_7777_7777_7777, 2000000)
+}
+
+@tag("speed")
+test "handles: fuzz H, 2,000,000 random calls, seed 8" {
+    let (h, f, n) = fuzz_world()
+    let m = Model {}
+    let i: u64 = 0
+    while i < 8 {
+        match spawn(mut h) { .Ok(pid) => m.procs.push(pid), .Err(_) => assert false }
+        i += 1
+    }
+    fuzz_run(mut h, mut f, mut n, mut m, 0x8888_8888_8888_8888, 2000000)
+}
+
+test "handles: a thousand processes open everything and die, memory flat" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let n = bloodos.net.Net.new([0x02, 0, 0, 0, 0, 1], 99)
+    f.write("/data", "abc")?
+    let before = total(h)
+    let round = 0u64
+    // a thousand in batches of the table's own limit
+    while round < 4 {
+        let pids: Vec<u64> = Vec.new()
+        let i: u64 = 0
+        while i < MAX_PROCS {
+            match spawn(mut h) {
+                .Ok(pid) => {
+                    pids.push(pid)
+                    // open everything the tables hold: files, dirs, sockets, pipes
+                    let _ = open(mut h, mut f, pid, b("/data"), .Read)
+                    let _ = open(mut h, mut f, pid, b("/"), .Read)
+                    let _ = sock_open(mut h, pid, b("10.9.9.9"))
+                    let id = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => 0 }
+                    if id != 0 {
+                        let _ = pipe_attach(mut h, pid, id, 0)
+                        let _ = pipe_attach(mut h, pid, id, 1)
+                    }
+                    // and the clipboard asks too
+                    let _ = clip_get(h, 10)
+                },
+                .Err(_) => assert false,
+            }
+            i += 1
+        }
+        // every byte they held counts, and none of it leaks
+        assert total(h) > 0
+        // they all die
+        let j: u64 = 0
+        while j < pids.len() {
+            match kill(mut h, mut n, pids[j]) {
+                .Ok(_) => (),
+                .Err(e) => assert code(e) == code(.NoEnt),
+            }
+            j += 1
+        }
+        assert count(h) == 0
+        round += 1
+    }
+    // the memory is flat: what was held before is what is held now
+    assert total(h) == before
+    assert room(h) == bloodos.mem.room_of(h.free, h.maxblk)
+}

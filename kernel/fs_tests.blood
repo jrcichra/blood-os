@@ -200,3 +200,64 @@ test "is_dir tells directories from files" {
     assert !f.is_dir("/nope")
     assert !f.is_dir("/d/missing")
 }
+test "fs: truncate cuts down on a boundary and pads with NUL" {
+    let f = Fs.new()
+    f.write("/t", "abcdef")?
+    f.truncate("/t", 3)?
+    assert f.read("/t")? == "abc"
+    f.truncate("/t", 6)?
+    assert f.read("/t")?.len() == 6
+    assert f.read("/t")?.byte(3) == 0
+    f.truncate("/t", 0)?
+    assert f.read("/t")? == ""
+    // a cut in the middle of a character lands on the boundary below it
+    f.write("/u", "aé")?
+    f.truncate("/u", 2)?
+    assert f.read("/u")? == "a"
+}
+
+test "fs: rename moves files and whole folders" {
+    let f = Fs.new()
+    f.write("/a", "x")?
+    f.rename("/a", "/b")?
+    assert !f.exists("/a")
+    assert f.read("/b")? == "x"
+    f.mkdir("/d")?
+    f.write("/d/e", "1")?
+    f.write("/d/f", "2")?
+    f.rename("/d", "/g")?
+    assert !f.exists("/d")
+    assert f.read("/g/e")? == "1"
+    assert f.read("/g/f")? == "2"
+    // the target must be free and its parent a directory
+    f.write("/b2", "y")?
+    assert write_code_code(mut f, "/b", "/b2") == code(.Exists)
+    assert write_code_code(mut f, "/nope/x", "/y") == code(.NotFound)
+    assert write_code_code(mut f, "/", "/y") == code(.BadName)
+}
+
+fn write_code_code(mut f: Fs, from: str, to: str) -> u64 {
+    let r = try { f.rename(from, to)? }
+    match r { .Ok(_) => 99, .Err(e) => code(e) }
+}
+
+test "fs: a folder does not move into itself" {
+    let f = Fs.new()
+    f.mkdir("/a")?
+    f.mkdir("/a/b")?
+    f.write("/a/b/c", "deep")?
+    let r = try { f.rename("/a", "/a/b/x")?; true } catch { _ => false }
+    assert !r
+    assert f.read("/a/b/c")? == "deep"
+}
+test "fs: deep children move along, a brother with the same start stays" {
+    let f = Fs.new()
+    f.mkdir("/a")?
+    f.mkdir("/a/b")?
+    f.write("/a/b/c", "deep")?
+    f.write("/ab", "brother")?
+    f.rename("/a", "/z")?
+    assert f.read("/z/b/c")? == "deep"
+    assert f.read("/ab")? == "brother"
+    assert !f.exists("/a/b/c")
+}

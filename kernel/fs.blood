@@ -203,3 +203,55 @@ pub fn Fs.list(f: Fs, path: str) -> Vec<Entry> fails { FsError } {
 pub fn Fs.is_dir(f: Fs, path: str) -> bool {
     index_of(f, path) is .Some(i) && f.nodes[i].dir
 }
+
+/// True when anything sits at `path`.
+pub fn Fs.exists(f: Fs, path: str) -> bool {
+    index_of(f, path) is .Some(_)
+}
+
+/// Cuts the file at `path` down to `size` bytes, or grows it with NUL bytes to
+/// `size`. A shrink lands on a character boundary at or below `size`, the way the
+/// text stays valid.
+pub fn Fs.truncate(mut f: Fs, path: str, size: u64) fails { FsError } {
+    check_name(path)?
+    if size > MAX_FILE { fail .TooBig }
+    let i = find_or_fail(f, path)?
+    if f.nodes[i].dir { fail .IsDir }
+    let old = f.nodes[i].text.len()
+    if size <= old {
+        f.nodes[i].text = f.nodes[i].text[0..f.nodes[i].text.floor_char_boundary(size)].clone()
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(f.nodes[i].text)
+    while b.len() < size { b.push_byte(0) }
+    f.nodes[i].text = b.to_str() ?? ""
+}
+
+/// Moves the node at `from` to `to`. The target must be free and its parent must
+/// be a directory; a directory moves with every child under it.
+pub fn Fs.rename(mut f: Fs, from: str, to: str) fails { FsError } {
+    if from == "/" { fail .BadName }
+    check_name(from)?
+    check_name(to)?
+    let i = find_or_fail(f, from)?
+    if index_of(f, to) is .Some(_) { fail .Exists }
+    if to.starts_with("${from}/") { fail .BadName }      // a folder into itself
+    let tp = parent_of(to)
+    let tpi = find_or_fail(f, tp)?
+    if !f.nodes[tpi].dir { fail .NotDir }
+    if f.nodes[i].dir {
+        let n = f.nodes.len()
+        let k: u64 = 0
+        while k < n {
+            // everything below it, however deep
+            if f.nodes[k].path.starts_with("${from}/") {
+                let p = f.nodes[k].path
+                let rest = if p.len() > from.len() { p[from.len()..p.len()].clone() } else { "" }
+                f.nodes[k].path = "${to}${rest}"
+            }
+            k += 1
+        }
+    }
+    f.nodes[i].path = to.clone()
+}

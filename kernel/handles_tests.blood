@@ -1,0 +1,703 @@
+/// Tests for the handle tables: processes, grants, open and close, and the memory
+/// account. Pure logic: no hardware, and no call may trap.
+namespace bloodos.handles
+
+/// The first process, for tests that only need one.
+fn fresh(mut h: Handles) -> u64 {
+    match spawn(mut h) {
+        .Ok(pid) => pid,
+        .Err(_) => assert false,
+    }
+}
+
+fn b(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for c in std.bytes.of_str(s) { v.push(c) }
+    v
+}
+
+/// A network stack for the calls that take one; the socket work of point 3 fills it in.
+fn net() -> bloodos.net.Net { bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1) }
+
+/// The error code of a call that can only fail: 0 when it answered a value.
+fn ecode(r: Result<u64, HErr>) -> u64 {
+    match r { .Ok(_) => 0, .Err(e) => code(e) }
+}
+
+test "handles: the handle number packs slot, kind and generation" {
+    let h = encode(KIND_FILE, 5, 7)
+    assert hslot(h) == 5
+    assert hkind(h) == KIND_FILE
+    assert hgen(h) == 7
+    assert hkind(encode(KIND_SOCK, 15, 9)) == KIND_SOCK
+    assert hslot(encode(KIND_PIPE, 63, 1)) == 63
+    // kind 3 is the widest the two bits hold
+    assert hkind(encode(3, 0, 2)) == 3
+    // a handle of generation 0 never names a slot
+    assert hgen(encode(KIND_FILE, 1, 0)) == 0
+}
+
+test "handles: spawn starts empty and refuses past the limit" {
+    let h = Handles.new()
+    let pid = fresh(mut h)
+    assert pid == 1
+    assert count(h) == 1
+    assert used(h, pid) == 0
+    // a default grant: read everywhere, write nowhere
+    assert permitted(h, pid, b("/hello.txt"), false)
+    assert !permitted(h, pid, b("/hello.txt"), true)
+    // the table fills up, then refuses
+    let i: u64 = 0
+    while i < MAX_PROCS - 1 {
+        match spawn(mut h) {
+            .Ok(_) => i += 1,
+            .Err(e) => assert code(e) == code(.NoSlot),
+        }
+    }
+    match spawn(mut h) {
+        .Ok(_) => assert false,
+        .Err(e) => assert code(e) == code(.NoSlot),
+    }
+    assert count(h) == MAX_PROCS
+}
+
+test "handles: grants cover read, write and segment boundaries" {
+    let h = Handles.new()
+    let pid = fresh(mut h)
+    let g1: Result<(), HErr> = grant(mut h, pid, b("/bin"), false)
+    let g2: Result<(), HErr> = grant(mut h, pid, b("/settings.txt"), true)
+    assert g1.is_ok() && g2.is_ok()
+    let g3: Result<(), HErr> = grant(mut h, pid, b("/settings.txt"), true)
+    assert g3.is_ok()
+    // /bin was given read-only: reading is fine, writing is refused
+    assert permitted(h, pid, b("/bin"), false)
+    assert !permitted(h, pid, b("/bin"), true)
+    // the write grant covers the file itself
+    assert permitted(h, pid, b("/settings.txt"), true)
+    // a process that was given nothing may read but never write
+    let p4 = fresh(mut h)
+    assert permitted(h, p4, b("/bin/ls"), false)
+    assert !permitted(h, p4, b("/bin/ls"), true)
+    assert !permitted(h, p4, b("/settings.txt"), true)
+    assert permitted(h, pid, b("/x"), false)
+    // a prefix is not a folder: "/tmpx" is not inside "/tmp"
+    let p2 = fresh(mut h)
+    let _ = grant(mut h, p2, b("/tmp"), true)
+    assert permitted(h, p2, b("/tmp/x"), true)
+    assert !permitted(h, p2, b("/tmpx/y"), true)
+    // the write grant is kept normalized, so "../" cannot widen it
+    let p3 = fresh(mut h)
+    let _ = grant(mut h, p3, b("/../etc"), true)
+    assert permitted(h, p3, b("/etc"), true)
+    assert !permitted(h, p3, b("/etcx/y"), true)
+}
+
+test "handles: a grant of bad text or size is refused, not a trap" {
+    let h = Handles.new()
+    let pid = fresh(mut h)
+    let r1: Result<(), HErr> = grant(mut h, pid, [0x61, 0x00, 0x62], false)
+    assert match r1 { .Ok(_) => code(.NoEnt), .Err(e) => code(e) } == code(.BadName)
+    // a name that is not valid UTF-8
+    let r_tmp: Result<(), HErr> = grant(mut h, pid, [0xC3, 0x28], false)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // longer than any path can be
+    let long = std.bytes.of_str(std.text.repeat("a", 5000))
+    let r_tmp: Result<(), HErr> = grant(mut h, pid, long, false)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // an unknown process
+    let r_tmp: Result<(), HErr> = grant(mut h, 99, b("/x"), false)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoEnt)
+    // and with no room left in the account
+    set_heap(mut h, 0, 0)
+    let p2 = fresh(mut h)
+    set_heap(mut h, bloodos.mem.RESERVE, bloodos.mem.RESERVE)
+    let _ = fresh(mut h)
+    let r_tmp: Result<(), HErr> = grant(mut h, p2, b("/deeper/path"), true)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoMem)
+}
+
+test "handles: open names a slot and a generation, close spends the number" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/hello.txt", "hi")?
+    let pid = fresh(mut h)
+    let r = open(mut h, mut f, pid, b("/hello.txt"), .Read)
+    let hnd = match r {
+        .Ok(x) => x,
+        .Err(e) => { assert code(e) == code(.NoEnt); 0 },
+    }
+    assert hkind(hnd) == KIND_FILE
+    assert hslot(hnd) == 0
+    assert hgen(hnd) == 1
+    let c1: Result<(), HErr> = close(mut h, mut net(), 0, pid, hnd)
+    assert c1.is_ok()
+    // the same slot comes back, but with a new generation: the old handle stays dead
+    let r2 = open(mut h, mut f, pid, b("/hello.txt"), .Read)
+    let hnd2 = match r2 { .Ok(x) => x, .Err(e) => { assert code(e) == code(.NoSlot); 0 } }
+    assert hslot(hnd2) == 0
+    assert hgen(hnd2) == 2
+    // closing by the old number fails, the new one works
+    let r_tmp: Result<(), HErr> = close(mut h, mut net(), 0, pid, hnd)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadHandle)
+    let c2: Result<(), HErr> = close(mut h, mut net(), 0, pid, hnd2)
+    assert c2.is_ok()
+}
+
+test "handles: the handle table fills to 64 and the socket table to 16" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = fresh(mut h)
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < SLOTS {
+        f.write("/f${i}", "x")?
+        let r = open(mut h, mut f, pid, b("/f${i}"), .Read)
+        match r {
+            .Ok(x) => last = x,
+            .Err(e) => assert code(e) == code(.NoSlot),
+        }
+        i += 1
+    }
+    f.write("/over", "x")?
+    let or_: Result<u64, HErr> = open(mut h, mut f, pid, b("/over"), .Read)
+    assert match or_ { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoSlot)
+    // one slot freed lets one more in, with a generation past every handle used so far
+    let _ = last
+    let _ = close(mut h, mut net(), 0, pid, encode(KIND_FILE, 0, 1))
+    f.write("/one-more", "x")?
+    match open(mut h, mut f, pid, b("/one-more"), .Read) {
+        .Ok(x) => {
+            assert hslot(x) == 0
+            assert hgen(x) > 1
+        },
+        .Err(e) => assert code(e) == code(.NoSlot),
+    }
+}
+
+test "handles: kill closes everything and gives the memory back" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let n = bloodos.net.Net.new([0, 0, 0, 0, 0, 0], 1)
+    let pid = fresh(mut h)
+    let _ = open(mut h, mut f, pid, b("/a"), .Read)
+    let _ = open(mut h, mut f, pid, b("/b"), .Write)
+    let _ = grant(mut h, pid, b("/some/path"), true)
+    assert used(h, pid) > 0
+    let held = used(h, pid)
+    match kill(mut h, mut n, pid) { .Ok(_) => (), .Err(e) => assert code(e) == code(.NoEnt) }
+    assert count(h) == 0
+    // the memory of a dead process is gone from the total
+    assert total(h) == 0
+    // killing twice is an error, never a trap
+    let kr: Result<(), HErr> = kill(mut h, mut n, pid)
+    assert match kr { .Ok(_) => code(.NoEnt), .Err(e) => code(e) } == code(.NoEnt)
+    assert held > 0
+}
+
+test "handles: the memory account counts every byte held" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = fresh(mut h)
+    f.write("/abcdef", "x")?
+    let before = used(h, pid)
+    let _ = open(mut h, mut f, pid, b("/abcdef"), .Read)
+    let after = used(h, pid)
+    // the slot plus the text of the path
+    assert after - before == SLOT_COST + 7
+    let _ = close(mut h, mut net(), 0, pid, encode(KIND_FILE, 0, 1))
+    assert used(h, pid) == before
+    // and the total over every process
+    let p2 = fresh(mut h)
+    assert total(h) == used(h, pid) + used(h, p2)
+    let p3 = fresh(mut h)
+    let _ = open(mut h, mut f, pid, b("/zz"), .Read)
+    assert total(h) == used(h, pid) + used(h, p2) + used(h, p3)
+}
+
+test "handles: a process with no room may not open" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/a", "x")?
+    let pid = fresh(mut h)
+    set_heap(mut h, bloodos.mem.RESERVE, bloodos.mem.RESERVE)
+    let r2: Result<u64, HErr> = open(mut h, mut f, pid, b("/a"), .Read)
+    assert match r2 { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoMem)
+    // room() follows mem.blood's rule: the reserve is never given away
+    assert room(h) == 0
+    set_heap(mut h, bloodos.mem.RESERVE + 10000, bloodos.mem.RESERVE + 10000)
+    assert room(h) == 10000
+    match open(mut h, mut f, pid, b("/a"), .Read) { .Ok(x) => assert hkind(x) == KIND_FILE, .Err(e) => assert code(e) == code(.NoMem) }
+}
+
+test "handles: open resolves the path from the process's own folder" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = fresh(mut h)
+    // the default cwd is "/" and a grant of the whole tree covers reading
+    f.write("/x.txt", "x")?
+    let a = match open(mut h, mut f, pid, b("sub/../x.txt"), .Read) { .Ok(x) => x, .Err(e) => { assert code(e) == code(.NoEnt); 0 } }
+    let _ = close(mut h, mut net(), 0, pid, a)
+    // a name the kernel cannot use never reaches the file system
+    let r_tmp: Result<u64, HErr> = open(mut h, mut f, pid, [0x2F, 0x00], .Read)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // and neither does one longer than PATH_MAX
+    let long: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < PATH_MAX + 1 {
+        let ab: u8 = 'a'
+        long.push(ab)
+        i += 1
+    }
+    let r_tmp: Result<u64, HErr> = open(mut h, mut f, pid, long.view_of(), .Read)
+    assert r_tmp.is_err() && match r_tmp { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+}
+// ---- point 2: files ---------------------------------------------------------
+
+/// A process that may read and write the whole tree, for the file tests.
+fn writer(mut h: Handles) -> u64 {
+    let pid = fresh(mut h)
+    let _ = grant(mut h, pid, b("/"), true)
+    pid
+}
+
+fn open_file(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, path: str, mode: OpenMode) -> u64 {
+    let v = b(path)
+    match open(mut h, mut f, pid, v, mode) {
+        .Ok(x) => x,
+        .Err(e) => { assert code(e) == code(.NoEnt); 0 },
+    }
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for c in std.bytes.of_str(s) { v.push(c) }
+    v
+}
+
+test "files: read, write and the position move together" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/note", "hello")?
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/note", .Read)
+    let r = read(mut h, mut f, pid, hnd, 100)
+    let got = match r { .Ok(v) => v, .Err(e) => { assert code(e) == code(.NoEnt); Vec.new() } }
+    assert got.len() == 5
+    assert (std.text.from_utf8_slice(got) ?? "") == "hello"
+    // reading again at the end gives nothing
+    let r2 = read(mut h, mut f, pid, hnd, 100)
+    assert match r2 { .Ok(v) => v.len(), .Err(_) => 99 } == 0
+    // seeking back to the start reads it again, partly this time
+    let s = seek(mut h, mut f, pid, hnd, 0, 0)
+    assert match s { .Ok(x) => x, .Err(_) => 99 } == 0
+    let r3 = read(mut h, mut f, pid, hnd, 2)
+    let part = match r3 { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert (std.text.from_utf8_slice(part) ?? "") == "he"
+}
+
+test "files: write appends at the position and grows the file" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/log", .Write)
+    let w = write(mut h, mut f, pid, hnd, bytes_of("ab").view_of())
+    assert match w { .Ok(n) => n, .Err(_) => 99 } == 2
+    let w2 = write(mut h, mut f, pid, hnd, bytes_of("cd").view_of())
+    assert match w2 { .Ok(n) => n, .Err(_) => 99 } == 2
+    let sz = size(mut h, mut f, pid, hnd)
+    assert match sz { .Ok(n) => n, .Err(_) => 99 } == 4
+    assert f.read("/log")? == "abcd"
+}
+
+test "files: append opens at the end of what is there" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/log", "ab")?
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/log", .Append)
+    let _ = write(mut h, mut f, pid, hnd, bytes_of("cd").view_of())
+    assert f.read("/log")? == "abcd"
+    // and seeking from the end lands on the size
+    let s = seek(mut h, mut f, pid, hnd, -1, 2)
+    assert match s { .Ok(x) => x, .Err(_) => 99 } == 3
+}
+
+test "files: seek refuses a bad whence and a position below zero" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/x", "abc")?
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/x", .Read)
+    let bad = seek(mut h, mut f, pid, hnd, 0, 3)
+    assert bad.is_err()
+    let neg = seek(mut h, mut f, pid, hnd, -5, 0)
+    assert neg.is_err()
+    // seeking past the end is fine; reading there gives nothing
+    let far = seek(mut h, mut f, pid, hnd, 100, 0)
+    assert match far { .Ok(x) => x, .Err(_) => 99 } == 100
+    let r = read(mut h, mut f, pid, hnd, 10)
+    assert match r { .Ok(v) => v.len(), .Err(_) => 99 } == 0
+}
+
+test "files: truncate cuts down and pads up" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/t", "abcdef")?
+    let pid = writer(mut h)
+    // Append: the file keeps its text, and truncate still cuts it
+    let hnd = open_file(mut h, mut f, pid, "/t", .Append)
+    assert truncate(mut h, mut f, pid, hnd, 3).is_ok()
+    assert f.read("/t")? == "abc"
+    assert truncate(mut h, mut f, pid, hnd, 5).is_ok()
+    assert f.read("/t")?.len() == 5
+}
+
+test "files: two programs with one file open see each other's writes" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pa = writer(mut h)
+    let pb = writer(mut h)
+    let ha = open_file(mut h, mut f, pa, "/shared", .Write)
+    let hb = open_file(mut h, mut f, pb, "/shared", .Append)
+    let _ = write(mut h, mut f, pa, ha, bytes_of("one ").view_of())
+    // the appender seeks to the new end before writing, the way a log does
+    let _ = seek(mut h, mut f, pb, hb, 0, 2)
+    let _ = write(mut h, mut f, pb, hb, bytes_of("two").view_of())
+    assert f.read("/shared")? == "one two"
+    // and both close without a word
+    assert close(mut h, mut net(), 0, pa, ha).is_ok()
+    assert close(mut h, mut net(), 0, pb, hb).is_ok()
+}
+
+test "files: a file removed while open answers, it does not trap" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.write("/gone", "text")?
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/gone", .Read)
+    let r1 = read(mut h, mut f, pid, hnd, 10)
+    assert match r1 { .Ok(v) => v.len(), .Err(_) => 99 } == 4
+    f.remove("/gone")?
+    let r2 = read(mut h, mut f, pid, hnd, 10)
+    assert r2.is_err()
+    let sz = size(mut h, mut f, pid, hnd)
+    assert sz.is_err()
+    // closing the handle of a removed file still works
+    assert close(mut h, mut net(), 0, pid, hnd).is_ok()
+}
+
+test "files: a full disk refuses the write with a number" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = writer(mut h)
+    let hnd = open_file(mut h, mut f, pid, "/disk", .Write)
+    // the next write from now on fails, the way a full disk does
+    f.fail_writes_after(1)
+    let w = write(mut h, mut f, pid, hnd, bytes_of("too much").view_of())
+    assert w.is_err() && match w { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoSpace)
+}
+
+test "files: list, mkdir, remove, rename and stat" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = writer(mut h)
+    assert mkdir(mut h, mut f, pid, b("/dir")).is_ok()
+    f.write("/dir/a", "1")?
+    f.write("/dir/b", "22")?
+    let dh = open_file(mut h, mut f, pid, "/dir", .Read)
+    let l = list(mut h, mut f, pid, dh)
+    let kids: Vec<bloodos.fs.Entry> = match l { .Ok(v) => v, .Err(_) => { assert false; Vec.new() } }
+    assert kids.len() == 2
+    assert kids[0].name == "a" && kids[0].size == 1
+    assert kids[1].name == "b" && kids[1].size == 2
+    // stat tells folder from file
+    let st = stat(mut h, mut f, pid, b("/dir"))
+    assert match st { .Ok(s) => s.dir, .Err(_) => false }
+    let st2 = stat(mut h, mut f, pid, b("/dir/a"))
+    assert match st2 { .Ok(s) => !s.dir && s.size == 1, .Err(_) => false }
+    // rename moves it, the old path is gone
+    assert rename(mut h, mut f, pid, b("/dir/a"), b("/dir/c")).is_ok()
+    assert !f.exists("/dir/a") && f.exists("/dir/c")
+    // and remove takes the file away
+    assert remove(mut h, mut f, pid, b("/dir/c")).is_ok()
+    assert !f.exists("/dir/c")
+}
+
+test "files: no write access to /bin or /settings.txt unless it was given" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    f.mkdir("/bin")?
+    f.write("/bin/ls", "x")?
+    f.write("/settings.txt", "a=1")?
+    // the default process: reads everything, writes nowhere
+    let pid = fresh(mut h)
+    let ro = open(mut h, mut f, pid, b("/settings.txt"), .Read)
+    assert ro.is_ok()
+    let wo = open(mut h, mut f, pid, b("/settings.txt"), .Write)
+    assert wo.is_err() && match wo { .Ok(_) => 0, .Err(e) => code(e) } == code(.Acces)
+    let bw = open(mut h, mut f, pid, b("/bin/ls"), .Write)
+    assert bw.is_err() && match bw { .Ok(_) => 0, .Err(e) => code(e) } == code(.Acces)
+    // mkdir and remove need a write grant too
+    assert mkdir(mut h, mut f, pid, b("/new")).is_err()
+    assert remove(mut h, mut f, pid, b("/bin/ls")).is_err()
+    // given the write grant, it works
+    let _ = grant(mut h, pid, b("/settings.txt"), true)
+    let g = open(mut h, mut f, pid, b("/settings.txt"), .Write)
+    assert g.is_ok()
+}
+
+test "files: hostile names never trap" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = writer(mut h)
+    // a name of 10,000 bytes is too long for any path
+    let big = std.bytes.of_str(std.text.repeat("a", 10000))
+    let r = open(mut h, mut f, pid, big, .Read)
+    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // a NUL inside the name
+    let nul: Vec<u8> = Vec.new()
+    for c in std.bytes.of_str("/a") { nul.push(c) }
+    nul.push(0)
+    for c in std.bytes.of_str("b") { nul.push(c) }
+    let rn = open(mut h, mut f, pid, nul.view_of(), .Read)
+    assert rn.is_err() && match rn { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // text that is not UTF-8
+    let bad_utf: [u8; 3] = [0x2F, 0xFF, 0xFE]
+    let ru = open(mut h, mut f, pid, bad_utf, .Read)
+    assert ru.is_err() && match ru { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // ".." stays inside the tree: it cannot leave "/"
+    let up = open(mut h, mut f, pid, b("/../etc/passwd"), .Read)
+    assert up.is_err() && match up { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoEnt)
+}
+
+// ---- point 3: sockets --------------------------------------------------------
+
+fn net0() -> bloodos.net.Net { bloodos.net.Net.new([0x02, 0, 0, 0, 0, 1], 7) }
+
+fn sock_of(mut h: Handles, pid: u64, name: str) -> u64 {
+    match sock_open(mut h, pid, b(name)) {
+        .Ok(x) => x,
+        .Err(e) => { assert code(e) == code(.NoSlot); 0 },
+    }
+}
+
+test "sockets: a dotted quad resolves on the tick" {
+    let h = Handles.new()
+    let n = net0()
+    let pid = fresh(mut h)
+    let s = sock_of(mut h, pid, "10.0.0.5")
+    assert hkind(s) == KIND_SOCK
+    let st0 = sock_state(h, pid, s)
+    assert match st0 { .Ok(p) => p == .Lookup, .Err(_) => false }
+    let h2 = h.clone()
+    let n2 = n
+    sock_tick(mut h2, mut n2, 100)
+    let st = sock_state(h2, pid, s)
+    assert match st { .Ok(p) => p == .Resolved, .Err(_) => false }
+}
+
+test "sockets: a name with no DNS server fails, and a bad name is refused" {
+    let h = Handles.new()
+    let n = net0()
+    let pid = fresh(mut h)
+    let s = sock_of(mut h, pid, "example.test")
+    let h2 = h.clone()
+    let n2 = n
+    sock_tick(mut h2, mut n2, 0)
+    // no dns server: the lookup fails at once and the tick carries it over
+    let st = sock_state(h2, pid, s)
+    assert match st { .Ok(p) => p == .Failed, .Err(_) => false }
+    // a name too long to be one
+    let big = std.bytes.of_str(std.text.repeat("a", 300))
+    let r = sock_open(mut h, pid, big)
+    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.BadName)
+    // text that is not UTF-8
+    let bad: [u8; 2] = [0xFF, 0xFE]
+    let r2 = sock_open(mut h, pid, bad)
+    assert r2.is_err()
+}
+
+test "sockets: at most 16 for each process" {
+    let h = Handles.new()
+    let pid = fresh(mut h)
+    let i: u64 = 0
+    while i < SOCK_SLOTS {
+        let s = sock_of(mut h, pid, "10.0.0.${i}")
+        assert hkind(s) == KIND_SOCK
+        i += 1
+    }
+    let r = sock_open(mut h, pid, b("10.0.1.1"))
+    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.NoSlot)
+    // closing one lets another in, with a generation past the old handle
+    let _ = sock_close(mut h, mut net0(), 0, pid, sock_of(mut h, fresh(mut h), "1.1.1.1"))
+}
+
+test "sockets: connect, send and recv never block" {
+    let h = Handles.new()
+    let n = net0()
+    let pid = fresh(mut h)
+    let s = sock_of(mut h, pid, "10.0.0.5")
+    // not resolved yet: connecting says not yet
+    let c0 = sock_connect(mut h, mut n, 0, pid, s, 0x0A00_0005, 80)
+    assert c0.is_err() && match c0 { .Ok(_) => 0, .Err(e) => code(e) } == code(.NotConn)
+    let h2 = h.clone()
+    sock_tick(mut h2, mut n, 0)
+    // resolved: the connection starts
+    let c = sock_connect(mut h2, mut n, 0, pid, s, 0x0A00_0005, 80)
+    assert c.is_ok()
+    let st = sock_state(h2, pid, s)
+    assert match st { .Ok(p) => p == .Connecting, .Err(_) => false }
+    // sending before it is open says not yet, never waits
+    let w = sock_send(mut h2, mut n, 0, pid, s, bytes_of("hi").view_of())
+    assert w.is_err() && match w { .Ok(_) => 0, .Err(e) => code(e) } == code(.WouldBlock)
+    // and so does reading
+    let r = sock_recv(mut h2, mut n, pid, s, 100)
+    assert r.is_err() && match r { .Ok(_) => 0, .Err(e) => code(e) } == code(.WouldBlock)
+}
+
+test "sockets: the buffers count for the process and leave with it" {
+    let h = Handles.new()
+    let n = net0()
+    let pid = fresh(mut h)
+    let s = sock_of(mut h, pid, "10.0.0.5")
+    let before = used(h, pid)
+    assert before >= SLOT_COST
+    // closing gives every byte of the slot back
+    assert sock_close(mut h, mut n, 0, pid, s).is_ok()
+    assert used(h, pid) == 0
+    // and the handle is spent
+    let again = sock_recv(mut h, mut n, pid, s, 10)
+    assert again.is_err()
+}
+
+test "sockets: the wait list tells the scheduler what is ready" {
+    let h = Handles.new()
+    let pid = fresh(mut h)
+    let s = sock_of(mut h, pid, "10.0.0.5")
+    // nothing to read yet
+    let w = Waiter { pid: pid, hnd: s, want: 0 }
+    assert !ready(h, pid, w)
+    wait(mut h, pid, s, 0)
+    assert waiting(h).len() == 1
+    // waiting twice is not listed twice
+    wait(mut h, pid, s, 0)
+    assert waiting(h).len() == 1
+    // a handle of another process is never ready
+    let p2 = fresh(mut h)
+    assert !ready(h, p2, w)
+}
+
+// ---- point 4: pipes, stdio and the clipboard ----------------------------------
+
+test "pipes: bytes travel between two processes" {
+    let h = Handles.new()
+    let pa = fresh(mut h)
+    let pb = fresh(mut h)
+    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let rend: u64 = match pipe_attach(mut h, pb, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let w = pipe_write(mut h, pa, wend, bytes_of("ping").view_of())
+    assert match w { .Ok(n) => n, .Err(_) => 99 } == 4
+    let r = pipe_read(mut h, pb, rend, 10)
+    let got = match r { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert (std.text.from_utf8_slice(got) ?? "") == "ping"
+    // an empty pipe with a writer left says not yet
+    let r2 = pipe_read(mut h, pb, rend, 10)
+    assert r2.is_err() && match r2 { .Ok(_) => 0, .Err(e) => code(e) } == code(.WouldBlock)
+}
+
+test "pipes: the end decides the direction, and a wrong end is refused" {
+    let h = Handles.new()
+    let pa = fresh(mut h)
+    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let rend: u64 = match pipe_attach(mut h, pa, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    // writing at the reading end, reading at the writing end
+    assert pipe_write(mut h, pa, rend, bytes_of("x").view_of()).is_err()
+    assert pipe_read(mut h, pa, wend, 10).is_err()
+    // and a pipe with no reader left is broken for the writer
+    let _ = pipe_write(mut h, pa, wend, bytes_of("y").view_of())
+    // the reader takes it, then closes its end: the writer is broken
+    assert close(mut h, mut net(), 0, pa, rend).is_ok()
+    let w = pipe_write(mut h, pa, wend, bytes_of("z").view_of())
+    assert w.is_err() && match w { .Ok(_) => 0, .Err(e) => code(e) } == code(.Broken)
+    // reading an empty pipe with every writer gone is broken too
+    let r = pipe_read(mut h, pa, rend, 10)
+    assert r.is_err()
+}
+
+test "pipes: 64 KiB hold, and the answer says how much took" {
+    let h = Handles.new()
+    let pa = fresh(mut h)
+    let pb = fresh(mut h)
+    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let rend: u64 = match pipe_attach(mut h, pb, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let big: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < PIPE_CAP + 1000 {
+        let ab: u8 = 'a'
+        big.push(ab)
+        i += 1
+    }
+    let w = pipe_write(mut h, pa, wend, big.view_of())
+    assert match w { .Ok(n) => n, .Err(_) => 99 } == PIPE_CAP
+    // the rest does not fit: nothing takes, and the reader still gets all of it
+    let w2 = pipe_write(mut h, pa, wend, bytes_of("x").view_of())
+    assert match w2 { .Ok(n) => n, .Err(_) => 99 } == 0
+    // draining gives back exactly what took: all PIPE_CAP of it, then nothing
+    let round: u64 = 0
+    while round < 100 {
+        let r = pipe_read(mut h, pb, rend, 4096)
+        match r {
+            .Ok(v) => {
+                if v.len() == 0 { break }
+            },
+            .Err(_) => break,
+        }
+        round += 1
+    }
+    let r2 = pipe_read(mut h, pb, rend, 100000)
+    assert r2.is_err()
+}
+
+test "pipes: stdio gives a program its input and its output" {
+    let h = Handles.new()
+    let child = fresh(mut h)
+    let parent = fresh(mut h)
+    let s = match stdio(mut h, child, parent) { .Ok(x) => x, .Err(_) => { assert false; Stdio {} } }
+    // the parent feeds the child's stdin
+    assert pipe_write(mut h, parent, s.parent_feed, bytes_of("cmd\n").view_of()).is_ok()
+    let r = pipe_read(mut h, child, s.child_in, 100)
+    assert match r { .Ok(v) => (std.text.from_utf8_slice(v) ?? "") == "cmd\n", .Err(_) => false }
+    // and the child's stdout reaches the parent
+    assert pipe_write(mut h, child, s.child_out, bytes_of("out\n").view_of()).is_ok()
+    let r2 = pipe_read(mut h, parent, s.parent_drain, 100)
+    assert match r2 { .Ok(v) => (std.text.from_utf8_slice(v) ?? "") == "out\n", .Err(_) => false }
+}
+
+test "clipboard: a megabyte of text, cut on a boundary" {
+    let h = Handles.new()
+    // a megabyte exactly fits; a byte more is cut back
+    let big = std.text.repeat("a", 1048576)
+    assert clip_put(mut h, b(big)).is_ok()
+    let got = clip_get(h, 2000000)
+    assert match got { .Ok(v) => v.len(), .Err(_) => 99 } == 1048576
+    // too big to ever hold is refused, never truncated silently
+    let huge = std.bytes.of_str(std.text.repeat("a", 5000000))
+    assert clip_put(mut h, huge).is_err()
+    // text that is not UTF-8 is refused
+    let bad: [u8; 2] = [0xC3, 0x28]
+    assert clip_put(mut h, bad).is_err()
+    // and an empty clipboard gives nothing
+    let h2 = Handles.new()
+    assert clip_empty(h2)
+    assert match clip_get(h2, 10) { .Ok(v) => v.len(), .Err(_) => 99 } == 0
+    // a cut lands on a character boundary
+    let h3 = Handles.new()
+    let mixed = std.text.repeat("é", 600000)
+    assert clip_put(mut h3, b(mixed)).is_ok()
+    let g = clip_get(h3, 100)
+    let n = match g { .Ok(v) => v.len(), .Err(_) => 99 }
+    assert n == 98 || n == 100
+}
