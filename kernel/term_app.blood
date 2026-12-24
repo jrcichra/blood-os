@@ -29,6 +29,8 @@ pub struct Term {
     pub sel: Option<TSel> = .None,
     /// Set when a command changed the tree; the desktop saves it afterwards.
     pub touched: bool = false,
+    /// A sound a BASIC file asked for: frequency and milliseconds.
+    pub tone: Option<(u64, u64)> = .None,
 }
 
 
@@ -41,12 +43,14 @@ pub struct TSel {
 }
 
 
-/// Runs a BASIC file's text: the lines the machine's answer would be, minus
-/// the sound, which belongs to the machine and not to the program.
-fn run_basic_text(text: str) -> str {
+/// Runs a BASIC file's text. The sound it asked for waits in `tone`: it belongs
+/// to the machine, which plays it after the command.
+fn run_basic_text(mut t: Term, text: str) -> str {
     let b = bloodos.basic.Basic.new()
     for line in text.lines() { if line.trim().len() > 0 { let _ = b.enter(line) } }
-    b.enter("RUN")
+    let out = b.enter("RUN")
+    if b.snd_freq != 0 { t.tone = .Some((b.snd_freq, b.snd_ms)) }
+    out
 }
 
 /// Terminal columns from a window's width.
@@ -103,7 +107,7 @@ pub fn term_cmd(mut fs: bloodos.fs.Fs, mut t: Term, line: str, cols: i64, date: 
                 t.prog = bloodos.basic.Basic.new_sliced()
                 push_text(mut t, "BASIC. BYE to leave.", cols)
             } else {
-                try { push_text(mut t, run_basic_text(fs.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+                try { push_text(mut t, run_basic_text(mut t, fs.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
             }
         }
         "date" => push_text(mut t, date, cols),
