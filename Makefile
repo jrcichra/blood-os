@@ -59,6 +59,7 @@ test: all
 	BLOOD=$(BLOOD) sh test/webpcheck.sh
 	sh test/gifpage.sh
 	sh test/sound.sh
+	sh test/monkey.sh short
 	sh test/persist.sh
 
 # ---- boot images: our own loader on a CD or a USB stick -------------------------

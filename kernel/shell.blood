@@ -26,6 +26,9 @@ pub struct System {
     /// The sound card, and whether it has already been looked for.
     snd: bloodos.sound.State = bloodos.sound.State {}
     snd_tried: bool = false
+    /// Set by the `chaos` command: the desktop then prints a heartbeat with
+    /// the free heap to the serial port, so a test can watch the machine live.
+    chaos: bool = false
 }
 
 const HELP: str = """
@@ -41,6 +44,7 @@ const HELP: str = """
   play FILE.wav                        play a WAV file (Escape stops)
   sync                                   write the files to disk now
   format                                 take a foreign or damaged disk over
+  chaos                                  heartbeat to serial, for the monkey test
   crash  reboot  off
 """
 
@@ -578,6 +582,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             sys.screen.println("mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks")
         }
         "cpu" => sys.screen.println(cpu_name()),
+        "chaos" => { sys.chaos = true; sys.screen.println("chaos on") }
         "crash" => {
             let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)
             sys.screen.println("read ${p.read()}")

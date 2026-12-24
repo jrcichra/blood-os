@@ -226,6 +226,8 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let slots: Vec<Slot> = Vec.new()
     let menu_open = false
     let menu_sel: u64 = 0
+    // The last heartbeat the `chaos` command's serial line carried.
+    let hb_last: u64 = 0
     // The window being dragged and the offset of the grab inside it.
     let drag: Option<(u64, i64, i64)> = .None
     // The window being resized from its corner.
@@ -268,6 +270,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         mouse.speed = bloodos.settings.SPEEDS[if sys.settings.mouse > 2 { 2 } else { sys.settings.mouse }]
         let (top_col, bot_col) = bloodos.settings.wallpaper_at(sys.settings.wallpaper)
         bloodos.sound.tick(mut sys.snd)
+        if sys.chaos {
+            let t = bloodos.hw.Hw.ticks()
+            if t - hb_last >= 1000 { hb_last = t; ser_hb(hb_text(t, bloodos.hw.Hw.heap_free() / 1024)) }
+        }
         // Every packet in the ring counts: a press and a release that arrive
         // between two frames must still be a click.
         let moved = false
@@ -1131,6 +1137,7 @@ priv fn ch(c: u8) -> str {
 /// Opens a window for `name` and starts its app in it. `path` is the file an Editor
 /// window opens; empty means a scratch file.
 priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.shell.System, name: str, path: str) -> () needs { bloodos.hw.Hw } {
+    if !bloodos.wm.WM.can_open(wm) { return }   // the heap would run out first
     let n = slots.len().to_i64() % 4
     let ep = if path.len() > 0 { path.clone() } else { "/scratch.txt" }
     let (title, w, h) = match name {
@@ -3047,6 +3054,19 @@ priv fn draw_about(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: blood
 priv fn uptime_str() -> str needs { bloodos.hw.Hw } {
     let s = bloodos.hw.Hw.ticks() / bloodos.hw.HZ
     "${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}"
+}
+
+/// One line of the heartbeat the `chaos` command asks for: proof that the main
+/// loop still runs, and how much heap is left.
+pub fn hb_text(ticks: u64, free: u64) -> str { "hb $ticks free=$free\n" }
+
+/// The heartbeat goes straight to COM1: the screen's serial copy is off in the
+/// desktop, and the line must not draw on the wallpaper.
+priv fn ser_hb(s: str) -> () needs { bloodos.hw.Hw } {
+    for i in 0..s.len() {
+        loop { if bloodos.hw.Hw.inb(0x3F8 + 5) & 0x20 != 0 { break } }
+        bloodos.hw.Hw.outb(0x3F8, s.byte(i))
+    }
 }
 
 /// The task bar: menu button, a button per window, and the clock.
