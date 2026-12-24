@@ -47,7 +47,7 @@ priv fn ui_mid(tf: bloodos.type.Face, x0: i64, x1: i64, text: str) -> i64 {
 
 /// What a window is running.
 @derive(Copy, Eq)
-enum Kind { Terminal, Files, Editor, About, Browser, Mines, Calc, Pictures, Paint, Settings, Sysmon }
+enum Kind { Terminal, Files, Editor, About, Browser, Mines, Calc, Pictures, Paint, Settings, Sysmon, Program }
 
 /// What a file is, for the Files window's kind column and for opening it.
 const KIND_TEXT: u64 = 0
@@ -155,6 +155,13 @@ struct Slot {
     set: bloodos.settings.Settings = bloodos.settings.Settings.default(),
     /// The system monitor's last sample.
     mon: bloodos.sysmon.Mon = bloodos.sysmon.Mon.new(),
+    /// A Program slot: the window of its program in the progwin table.
+    pw_id: u64 = 0,
+    /// The frame the program window last had, so a move or a resize is seen.
+    pw_x: i64 = 0,
+    pw_y: i64 = 0,
+    pw_w: u64 = 0,
+    pw_h: u64 = 0,
 }
 
 /// The question a shutdown asks before the machine goes.
@@ -245,6 +252,40 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let rest_tick: u64 = 0
     // The clipboard the programs share.
     let clip = bloodos.clip.Clip.new()
+    // The windows of the programs: the table the program side of WIN-ABI.md
+    // is built on, and the built-in demo the `windemo` command opens.
+    let pw = bloodos.progwin.Table.new(g.w, g.h)
+    let demo = bloodos.progwin.Demo.new(0, 0, 0, 0)
+    let demo_start: u64 = 0
+    let demo_last: u64 = 0
+    let hb_ms: u64 = 0
+    if sys.windemo {
+        let t0 = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+        let wid = bloodos.wm.WM.open(mut wm, "Demo", bloodos.gfx.Rect { x: 150, y: 60, w: 720, h: 480 + bloodos.wm.TITLE_H + 2 })
+        let pwid = match bloodos.progwin.Table.open(mut pw, 999, "Demo", 720, 480) { .Ok(i) => i, .Err(_) => 0 }
+        if wid != 0 && pwid != 0 {
+            demo = bloodos.progwin.Demo.new(999, pwid, 1, t0)
+            demo_start = t0
+            hb_ms = t0
+            let slot = Slot {
+                id: wid,
+                kind: .Program,
+                term: Term { lines: Vec.new(), cwd: sys.cwd.clone(), prog: bloodos.basic.Basic.new() },
+                files: Files { entries: Vec.new(), kinds: Vec.new(), msg: "" },
+                editor: Editor { path: "/", buf: bloodos.edit.Buffer.from_text("") },
+                about: Vec.new(),
+                mines: bloodos.mines.Game.new(bloodos.hw.Hw.tsc()),
+                calc: bloodos.calc.Calc.new(),
+                browser: bloodos.browser.Browser.new(),
+                viewer: bloodos.viewer.Viewer.new(),
+                paint: bloodos.paint.Paint.new(),
+                set: bloodos.settings.Settings.default(),
+                mon: bloodos.sysmon.Mon.new(),
+                pw_id: pwid,
+            }
+            slots.push(slot)
+        }
+    }
     // The app window whose body holds the pointer: a Pictures pan or a
     // Paint stroke, with the last pointer position.
     let app_drag: Option<(u64, i64, i64)> = .None
@@ -265,7 +306,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let pics_slot: u64 = 0
     let pics_mark: u64 = 0
 
-    draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+    draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc, mut pw)
     let _ = flush(mut canvas, mut prev, g)
     while true {
         // The pointer keeps the speed the settings ask for, and the wallpaper
@@ -280,6 +321,8 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         // Every packet in the ring counts: a press and a release that arrive
         // between two frames must still be a click.
         let moved = false
+        let pre_left = mouse.left
+        let pre_right = mouse.right
         while bloodos.mouse.Mouse.poll(mut mouse) {
             moved = true
             if menu_open {
@@ -312,7 +355,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             if open is .Some(o) { open_app(mut wm, mut slots, mut sys, o.0, o.1) }
                             if holds { app_drag = .Some((id, mouse.x, mouse.y)) }
                         }
-                        .Close(id) => { ask_close(mut slots, mut wm, id); menu_open = false }
+                        .Close(id) => { ask_close(mut slots, mut wm, mut pw, id); menu_open = false }
                         .Minimize(id) => { bloodos.wm.WM.minimize(mut wm, id); menu_open = false }
                         .Maximize(id) => {
                             bloodos.wm.WM.focus(mut wm, id)
@@ -367,7 +410,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             menu_open = false
                         }
                         .CloseFocused => {
-                            if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut slots, mut wm, id) }
+                            if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut slots, mut wm, mut pw, id) }
                             menu_open = false
                         }
                         .TaskWindow(id) => {
@@ -449,6 +492,22 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 }
             }
         }
+        // A press or a release over a program window is an event of its.
+        if mouse.left != pre_left || mouse.right != pre_right {
+            for s in mut slots {
+                if s.kind != .Program { continue }
+                if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                    let body = body_rect(win)
+                    if body.contains(mouse.x, mouse.y) {
+                        let bx = mouse.x - body.x
+                        let by = mouse.y - body.y
+                        if mouse.left != pre_left { pw.post_button(s.pw_id, mouse.left, bx, by, 1) }
+                        if mouse.right != pre_right { pw.post_button(s.pw_id, mouse.right, bx, by, 3) }
+                        moved = true
+                    }
+                }
+            }
+        }
         // A hover over a browser window stands its place for the frame's one
         // mousemove, fired when the window draws.
         for s in mut slots {
@@ -487,6 +546,15 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         _ => {}
                     }
                 } else {
+                    // A focused program window takes the keys of its own.
+                    if bloodos.wm.WM.focused_id(wm) is .Some(fid) {
+                        for s in mut slots {
+                            if s.id == fid && s.kind == .Program {
+                                pw.post_key(s.pw_id, bloodos.progwin.key_code(k), bloodos.progwin.key_char(k), 0)
+                                event = true
+                            }
+                        }
+                    }
                     let act = bloodos.wm.WM.key(wm, k)
                     if k == .Escape && escape_inner(slots, wm) {
                         // Escape closes the innermost thing first: a question,
@@ -500,7 +568,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         // to the next while Alt stays held.
                         if bloodos.wm.WM.alt_tab(mut wm, sys.keys.alt_held()) is .Some(id) { relist(mut slots, mut sys, id) }
                     } else if act == .CloseFocused {
-                        if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut slots, mut wm, id) }
+                        if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut slots, mut wm, mut pw, id) }
                     } else if route(mut sys, mut slots, mut wm, mut clip, k) is .Some(open) {
                         open_app(mut wm, mut slots, mut sys, open.0, open.1)
                     }
@@ -675,6 +743,52 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 s.editor.buf.fix_view()
             }
         }
+        // The programs: the clock runs, the demo steps, the desktop's moves
+        // and sizes reach them, and a program that ended takes its windows.
+        let tms = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+        pw.tick(tms)
+        if demo.win_id() != 0 {
+            let act = demo.step(mut pw, tms)
+            let np = demo.presents()
+            if np != demo_last { event = true; demo_last = np }
+            if act is .Died | .SpeedDone(_) { demo = bloodos.progwin.Demo.new(0, 0, 0, 0) }
+            if tms >= hb_ms + 1000 {
+                hb_ms = tms
+                ser_hb("windemo: $np presents in ${tms - demo_start} ms\n")
+            }
+        }
+        let ended = pw.take_end()
+        if ended != 0 { let _ = pw.close_owner(ended) }
+        {
+            let kept = Vec.new()
+            for s in mut slots {
+                if s.kind == .Program && pw.info(s.pw_id).is_none() { continue }
+                kept.push(s.clone())
+            }
+            if kept.len() != slots.len() { slots = kept; event = true }
+        }
+        // Focus, the pointer and the size of each program window.
+        let fid = bloodos.wm.WM.focused_id(wm)
+        for s in mut slots {
+            if s.kind != .Program { continue }
+            pw.sync_focus(s.pw_id, fid == .Some(s.id))
+            if bloodos.wm.WM.window(wm, s.id) is .Some(win) {
+                let body = body_rect(win)
+                let bw = if body.w > 0 { body.w.to_u64() } else { 1 }
+                let bh = if body.h > 0 { body.h.to_u64() } else { 1 }
+                if s.pw_x != win.rect.x || s.pw_y != win.rect.y || s.pw_w != bw || s.pw_h != bh {
+                    s.pw_x = win.rect.x
+                    s.pw_y = win.rect.y
+                    s.pw_w = bw
+                    s.pw_h = bh
+                    let _ = pw.resize(s.pw_id, bw, bh)
+                    event = true
+                }
+                if moved && body.contains(mouse.x, mouse.y) {
+                    pw.post_move(s.pw_id, mouse.x - body.x, mouse.y - body.y)
+                }
+            }
+        }
         let t = bloodos.hw.Hw.ticks()
         // Moving GIFs: advance the frames that are due in windows on screen.
         // A minimised window, or a picture scrolled out of view, waits its turn.
@@ -721,7 +835,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             clock_at = t
         }
         if event || anim_draw {
-            draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc)
+            draw(mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc, mut pw)
             let _ = flush(mut canvas, mut prev, g)
         }
         // A turn with nothing to draw waits for the next tick; a picture batch
@@ -1614,6 +1728,7 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
             .About => {}
             .Settings => {}
             .Sysmon => {}
+            .Program => {}
             .Browser => {
                 if bloodos.wm.WM.window(wm, id) is .Some(win) {
                     bloodos.browser.key(mut s.browser, k, win.rect, sys.files)
@@ -1900,7 +2015,20 @@ priv fn relist(mut slots: Vec<Slot>, mut sys: bloodos.shell.System, id: u64) {
 }
 
 /// Closes a window; an editor with unsaved changes asks first.
-priv fn ask_close(mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, id: u64) {
+priv fn ask_close(mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, mut pw: bloodos.progwin.Table, id: u64) {
+    for s in mut slots {
+        if s.id == id && s.kind == .Program {
+            // The close is an event of the program's: it ends itself, and
+            // the end of the process closes the window. A program that has
+            // not answered for five seconds is ended from the title bar.
+            if bloodos.progwin.Table.not_responding(pw, s.pw_id) {
+                pw.request_end(s.pw_id)
+            } else {
+                pw.post_close(s.pw_id)
+            }
+            return
+        }
+    }
     for s in mut slots {
         if s.id == id && s.kind == .Editor && s.editor.buf.modified && !s.editor.confirm {
             s.editor.confirm = true
@@ -2307,14 +2435,14 @@ priv fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, b
 
 /// One frame of the desktop into the back-buffer canvas. The drawing ticks of
 /// every window go into `acc`, for the system monitor's time shares.
-priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, mut slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>) needs { bloodos.hw.Hw } {
+priv fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, wm: bloodos.wm.WM, mut slots: Vec<Slot>, menu_open: bool, menu_sel: u64, clock: str, mx: i64, my: i64, going: Going, top_col: u32, bot_col: u32, mut acc: Vec<(u64, u64)>, mut pw: bloodos.progwin.Table) needs { bloodos.hw.Hw } {
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }, top_col, bot_col)
     let focused = bloodos.wm.WM.focused_id(wm)
     for win in bloodos.wm.WM.wins_view(wm) {
         if win.minimized { continue }
         let t0 = bloodos.hw.Hw.tsc()
-        draw_window(mut c, f, mut tf, mut tm, win, focused == .Some(win.id), mut slots)
+        draw_window(mut c, f, mut tf, mut tm, win, focused == .Some(win.id), mut slots, mut pw)
         let t1 = bloodos.hw.Hw.tsc()
         add_ticks(mut acc, win.id, if t1 > t0 { t1 - t0 } else { 0 })
     }
@@ -2354,7 +2482,7 @@ priv fn draw_shutdown(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bl
 /// One window: shadow, rounded body, rounded title bar, buttons and its content.
 /// The app state is looked up by id and borrowed, never cloned: a browser page
 /// can hold tens of thousands of items.
-priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, mut slots: Vec<Slot>) needs { bloodos.hw.Hw } {
+priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloodos.type.Face, mut tm: bloodos.type.Face, win: bloodos.wm.Window, focused: bool, mut slots: Vec<Slot>, mut pw: bloodos.progwin.Table) needs { bloodos.hw.Hw } {
     let r = win.rect
     c.blend(bloodos.gfx.Rect { x: r.x + 6, y: r.y + 6, w: r.w, h: r.h }, 0x000000u32, 90)
     c.round(r, 6, WIN_EDGE)
@@ -2362,7 +2490,14 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
     let tc = if focused { ACCENT } else { TITLE_OFF }
     c.round(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: bloodos.wm.TITLE_H - 1 }, 5, tc)
     c.fill(bloodos.gfx.Rect { x: r.x + 1, y: r.y + 7, w: r.w - 2, h: bloodos.wm.TITLE_H - 8 }, tc)
-    let title = bloodos.type.fit(tf, win.title, UI, r.w - 92)
+    // A program window that has not fetched events for five seconds says so.
+    let shown_title: str = win.title
+    for s in mut slots {
+        if s.id == win.id && s.kind == .Program && bloodos.progwin.Table.not_responding(pw, s.pw_id) {
+            shown_title = "${win.title} (Not Responding)"
+        }
+    }
+    let title = bloodos.type.fit(tf, shown_title, UI, r.w - 92)
     let _ = ui_text(mut c, mut tf, ui_mid(tf, r.x + 10, r.x + r.w - 72, title), ui_base(r.y, bloodos.wm.TITLE_H), title, if focused { TEXT } else { DIM })
     let cr = bloodos.wm.WM.close_rect(win)
     c.round(cr, 3, if focused { ACCENT_DARK } else { BAR_BTN })
@@ -2394,6 +2529,12 @@ priv fn draw_window(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, mut tf: bloo
             .Paint => bloodos.paint.draw(mut c, mut tf, body, s.paint),
             .Settings => bloodos.settings.draw(mut c, mut tf, body, s.set),
             .Sysmon => bloodos.sysmon.draw(mut c, mut tf, body, s.mon),
+            .Program => {
+                // Only the changed rectangle is copied from the program's
+                // buffer; the window is drawn whole whenever a frame goes out.
+                let _ = bloodos.progwin.blit(mut c, pw, s.pw_id, body)
+                let _ = bloodos.progwin.Table.take_dirty(mut pw, s.pw_id)
+            }
         }
         c.reset_clip()
         break

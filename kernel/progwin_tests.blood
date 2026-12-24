@@ -1,0 +1,573 @@
+namespace bloodos.progwin
+
+// The rules of the window table, a fake program that lives and dies by them,
+// a fuzz of a hundred thousand random calls, and the speed of the 60-present
+// second. None of it touches hardware.
+
+fn desk() -> Table { Table.new(1024, 768) }
+
+priv fn id_of(r: Result<u64, Error>) -> u64 {
+    if r is .Ok(id) { return id }
+    assert false
+    0
+}
+
+priv fn ok(r: Result<(), Error>) {
+    if r is .Ok(()) { return }
+    assert false
+}
+
+/// The event of a fetch, or none.
+priv fn one(r: Result<Option<Event>, Error>) -> Option<Event> {
+    if r is .Ok(o) { return o }
+    .None
+}
+
+priv fn next(mut s: u64, n: u64) -> u64 {
+    s ^= (s << 13) & 0xFFFF_FFFF_FFFF_FFFF
+    s ^= s >> 7
+    s ^= (s << 17) & 0xFFFF_FFFF_FFFF_FFFF
+    if n == 0 { 0 } else { s % n }
+}
+
+test "progwin: open checks the size and the owner, and the table fills" {
+    let t = desk()
+    // Sizes outside 1..screen are refused; so is a window without an owner.
+    assert t.open(1, "a", 0, 10) is .Err(.BadSize)
+    assert t.open(1, "a", 10, 0) is .Err(.BadSize)
+    assert t.open(1, "a", 1025, 10) is .Err(.BadSize)
+    assert t.open(1, "a", 10, 769) is .Err(.BadSize)
+    assert t.open(0, "a", 10, 10) is .Err(.NotOwner)
+    let id = id_of(t.open(1, "first", 10, 10))
+    assert id == 1
+    assert Table.count(t) == 1
+    // The table holds as many windows as the window manager.
+    let n = 2u64
+    while n <= MAX_WINS {
+        assert t.open(1, "w", 4, 4) is .Ok(_)
+        n += 1
+    }
+    assert t.open(1, "one too many", 4, 4) is .Err(.Full)
+    assert Table.count(t) == MAX_WINS
+    // A closed window makes room, and its id never comes back.
+    ok(t.close(id, 1))
+    assert Table.count(t) == MAX_WINS - 1
+    let last = id_of(t.open(1, "tmp", 4, 4))
+    ok(t.close(last, 1))
+    let again = id_of(t.open(1, "next", 4, 4))
+    assert again > last
+}
+
+test "progwin: every call checks the id and the owner" {
+    let t = desk()
+    let mine = id_of(t.open(1, "mine", 20, 20))
+    let yours = id_of(t.open(2, "yours", 20, 20))
+    // Unknown ids: no window.
+    assert t.title(999, 1) is .Err(.NoWindow)
+    assert t.buffer(999, 1) is .Err(.NoWindow)
+    assert t.fetch(999, 1) is .Err(.NoWindow)
+    assert t.present(999, 1, 0, 0, 1, 1) is .Err(.NoWindow)
+    assert t.set_timer(999, 1, 10) is .Err(.NoWindow)
+    assert t.close(999, 1) is .Err(.NoWindow)
+    // Another process's window: not the owner's.
+    assert t.title(mine, 2) is .Err(.NotOwner)
+    assert t.buffer(mine, 2) is .Err(.NotOwner)
+    assert t.fetch(mine, 2) is .Err(.NotOwner)
+    assert t.present(mine, 2, 0, 0, 1, 1) is .Err(.NotOwner)
+    assert t.set_timer(mine, 2, 10) is .Err(.NotOwner)
+    assert t.close(mine, 2) is .Err(.NotOwner)
+    assert t.paint(mine, 2, 0, 0) is .Err(.NotOwner)
+    // The owner's own calls go through.
+    assert t.title(mine, 1) is .Ok("mine")
+    assert t.title(yours, 2) is .Ok("yours")
+    assert t.buffer(mine, 1) is .Ok(_)
+    assert t.fetch(mine, 1) is .Ok(.None)
+    ok(t.present(mine, 1, 0, 0, 5, 5))
+    ok(t.set_timer(mine, 1, 100))
+    ok(t.close(yours, 2))
+    assert Table.count(t) == 1
+}
+
+test "progwin: present clips its rectangle and swaps the buffers" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 20, 10))
+    // Outside the window, or empty: refused, never a trap.
+    assert t.present(id, 1, 0, 0, 21, 10) is .Err(.BadRect)
+    assert t.present(id, 1, 0, 0, 20, 11) is .Err(.BadRect)
+    assert t.present(id, 1, 20, 0, 1, 1) is .Err(.BadRect)
+    assert t.present(id, 1, 0, 10, 1, 1) is .Err(.BadRect)
+    assert t.present(id, 1, 0, 0, 0, 5) is .Err(.BadRect)
+    assert t.present(id, 1, 0, 0, 5, 0) is .Err(.BadRect)
+    assert t.present(id, 1, 0xFFFF_FFFF_FFFF_FFF0, 0, 5, 5) is .Err(.BadRect)
+    // A rectangle that fits goes through and marks the changed area.
+    ok(t.present(id, 1, 2, 3, 4, 4))
+    if Table.dirty(t, id) is .Some(r) { assert r.x == 2 && r.y == 3 && r.w == 4 && r.h == 4 } else { assert false }
+    // A second present widens the mark to the union.
+    ok(t.present(id, 1, 10, 8, 5, 2))
+    if Table.dirty(t, id) is .Some(r2) { assert r2.x == 2 && r2.y == 3 && r2.w == 13 && r2.h == 7 } else { assert false }
+    // Taking the mark clears it.
+    assert Table.take_dirty(mut t, id) is .Some(_)
+    assert Table.dirty(t, id) is .None
+    // The buffers swap: what was drawn is shown, the other is for drawing.
+    ok(t.paint(id, 1, 0, 0x00AA_BBCCu32))
+    if Table.displayed(t, id) is .Some(b0) { assert b0[0] == 0xFF21_1B26u32 } else { assert false }
+    ok(t.present(id, 1, 0, 0, 20, 10))
+    if Table.displayed(t, id) is .Some(b1) { assert b1[0] == 0x00AA_BBCCu32 } else { assert false }
+}
+
+test "progwin: paint writes one pixel of the drawing buffer" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 4, 4))
+    ok(t.paint(id, 1, 0, 0x00FF_0000u32))
+    ok(t.paint(id, 1, 15, 0x0000_FF00u32))
+    // Outside the buffer: refused.
+    assert t.paint(id, 1, 16, 0) is .Err(.BadRect)
+    assert t.paint(id, 1, 0xFFFF_FFFF_FFFF_FFF0, 0) is .Err(.BadRect)
+    // The pixels are in the drawing buffer, not the shown one.
+    if t.buffer(id, 1) is .Ok(buf) {
+        assert buf[0] == 0x00FF_0000u32
+        assert buf[15] == 0x0000_FF00u32
+    } else { assert false }
+    ok(t.present(id, 1, 0, 0, 4, 4))
+    if Table.displayed(t, id) is .Some(sh) { assert sh[0] == 0x00FF_0000u32 } else { assert false }
+}
+
+test "progwin: moves merge, a full queue drops moves first, never the rest" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 20, 20))
+    // Moves merge into the queued one, newest position wins.
+    assert t.post_move(id, 1, 2)
+    assert t.post_move(id, 3, 4)
+    assert t.post_move(id, 5, 6)
+    if one(t.fetch(id, 1)) is .Some(ev) { assert ev.kind == EV_MOVE && ev.a == 5 && ev.b == 6 } else { assert false }
+    // Sixty-four keys fill the queue; the sixty-fifth is refused.
+    let i = 0u64
+    while i < 64 {
+        assert t.post_key(id, i.to_i64(), 0, 0)
+        i += 1
+    }
+    assert !t.post_key(id, 99, 0, 0)
+    // With no move to drop, even a move is refused while the queue is full.
+    assert !t.post_move(id, 0, 0)
+    // A release evicts the oldest move and stays.
+    let id2 = id_of(t.open(1, "w2", 20, 20))
+    let j = 0u64
+    while j < 63 {
+        assert t.post_key(id2, j.to_i64(), 0, 0)
+        j += 1
+    }
+    assert t.post_move(id2, 7, 8)
+    assert t.post_button(id2, false, 0, 0, 1)
+    let kinds = Vec.new()
+    while true {
+        let e = one(t.fetch(id2, 1))
+        if e is .None { break }
+        if e is .Some(v) { kinds.push(v.kind) }
+    }
+    assert kinds.len() == 64
+    assert kinds[63] == EV_RELEASE
+    // A close among a queue with a move evicts the move, never the close.
+    let id3 = id_of(t.open(1, "w3", 20, 20))
+    let k = 0u64
+    while k < 63 {
+        assert t.post_key(id3, k.to_i64(), 0, 0)
+        k += 1
+    }
+    assert t.post_move(id3, 1, 1)
+    assert t.post_close(id3)
+    let got_close = false
+    let muts = 0u64
+    while true {
+        let e = one(t.fetch(id3, 1))
+        if e is .None { break }
+        if e is .Some(v) {
+            if v.kind == EV_CLOSE { got_close = true }
+            if v.kind == EV_MOVE { muts += 1 }
+        }
+    }
+    assert got_close
+    assert muts == 0
+    // With nothing to evict — all keys — a new event is refused, not forced in.
+    let id4 = id_of(t.open(1, "w4", 20, 20))
+    let m = 0u64
+    while m < 64 {
+        assert t.post_key(id4, m.to_i64(), 0, 0)
+        m += 1
+    }
+    assert !t.post_close(id4)
+    assert !t.post_button(id4, false, 0, 0, 1)
+}
+
+test "progwin: the timer fires on the clock, and fetching resets it" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 20, 20))
+    ok(t.set_timer(id, 1, 100))
+    Table.tick(mut t, 99)
+    assert one(t.fetch(id, 1)) is .None
+    Table.tick(mut t, 100)
+    if one(t.fetch(id, 1)) is .Some(ev) { assert ev.kind == EV_TIMER && ev.time == 100 } else { assert false }
+    // Not due again until the period has passed.
+    Table.tick(mut t, 150)
+    assert one(t.fetch(id, 1)) is .None
+    Table.tick(mut t, 200)
+    assert one(t.fetch(id, 1)) is .Some(_)
+    // A timer of 0 is off; a clock that goes back is ignored.
+    ok(t.set_timer(id, 1, 0))
+    Table.tick(mut t, 10_000)
+    assert one(t.fetch(id, 1)) is .None
+    Table.tick(mut t, 5)
+    assert Table.count(t) == 1
+}
+
+test "progwin: five seconds without fetching is not responding" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 20, 20))
+    Table.tick(mut t, 1_000)
+    // It fetches: the five seconds start here.
+    assert one(t.fetch(id, 1)) is .None
+    assert !Table.not_responding(t, id)
+    Table.tick(mut t, 1_000 + NOT_RESPONDING_MS)
+    assert !Table.not_responding(t, id)
+    Table.tick(mut t, 1_000 + NOT_RESPONDING_MS + 1)
+    assert Table.not_responding(t, id)
+    // Fetching answers it, even with an empty queue.
+    assert one(t.fetch(id, 1)) is .None
+    assert !Table.not_responding(t, id)
+    // An unknown window is never not responding.
+    assert !Table.not_responding(t, 999)
+}
+
+test "progwin: the end of a process closes its windows and only its" {
+    let t = desk()
+    let a = id_of(t.open(1, "a", 20, 20))
+    let b = id_of(t.open(1, "b", 20, 20))
+    let c = id_of(t.open(2, "c", 20, 20))
+    let closed = t.close_owner(1)
+    assert closed.len() == 2
+    assert Table.count(t) == 1
+    assert t.title(c, 2) is .Ok("c")
+    // The closed ids are gone for good.
+    assert t.title(a, 1) is .Err(.NoWindow)
+    assert t.title(b, 1) is .Err(.NoWindow)
+    // The end request: asked once, taken once.
+    assert t.take_end() == 0
+    t.request_end(c)
+    assert t.take_end() == 2
+    assert t.take_end() == 0
+    // A request for a window that is gone asks nothing.
+    t.request_end(a)
+    assert t.take_end() == 0
+}
+
+test "progwin: resize keeps what was shown and tells the program" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 10, 10))
+    ok(t.paint(id, 1, 0, 0x00AA_BBCCu32))
+    ok(t.present(id, 1, 0, 0, 10, 10))
+    ok(t.resize(id, 20, 20))
+    if t.buffer(id, 1) is .Ok(buf) {
+        assert buf.len() == 400
+        // What was shown at 0,0 is still there; the new corner is the background.
+        assert buf[0] == 0x00AA_BBCCu32
+        assert buf[399] == 0xFF21_1B26u32
+    } else { assert false }
+    // The program was told, with the new size.
+    if one(t.fetch(id, 1)) is .Some(ev) { assert ev.kind == EV_RESIZE && ev.a == 20 && ev.b == 20 } else { assert false }
+    // The same size changes nothing; outside 1..screen is refused.
+    ok(t.resize(id, 20, 20))
+    assert t.resize(id, 0, 20) is .Err(.BadSize)
+    assert t.resize(id, 20, 769) is .Err(.BadSize)
+    ok(t.resize(id, 1, 1))
+    if t.buffer(id, 1) is .Ok(buf2) { assert buf2.len() == 1 } else { assert false }
+}
+
+test "progwin: the event packs into the ABI's 32 bytes" {
+    let p = Event.pack(Event.new(1, 2, 3, 4, 5))
+    assert p.len() == 32
+    // kind u32, a i32, b i32, c i32, time u64, spare u64, little endian.
+    let kind = 0u64
+    let i = 0u64
+    while i < 4 { kind = kind | (p[i].to_u64() << (i * 8)); i += 1 }
+    assert kind == 1
+    let a = 0u64
+    let j = 0u64
+    while j < 4 { a = a | (p[4 + j].to_u64() << (j * 8)); j += 1 }
+    assert a == 2
+    let time = 0u64
+    let k = 0u64
+    while k < 8 { time = time | (p[16 + k].to_u64() << (k * 8)); k += 1 }
+    assert time == 5
+    assert p[24] == 0 && p[31] == 0
+    // Negative values go as two's complement.
+    let neg = Event.pack(Event.new(1, -1, 0, 0, 0))
+    assert neg[4] == 0xFF && neg[7] == 0xFF
+    // The errnos the kernel answers with.
+    assert Error.errno(.NoWindow) == -3
+    assert Error.errno(.NotOwner) == -4
+    assert Error.errno(.BadSize) == -5
+    assert Error.errno(.BadRect) == -2
+    assert Error.errno(.Full) == -1
+}
+
+test "progwin: blit copies only the changed rectangle" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 8, 8))
+    let body = bloodos.gfx.Rect { x: 100, y: 50, w: 8, h: 8 }
+    let c = bloodos.gfx.Canvas.new(200, 200)
+    // Nothing presented yet: the first blit copies the whole window.
+    let i = 0u64
+    while i < 64 {
+        ok(t.paint(id, 1, i, 0x1100_0000u32 + i.to_u32()))
+        i += 1
+    }
+    ok(t.present(id, 1, 0, 0, 8, 8))
+    assert blit(mut c, t, id, body)
+    assert c.get(100, 50) == 0x1100_0000u32
+    assert c.get(107, 57) == 0x1100_003Fu32
+    // The desktop clears the mark after copying.
+    let _ = Table.take_dirty(mut t, id)
+    // A changed rectangle of a few pixels: paint four of them, two black.
+    ok(t.paint(id, 1, 0, 0x0000_0000u32))
+    ok(t.paint(id, 1, 1, 0x00AB_CDEFu32))
+    ok(t.paint(id, 1, 8, 0x1234_5678u32))
+    ok(t.paint(id, 1, 9, 0x0000_0000u32))
+    // The mark is rows 0..2, columns 0..2.
+    ok(t.present(id, 1, 0, 0, 2, 2))
+    let c2 = bloodos.gfx.Canvas.new(200, 200)
+    // Pre-fill the canvas so a copy-only-part can be seen.
+    let y = 0u64
+    while y < 200 {
+        let x = 0u64
+        while x < 200 { c2.px[y * 200 + x] = 0x9999_9999u32; x += 1 }
+        y += 1
+    }
+    assert blit(mut c2, t, id, body)
+    assert c2.get(100, 50) == 0x0000_0000u32
+    assert c2.get(101, 50) == 0x00AB_CDEFu32
+    assert c2.get(100, 51) == 0x1234_5678u32
+    assert c2.get(101, 51) == 0x0000_0000u32
+    // Outside the mark, the canvas is untouched.
+    assert c2.get(102, 50) == 0x9999_9999u32
+    assert c2.get(107, 57) == 0x9999_9999u32
+    // A body past the canvas edge copies only what fits, and never traps.
+    let c4 = bloodos.gfx.Canvas.new(200, 200)
+    let edge = bloodos.gfx.Rect { x: 198, y: 198, w: 8, h: 8 }
+    // The window's mark is rows 0..2, columns 0..2: at (198,198) all four of
+    // its pixels are still on the canvas.
+    assert blit(mut c4, t, id, edge)
+    assert c4.get(198, 198) == 0x0000_0000u32
+    assert c4.get(199, 199) == 0x0000_0000u32
+    // A body wholly past the canvas copies nothing.
+    let c5 = bloodos.gfx.Canvas.new(200, 200)
+    let off = bloodos.gfx.Rect { x: 300, y: 300, w: 8, h: 8 }
+    assert !blit(mut c5, t, id, off)
+    // An unknown window copies nothing.
+    assert !blit(mut c5, t, 999, off)
+}
+
+// A fake program: it draws, fetches its events, stops answering, and dies.
+struct Fake {
+    win: u64
+    owner: u64
+    hung: bool
+}
+
+/// One turn: draw, present, fetch. True when the fetch went through.
+fn fake_turn(f: Fake, mut t: Table, now: u64) -> bool {
+    if f.win == 0 || f.hung { return false }
+    shade(mut t, f.win, f.owner, now)
+    let w = size_of(t, f.win).0
+    let h = size_of(t, f.win).1
+    let _ = t.present(f.win, f.owner, 0, 0, w, h)
+    if t.fetch(f.win, f.owner) is .Ok(_) { return true }
+    false
+}
+
+test "progwin: a fake program draws, fetches, hangs and dies" {
+    let t = desk()
+    let id = id_of(t.open(7, "fake", 30, 30))
+    let f = Fake { win: id, owner: 7, hung: false }
+    Table.tick(mut t, 0)
+    // It draws and fetches: responding.
+    assert fake_turn(f, mut t, 0)
+    assert !Table.not_responding(t, id)
+    // The desktop posts an event; the program fetches it.
+    assert t.post_key(id, 65, 65, 0)
+    if one(t.fetch(id, 7)) is .Some(ev) { assert ev.kind == EV_KEY && ev.a == 65 } else { assert false }
+    // It stops answering: no more fetches, and after five seconds the title
+    // must say so.
+    let hung = Fake { win: id, owner: 7, hung: true }
+    assert !fake_turn(hung, mut t, 100)
+    let ms = 100u64
+    while ms < 6_000 {
+        Table.tick(mut t, ms)
+        ms += 100
+    }
+    assert Table.not_responding(t, id)
+    // The close ask waits in the queue; when the program answers again it is
+    // responding, obeys the close, and its windows close with it.
+    assert t.post_close(id)
+    let revived = Fake { win: id, owner: 7, hung: false }
+    assert fake_turn(revived, mut t, 6_000)
+    assert one(t.fetch(id, 7)) is .None
+    let closed = t.close_owner(7)
+    assert closed.len() == 1
+    assert Table.count(t) == 0
+}
+
+test "progwin: the demo draws, hangs, dies on a close, and runs the speed" {
+    let t = desk()
+    let id = id_of(t.open(3, "demo", 40, 40))
+    let d = Demo.new(3, id, 1, 0)
+    Table.tick(mut t, 0)
+    // It presents: the shown buffer is no longer the background everywhere.
+    assert d.step(mut t, 0) is .None
+    let lit = 0u64
+    if Table.displayed(t, id) is .Some(shown) {
+        for p in shown { if p != 0xFF21_1B26u32 { lit += 1 } }
+    } else { assert false }
+    assert lit > 0
+    // A close fetched before the hang ends the program.
+    assert t.post_close(id)
+    assert d.step(mut t, 100) is .Died
+    assert Demo.win_id(d) == 0
+    assert Table.count(t) == 0
+    // A new demo hangs at DEMO_HANG_AT: a close posted after that waits.
+    let id2 = id_of(t.open(3, "demo2", 40, 40))
+    let d2 = Demo.new(3, id2, 1, 0)
+    Table.tick(mut t, 0)
+    assert d2.step(mut t, 0) is .None
+    assert d2.step(mut t, DEMO_HANG_AT - 1) is .None
+    assert t.post_close(id2)
+    // Past the hang the demo no longer fetches, so the close stays queued.
+    Table.tick(mut t, DEMO_HANG_AT)
+    assert d2.step(mut t, DEMO_HANG_AT) is .None
+    if one(t.fetch(id2, 3)) is .Some(ev2) { assert ev2.kind == EV_CLOSE } else { assert false }
+    // And it is not responding once five seconds pass without a fetch.
+    let ms = DEMO_HANG_AT
+    while ms < DEMO_HANG_AT + 6_000 {
+        Table.tick(mut t, ms)
+        ms += 100
+    }
+    assert Table.not_responding(t, id2)
+    // The speed run: presents every frame, and is done after DEMO_SPEED_MS.
+    let id3 = id_of(t.open(3, "fast", 64, 64))
+    let d3 = Demo.new(3, id3, 2, 0)
+    Table.tick(mut t, 0)
+    let ms = 0u64
+    while ms < DEMO_SPEED_MS {
+        assert d3.step(mut t, ms) is .None
+        ms += DEMO_FRAME_MS
+    }
+    if d3.step(mut t, DEMO_SPEED_MS) is .SpeedDone(n) { assert n >= 100 } else { assert false }
+}
+
+// A hundred thousand random calls and events: no trap, no broken invariant.
+test "progwin: a fuzz of 100000 random calls and events" {
+    let t = desk()
+    let s = 0x1234_5678_9ABC_DEF0u64
+    let now = 0u64
+    let owners = Vec.new()
+    owners.push(0u64)
+    owners.push(1u64)
+    owners.push(2u64)
+    owners.push(3u64)
+    let ids = Vec.new()
+    ids.push(0u64)
+    ids.push(1u64)
+    ids.push(2u64)
+    let titles = Vec.new()
+    titles.push("a")
+    titles.push("bb")
+    titles.push("")
+    titles.push("window")
+    let round = 0u64
+    while round < 100_000 {
+        let op = next(mut s, 12)
+        let owner = owners[next(mut s, owners.len())]
+        let id = ids[next(mut s, ids.len())]
+        match op {
+            0 => {
+                let w = 1 + next(mut s, 1100)
+                let h = 1 + next(mut s, 800)
+                let title = titles[next(mut s, titles.len())]
+                if t.open(owner, title, w, h) is .Ok(n) { ids.push(n) }
+            }
+            1 => { let _ = t.close(id, owner) }
+            2 => { let _ = t.present(id, owner, next(mut s, 1200), next(mut s, 900), next(mut s, 1200), next(mut s, 900)) }
+            3 => { let _ = t.fetch(id, owner) }
+            4 => { let _ = t.post_key(id, next(mut s, 300).to_i64() - 150, next(mut s, 128).to_i64(), next(mut s, 8).to_i64()) }
+            5 => { let _ = t.post_move(id, next(mut s, 1200).to_i64() - 600, next(mut s, 900).to_i64() - 450) }
+            6 => { let _ = t.post_button(id, next(mut s, 2) == 0, next(mut s, 100).to_i64(), next(mut s, 100).to_i64(), 1 + next(mut s, 3).to_i64()) }
+            7 => { let _ = t.post_wheel(id, next(mut s, 5).to_i64() - 2) }
+            8 => { let _ = t.post_resize(id, next(mut s, 1200).to_i64(), next(mut s, 900).to_i64()) }
+            9 => { let _ = t.post_close(id) }
+            10 => { let _ = t.set_timer(id, owner, next(mut s, 300)) }
+            _ => {
+                // A resize by the desktop.
+                let w = 1 + next(mut s, 1100)
+                let h = 1 + next(mut s, 800)
+                let _ = t.resize(id, w, h)
+            }
+        }
+        now += next(mut s, 50)
+        Table.tick(mut t, now)
+        if round % 1000 == 0 {
+            let _ = t.close_owner(owners[next(mut s, 3) + 1])
+        }
+        // Invariants, every thousand rounds.
+        if round % 1000 == 999 {
+            assert Table.count(t) <= MAX_WINS
+            for i in ids {
+                if i == 0 { continue }
+                if t.info(i) is .Some(inf) {
+                    assert inf.queued <= QUEUE_MAX
+                    assert inf.w >= 1 && inf.w <= 1024
+                    assert inf.h >= 1 && inf.h <= 768
+                    if Table.dirty(t, i) is .Some(r) {
+                        assert r.x >= 0 && r.y >= 0
+                        assert r.x + r.w <= inf.w.to_i64()
+                        assert r.y + r.h <= inf.h.to_i64()
+                    }
+                    if t.buffer(i, inf.owner) is .Ok(b) {
+                        assert b.len() == inf.w * inf.h
+                    }
+                }
+            }
+        }
+        round += 1
+    }
+    // The machine lives: the table still answers.
+    assert Table.count(t) <= MAX_WINS
+    let _ = t.close_owner(1)
+    let _ = t.close_owner(2)
+    let _ = t.close_owner(3)
+}
+
+@tag("speed")
+test "progwin: 60 presents a second of 720x480 leave room to spare" {
+    let t = Table.new(1280, 800)
+    let id = id_of(t.open(1, "fast", 720, 480))
+    let body = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let c = bloodos.gfx.Canvas.new(720, 480)
+    let now = 0u64
+    Table.tick(mut t, 0)
+    let d = Demo.new(1, id, 2, 0)
+    // Sixty frames: the demo presents, the desktop copies the changed area.
+    let frames = 0u64
+    let t0 = std.perf.now_ns()
+    while frames < 60 {
+        now += DEMO_FRAME_MS
+        Table.tick(mut t, now)
+        let act = d.step(mut t, now)
+        if act is .None {
+            if blit(mut c, t, id, body) { let _ = Table.take_dirty(mut t, id) }
+            frames += 1
+        } else { break }
+    }
+    let spent = std.perf.now_ns() - t0
+    // A frame is shade + present + copy of 720x480: it must leave the desktop
+    // its 16 milliseconds many times over.
+    assert frames == 60
+    assert spent < 60 * 16_000_000
+}

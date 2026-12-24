@@ -53,6 +53,7 @@ test: all
 	sh test/boot.sh net
 	sh test/boot.sh crash 6
 	sh test/boot.sh quick
+	sh test/boot.sh windemo 30
 	sh test/getnet.sh
 	sh test/brotnet.sh
 	sh test/bootiso.sh

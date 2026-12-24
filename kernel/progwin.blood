@@ -1,0 +1,709 @@
+/// The desktop's side of programs with windows (WIN-ABI.md): a table of the
+/// windows separate programs draw into, with the event queue, the changed
+/// rectangle, the not-responding rule and the built-in demo. Everything here
+/// is plain logic over plain numbers: no hardware, no pointers, no traps. Every
+/// call a program can make takes the owner (its process id) and checks it, and
+/// answers an `Error` instead of trapping; the kernel maps those to the ABI's
+/// negative errnos with `Error.errno`.
+namespace bloodos.progwin
+
+/// The most program windows the table holds, as the window manager does.
+pub const MAX_WINS: u64 = 16
+/// The event queue of one window: at most this many events.
+pub const QUEUE_MAX: u64 = 64
+/// A program that has not fetched events for this many milliseconds is not
+/// responding, and its title says so.
+pub const NOT_RESPONDING_MS: u64 = 5000
+
+/// The event kinds of WIN-ABI.md.
+pub const EV_KEY: u64 = 1
+pub const EV_MOVE: u64 = 2
+pub const EV_PRESS: u64 = 3
+pub const EV_RELEASE: u64 = 4
+pub const EV_WHEEL: u64 = 5
+pub const EV_RESIZE: u64 = 6
+pub const EV_FOCUS: u64 = 7
+pub const EV_CLOSE: u64 = 8
+pub const EV_TIMER: u64 = 9
+
+/// The background a program window starts with, and the pixels a resize
+/// uncovers: the desktop's window colour.
+const BG: u32 = 0xFF21_1B26
+
+/// Why a call was refused. Never a trap: the kernel answers these as negative
+/// errnos (`Error.errno` matches the numbers in the ABI).
+pub enum Error {
+    /// No such window.
+    NoWindow,
+    /// The window belongs to another process.
+    NotOwner,
+    /// A size outside 1..screen.
+    BadSize,
+    /// A rectangle outside the window.
+    BadRect,
+    /// The table or the queue is full.
+    Full,
+}
+
+pub fn Error.errno(e: Error) -> i64 {
+    match e {
+        .NoWindow => -3,
+        .NotOwner => -4,
+        .BadSize => -5,
+        .BadRect => -2,
+        .Full => -1,
+    }
+}
+
+/// One queued event, as WIN-ABI.md lays it out: kind, three values, a time.
+pub struct Event {
+    pub kind: u64
+    pub a: i64
+    pub b: i64
+    pub c: i64
+    pub time: u64
+}
+
+pub fn Event.new(kind: u64, a: i64, b: i64, c: i64, time: u64) -> Event {
+    Event { kind: kind, a: a, b: b, c: c, time: time }
+}
+
+/// The event as the 32 bytes a program reads: kind u32, a i32, b i32, c i32,
+/// time u64, spare u64.
+pub fn Event.pack(e: Event) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_le(e.kind.to_u32())
+    out.push_u32_le(e.a.to_u32())
+    out.push_u32_le(e.b.to_u32())
+    out.push_u32_le(e.c.to_u32())
+    out.push_u64_le(e.time)
+    out.push_u64_le(0)
+    out.into_vec()
+}
+
+/// What the desktop needs to know about a window without going through the
+/// owner checks.
+pub struct Info {
+    pub owner: u64
+    pub title: str
+    pub w: u64
+    pub h: u64
+    pub not_resp: bool
+    pub queued: u64
+}
+
+/// One window of the table. Ids run from 1 and never come back, so a window
+/// closed and another opened never confuse the two.
+struct Win {
+    id: u64
+    owner: u64
+    title: str
+    w: u64
+    h: u64
+    /// True when the first buffer is the one shown; the program draws into the
+    /// other, so the desktop never shows a half-drawn window.
+    shown: bool
+    front: Vec<u32>
+    back: Vec<u32>
+    /// The changed rectangle since the last present, in buffer coordinates;
+    /// `dw == 0` means none.
+    dx: u64
+    dy: u64
+    dw: u64
+    dh: u64
+    events: Vec<Event>
+    /// The timer period in milliseconds; 0 switches it off.
+    timer_ms: u64
+    last_fire: u64
+    /// When events were last fetched: the not-responding clock.
+    last_fetch: u64
+    focus: bool
+    nr: bool
+}
+
+/// The table of program windows. `now` is milliseconds from a clock the
+/// caller feeds with `Table.tick`; the table never reads hardware itself.
+pub struct Table {
+    wins: Vec<Win>
+    max_w: u64
+    max_h: u64
+    now: u64
+    next_id: u64
+    /// The process the desktop should end, as a request: 0 when none. Blood
+    /// cannot store a function value, so the hook iso fills in is this flag,
+    /// taken once with `Table.take_end`; whoever holds the processes carries
+    /// it out, and the windows close by `Table.close_owner`.
+    end_pending: u64
+}
+
+pub fn Table.new(max_w: u64, max_h: u64) -> Table {
+    Table { wins: Vec.new(), max_w: max_w, max_h: max_h, now: 0, next_id: 1, end_pending: 0 }
+}
+
+/// The index of window `id`, or `None`.
+priv fn index_of(t: Table, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..t.wins.len() {
+        if t.wins[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The size of window `id`, or (1, 1) when it is gone.
+priv fn size_of(t: Table, id: u64) -> (u64, u64) {
+    let .Some(i) = index_of(t, id) else { return (1, 1) }
+    (t.wins[i].w, t.wins[i].h)
+}
+
+/// Marks the changed rectangle: the union of what is there and the new rect.
+priv fn mark(mut t: Table, i: u64, x: u64, y: u64, w: u64, h: u64) {
+    if t.wins[i].dw == 0 {
+        t.wins[i].dx = x
+        t.wins[i].dy = y
+        t.wins[i].dw = w
+        t.wins[i].dh = h
+    } else {
+        let x0 = std.num.min(t.wins[i].dx, x)
+        let y0 = std.num.min(t.wins[i].dy, y)
+        let x1 = std.num.max(t.wins[i].dx + t.wins[i].dw, x + w)
+        let y1 = std.num.max(t.wins[i].dy + t.wins[i].dh, y + h)
+        t.wins[i].dx = x0
+        t.wins[i].dy = y0
+        t.wins[i].dw = x1 - x0
+        t.wins[i].dh = y1 - y0
+    }
+}
+
+/// Puts an event on the queue by the rules: a move merges into the queued
+/// move; a full queue drops the oldest move first and never a release, a key
+/// or a close; with nothing to drop the new event is refused. True when it
+/// went on.
+priv fn push_ev(mut t: Table, i: u64, move ev: Event) -> bool {
+    let n = t.wins[i].events.len()
+    if ev.kind == EV_MOVE {
+        // Moves merge: the newest position replaces the queued one, wherever
+        // it sits, so a fast pointer never floods the queue.
+        for j in 0..n {
+            if t.wins[i].events[j].kind == EV_MOVE {
+                t.wins[i].events[j].a = ev.a
+                t.wins[i].events[j].b = ev.b
+                t.wins[i].events[j].time = ev.time
+                return true
+            }
+        }
+    }
+    if n >= QUEUE_MAX {
+        // Drop the oldest move to make room; releases, keys and closes stay.
+        let drop_at: i64 = -1
+        for j in 0..n {
+            if t.wins[i].events[j].kind == EV_MOVE { drop_at = j.to_i64(); break }
+        }
+        if drop_at < 0 { return false }
+        let kept = Vec.with_capacity(QUEUE_MAX)
+        for j in 0..n {
+            if j.to_i64() != drop_at {
+                let e = t.wins[i].events[j]
+                kept.push(Event.new(e.kind, e.a, e.b, e.c, e.time))
+            }
+        }
+        t.wins[i].events = kept
+    }
+    t.wins[i].events.push(ev)
+    true
+}
+
+/// Feeds the clock. Fires the timers that are due and settles the
+/// not-responding mark. A `now` that goes back is ignored.
+pub fn Table.tick(mut t: Table, now: u64) {
+    if now < t.now { return }
+    t.now = now
+    for i in 0..t.wins.len() {
+        let lf = t.wins[i].last_fetch
+        t.wins[i].nr = now >= lf && now - lf > NOT_RESPONDING_MS
+        let ms = t.wins[i].timer_ms
+        if ms > 0 {
+            let lf2 = t.wins[i].last_fire
+            // Due without overflowing: a period that would push `last_fire`
+            // past the top fires now.
+            let due = ms >= (0xFFFF_FFFF_FFFF_FFFFu64 - lf2) || now >= lf2 + ms
+            if due {
+                t.wins[i].last_fire = now
+                let _ = push_ev(mut t, i, Event.new(EV_TIMER, 0, 0, 0, now))
+            }
+        }
+    }
+}
+
+/// `win_open`: a new window for `owner`, `w` by `h` pixels, both buffers
+/// filled with the background. Answers the window's id, or an error.
+pub fn Table.open(mut t: Table, owner: u64, title: str, w: u64, h: u64) -> Result<u64, Error> {
+    if owner == 0 { return .Err(.NotOwner) }
+    if w < 1 || w > t.max_w || h < 1 || h > t.max_h { return .Err(.BadSize) }
+    if t.wins.len() >= MAX_WINS { return .Err(.Full) }
+    let n = w * h
+    let front = Vec.with_capacity(n)
+    let back = Vec.with_capacity(n)
+    for _ in 0..n { front.push(BG); back.push(BG) }
+    let id = t.next_id
+    t.wins.push(Win {
+        id: id,
+        owner: owner,
+        title: title.clone(),
+        w: w,
+        h: h,
+        shown: false,
+        front: front,
+        back: back,
+        dx: 0,
+        dy: 0,
+        dw: 0,
+        dh: 0,
+        events: Vec.new(),
+        timer_ms: 0,
+        last_fire: t.now,
+        last_fetch: t.now,
+        focus: false,
+        nr: false,
+    })
+    t.next_id += 1
+    .Ok(id)
+}
+
+/// The window `id` for `owner`, or an error.
+pub fn Table.close(mut t: Table, id: u64, owner: u64) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    t.wins[i].front.clear()
+    t.wins[i].back.clear()
+    t.wins.retain { w => w.id != id }
+    .Ok(())
+}
+
+/// The end of a process: every window of `owner` closes. Answers the ids that
+/// closed, so the desktop can drop their slots.
+pub fn Table.close_owner(mut t: Table, owner: u64) -> Vec<u64> {
+    let closed: Vec<u64> = Vec.new()
+    for w in t.wins {
+        if w.owner == owner { closed.push(w.id) }
+    }
+    for i in 0..t.wins.len() {
+        if t.wins[i].owner == owner {
+            t.wins[i].front.clear()
+            t.wins[i].back.clear()
+        }
+    }
+    t.wins.retain { w => w.owner != owner }
+    closed
+}
+
+/// `win_title`: the window's title.
+pub fn Table.title(t: Table, id: u64, owner: u64) -> Result<str, Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    .Ok(t.wins[i].title.clone())
+}
+
+/// `win_buffer`: the buffer the program draws into, `w*h` pixels of
+/// 0x00RRGGBB. The kernel maps it into the program's memory; here it is the
+/// slice itself.
+pub fn Table.buffer(t: Table, id: u64, owner: u64) -> Result<[u32], Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    // The buffer the program draws into: the one not shown.
+    if t.wins[i].shown { .Ok(t.wins[i].back.view_of()) } else { .Ok(t.wins[i].front.view_of()) }
+}
+
+/// One pixel of the drawing buffer, checked: the program's safe way to draw
+/// when it would rather not hold the whole slice.
+pub fn Table.paint(mut t: Table, id: u64, owner: u64, at: u64, color: u32) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    let n = t.wins[i].w * t.wins[i].h
+    if at >= n { return .Err(.BadRect) }
+    if t.wins[i].shown { t.wins[i].back[at] = color } else { t.wins[i].front[at] = color }
+    .Ok(())
+}
+
+/// The buffer the desktop shows: the one presented last.
+pub fn Table.displayed(t: Table, id: u64) -> Option<[u32]> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    if t.wins[i].shown { .Some(t.wins[i].front.view_of()) } else { .Some(t.wins[i].back.view_of()) }
+}
+
+/// `win_present`: the rectangle `x, y, w, h` changed; the drawn buffer is
+/// shown and the other becomes the one to draw into. The rectangle must lie
+/// inside the window.
+pub fn Table.present(mut t: Table, id: u64, owner: u64, x: u64, y: u64, w: u64, h: u64) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    let win_w = t.wins[i].w
+    let win_h = t.wins[i].h
+    if w < 1 || h < 1 || x >= win_w || y >= win_h { return .Err(.BadRect) }
+    if w > win_w - x || h > win_h - y { return .Err(.BadRect) }
+    mark(mut t, i, x, y, w, h)
+    t.wins[i].shown = !t.wins[i].shown
+    .Ok(())
+}
+
+/// `win_event`: the next event, if one is queued; fetching is what keeps a
+/// program responding. `None` when the queue is empty.
+pub fn Table.fetch(mut t: Table, id: u64, owner: u64) -> Result<Option<Event>, Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    t.wins[i].last_fetch = t.now
+    t.wins[i].nr = false
+    let n = t.wins[i].events.len()
+    if n == 0 { return .Ok(.None) }
+    let e0 = t.wins[i].events[0]
+    let ev = Event.new(e0.kind, e0.a, e0.b, e0.c, e0.time)
+    t.wins[i].events = t.wins[i].events.slice(1, n)
+    .Ok(.Some(ev))
+}
+
+/// Posts an event of any kind by the queue rules. True when it went on.
+pub fn Table.post(mut t: Table, id: u64, move ev: Event) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    push_ev(mut t, i, ev)
+}
+
+/// Posts a key: `a` the key code, `b` the character, `c` the modifiers.
+pub fn Table.post_key(mut t: Table, id: u64, key: i64, ch: i64, mods: i64) -> bool {
+    post(mut t, id, Event.new(EV_KEY, key, ch, mods, t.now))
+}
+
+/// Posts a mouse move at `x, y` inside the window; queued moves merge.
+pub fn Table.post_move(mut t: Table, id: u64, x: i64, y: i64) -> bool {
+    post(mut t, id, Event.new(EV_MOVE, x, y, 0, t.now))
+}
+
+/// Posts a button press (down) or release (up): `c` the button, 1 to 3.
+pub fn Table.post_button(mut t: Table, id: u64, down: bool, x: i64, y: i64, button: i64) -> bool {
+    let kind = if down { EV_PRESS } else { EV_RELEASE }
+    post(mut t, id, Event.new(kind, x, y, button, t.now))
+}
+
+/// Posts the wheel: `c` the clicks, positive up.
+pub fn Table.post_wheel(mut t: Table, id: u64, clicks: i64) -> bool {
+    post(mut t, id, Event.new(EV_WHEEL, 0, 0, clicks, t.now))
+}
+
+/// Posts the resize ask: `a, b` the new size.
+pub fn Table.post_resize(mut t: Table, id: u64, w: i64, h: i64) -> bool {
+    post(mut t, id, Event.new(EV_RESIZE, w, h, 0, t.now))
+}
+
+/// Posts the focus ask: `c` 1 when the window took the focus, 0 when it lost
+/// it. Only a change is posted.
+pub fn Table.sync_focus(mut t: Table, id: u64, on: bool) {
+    let .Some(i) = index_of(t, id) else { return }
+    if t.wins[i].focus != on {
+        t.wins[i].focus = on
+        let _ = push_ev(mut t, i, Event.new(EV_FOCUS, 0, 0, if on { 1 } else { 0 }, t.now))
+    }
+}
+
+/// Posts the close ask: the program should end itself; the end of the process
+/// closes the window.
+pub fn Table.post_close(mut t: Table, id: u64) -> bool {
+    post(mut t, id, Event.new(EV_CLOSE, 0, 0, 0, t.now))
+}
+
+/// `win_timer`: the timer period in milliseconds; 0 switches it off.
+pub fn Table.set_timer(mut t: Table, id: u64, owner: u64, ms: u64) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if t.wins[i].owner != owner { return .Err(.NotOwner) }
+    t.wins[i].timer_ms = ms
+    t.wins[i].last_fire = t.now
+    .Ok(())
+}
+
+/// The desktop's resize: the window changed size (the frame moved, or the
+/// program asked). The buffers are new, the old content is kept where it fits,
+/// and the program is told with a resize event. Sizes outside 1..screen are
+/// refused.
+pub fn Table.resize(mut t: Table, id: u64, w: u64, h: u64) -> Result<(), Error> {
+    let .Some(i) = index_of(t, id) else { return .Err(.NoWindow) }
+    if w < 1 || w > t.max_w || h < 1 || h > t.max_h { return .Err(.BadSize) }
+    let ow = t.wins[i].w
+    let oh = t.wins[i].h
+    if ow == w && oh == h { return .Ok(()) }
+    let n = w * h
+    let front = Vec.with_capacity(n)
+    let back = Vec.with_capacity(n)
+    let cw = std.num.min(ow, w)
+    let ch = std.num.min(oh, h)
+    // What was shown stays: the shown buffer is the source, not always the front.
+    let src = if t.wins[i].shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+    let old_len = src.len()
+    for y in 0..h {
+        for x in 0..w {
+            let fill = if x < cw && y < ch {
+                let old = y * ow + x
+                if old < old_len { src[old] } else { BG }
+            } else {
+                BG
+            }
+            front.push(fill)
+            back.push(fill)
+        }
+    }
+    t.wins[i].w = w
+    t.wins[i].h = h
+    t.wins[i].front = front
+    t.wins[i].back = back
+    t.wins[i].shown = false
+    t.wins[i].dx = 0
+    t.wins[i].dy = 0
+    t.wins[i].dw = w
+    t.wins[i].dh = h
+    let _ = push_ev(mut t, i, Event.new(EV_RESIZE, w.to_i64(), h.to_i64(), 0, t.now))
+    .Ok(())
+}
+
+/// True when `id` has not fetched events for five seconds.
+pub fn Table.not_responding(t: Table, id: u64) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    t.wins[i].nr
+}
+
+/// The window's state for the desktop, or `None`.
+pub fn Table.info(t: Table, id: u64) -> Option<Info> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    .Some(Info {
+        owner: t.wins[i].owner,
+        title: t.wins[i].title.clone(),
+        w: t.wins[i].w,
+        h: t.wins[i].h,
+        not_resp: t.wins[i].nr,
+        queued: t.wins[i].events.len(),
+    })
+}
+
+/// The changed rectangle since the last fetch of it, in buffer coordinates;
+/// `None` when nothing changed.
+pub fn Table.dirty(t: Table, id: u64) -> Option<bloodos.gfx.Rect> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    if t.wins[i].dw == 0 { return .None }
+    .Some(bloodos.gfx.Rect { x: t.wins[i].dx.to_i64(), y: t.wins[i].dy.to_i64(), w: t.wins[i].dw.to_i64(), h: t.wins[i].dh.to_i64() })
+}
+
+/// The changed rectangle, and the mark that it was seen.
+pub fn Table.take_dirty(mut t: Table, id: u64) -> Option<bloodos.gfx.Rect> {
+    let r = dirty(t, id)
+    let .Some(i) = index_of(t, id) else { return r }
+    t.wins[i].dw = 0
+    t.wins[i].dh = 0
+    r
+}
+
+/// The number of windows in the table.
+pub fn Table.count(t: Table) -> u64 { t.wins.len() }
+
+/// The process the desktop should end, once: 0 when none was asked for. The
+/// hook iso fills in: whoever holds the processes carries it out, and the
+/// windows of that process close by `Table.close_owner`.
+pub fn Table.take_end(mut t: Table) -> u64 {
+    let o = t.end_pending
+    t.end_pending = 0
+    o
+}
+
+/// Asks for the end of the process that owns `id`.
+pub fn Table.request_end(mut t: Table, id: u64) {
+    let .Some(i) = index_of(t, id) else { return }
+    t.end_pending = t.wins[i].owner
+}
+
+/// The key code a keyboard key carries in an event.
+pub fn key_code(k: bloodos.keyboard.Key) -> i64 {
+    match k {
+        .Char(c) => c.to_i64(),
+        .Enter => 13,
+        .Backspace => 8,
+        .Escape => 27,
+        .Up => 33,
+        .Down => 34,
+        .Right => 35,
+        .Left => 36,
+        .PageUp => 33,
+        .PageDown => 34,
+        .Home => 36,
+        .End => 35,
+        .Delete => 46,
+        .Tab => 9,
+        .ShiftTab => 15,
+        .CtrlA => 1,
+        .CtrlC => 3,
+        .CtrlF => 6,
+        .CtrlH => 8,
+        .CtrlL => 12,
+        .CtrlV => 22,
+        .CtrlX => 24,
+        .CtrlY => 25,
+        .CtrlZ => 26,
+        .AltTab => 0,
+        .AltF4 => 0,
+    }
+}
+
+/// The character a keyboard key carries in an event, 0 when it has none.
+pub fn key_char(k: bloodos.keyboard.Key) -> i64 {
+    match k { .Char(c) => c.to_i64(), _ => 0 }
+}
+
+// ---------------------------------------------------------------------------
+// The desktop's copy: only the changed rectangle goes to the canvas.
+// ---------------------------------------------------------------------------
+
+/// Copies the shown buffer's changed rectangle (or all of it, the first time)
+/// into the canvas at the body's top-left, clipped to the body and the canvas.
+/// True when anything was copied. The changed mark is left alone; the desktop
+/// clears it with `Table.take_dirty` after drawing.
+pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    let shown = t.wins[i].shown
+    let win_w = t.wins[i].w
+    let win_h = t.wins[i].h
+    // The rectangle to copy: the changed one, or the whole window.
+    let (rx, ry, rw, rh) = if t.wins[i].dw == 0 {
+        (0u64, 0u64, win_w, win_h)
+    } else {
+        (t.wins[i].dx, t.wins[i].dy, t.wins[i].dw, t.wins[i].dh)
+    }
+    if rx >= win_w || ry >= win_h { return false }
+    // Clip to the window itself, whatever the mark says.
+    let cw = std.num.min(rw, win_w - rx)
+    let ch = std.num.min(rh, win_h - ry)
+    if cw == 0 || ch == 0 { return false }
+    // Clip to the body on the canvas.
+    let bw = if body.w < 0 { 0 } else { body.w.to_u64() }
+    let bh = if body.h < 0 { 0 } else { body.h.to_u64() }
+    let bx1 = std.num.min(rx + cw, bw)
+    let by1 = std.num.min(ry + ch, bh)
+    if bx1 <= rx || by1 <= ry { return false }
+    let px = if shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+    let copied = false
+    for y in ry..by1 {
+        let dy = body.y + (y - ry).to_i64()
+        if dy < 0 || dy >= c.h.to_i64() { continue }
+        let row = y * win_w + rx
+        for x in rx..bx1 {
+            let dx = body.x + (x - rx).to_i64()
+            if dx < 0 || dx >= c.w.to_i64() { continue }
+            let at = row + (x - rx)
+            if at < px.len() {
+                let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
+                if base < c.px.len() { c.px[base] = px[at] }
+                copied = true
+            }
+        }
+    }
+    copied
+}
+
+// ---------------------------------------------------------------------------
+// The built-in demo: a fake program that draws, fetches events, stops
+// answering and dies. The `windemo` shell command runs it.
+// ---------------------------------------------------------------------------
+
+/// When the demo stops answering, in milliseconds from its start.
+pub const DEMO_HANG_AT: u64 = 3000
+/// How often the demo presents, in milliseconds: about 60 a second.
+pub const DEMO_FRAME_MS: u64 = 16
+/// The speed demo runs for, in milliseconds.
+pub const DEMO_SPEED_MS: u64 = 3000
+
+/// What the demo asks of the desktop this turn.
+pub enum DemoAct {
+    /// Nothing.
+    None,
+    /// The program ended itself (it fetched a close and obeyed); its windows
+    /// are closed already.
+    Died,
+    /// The speed run is over: the number of presents it made.
+    SpeedDone(u64),
+}
+
+/// The demo's state. Mode 1 is the window demo, mode 2 the speed run.
+pub struct Demo {
+    owner: u64
+    win: u64
+    mode: u64
+    start: u64
+    last_present: u64
+    presents: u64
+    hung: bool
+}
+
+pub fn Demo.new(owner: u64, win: u64, mode: u64, now: u64) -> Demo {
+    Demo { owner: owner, win: win, mode: mode, start: now, last_present: 0, presents: 0, hung: false }
+}
+
+/// The demo's window id, 0 once it has died.
+pub fn Demo.win_id(d: Demo) -> u64 { d.win }
+
+/// How many frames the demo has presented.
+pub fn Demo.presents(d: Demo) -> u64 { d.presents }
+
+/// Draws the demo's picture into the window's drawing buffer: sliding bands
+/// over the background.
+pub fn shade(mut t: Table, id: u64, owner: u64, now: u64) {
+    let .Some(i) = index_of(t, id) else { return }
+    if t.wins[i].owner != owner { return }
+    let w = t.wins[i].w
+    let h = t.wins[i].h
+    // The drawing buffer: the one not shown.
+    let shown = t.wins[i].shown
+    let phase = (now / 50) % 64
+    for y in 0..h {
+        for x in 0..w {
+            let band = ((x + y) / 24 + phase) % 8
+            let base: u32 = if band < 4 { 0x2A_1E_33 } else { 0x8C_23_34 }
+            let k: u32 = if band == 0 { 40 } else { if band == 4 { 20 } else { 0 } }
+            let r = std.num.min(255u32, ((base >> 16) & 255) + k)
+            let g = std.num.min(255u32, ((base >> 8) & 255) + k)
+            let b = std.num.min(255u32, (base & 255) + k)
+            let color = 0xFF00_0000u32 | (r << 16) | (g << 8) | b
+            let at = y * w + x
+            if shown { t.wins[i].back[at] = color } else { t.wins[i].front[at] = color }
+        }
+    }
+}
+
+/// One turn of the demo. The desktop calls it every pass with the clock in
+/// milliseconds; the answer says what the desktop should do.
+pub fn Demo.step(mut d: Demo, mut t: Table, now: u64) -> DemoAct {
+    if d.win == 0 { return .Died }
+    let (w, h) = size_of(t, d.win)
+    if d.mode == 2 {
+        // The speed run: present the whole window every frame.
+        if d.last_present == 0 || now - d.last_present >= DEMO_FRAME_MS {
+            d.last_present = now
+            shade(mut t, d.win, d.owner, now)
+            let _ = t.present(d.win, d.owner, 0, 0, w, h)
+            d.presents += 1
+        }
+        if now >= d.start && now - d.start >= DEMO_SPEED_MS {
+            return .SpeedDone(d.presents)
+        }
+        return .None
+    }
+    // The window demo: fetch, draw, present; at DEMO_HANG_AT it stops
+    // answering, and a close fetched before that ends the program.
+    if !d.hung && now >= d.start && now - d.start >= DEMO_HANG_AT { d.hung = true }
+    if !d.hung {
+        if t.fetch(d.win, d.owner) is .Ok(.Some(e)) && e.kind == EV_CLOSE {
+            // The program obeys: it ends, and with it its windows.
+            let _ = t.close_owner(d.owner)
+            d.win = 0
+            return .Died
+        }
+    }
+    if d.last_present == 0 || now - d.last_present >= DEMO_FRAME_MS {
+        d.last_present = now
+        shade(mut t, d.win, d.owner, now)
+        let _ = t.present(d.win, d.owner, 0, 0, w, h)
+        d.presents += 1
+    }
+    .None
+}
