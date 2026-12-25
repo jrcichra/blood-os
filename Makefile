@@ -74,7 +74,7 @@ test: all
 # ---- the programs of their own --------------------------------------------------
 # Each is a Blood package with its own start, libc and layout, linked at the
 # program's base; the built ELFs are packed into the kernel as the /bin table.
-USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get lines
+USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get lines rundoor badrun sysmon badsysmon pipebad bigout term maptest
 # every source of every program is a prerequisite of its ELF: make does not
 # carry staleness from the .a's own prerequisites up through it
 $(foreach p,$(USER_PROGS),$(eval $(B)/user-$(p).elf64: $(wildcard user/$(p)/*.blood) $(wildcard user/$(p)/package.blood)))

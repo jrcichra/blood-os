@@ -99,10 +99,27 @@ pub struct Table {
     /// the processor, counted in wakeups, because a sleeper that never wakes
     /// costs nothing at all.
     pub wakes: u64,
+    /// The ends of the programs that ended: (pid, code). A crash is 256 plus its
+    /// vector, a killed program 130.
+    pub exits: Vec<(u64, u64)>,
 }
 
 pub fn table_new(base: u64, size: u64) -> Table {
-    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1, wakes: 0, rotor: 0, heap_limit: 16 << 20 }
+    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1, wakes: 0, rotor: 0, heap_limit: 16 << 20, exits: Vec.new() }
+}
+
+/// The end of each program that has ended, by pid, the last sixty-four: a parent
+/// asks for it with SYS_CHILD_EXIT after the program is gone from the table.
+pub fn record_exit(mut t: Table, pid: u64, code: u64) {
+    for e in t.exits { if e.0 == pid { return } }
+    if t.exits.len() >= 64 { t.exits = t.exits.slice(1, t.exits.len()) }
+    t.exits.push((pid, code))
+}
+
+/// The recorded end of a program, when it has one.
+pub fn exit_of(t: Table, pid: u64) -> Option<u64> {
+    for e in t.exits { if e.0 == pid { return .Some(e.1) } }
+    .None
 }
 
 /// The kernel's four page directories, read out of its PML4 and its PDPT:
@@ -492,12 +509,14 @@ priv fn run_one(mut sys: bloodos.shell.System, i: u64, pid: u64, ticks: u64) -> 
     match run_slice(p, ticks) {
         .Exit => {
             let code = bloodos.hw.Hw.exit_code()
+            bloodos.proc.record_exit(mut sys.procs, pid, code)
             // one end for every kind: handles, pipes, sockets and frames
             sys.reap(i)
             sys.screen.println("program $pid ended: code $code")
         },
         .Fault => {
             let (v, c, rip, addr) = fault_what()
+            bloodos.proc.record_exit(mut sys.procs, pid, 256 + v)
             sys.reap(i)
             sys.screen.color(.LightRed,
                 "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")

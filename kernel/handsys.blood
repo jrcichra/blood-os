@@ -50,6 +50,24 @@ pub fn wake_readers(mut sys: bloodos.shell.System, pipe_id: u64) {
     }
 }
 
+pub fn wake_writers(mut sys: bloodos.shell.System, pipe_id: u64) {
+    for w in bloodos.handles.waiting(sys.handles) {
+        if w.want != 1 { continue }
+        let its_pipe = bloodos.handles.pipe_of(sys.handles, w.pid, w.hnd)
+        if its_pipe is .None { continue }
+        if (its_pipe ?? 0) != pipe_id { continue }
+        if !bloodos.handles.ready(sys.handles, w.pid, w) { continue }
+        let k: u64 = 0
+        while k < bloodos.proc.count(sys.procs) {
+            let p = bloodos.proc.get(sys.procs, k)
+            if bloodos.proc.hid_of(p) == w.pid && bloodos.proc.waiting_on(p) {
+                bloodos.proc.clear_wait(mut sys.procs, k)
+            }
+            k += 1
+        }
+    }
+}
+
 /// Bytes to the serial port, one at a time, the way a lone program's lines go.
 priv fn say_serial(data: Vec<u8>) needs { bloodos.hw.Hw } {
     let k: u64 = 0
@@ -267,7 +285,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         return true
     }
     if num_ == bloodos.abi.SYS_PIPE_CREATE {
-        bloodos.hw.Hw.sys_ret(num(bloodos.handles.pipe_make(mut sys.handles)))
+        bloodos.hw.Hw.sys_ret(num(bloodos.handles.pipe_make(mut sys.handles, hid)))
         return true
     }
     if num_ == bloodos.abi.SYS_PIPE_ATTACH {
@@ -276,8 +294,13 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
     }
     if num_ == bloodos.abi.SYS_PIPE_READ {
         let want = if a2 < MOST { a2 } else { MOST }
+        let rid = bloodos.handles.pipe_of(sys.handles, hid, a0)
         match bloodos.handles.pipe_read(mut sys.handles, hid, a0, want) {
-            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Ok(bytes) => {
+                // room now: a writer waiting for it is woken
+                if bytes.len() > 0 { match rid { .Some(id) => wake_writers(mut sys, id), .None => {} } }
+                bloodos.hw.Hw.sys_ret(give(p, a1, bytes))
+            },
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
         return true
@@ -311,6 +334,9 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         // the wait list takes it; the scheduler gives no slice until ready or over time
         // fd 0 and 1 and 2 stand for the ends the shell attached
         let w = if a0 == 0 { bloodos.proc.fd_in_of(p) } else if a0 == 1 || a0 == 2 { bloodos.proc.fd_out_of(p) } else { a0 }
+        // ready already: the wake came before this wait (the reader read nothing,
+        // the writer wrote and left, then the wait arrived); nothing to wait for
+        if bloodos.handles.ready_now(sys.handles, hid, w, a1) { bloodos.hw.Hw.sys_ret(0); return true }
         bloodos.handles.wait(mut sys.handles, hid, w, a1)
         // the wait has a deadline: a wake that never comes cannot hold the
         // program forever, and a minute is long enough for any pipe or socket

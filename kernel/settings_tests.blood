@@ -29,6 +29,31 @@ test "a damaged file means defaults, field by field" {
     assert s5.tz == -12 && !s5.clock24
 }
 
+test "a program's save is checked: known keys, known values, at least one line" {
+    // The strict reader takes what the strict writer gives.
+    let s = Settings { wallpaper: 5, mouse: 2, clock24: false, tz: -12, volume: 0, err_sound: true, apps_programs: true }
+    let back = Settings.parse_checked(s.to_text())
+    assert back is .Some(x) && x.wallpaper == 5 && x.mouse == 2 && !x.clock24 && x.tz == -12 && x.volume == 0 && x.err_sound && x.apps_programs
+    // A field left out keeps its default.
+    let part = Settings.parse_checked("wallpaper=2\n")
+    assert part is .Some(x) && x.wallpaper == 2 && x.mouse == Settings.default().mouse
+    // An unknown key, an unknown value, no text at all: none of them is a save.
+    assert Settings.parse_checked("wallpaper=2\ncolor=red\n").is_none()
+    assert Settings.parse_checked("wallpaper=6\n").is_none()
+    assert Settings.parse_checked("mouse=3\n").is_none()
+    assert Settings.parse_checked("clock=36\n").is_none()
+    assert Settings.parse_checked("tz=15\n").is_none()
+    assert Settings.parse_checked("volume=101\n").is_none()
+    assert Settings.parse_checked("errsound=2\n").is_none()
+    assert Settings.parse_checked("apps=weird\n").is_none()
+    assert Settings.parse_checked("").is_none()
+    assert Settings.parse_checked("\n\n").is_none()
+    // The boundaries are known values.
+    assert Settings.parse_checked("tz=-12\n").is_some()
+    assert Settings.parse_checked("tz=14\n").is_some()
+    assert Settings.parse_checked("volume=100\n").is_some()
+}
+
 test "the settings live in a file, and a broken one still loads" {
     let f = bloodos.fs.Fs.new()
     // No file yet: defaults.

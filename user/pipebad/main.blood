@@ -1,0 +1,174 @@
+namespace pipebad
+
+// The hostile checks of the run door's pipes (SYS_RUN 46 with a4 and a5, and the
+// pipe calls 26, 27, 28). Modes, chosen by the first argument:
+//   (none)  the checks, the child that ends at once, a round trip, a hundred trips
+//   die     starts cat on the caller's pipes, writes into them, and ends without
+//           closing anything: the child must end by itself
+//   hold    makes two pipes and sleeps: a pipe of another program for `guess`
+//   guess   attaches pipe ids 1..63 that it never made: the count is the answer
+
+extern service U {
+    fn u_run_io(path: [u8], argv: u64, argc: u64, in_h: u64, out_h: u64) -> u64 = "u_run_io";
+    fn u_pipe_create() -> u64 = "u_pipe_create";
+    fn u_pipe_attach(id: u64, end: u64) -> u64 = "u_pipe_attach";
+    fn u_pipe_read(h: u64, mut buf: [u8]) -> u64 = "u_pipe_read";
+    fn u_pipe_write(h: u64, buf: [u8]) -> u64 = "u_pipe_write";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_open(path: [u8], mode: u64) -> u64 = "u_open";
+    fn u_wait(h: u64, want: u64) -> u64 = "u_wait";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+}
+
+/// Handle of a pipe of this program in slot `slot`, generation 1, as the door
+/// packs it: kind 3 (pipe) above the slot. Another program's table can hold it;
+/// this program's table has no such slot, so the door must answer EBADF.
+const OTHER_PIPE: u64 = 0x1C5
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+priv fn buf256() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { v.push(0) }
+    v
+}
+
+/// A pipe of this program: its read end and its write end.
+priv fn pair() -> (u64, u64) needs { U } {
+    let id = U.u_pipe_create()
+    let r = U.u_pipe_attach(id, 0)
+    let w = U.u_pipe_attach(id, 1)
+    (r, w)
+}
+
+/// One run of cat on the given ends, shown as the door answers it.
+priv fn bad_run(label: str, inh: u64, outh: u64) -> () needs { U } {
+    let r = U.u_run_io("cat", 0, 0, inh, outh).to_i64()
+    say("pipebad: $label -> $r\n")
+}
+
+/// One round trip: cat runs on this program's two pipes, `msg` goes in and the
+/// input closes, the output is read to its end. The answer: the child's pid (or
+/// the errno) and the bytes that came back.
+priv fn trip(msg: str) -> (i64, u64) needs { U } {
+    let (ri, wi) = pair()
+    let (ro, wo) = pair()
+    let pid = U.u_run_io("cat", 0, 0, ri, wo).to_i64()
+    let _ = U.u_close(ri)
+    let _ = U.u_close(wo)
+    if pid < 0 {
+        let _ = U.u_close(wi)
+        let _ = U.u_close(ro)
+        return (pid, 0)
+    }
+    let _ = U.u_pipe_write(wi, msg)
+    let _ = U.u_close(wi)
+    let buf = buf256()
+    let total: u64 = 0
+    let going = true
+    while going {
+        let r = U.u_pipe_read(ro, mut buf).to_i64()
+        if r == 0 { going = false }
+        else if r == -9 { let _ = U.u_wait(ro, 0) }
+        else if r < 0 { going = false }
+        else { total += r.to_u64() }
+    }
+    let _ = U.u_close(ro)
+    (pid, total)
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let mode: u64 = 0
+    if argc > 1 {
+        let b = buf256()
+        let _ = U.u_arg_str(argv, 1, mut b)
+        let c = b[0]
+        if c == 100 { mode = 1 }
+        if c == 104 { mode = 2 }
+        if c == 103 { mode = 3 }
+    }
+    if mode == 2 {
+        let _ = pair()
+        let _ = pair()
+        let _ = U.u_sleep(6000)
+        return 0
+    }
+    if mode == 3 {
+        // pipe ids are the machine's counter plus 1000000, handed out in order, so
+        // the live ones sit in a small run above that base; a refused attach (no
+        // such pipe, no room) answers an errno
+        let hits: u64 = 0
+        let first: u64 = 0
+        let id: u64 = 1000000
+        while id < 1003000 {
+            if U.u_pipe_attach(id, 0).to_i64() > 0 {
+                hits += 1
+                if first == 0 { first = id }
+            }
+            id += 1
+        }
+        say("pipebad guess: attached $hits pipe ids this program never made, first id $first\n")
+        return 0
+    }
+    if mode == 1 {
+        let (ri, wi) = pair()
+        let (ro, wo) = pair()
+        let pid = U.u_run_io("cat", 0, 0, ri, wo).to_i64()
+        let _ = U.u_close(ri)
+        let _ = U.u_close(wo)
+        let msg = "parent words that the child never finishes reading"
+        let _ = U.u_pipe_write(wi, msg)
+        let _ = ro
+        say("pipebad die: child $pid started, the parent ends with its ends open\n")
+        return 0
+    }
+    // 1. a handle of another program's table
+    bad_run("other program's handle", OTHER_PIPE, OTHER_PIPE)
+    // 2. a closed handle
+    let (rc, wc) = pair()
+    let _ = U.u_close(rc)
+    bad_run("closed handle", rc, wc)
+    let _ = U.u_close(wc)
+    // 3. a file handle
+    let fh = U.u_open("/tmp/pipebad.txt", 2)
+    let (r1, w1) = pair()
+    bad_run("file handle as input", fh, w1)
+    bad_run("file handle as output", r1, fh)
+    let _ = U.u_close(fh)
+    // 4. the wrong end: the write end as input, the read end as output
+    bad_run("write end as input, console out", w1, 0)
+    bad_run("read end as input, console out (a pid is the right answer)", r1, 0)
+    bad_run("write end as input", w1, w1)
+    bad_run("read end as output", r1, r1)
+    let _ = U.u_close(r1)
+    let _ = U.u_close(w1)
+    // 5. all ones, both ways
+    bad_run("all ones", 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF)
+    // 6. a child that ends at once, on this program's own pipes
+    let (ri, wi) = pair()
+    let (ro, wo) = pair()
+    let quick = U.u_run_io("exitc", 0, 0, ri, wo).to_i64()
+    say("pipebad: child that ends at once -> $quick\n")
+    let _ = U.u_close(ri)
+    let _ = U.u_close(wo)
+    let _ = U.u_close(wi)
+    let _ = U.u_close(ro)
+    // 7. a round trip, then a hundred in a row
+    let (pid, got) = trip("hello")
+    say("pipebad: round trip, child $pid, got $got of 5 bytes\n")
+    let ok: u64 = 0
+    let k: u64 = 0
+    while k < 100 {
+        let (p, n) = trip("x")
+        if p > 0 && n == 1 { ok += 1 }
+        k += 1
+    }
+    say("pipebad: a hundred trips, $ok ok\n")
+    say("pipebad: survived\n")
+    0
+}

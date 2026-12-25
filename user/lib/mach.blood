@@ -39,6 +39,8 @@ extern service M {
     fn u_heap(what: u64) -> u64 = "u_heap";
     fn u_get64(a: u64) -> u64 = "u_get64";
     fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_settings_get(buf: u64, cap: u64) -> u64 = "u_settings_get";
+    fn u_settings_put(buf: u64, len: u64) -> u64 = "u_settings_put";
 }
 
 /// Anything at or above this is a negative errno.
@@ -175,6 +177,38 @@ pub fn write_file(path: str, body: Vec<u8>) -> bool needs { M } {
     let w = M.sys_write_file(h, M.sys_wbuf(), n)
     let _ = M.sys_close(h)
     w >= 0 && w < ERR
+}
+
+/// The machine's settings as text: one `key=value` line each, or "" when the
+/// buffer is too small for them or the kernel refuses.
+pub fn settings_get(cap: u64) -> str needs { M } {
+    let buf = M.sys_alloc_buf(cap)
+    if buf == 0 { return "" }
+    let n = M.u_settings_get(buf, cap)
+    if n >= ERR || n == 0 { return "" }
+    let out: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < n {
+        let b = M.u_get8(buf + k)
+        if b == 0 { break }
+        out.push(b.to_u8())
+        k += 1
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Saves the settings text: true when the kernel took it — UTF-8, known keys,
+/// known values, 4 KiB at most, as the kernel checks them.
+pub fn settings_put(text: str) -> bool needs { M } {
+    let buf = M.sys_wbuf()
+    let n = if text.len() < 4096 { text.len() } else { 4096 }
+    let k: u64 = 0
+    while k < n {
+        M.sys_put8(buf + k, text.byte(k).to_u64())
+        k += 1
+    }
+    let r = M.u_settings_put(buf, n)
+    r >= 0 && r < ERR
 }
 
 /// The names of one directory, newline apart as the kernel answers.

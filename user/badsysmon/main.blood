@@ -1,0 +1,43 @@
+namespace badsysmon
+
+extern service U {
+    fn u_proc_list(out: u64, cap: u64) -> i64 = "u_proc_list";
+    fn u_mem_info(out: u64) -> i64 = "u_mem_info";
+    fn u_power(off: u64) -> u64 = "u_power";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+/// The hostile calls of the System monitor's three doors: each must answer a
+/// number, never take the machine with a trap. This program is not sysmon, so
+/// the power door refuses it with EACCES (-6) whatever it asks.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let buf = U.sys_alloc_buf(8192)
+    // 1. a buffer of one byte: the lines that fit, never a trap
+    let r1 = U.u_proc_list(buf, 1)
+    // 2. a length far past the buffer: the door clamps, the program's own memory
+    let r2 = U.u_proc_list(buf, 0x7FFF_FFFF_FFFF)
+    // 3. a pointer outside the program
+    let r3 = U.u_proc_list(0x1000, 100)
+    // 4. a null pointer and a zero length
+    let r4 = U.u_proc_list(0, 100)
+    let r5 = U.u_proc_list(buf, 0)
+    // 5. memory info: a null pointer and an outside pointer
+    let r6 = U.u_mem_info(0)
+    let r7 = U.u_mem_info(0x1000)
+    // 6. the power door: refused with EACCES (-6), this program is not sysmon
+    let r8 = U.u_power(0).to_i64()
+    say("badsysmon: tiny buffer -> $r1\n")
+    say("badsysmon: long length -> $r2\n")
+    say("badsysmon: outside pointer -> $r3\n")
+    say("badsysmon: null pointer -> $r4, zero length -> $r5\n")
+    say("badsysmon: meminfo null -> $r6, outside -> $r7\n")
+    say("badsysmon: power off false -> $r8\n")
+    say("badsysmon: survived\n")
+    0
+}

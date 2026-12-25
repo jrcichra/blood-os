@@ -119,6 +119,60 @@ pub fn Settings.to_text(s: Settings) -> str {
     "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\napps=$apps\njs=$js\n"
 }
 
+/// Reads the settings from `text` strictly: every line must be a known key
+/// with a known value, and the text must carry at least one line. None when
+/// a key or a value is not known, so what a program saves cannot slip garbage
+/// into the machine's settings; a field the text leaves out keeps its default.
+pub fn Settings.parse_checked(text: str) -> Option<Settings> {
+    let s = Settings.default()
+    let n: u64 = 0
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() == 0 { continue }
+        n += 1
+        let ok = false
+        if t.starts_with("wallpaper=") {
+            let x = parse_u64_ok(t[10..t.len()].trim())
+            if x is .Some(y) && y < 6 { s.wallpaper = y; ok = true }
+        }
+        if t.starts_with("mouse=") {
+            let x = parse_u64_ok(t[6..t.len()].trim())
+            if x is .Some(y) && y < 3 { s.mouse = y; ok = true }
+        }
+        if t.starts_with("clock=") {
+            let v = t[6..t.len()].trim()
+            if v == "12" { s.clock24 = false; ok = true }
+            if v == "24" { s.clock24 = true; ok = true }
+        }
+        if t.starts_with("tz=") {
+            let x = parse_i64_ok(t[3..t.len()].trim())
+            if x is .Some(y) && y >= -12 && y <= 14 { s.tz = y; ok = true }
+        }
+        if t.starts_with("volume=") {
+            let x = parse_u64_ok(t[7..t.len()].trim())
+            if x is .Some(y) && y <= 100 { s.volume = y; ok = true }
+        }
+        if t.starts_with("errsound=") {
+            let v = t[9..t.len()].trim()
+            if v == "0" { s.err_sound = false; ok = true }
+            if v == "1" { s.err_sound = true; ok = true }
+        }
+        if t.starts_with("apps=") {
+            let v = t[5..t.len()].trim()
+            if v == "builtin" { s.apps_programs = false; ok = true }
+            if v == "programs" { s.apps_programs = true; ok = true }
+        }
+        if t.starts_with("js=") {
+            let v = t[3..t.len()].trim()
+            if v == "0" { s.javascript = false; ok = true }
+            if v == "1" { s.javascript = true; ok = true }
+        }
+        if !ok { return .None }
+    }
+    if n == 0 { return .None }
+    .Some(s)
+}
+
 /// Reads the settings from the file system: a missing or unreadable file means
 /// defaults, and a damaged file is defaults field by field.
 pub fn Settings.load(fs: bloodos.fs.Fs) -> Settings {

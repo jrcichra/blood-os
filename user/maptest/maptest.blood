@@ -1,0 +1,20 @@
+namespace maptest
+
+extern service U { fn u_puts(s: [u8]) -> u64 = "u_puts"; }
+
+/// A map that holds buffers, as the glyph cache does: 300 put in, each read back.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let m: std.Map<u64, Vec<u8>> = std.Map.new()
+    for k in 0..300u64 {
+        let v: Vec<u8> = Vec.new()
+        for j in 0..(k + 1) { v.push((j % 251).to_u8()) }
+        m.insert(k, v)
+    }
+    let bad: u64 = 0
+    for k in 0..300u64 {
+        if m.get_view(k) is .Some(v) { if v.len() != k + 1 || v[k] != (k % 251).to_u8() { bad += 1 } } else { bad += 1 }
+    }
+    let _ = U.u_puts(if bad == 0 { "maptest: 300 buffers read back\n" } else { "maptest: WRONG\n" })
+    bad
+}

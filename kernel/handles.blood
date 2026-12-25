@@ -108,7 +108,7 @@ struct PipeSlot { live: bool = false, gen: u64 = 0, pipe: u64 = 0, end: u64 = 0 
 struct Grant { prefix: str = "", write: bool = false }
 
 /// A pipe object: the bytes between two programs.
-struct Pipe { id: u64 = 0, buf: Vec<u8> = Vec.new(), readers: u64 = 0, writers: u64 = 0, live: bool = false }
+struct Pipe { id: u64 = 0, buf: Vec<u8> = Vec.new(), readers: u64 = 0, writers: u64 = 0, live: bool = false, owner: u64 = 0, wired: Vec<u64> = Vec.new() }
 
 /// A process waiting on a handle: want 0 to read, 1 to write.
 pub struct Waiter { pub pid: u64 = 0, pub hnd: u64 = 0, pub want: u64 = 0 }
@@ -442,6 +442,18 @@ pub fn total(h: Handles) -> u64 {
 
 /// How many processes the kernel tracks.
 pub fn count(h: Handles) -> u64 { h.procs.len() }
+
+/// The handles and pipes still live: the leak counter a soak reads.
+pub fn live(h: Handles) -> u64 {
+    let n = 0u64
+    for p in h.procs {
+        for f in p.files { if f.live { n += 1 } }
+        for d in p.dirs { if d.live { n += 1 } }
+        for s in p.pipes { if s.live { n += 1 } }
+    }
+    for q in h.pipes { if q.live { n += 1 } }
+    n
+}
 // ---- files -------------------------------------------------------------------
 
 /// Maps a file system failure to the number a call answers with.
@@ -633,6 +645,12 @@ pub fn ready(h: Handles, pid: u64, w: Waiter) -> bool {
     false
 }
 
+/// Whether a wait on `hnd` would end at once: the pipe is ready for `want` now.
+/// SYS_WAIT asks this first, so a wake that came before the wait is not lost.
+pub fn ready_now(h: Handles, pid: u64, hnd: u64, want: u64) -> bool {
+    ready(h, pid, Waiter { pid: pid, hnd: hnd, want: want })
+}
+
 /// The wait list, for the scheduler: every process waiting on a handle, oldest
 /// first, with what it waits for.
 pub fn waiting(h: Handles) -> Vec<Waiter> { h.waits.clone() }
@@ -694,22 +712,61 @@ fn pipe_slot_free(h: Handles, pi: u64) -> Result<u64, HErr> {
     .Ok(si)
 }
 
-/// Makes a pipe: an empty 64 KiB buffer with no ends yet. The answer is the pipe's
-/// id, which `pipe_attach` turns into handles in any process that knows it.
-pub fn pipe_make(mut h: Handles) -> Result<u64, HErr> {
+/// Makes a pipe owned by `maker`: an empty 64 KiB buffer with no ends yet. The
+/// answer is the pipe's id; `pipe_attach` turns it into handles for the maker
+/// and for the programs the pipe was wired to, and refuses anyone else.
+pub fn pipe_make(mut h: Handles, maker: u64) -> Result<u64, HErr> {
+    // a pipe whose ends are all closed leaves the table at once: its room is
+    // reused, so a hundred pipelines do not exhaust the sixty-four
+    let i = 0u64
+    while i < h.pipes.len() {
+        if !h.pipes[i].live {
+            h.next_pid += 1
+            h.pipes[i] = Pipe { id: h.next_pid + 1000000, buf: Vec.new(), readers: 0, writers: 0, live: true, owner: maker, wired: Vec.new() }
+            return .Ok(h.pipes[i].id)
+        }
+        i += 1
+    }
     if h.pipes.len() >= 64 { return .Err(.NoSlot) }
     let id = h.next_pid + 1000000
     h.next_pid += 1
-    h.pipes.push(Pipe { id: id, buf: Vec.new(), readers: 0, writers: 0, live: true })
+    h.pipes.push(Pipe { id: id, buf: Vec.new(), readers: 0, writers: 0, live: true, owner: maker, wired: Vec.new() })
     .Ok(id)
 }
 
+/// Is this pid among the programs the pipe was wired to?
+priv fn wired_to(h: Handles, pidx: u64, pid: u64) -> bool {
+    let n: u64 = h.pipes[pidx].wired.len()
+    let i: u64 = 0
+    while i < n {
+        if h.pipes[pidx].wired[i] == pid { return true }
+        i += 1
+    }
+    false
+}
+
+/// Records that the pipe was wired to `pid`: a program may attach to a pipe its
+/// parent wired or handed to it, or to the pipe of a program it started, and the
+/// kernel that knows the relation says so here. The wiring stays with the pipe:
+/// a stranger that arrives later — even one carrying the number of a process
+/// that has ended — is not on the list, and the number is never handed out again.
+pub fn pipe_wired(mut h: Handles, pipe_id: u64, pid: u64) -> () {
+    let pidx = match pipe_idx(h, pipe_id) { .Some(i) => i, .None => return }
+    if wired_to(h, pidx, pid) { return }
+    h.pipes[pidx].wired.push(pid)
+}
+
 /// Gives the process a handle on one end of the pipe: end 0 reads, end 1 writes.
-/// The pipe must exist and still have an end free for this side.
+/// The pipe must exist, still have an end free for this side, and belong to the
+/// process or have been wired to it; anyone else is refused with EACCES.
 pub fn pipe_attach(mut h: Handles, pid: u64, pipe_id: u64, end: u64) -> Result<u64, HErr> {
     if end > 1 { return .Err(.BadName) }
     let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return .Err(.NoEnt) }
     let pidx = match pipe_idx(h, pipe_id) { .Some(i) => i, .None => return .Err(.NoEnt) }
+    // the pipe belongs to someone: it attaches to the program that made it and
+    // to the programs it was wired to, and to no one else — an id that is only
+    // guessed answers EACCES, and nothing of the attacher's is spent on the try
+    if pid != h.pipes[pidx].owner && !wired_to(h, pidx, pid) { return .Err(.Acces) }
     let cost = SLOT_COST
     if cost > bloodos.mem.room_of(h.free, h.maxblk) { return .Err(.NoMem) }
     let si = match pipe_slot_free(h, pi) { .Ok(x) => x, .Err(e) => return .Err(e) }
@@ -752,6 +809,17 @@ pub fn pipe_of(h: Handles, pid: u64, hnd: u64) -> Option<u64> {
     if hkind(hnd) != KIND_PIPE { return .None }
     .Some(h.procs[f.0].pipes[f.1].pipe)
 }
+
+/// The pipe a handle of `pid` is, when it is a pipe handle of that process on
+/// the given end (0 read, 1 write); anything else is None. SYS_RUN uses this
+/// for the handles a caller hands a child: its own, the right end, or nothing.
+pub fn pipe_for(h: Handles, pid: u64, hnd: u64, end: u64) -> Option<u64> {
+    let f = match find(h, pid, hnd) { .Some(t) => t, .None => return .None }
+    if hkind(hnd) != KIND_PIPE { return .None }
+    if h.procs[f.0].pipes[f.1].end != end { return .None }
+    .Some(h.procs[f.0].pipes[f.1].pipe)
+}
+
 
 pub fn pipes_of(h: Handles, pid: u64) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
@@ -814,8 +882,11 @@ pub fn pipe_read(mut h: Handles, pid: u64, hnd: u64, max: u64) -> Result<Vec<u8>
 /// of it, with the ends the parent keeps to feed and drain. The child gets a read
 /// handle as its stdin and a write handle as its stdout; nothing else.
 pub fn stdio(mut h: Handles, child: u64, parent: u64) -> Result<Stdio, HErr> {
-    let in_pipe = match pipe_make(mut h) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let out_pipe = match pipe_make(mut h) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let in_pipe = match pipe_make(mut h, parent) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let out_pipe = match pipe_make(mut h, parent) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    // the parent's pipes are wired to the child: it is being handed them
+    pipe_wired(mut h, in_pipe, child)
+    pipe_wired(mut h, out_pipe, child)
     let child_in = match pipe_attach(mut h, child, in_pipe, 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let child_out = match pipe_attach(mut h, child, out_pipe, 1) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let parent_feed = match pipe_attach(mut h, parent, in_pipe, 1) { .Ok(x) => x, .Err(e) => return .Err(e) }

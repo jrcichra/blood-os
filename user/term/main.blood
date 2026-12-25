@@ -1,162 +1,385 @@
 namespace userterm
 
-// The Terminal window as a program: the state, keys and draw of
-// kernel/term_app.blood — the one file the kernel's window rides too — over
-// the library's window. The commands that read the machine answer from
-// user/lib/machine.blood. Starting another program and showing its output
-// through a pipe needs the machine's exec and pipe calls, which the contract
-// does not have yet: NOTES-apps.md asks for the smallest interface.
-pub const W: u64 = 640
-pub const H: u64 = 360
+// The Terminal as a program of its own, over the window contract (32, 33, 34,
+// 35, 37) and the run door with the caller's pipes (46, with a4 and a5). It has
+// a line editor and a screen of lines. A command it runs gets two pipes: an
+// empty input that ends at once, and an output that this program reads without
+// waiting, so the window keeps turning while the command writes.
+//
+//   run term COMMAND ARGS     runs that command at start and shows it
+//   (typed line + Enter)      runs the typed words the same way, when none runs
+//
+// When a command ends, one bounded line goes to the console:
+//   term: ran NAME code N bytes M
+// N is the end code from SYS_CHILD_EXIT (a crash is 256 plus its vector, a kill
+// 130, a command that is not there -3). M is every byte the command wrote.
+// The window keeps the last KEEP lines and says how many were dropped.
 
-pub fn frame(mut h: bloodos.user.Host, t: bloodos.term_app.Term, win: bloodos.wm.Window) {
-    let tm = bloodos.user.face_of(mut h, bloodos.user.FONT_MONO)
-    let b = bloodos.user.body_rect(win)
-    h.back.reset_clip()
-    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
-    bloodos.term_app.draw_term(mut h.back, mut tm, b, t)
-    bloodos.user.present_win(mut h, 0, 0, W, H)
+const W: u64 = 640
+const H: u64 = 360
+const COLS: u64 = 80
+const ROWS: u64 = 27
+const KEEP: u64 = 300
+const BG: u64 = 0x0021_1B26
+const INK: u64 = 0x00E8_E0EC
+const ACC: u64 = 0x00FF_AC23
+const MEM_ARGV: u64 = 0
+const MEM_STRS: u64 = 1024
+const MEM_STRS_END: u64 = 15000
+const MEM_SIZE: u64 = 65536
+
+const FONT: [u64; 95] = [
+    0x0000, 0x2482, 0x5A00, 0x5F7D, 0x3CDE, 0x52A5, 0x2AAB, 0x2400,
+    0x1491, 0x4494, 0x55D5, 0x05D0, 0x0014, 0x01C0, 0x0002, 0x12A4,
+    0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7292,
+    0x7BEF, 0x7BCF, 0x0410, 0x0414, 0x1511, 0x0E38, 0x4454, 0x7282,
+    0x2BE3, 0x2BED, 0x6BAE, 0x3923, 0x6B6E, 0x79A7, 0x79A4, 0x396B,
+    0x5BED, 0x7497, 0x126A, 0x5BAD, 0x4927, 0x5FED, 0x5FFD, 0x2B6A,
+    0x6BA4, 0x2B7B, 0x6BAD, 0x388E, 0x7492, 0x5B6F, 0x5B6A, 0x5BFD,
+    0x5AAD, 0x5A92, 0x72A7, 0x3493, 0x4889, 0x6496, 0x2A00, 0x0007,
+    0x2200, 0x077D, 0x49EF, 0x0723, 0x12EB, 0x0F73, 0x39E4, 0x075E,
+    0x49ED, 0x2197, 0x106A, 0x4975, 0x6497, 0x0FED, 0x0D6D, 0x056A,
+    0x0D74, 0x0759, 0x0BA4, 0x070E, 0x2EAB, 0x0B6B, 0x0B6A, 0x0B7D,
+    0x0A95, 0x0BCE, 0x0E57, 0x1591, 0x2492, 0x44D4, 0x0548
+]
+
+extern service U {
+    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
+    fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
+    fn u_win_event(wait: u64) -> u64 = "u_win_event";
+    fn u_ev_kind() -> u64 = "u_ev_kind";
+    fn u_ev_b() -> i64 = "u_ev_b";
+    fn u_win_timer(ms: u64) -> u64 = "u_win_timer";
+    fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
+    fn u_put64(a: u64, v: u64) -> u64 = "u_put64";
+    fn sys_put8(a: u64, v: u64) -> u64 = "sys_put8";
+    fn u_get8(a: u64) -> u64 = "u_get8";
+    fn u_get64(a: u64) -> u64 = "u_get64";
+    fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
+    fn sys_time() -> u64 = "sys_time";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_run_io(path: [u8], argv: u64, argc: u64, in_h: u64, out_h: u64) -> u64 = "u_run_io";
+    fn u_pipe_create() -> u64 = "u_pipe_create";
+    fn u_pipe_attach(id: u64, end: u64) -> u64 = "u_pipe_attach";
+    fn u_pipe_read(h: u64, mut buf: [u8]) -> u64 = "u_pipe_read";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_child_exit(pid: u64) -> i64 = "u_child_exit";
+    fn sys_exit(code: u64) -> u64 = "sys_exit";
 }
 
-pub fn blank_plane() -> Vec<u8> {
-    let v: Vec<u8> = Vec.new()
-    let v = v
-    let i = 0u64
-    while i < 4096u64 {
-        v.push(0)
-        i += 1
-    }
-    v
+/// The Terminal's state: the screen of lines, the line being typed, and the one
+/// command that may run (its pid, its output end, its name, the bytes it wrote).
+pub struct Term {
+    pub mem: u64,
+    pub strs: u64,
+    pub lines: Vec<str>,
+    pub dropped: u64,
+    pub cur: std.bytes.Bytes,
+    pub input: std.bytes.Bytes,
+    pub job: bool,
+    pub pid: u64,
+    pub ro: u64,
+    pub name: str,
+    pub bytes: u64,
+    pub eof: bool,
 }
 
-pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) -> bloodos.term_app.Term {
-    let _w = bloodos.user.open_win(mut h, "Terminal", W, H)
-    let fs = bloodos.user.seed_fs(mut h)
-    let fs = fs
-    let fs = fs
-    let lines: Vec<str> = Vec.new()
-    let lines = lines
-    lines.push("BloodOS terminal: help, ls, cd, cat, echo, basic, clear".clone())
-    let t = bloodos.term_app.Term { lines: lines, cwd: "/", prog: bloodos.basic.Basic.new() }
-    let win = bloodos.wm.Window { id: 1, title: "Terminal", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
-    let i = 0u64
-    while i < script.len() {
-        h.events.push(script[i].clone())
-        i += 1
-    }
-    let tick = 0u64
-    while tick < script.len() + 2u64 {
-        let e = bloodos.user.step(mut h)
-        if e is .Some(ev) {
-            if ev.kind == bloodos.user.KEY {
-                term_key(mut h, mut t, mut fs, bloodos.user.key_of(ev), win)
-            }
-            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
-        }
-        frame(mut h, t, win)
-        tick += 1
-        if h.exited { break }
-    }
-    t
+pub fn Term.new(mem: u64) -> Term {
+    Term { mem: mem, strs: 0, lines: Vec.new(), dropped: 0, cur: std.bytes.Bytes.new(),
+           input: std.bytes.Bytes.new(), job: false, pid: 0, ro: 0, name: "", bytes: 0, eof: false }
 }
 
-/// One key, as the desktop's terminal arm answers it, minus the selection drag.
-fn term_key(mut h: bloodos.user.Host, mut t: bloodos.term_app.Term, mut fs: bloodos.fs.Fs, k: bloodos.keyboard.Key, win: bloodos.wm.Window) {
-    let cols = bloodos.term_app.term_cols(win.rect.w)
-    if t.basic {
-        match k {
-            .Char(c) => t.input = "${t.input}${bloodos.utf8.byte_str(c)}",
-            .Backspace => t.input = bloodos.utf8.cut_last(t.input),
-            .CtrlC => {
-                if bloodos.term_app.term_has_sel(t) {
-                    let clip = bloodos.clip.Clip.new()
-                    let clip = clip
-                    bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t))
-                    bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip))
-                }
-                else { t.basic = false; t.prog.stop(); bloodos.term_app.push_text(mut t, "interrupted", cols) }
-            }
-            .Escape => {
-                if bloodos.basic.Basic.is_running(t.prog) { t.prog.stop(); bloodos.term_app.push_text(mut t, "stopped", cols) }
-            }
-            .Enter => {
-                let line = t.input.trim().clone()
-                if line == "bye" || line == "BYE" { t.basic = false; t.prog.stop(); bloodos.term_app.push_text(mut t, "left BASIC", cols) }
-                else if !bloodos.basic.Basic.is_running(t.prog) {
-                    let out = t.prog.enter(t.input.clone())
-                    bloodos.term_app.push_text(mut t, out, cols)
-                }
-                t.input = ""
-            }
-            _ => {}
-        }
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+/// Adds a line to the screen; the oldest go once there are KEEP of them.
+pub fn Term.add(mut t: Term, s: str) {
+    t.lines.push(s.clone())
+    if t.lines.len() > KEEP {
+        t.lines = t.lines.slice(1, t.lines.len())
+        t.dropped += 1
+    }
+}
+
+/// One byte of a command's output: a line ends at a newline or at COLS, a
+/// control byte shows as a dot.
+pub fn Term.byte_out(mut t: Term, b: u8) {
+    if b == 10 {
+        t.add((t.cur.to_str() ?? "").clone())
+        t.cur = std.bytes.Bytes.new()
         return
     }
-    let clip = bloodos.clip.Clip.new()
-    let clip = clip
-    bloodos.clip.copy(mut clip, bloodos.user.sys_clip_get(h))
-    match k {
-        .Char(c) => t.input = "${t.input}${bloodos.utf8.byte_str(c)}",
-        .Backspace => t.input = bloodos.utf8.cut_last(t.input),
-        .Enter => {
-            let line = t.input.clone()
-            let (cmd, rest) = bloodos.shell.split(line)
-            if cmd == "run" {
-                // The Terminal's own command: start a program and show what it
-                // writes through its pipe. The machine's pipes answer this in
-                // the kernel build; the stand-in answers with a script.
-                let name = rest.trim().clone()
-                if name.len() == 0 { bloodos.term_app.push_text(mut t, "run: which program?", cols) }
-                else {
-                    let pid = bloodos.user.spawn(mut h, name.clone())
-                    bloodos.term_app.push_text(mut t, "started $name", cols)
-                    let more = true
-                    let more = more
-                    while more {
-                        if bloodos.user.pipe_read(mut h, pid) is .Some(l) { bloodos.term_app.push_text(mut t, l, cols) }
-                        else { more = false }
-                    }
-                }
-            } else {
-                let mem = bloodos.user.mem(h)
-                bloodos.term_app.term_cmd(mut fs, mut t, line, cols, "now", up_line(h), mem_line(mem), "BloodOS")
-            }
-            t.input = ""
-        }
-        .Up => {
-            if t.hist_at < t.hist.len().to_i64() { t.hist_at += 1 }
-            if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
-        }
-        .Down => {
-            if t.hist_at > 0 { t.hist_at -= 1 }
-            if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
-        }
-        .Escape => t.sel = .None,
-        .CtrlA => bloodos.term_app.term_select_all(mut t),
-        .CtrlC => { if bloodos.term_app.term_has_sel(t) { bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t)); bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip)) } }
-        .CtrlX => { if bloodos.term_app.term_has_sel(t) { bloodos.clip.copy(mut clip, bloodos.term_app.term_sel_text(t)); bloodos.term_app.term_cut_output(mut t); bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip)) } }
-        .CtrlV => {
-            let p = bloodos.clip.paste(clip)
-            if p.len() > 0 && t.input.len() + p.len() <= 200 { t.input = "${t.input}${p}" }
-        }
-        _ => {}
+    if b == 13 { return }
+    let c: u8 = if b == 9 { 32 } else if b < 32 || b > 126 { 46 } else { b }
+    t.cur.push_byte(c)
+    if t.cur.len() >= COLS {
+        t.add((t.cur.to_str() ?? "").clone())
+        t.cur = std.bytes.Bytes.new()
     }
-    if t.touched { t.touched = false; bloodos.user.sync_fs(mut h, fs) }
 }
 
-/// The uptime line, as the terminal's uptime command shows it.
-fn up_line(h: bloodos.user.Host) -> str {
-    let s = bloodos.user.uptime(h)
-    "up ${s / 3600}:${s / 60 % 60}:${s % 60}"
+/// The argument `i` of argv, as text: its bytes up to the NUL.
+priv fn arg_str(argv: u64, i: u64) -> str needs { U } {
+    let p = U.u_get64(argv + 8 * i)
+    let b = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 512 {
+        let c = U.u_get8(p + k)
+        if c == 0 { break }
+        b.push_byte(c.to_u8())
+        k += 1
+    }
+    (b.to_str() ?? "").clone()
 }
 
-/// The mem line, as the terminal's mem command shows it.
-fn mem_line(mem: (u64, u64, u64, u64)) -> str {
-    "mem: ${mem.1 / 1024} KiB total, ${(mem.1 - mem.0) / 1024} KiB used, peak ${mem.2 / 1024} KiB, ${mem.3} live blocks"
+/// The words of a typed line, split at spaces, empty ones dropped.
+pub fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 32 {
+            if cur.len() > 0 { out.push((cur.to_str() ?? "").clone()); cur.clear() }
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1
+    }
+    if cur.len() > 0 { out.push((cur.to_str() ?? "").clone()) }
+    out
 }
 
-pub fn main() -> u8 {
-    let h = bloodos.user.Host.new()
-    run(mut h, Vec.new())
+/// The words as one line, a space between them.
+pub fn join_words(words: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < words.len() {
+        if i > 0 { out.push_byte(32) }
+        let w = words[i].clone()
+        let k: u64 = 0
+        while k < w.len() { out.push_byte(w.byte(k)); k += 1 }
+        i += 1
+    }
+    (out.to_str() ?? "").clone()
+}
+
+/// Copies the words into the program's own strings area and points an argv array
+/// at them: argv[0] is the command. False when they do not fit.
+priv fn build_argv(mut t: Term, words: Vec<str>) -> bool needs { U } {
+    if words.len() > 16 { return false }
+    t.strs = MEM_STRS
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        if t.strs + w.len() + 1 > MEM_STRS_END { return false }
+        let addr = t.mem + t.strs
+        let k: u64 = 0
+        while k < w.len() {
+            let _ = U.sys_put8(addr + k, w.byte(k).to_u64())
+            k += 1
+        }
+        let _ = U.sys_put8(addr + w.len(), 0)
+        let _ = U.u_put64(t.mem + MEM_ARGV + 8 * i, addr)
+        t.strs += w.len() + 1
+        i += 1
+    }
+    true
+}
+
+/// Starts a command with an empty input and the output on a pipe this program
+/// reads. The command's own ends are handed over; ours are closed here, but the
+/// read end stays.
+priv fn start_job(mut t: Term, words: Vec<str>) -> () needs { U } {
+    if words.len() == 0 { return }
+    let name = words[0].clone()
+    let shown = join_words(words)
+    t.add("> $shown")
+    if t.job {
+        t.add("term: a command is running; wait for it to end")
+        return
+    }
+    if !build_argv(mut t, words) {
+        t.add("term: the command line is too long")
+        return
+    }
+    let ri = U.u_pipe_create()
+    let ri_h = U.u_pipe_attach(ri, 0)
+    let wi_h = U.u_pipe_attach(ri, 1)
+    let ro_id = U.u_pipe_create()
+    let ro_h = U.u_pipe_attach(ro_id, 0)
+    let wo_h = U.u_pipe_attach(ro_id, 1)
+    let pid = U.u_run_io(name, t.mem + MEM_ARGV, words.len(), ri_h, wo_h).to_i64()
+    let _ = U.u_close(ri_h)
+    let _ = U.u_close(wi_h)
+    let _ = U.u_close(wo_h)
+    if pid < 0 {
+        let _ = U.u_close(ro_h)
+        let s = "term: ran $name code $pid bytes 0\n"
+        say(s)
+        t.add("could not run $name: errno $pid")
+        return
+    }
+    t.job = true
+    t.pid = pid.to_u64()
+    t.ro = ro_h
+    t.name = name.clone()
+    t.bytes = 0
+    t.eof = false
+}
+
+/// The command's end: the line to the console, and the window's last word on it.
+priv fn finish_job(mut t: Term, code: i64) -> () needs { U } {
+    let s = "term: ran ${t.name} code $code bytes ${t.bytes}\n"
+    say(s)
+    if t.cur.len() > 0 { t.add((t.cur.to_str() ?? "").clone()); t.cur = std.bytes.Bytes.new() }
+    t.add("[${t.name} ended: code $code, ${t.bytes} bytes]")
+    let _ = U.u_close(t.ro)
+    t.job = false
+    t.eof = false
+}
+
+/// A key: Enter runs the typed line when no command runs, Backspace cuts it,
+/// a printable byte is added to it.
+priv fn key(mut t: Term, ch: i64) -> () needs { U } {
+    if ch == 13 || ch == 10 {
+        let line = (t.input.to_str() ?? "").clone()
+        t.input = std.bytes.Bytes.new()
+        let words = split_words(line)
+        if words.len() > 0 { start_job(mut t, words) }
+        return
+    }
+    if ch == 8 || ch == 127 {
+        let s = (t.input.to_str() ?? "").clone()
+        t.input = std.bytes.Bytes.new()
+        let k: u64 = 0
+        while k + 1 < s.len() { t.input.push_byte(s.byte(k)); k += 1 }
+        return
+    }
+    if ch >= 32 && ch < 127 && t.input.len() < 200 { t.input.push_byte(ch.to_u8()) }
+}
+
+/// One pixel, checked against the window.
+priv fn put(base: u64, x: u64, y: u64, color: u64) -> () needs { U } {
+    if x >= W || y >= H { return }
+    let _ = U.u_put32(base + (y * W + x) * 4, color)
+}
+
+/// One glyph, 3 by 5, drawn at two pixels a dot.
+priv fn glyph(base: u64, x: u64, y: u64, ch: u64, color: u64) -> () needs { U } {
+    let i = if ch >= 32 && ch <= 126 { ch - 32 } else { 0 }
+    let g = FONT[i]
+    let r: u64 = 0
+    while r < 5 {
+        let bits = (g >> ((4 - r) * 3)) & 7
+        let cx: u64 = 0
+        while cx < 3 {
+            if (bits >> (2 - cx)) & 1 != 0 {
+                let px = x + cx * 2
+                let py = y + r * 2
+                put(base, px, py, color)
+                put(base, px + 1, py, color)
+                put(base, px, py + 1, color)
+                put(base, px + 1, py + 1, color)
+            }
+            cx += 1
+        }
+        r += 1
+    }
+}
+
+/// A line of glyphs, eight pixels a character.
+priv fn word(base: u64, x: u64, y: u64, text: str, color: u64) -> () needs { U } {
+    let i: u64 = 0
+    while i < text.len() && i < COLS {
+        glyph(base, x + i * 8, y, text.byte(i).to_u64(), color)
+        i += 1
+    }
+}
+
+/// The window: the last lines that fit, the line being typed, and the state of
+/// the command that runs.
+priv fn draw(base: u64, t: Term) -> () needs { U } {
+    let y: u64 = 0
+    while y < H {
+        let x: u64 = 0
+        while x < W { put(base, x, y, BG); x += 1 }
+        y += 1
+    }
+    let status = if t.dropped > 0 { "${t.dropped} earlier lines dropped" } else { "BloodOS terminal" }
+    word(base, 8, 6, status, ACC)
+    let n = t.lines.len()
+    let first = if n > ROWS { n - ROWS } else { 0 }
+    let row: u64 = 0
+    let i = first
+    while i < n {
+        word(base, 8, 22 + row * 12, t.lines[i].clone(), INK)
+        row += 1
+        i += 1
+    }
+    let bottom = if t.job { "running ${t.name}, ${t.bytes} bytes" } else { "idle" }
+    word(base, 8, H - 40, bottom, ACC)
+    let typed = (t.input.to_str() ?? "").clone()
+    word(base, 8, H - 20, "> $typed", INK)
+}
+
+/// The output that is waiting, read without waiting: up to a buffer's worth a
+/// turn. True when some bytes came.
+priv fn take_output(mut t: Term, mut rb: Vec<u8>) -> bool needs { U } {
+    let r = U.u_pipe_read(t.ro, mut rb).to_i64()
+    if r == 0 { t.eof = true; return false }
+    if r < 0 { return false }
+    let k: u64 = 0
+    while k < r.to_u64() {
+        t.byte_out(rb[k])
+        k += 1
+    }
+    t.bytes += r.to_u64()
+    true
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let mem = U.sys_alloc_buf(MEM_SIZE)
+    if mem == 0 { return 1 }
+    let t = Term.new(mem)
+    let id = U.u_win_open("Terminal", W, H)
+    if id >= 0xFFFF_FFFF_FFFF_FFF0 { return 2 }
+    let _ = U.u_win_timer(100)
+    if argc > 1 {
+        let words: Vec<str> = Vec.new()
+        let i: u64 = 1
+        while i < argc { words.push(arg_str(argv, i)); i += 1 }
+        start_job(mut t, words)
+    }
+    let rb: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512u64 { rb.push(0) }
+    let last: u64 = 0
+    let dirty = true
+    while true {
+        let busy = false
+        if t.job {
+            if take_output(mut t, mut rb) { busy = true; dirty = true }
+            if t.eof {
+                let c = U.u_child_exit(t.pid)
+                if c >= 0 { finish_job(mut t, c); dirty = true }
+            }
+        }
+        let got = U.u_win_event(if busy { 0 } else { 20 })
+        if got == 1 {
+            let kind = U.u_ev_kind()
+            if kind == 8 { let _ = U.sys_exit(0); return 0 }
+            if kind == 1 { key(mut t, U.u_ev_b()); dirty = true }
+        }
+        let now = U.sys_time()
+        if dirty && now >= last + 25 {
+            draw(U.u_win_buffer(id), t)
+            let _ = U.u_win_present(id, 0, 0, W, H)
+            last = now
+            dirty = false
+        }
+    }
     0
 }

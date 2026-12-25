@@ -116,15 +116,18 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
     let a: u64 = 0
     while a + 3 < out.len() && !(out[a] == 13 && out[a + 1] == 10 && out[a + 2] == 13 && out[a + 3] == 10) { a += 1 }
     head = if a + 3 < out.len() { a + 4 } else { 0 }
+    // the body only, to the byte: a pipeline's sink counts what it reads
+    let body: Vec<u8> = Vec.new()
     let k: u64 = 0
-    while head + k < out.len() && k < 512 { buf[k] = out[head + k]; k += 1 }
+    while head + k < out.len() && k < 512 { body.push(out[head + k]); k += 1 }
     // in a pipeline the body goes out the writing end; on its own the
     // serial line is the output
-    let r = U.u_pipe_write(OUT, buf.view_of())
+    let r = U.u_pipe_write(OUT, body.view_of())
     if r.to_i64() < 0 {
-        let k: u64 = 0
-        while k < n && k < 512 { buf[k] = out[head + k]; k += 1 }
-        let _ = U.u_puts(buf.view_of(), k)
+        let _ = U.u_puts(body.view_of(), k)
     }
+    // every fetch says how it ended, so a soak can count its cycles
+    let s = "get: done ${k} bytes\n"
+    let _ = U.u_puts(s, s.len())
     0
 }

@@ -96,9 +96,12 @@ pub fn Screen.cursor(s: Screen) -> () needs { bloodos.hw.Hw } {
 priv fn Screen.newline(mut s: Screen) -> () needs { std.Unsafe } {
     s.x = 0
     if s.y + 1 < HEIGHT { s.y += 1; return }
-    let c = cells()
-    for i in 0..WIDTH * (HEIGHT - 1) { c.write_at(i, c.read_at(i + WIDTH)) }
-    for x in 0..WIDTH { put_at(x, HEIGHT - 1, ' ', .Gray, .Black) }
+    // Four cells at a time: every touch of this memory leaves the virtual machine,
+    // and one cell at a time a line took 20 ms to scroll.
+    let c = std.ffi.MutPtr.from_raw<u64>(0xB8000)
+    let row = WIDTH / 4
+    for i in 0..row * (HEIGHT - 1) { c.write_at(i, c.read_at(i + row)) }
+    for i in row * (HEIGHT - 1)..row * HEIGHT { c.write_at(i, 0x0720_0720_0720_0720) }   // gray spaces
 }
 
 priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsafe } {

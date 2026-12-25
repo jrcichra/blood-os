@@ -488,8 +488,10 @@ test "pipes: bytes travel between two processes" {
     let h = Handles.new()
     let pa = fresh(mut h)
     let pb = fresh(mut h)
-    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    // pb is not the maker: the pipe must be wired to it before it can attach
+    pipe_wired(mut h, id, pb)
     let rend: u64 = match pipe_attach(mut h, pb, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let w = pipe_write(mut h, pa, wend, bytes_of("ping").view_of())
     assert match w { .Ok(n) => n, .Err(_) => 99 } == 4
@@ -504,7 +506,7 @@ test "pipes: bytes travel between two processes" {
 test "pipes: the end decides the direction, and a wrong end is refused" {
     let h = Handles.new()
     let pa = fresh(mut h)
-    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let rend: u64 = match pipe_attach(mut h, pa, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     // writing at the reading end, reading at the writing end
@@ -525,8 +527,9 @@ test "pipes: 64 KiB hold, and the answer says how much took" {
     let h = Handles.new()
     let pa = fresh(mut h)
     let pb = fresh(mut h)
-    let id: u64 = match pipe_make(mut h) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let wend: u64 = match pipe_attach(mut h, pa, id, 1) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    pipe_wired(mut h, id, pb)
     let rend: u64 = match pipe_attach(mut h, pb, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
     let big: Vec<u8> = Vec.new()
     let i: u64 = 0
@@ -596,4 +599,60 @@ test "clipboard: a megabyte of text, cut on a boundary" {
     let g = clip_get(h3, 100)
     let n = match g { .Ok(v) => v.len(), .Err(_) => 99 }
     assert n == 98 || n == 100
+}
+
+test "handles: a closed pipe leaves its room, and the table still fills" {
+    let h = Handles.new()
+    let pa = fresh(mut h)
+    let pb = fresh(mut h)
+    // sixty-four live pipes, each with a reader and a writer
+    let ends: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < 64u64 {
+        let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => 0 }
+        assert id != 0
+        pipe_wired(mut h, id, pb)
+        let r: u64 = match pipe_attach(mut h, pa, id, 0) { .Ok(x) => x, .Err(_) => 0 }
+        let w: u64 = match pipe_attach(mut h, pb, id, 1) { .Ok(x) => x, .Err(_) => 0 }
+        ends.push(r)
+        ends.push(w)
+        i += 1
+    }
+    // the table is full while the pipes are live
+    assert pipe_make(mut h, pa).is_err()
+    // every end closed: each pipe leaves, and its room is reused at once
+    let k: u64 = 0
+    while k < ends.len() {
+        // even ends are the readers in pa, odd ones the writers in pb
+        let r = if k % 2 == 0 { close(mut h, mut net(), 0, pa, ends[k]) } else { close(mut h, mut net(), 0, pb, ends[k]) }
+        assert r.is_ok()
+        k += 1
+    }
+    assert live(h) == 0
+    let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => 0 }
+    assert id != 0
+    assert pipe_attach(mut h, pa, id, 0).is_ok()
+}
+
+test "pipes: a pipe whose owner has died passes to no stranger" {
+    let h = Handles.new()
+    let pa = fresh(mut h)
+    let pb = fresh(mut h)
+    let id: u64 = match pipe_make(mut h, pa) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    // the pipe is wired to pb and pb holds an end, so the pipe outlives its owner
+    pipe_wired(mut h, id, pb)
+    let rend: u64 = match pipe_attach(mut h, pb, id, 0) { .Ok(x) => x, .Err(_) => { assert false; 0 } }
+    let _ = pipe_attach(mut h, pa, id, 1)
+    let _ = kill(mut h, mut net(), pa)
+    // a stranger arrives with a number of its own — the dead owner's number is
+    // never handed out again — and the pipe is nobody's to give it
+    let pc = fresh(mut h)
+    assert pc != pa
+    let r0 = pipe_attach(mut h, pc, id, 0)
+    let r1 = pipe_attach(mut h, pc, id, 1)
+    assert r0.is_err() && match r0 { .Ok(_) => 0, .Err(e) => code(e) } == code(.Acces)
+    assert r1.is_err() && match r1 { .Ok(_) => 0, .Err(e) => code(e) } == code(.Acces)
+    // the pipe is still there for the program it was wired to
+    let ends = pipe_ends(h, id)
+    assert ends.0 == 1 && ends.1 == 0
 }

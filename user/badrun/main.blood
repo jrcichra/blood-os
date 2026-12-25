@@ -1,0 +1,56 @@
+namespace badrun
+
+extern service U {
+    fn u_run(path: [u8], argv: u64, argc: u64) -> u64 = "u_run";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+/// The five hostile runs of the door: each must answer an error, never take
+/// the machine with a trap. The children the door starts for the fifth are
+/// run with no argv of their own: a program with argc 0 is a child — it lives
+/// a moment and goes, and starts nothing.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    if argc == 0 {
+        U.u_sleep(2000)
+        return 0
+    }
+    // 1. a name no program stands on, on the file system
+    let a = "/no/such/program"
+    let r1 = U.u_run(a, 0, 0).to_i64()
+    // 2. an empty name
+    let e = ""
+    let r2 = U.u_run(e, 0, 0).to_i64()
+    // 3. a 10,000-byte name: the door clamps, and the name finds no program
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 10000 { b.push_byte(120); i += 1 }
+    let big = b.to_str() ?? "x"
+    let r3 = U.u_run(big, 0, 0).to_i64()
+    // 4. an argv pointer outside the program
+    let r4 = U.u_run(a, 0x1000, 1).to_i64()
+    // 5. the program runs itself a hundred times: the table fills and the
+    //    door answers ENOSLOT, never a trap
+    let n: i64 = 0
+    let err: i64 = 0
+    let k: u64 = 0
+    while k < 100 {
+        let me = "badrun"
+        let pid = U.u_run(me, 0, 0).to_i64()
+        if pid < 0 { err = pid; break }
+        n += 1
+        k += 1
+    }
+    say("badrun: no such program -> $r1\n")
+    say("badrun: empty name -> $r2\n")
+    say("badrun: long name -> $r3\n")
+    say("badrun: outside pointer -> $r4\n")
+    say("badrun: ran $n times, the door answered $err\n")
+    say("badrun: survived\n")
+    0
+}

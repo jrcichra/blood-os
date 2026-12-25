@@ -374,6 +374,9 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
                 // say) must leave now, not at the next key. A busy machine
                 // spins through here without resting, so it drains each pass.
                 sys.screen.ser_drain()
+                // programs turn while the prompt waits for a key: a timed wait
+                // that is over runs now, and a program that is awake gets its slice
+                bloodos.proc.schedule(mut sys, 1)
                 if !bloodos.proc.busy(sys.procs) {
                     // the halt is the machine resting; its ticks are counted so
                     // the share the sleepers leave free can be read out of ps
@@ -880,10 +883,59 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
     sys.run_fg(pid)
 }
 
+/// The one way a program starts another: the run door (SYS_RUN 46) stands on
+/// it, and it starts the program the way the shell's run does — the image the
+/// name finds, the window table if the desktop has none, the handles and the
+/// grants the shell would give. The answer is the pid, or an errno: ENOENT for
+/// a name no program stands on, EBADTEXT for an image the loader refuses,
+/// ENOSLOT when the table of programs is full, ENOMEM when there is no frame.
+pub fn System.spawn_named(mut sys: System, name: str, args: Vec<str>) -> Result<u64, u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    let bytes = match program_bytes(mut sys, name) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(bloodos.abi.ENOENT) },
+    }
+    // The window table belongs to the machine, not to the desktop: a program
+    // started from a program before the desktop has one must still open.
+    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
+    let load = try { bloodos.elf.load(bytes)? } catch { e => { return .Err(bloodos.abi.EBADTEXT) } }
+    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
+        .Some(p) => p,
+        .None => {
+            // the table of programs full is ENOSLOT; a program that got no
+            // frame for itself is ENOMEM
+            return .Err(if table_full(sys.procs) { bloodos.abi.ENOSLOT } else { bloodos.abi.ENOMEM })
+        },
+    }
+    let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
+    let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
+    if hid != 0 { bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd) }
+    if hid != 0 {
+        match bloodos.proc.find(sys.procs, pid) {
+            .Some(i) => bloodos.proc.set_stdio(mut sys.procs, i, hid, 0, 0),
+            .None => {},
+        }
+    }
+    .Ok(pid)
+}
+
+/// The table of programs full: not one of the sixteen slots is free.
+priv fn table_full(procs: bloodos.proc.Table) -> bool {
+    let k: u64 = 0
+    while k < 16 {
+        let taken = false
+        for p in procs.procs { if p.alive && p.slot == k { taken = true } }
+        if !taken { return false }
+        k += 1
+    }
+    true
+}
+
 /// One end for every kind: exit, fault, kill, closed window or full memory
 /// all come here, and the program's handles, pipes, sockets and frames go
 /// back together, with its place on the wait lists.
 pub fn System.reap(mut sys: System, i: u64) -> () {
+    // an end that was not recorded (a kill, a Ctrl-C): 130, as a shell says it
+    bloodos.proc.record_exit(mut sys.procs, bloodos.proc.pid_of(bloodos.proc.get(sys.procs, i)), 130)
     sys.forget_handles(i)
     bloodos.proc.end(mut sys.procs, i)
 }
@@ -1032,11 +1084,11 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
     }
     // the pipes: one between each pair, one in and one out for the shell
     let pipes: Vec<u64> = Vec.new()
-    let in0 = match bloodos.handles.pipe_make(mut sys.handles) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
-    let out_last = match bloodos.handles.pipe_make(mut sys.handles) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
+    let in0 = match bloodos.handles.pipe_make(mut sys.handles, sys.shid) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
+    let out_last = match bloodos.handles.pipe_make(mut sys.handles, sys.shid) { .Ok(x) => x, .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return } }
     let j: u64 = 0
     while j + 1 < clean.len() {
-        match bloodos.handles.pipe_make(mut sys.handles) {
+        match bloodos.handles.pipe_make(mut sys.handles, sys.shid) {
             .Ok(x) => pipes.push(x),
             .Err(_) => { sys.screen.color(.LightRed, "run: no room for pipes\n"); return },
         }
@@ -1072,7 +1124,10 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
         let in_pipe = if s == 0 { in0 } else { pipes[s - 1] }
         let out_pipe = if s == clean.len() - 1 { out_last } else { pipes[s] }
         // the two ends: the whole handles `pipe_attach` gave, so the generation
-        // is right and a slot reused later cannot be mistaken for this one
+        // is right and a slot reused later cannot be mistaken for this one. The
+        // shell started this stage, so the pipes are wired to it before it attaches
+        bloodos.handles.pipe_wired(mut sys.handles, in_pipe, hid)
+        bloodos.handles.pipe_wired(mut sys.handles, out_pipe, hid)
         let a0 = bloodos.handles.pipe_attach(mut sys.handles, hid, in_pipe, 0)
         let a1 = bloodos.handles.pipe_attach(mut sys.handles, hid, out_pipe, 1)
         let in_hnd = match a0 { .Ok(x) => x, .Err(_) => 0 }
@@ -1253,6 +1308,8 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap")
         i += 1
     }
+    // the list goes out now: the measurements below take a fifth of a second
+    sys.screen.ser_drain()
     sys.screen.println("turn: ${sys.turn / sys.tsc_per_us} us, busy turn: ${sys.busy_turn / sys.tsc_per_us} us")
     sys.screen.println("pool: ${bloodos.frame.in_use(sys.procs.frames)} frames in use")
     let now = bloodos.hw.Hw.ticks()
@@ -1263,6 +1320,7 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let probe_us = bloodos.hw.Hw.alloc_probe() / (sys.tsc_per_us * 1000)
     sys.screen.println("wakes ${sys.procs.wakes} idle: $idle% halt ${sys.halt_ticks} ticks $now passes ${sys.busy_passes}")
     sys.screen.println("free list: $blocks pieces, 1000 small allocs: $probe_us us")
+    sys.screen.println("handles: ${bloodos.handles.live(sys.handles)} live")
     let kl = if sys.k_out_t > sys.k_in_t { sys.k_out_t - sys.k_in_t } else { 0 }
     sys.screen.println("key lag: $kl ticks from first key to line")
 }
@@ -1283,6 +1341,9 @@ pub fn System.kill_all(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, 
         i += 1
     }
     bloodos.proc.remove_dead(mut sys.procs)
+    // the windows of the programs that left go with them, as kill PID does:
+    // with no desktop running, nothing else frees their frames
+    let _ = bloodos.winsys.reap(mut sys)
     sys.screen.println("killed $killed programs")
 }
 
@@ -1531,6 +1592,16 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             else { sys.screen.println("apps: programs or builtin"); return }
             let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
             sys.screen.println("apps: $w")
+        },
+        "settings" => {
+            // the machine's settings as they are, the way the settings file
+            // holds them: what a program saved through 47 and 48 reads back here
+            let s = sys.settings
+            let clock = if s.clock24 { "24" } else { "12" }
+            let errs = if s.err_sound { "1" } else { "0" }
+            let apps = if s.apps_programs { "programs" } else { "builtin" }
+            let js = if s.javascript { "1" } else { "0" }
+            sys.screen.println("settings: wallpaper=${s.wallpaper} mouse=${s.mouse} clock=$clock tz=${s.tz} volume=${s.volume} errsound=$errs apps=$apps js=$js")
         },
         "crash" => {
             let p = std.ffi.Ptr.from_raw<u64>(0x7FFF_0000_0000)

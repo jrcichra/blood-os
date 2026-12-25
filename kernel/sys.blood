@@ -4,6 +4,34 @@
 /// number, never a trap.
 namespace bloodos.sys
 
+/// Gives a child started by SYS_RUN its input and output: a handle of its own on
+/// each pipe the caller named, and the child's stdio set to them, as the shell's
+/// pipeline does. False when a pipe cannot be attached; the caller ends the child.
+priv fn wire_child(mut sys: bloodos.shell.System, cpid: u64, use_in: bool, pin: u64, use_out: bool, pout: u64) -> bool {
+    let ci = match bloodos.proc.find(sys.procs, cpid) { .Some(k) => k, .None => return false }
+    let chid = bloodos.proc.hid_of(bloodos.proc.get(sys.procs, ci))
+    let fin: u64 = 0
+    let fout: u64 = 0
+    if use_in {
+        // the parent wires the child's end of the pipe: the pipe is the parent's
+        // and the child is being handed it, so the wiring is recorded first
+        bloodos.handles.pipe_wired(mut sys.handles, pin, chid)
+        match bloodos.handles.pipe_attach(mut sys.handles, chid, pin, 0) {
+            .Ok(x) => { fin = x },
+            .Err(_) => return false,
+        }
+    }
+    if use_out {
+        bloodos.handles.pipe_wired(mut sys.handles, pout, chid)
+        match bloodos.handles.pipe_attach(mut sys.handles, chid, pout, 1) {
+            .Ok(x) => { fout = x },
+            .Err(_) => return false,
+        }
+    }
+    bloodos.proc.set_stdio(mut sys.procs, ci, chid, fin, fout)
+    true
+}
+
 pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let i = match index_of(sys.procs, pid) { .Some(i) => i, .None => return }
     let num = bloodos.hw.Hw.sys_num()
@@ -49,6 +77,171 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             bloodos.proc.set_sleep(mut sys, i, bloodos.hw.Hw.ticks() + ms * bloodos.hw.HZ / 1000)
             bloodos.hw.Hw.sys_ret(0)
         },
+        bloodos.abi.SYS_RUN => {
+            // (path ptr, len, argv ptr, argc) -> pid or errno
+            let name = match text_at(sys.procs, i, a0, a1, scratch) {
+                .Ok(n) => n,
+                .Err(code) => { bloodos.hw.Hw.sys_ret(code); return },
+            }
+            // the count is the program's number and a program may lie with it:
+            // clamped, and a pointer outside the program is answered, never read
+            let argc = if a3 < 64 { a3 } else { 64 }
+            if argc > 0 && (a2 == 0 || a2 >= 0x0001_0000_0000_0000) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let args: Vec<str> = Vec.new()
+            let k: u64 = 0
+            while k < argc {
+                let slot = a2 + k * 8
+                if !bloodos.proc.may_read(sys.procs, i, slot, 8) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+                bloodos.hw.Hw.copyin(scratch, slot, 8)
+                let sm = std.ffi.MutPtr.from_raw<u64>(scratch)
+                let s = match str_at(sys.procs, i, sm.read_at(0), scratch) {
+                    .Ok(t) => t,
+                    .Err(code) => { bloodos.hw.Hw.sys_ret(code); return },
+                }
+                args.push(s)
+                k += 1
+            }
+            // a4 and a5: the caller's own pipe handles for the child's input (a
+            // read end) and its output (a write end); 0 is the console, as before.
+            // A handle that is not such a pipe of the caller is EBADF, and nothing
+            // starts. Only the caller's table is looked in, so a garbage value in
+            // those registers is at worst EBADF.
+            let a4 = bloodos.hw.Hw.sys_arg(4)
+            let a5 = bloodos.hw.Hw.sys_arg(5)
+            // the handles are kept under the process handle id (hid), not its pid
+            let caller_hid = bloodos.proc.hid_of(bloodos.proc.get(sys.procs, i))
+            let use_in = a4 != 0
+            let use_out = a5 != 0
+            let in_ok = !use_in || bloodos.handles.pipe_for(sys.handles, caller_hid, a4, 0).is_some()
+            let out_ok = !use_out || bloodos.handles.pipe_for(sys.handles, caller_hid, a5, 1).is_some()
+            if !in_ok || !out_ok { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF); return }
+            let pin = match bloodos.handles.pipe_for(sys.handles, caller_hid, a4, 0) { .Some(p) => p, .None => 0 }
+            let pout = match bloodos.handles.pipe_for(sys.handles, caller_hid, a5, 1) { .Some(p) => p, .None => 0 }
+            match sys.spawn_named(name, args) {
+                .Ok(cpid) => {
+                    if use_in || use_out {
+                        if !wire_child(mut sys, cpid, use_in, pin, use_out, pout) {
+                            // a child made and not wired is ended whole: its handles
+                            // and its frames go with it, and the call answers ENOMEM
+                            match bloodos.proc.find(sys.procs, cpid) { .Some(k) => sys.reap(k), .None => {} }
+                            bloodos.proc.remove_dead(mut sys.procs)
+                            bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
+                            return
+                        }
+                    }
+                    bloodos.hw.Hw.sys_ret(cpid)
+                },
+                .Err(code) => bloodos.hw.Hw.sys_ret(code),
+            }
+        },
+        bloodos.abi.SYS_PROC_LIST => {
+            // (ptr, len) -> bytes written: the ps lines, one per program, as
+            // the shell's ps prints them; a len too small for every line is
+            // never an error — the lines that fit are written and the count of
+            // bytes written is the answer, the rest dropped
+            if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let n = if a1 < 4096 { a1 } else { 4096 }
+            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let lines: Vec<u8> = Vec.new()
+            let k: u64 = 0
+            while k < bloodos.proc.count(sys.procs) {
+                let p = bloodos.proc.get(sys.procs, k)
+                let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
+                let line = "pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap\n"
+                let j: u64 = 0
+                while j < line.len() { lines.push(line.byte(j)); j += 1 }
+                k += 1
+            }
+            let w = if lines.len() < n { lines.len() } else { n }
+            fill(scratch, lines, w)
+            bloodos.hw.Hw.copyout(a0, scratch, w)
+            bloodos.hw.Hw.sys_ret(w)
+        },
+        bloodos.abi.SYS_MEM_INFO => {
+            // (ptr) -> 0: five u64s at ptr — heap free, heap total, heap peak,
+            // heap live, and frames in use; the machine always has the numbers
+            if a0 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            if !bloodos.proc.may_write(sys.procs, i, a0, 40) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let free = bloodos.hw.Hw.heap_free()
+            let total = bloodos.hw.Hw.heap_total()
+            let peak = bloodos.hw.Hw.heap_peak()
+            let live = if total >= free { total - free } else { 0 }
+            let frames = bloodos.frame.in_use(sys.procs.frames)
+            let vals: [u64; 5] = [free, total, peak, live, frames]
+            let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+            let v: u64 = 0
+            while v < 5 {
+                let x = vals[v]
+                let b: u64 = 0
+                while b < 8 { m.write_at(v * 8 + b, ((x >> (b * 8)) & 0xFF).to_u8()); b += 1 }
+                v += 1
+            }
+            bloodos.hw.Hw.copyout(a0, scratch, 40)
+            bloodos.hw.Hw.sys_ret(0)
+        },
+        bloodos.abi.SYS_POWER => {
+            // (off): the power button — the machine ends the way the desktop's
+            // Power off ends it; off false answers 0 and does nothing. Only the
+            // system monitor, by the name the shell or the launcher gave it, may
+            // ask; every other program is refused with EACCES.
+            if bloodos.proc.name_of(sys.procs.procs[i]) != "sysmon" {
+                bloodos.hw.Hw.sys_ret(bloodos.abi.EACCES); return
+            }
+            if a0 != 0 { bloodos.hw.poweroff() }
+            bloodos.hw.Hw.sys_ret(0)
+        },
+        bloodos.abi.SYS_SETTINGS_GET => {
+            // (ptr, len) -> bytes written: the settings as text, one key=value
+            // line each; a len too small for every line is never an error — the
+            // lines that fit are written and the count is the answer, as ps is
+            if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let n = if a1 < 4096 { a1 } else { 4096 }
+            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let text = bloodos.settings.Settings.to_text(sys.settings)
+            let bytes: Vec<u8> = Vec.new()
+            let k: u64 = 0
+            while k < text.len() && k < n {
+                bytes.push(text.byte(k))
+                k += 1
+            }
+            fill(scratch, bytes, bytes.len())
+            bloodos.hw.Hw.copyout(a0, scratch, bytes.len())
+            bloodos.hw.Hw.sys_ret(bytes.len())
+        },
+        bloodos.abi.SYS_SETTINGS_PUT => {
+            // (ptr, len) -> 0: the settings text — UTF-8, known keys, known
+            // values, 4 KiB at most; the kernel keeps its own copy and saves
+            // the file itself, which stays closed to programs
+            if a0 == 0 || a1 == 0 || a1 > 4096 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return }
+            if !bloodos.proc.may_read(sys.procs, i, a0, a1) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            bloodos.hw.Hw.copyin(scratch, a0, a1)
+            let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+            let bytes: Vec<u8> = Vec.new()
+            let k: u64 = 0
+            while k < a1 {
+                bytes.push(m.read_at(k))
+                k += 1
+            }
+            // malformed text reads as none at all, and none is not a save
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            let got = match bloodos.settings.Settings.parse_checked(text) { .Some(s) => s, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return } }
+            sys.settings = got
+            let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
+            bloodos.hw.Hw.sys_ret(0)
+        },
+        bloodos.abi.SYS_CHILD_EXIT => {
+            // (pid) -> the end code of a program that ended; EWOULDBLOCK while it
+            // runs; ENOENT when there is no such program and no record of it
+            match bloodos.proc.exit_of(sys.procs, a0) {
+                .Some(c) => bloodos.hw.Hw.sys_ret(c),
+                .None => {
+                    match bloodos.proc.find(sys.procs, a0) {
+                        .Some(_) => bloodos.hw.Hw.sys_ret(bloodos.abi.EWOULDBLOCK),
+                        .None => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT),
+                    }
+                },
+            }
+        },
         bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP | bloodos.abi.SYS_TERM_READ => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
         _ => bloodos.hw.Hw.sys_ret(0xFFFF_FFFF_FFFF_FFFF - num),   // an unknown call: -1 - n
     }
@@ -90,4 +283,49 @@ priv fn path_of(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64)
         k += 1
     }
     try { .Some(std.text.from_utf8_slice(out)?) } catch { _ => .None }
+}
+
+/// A text a program handed over, by its length: the errno of every lie — an
+/// empty one is a name the kernel cannot use, a pointer that is not the
+/// program's is answered, and text that is not UTF-8 never becomes a name.
+priv fn text_at(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    let n = if len < 256 { len } else { 256 }
+    if n == 0 { return .Err(bloodos.abi.EBADNAME) }
+    if !bloodos.proc.may_read(t, i, ptr, n) { return .Err(bloodos.abi.EBADADDR) }
+    bloodos.hw.Hw.copyin(scratch, ptr, n)
+    let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+    let out: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < n {
+        let b = m.read_at(k)
+        if b == 0 { break }
+        out.push(b)
+        k += 1
+    }
+    utf8(out)
+}
+
+/// A string of unknown length, read to its NUL: a byte at a time and checked,
+/// so a string that ends at a page's edge is still read and a pointer that
+/// lies is answered. The addition cannot overflow: a pointer past the
+/// program's own room is refused before it is added to.
+priv fn str_at(t: bloodos.proc.Table, i: u64, ptr: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    if ptr == 0 || ptr >= 0x0001_0000_0000_0000 { return .Err(bloodos.abi.EBADADDR) }
+    let out: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < 256 {
+        if !bloodos.proc.may_read(t, i, ptr + k, 1) { return .Err(bloodos.abi.EBADADDR) }
+        bloodos.hw.Hw.copyin(scratch, ptr + k, 1)
+        let m = std.ffi.MutPtr.from_raw<u8>(scratch)
+        let b = m.read_at(0)
+        if b == 0 { break }
+        out.push(b)
+        k += 1
+    }
+    utf8(out)
+}
+
+/// Bytes as text, or the errno of text that is not.
+priv fn utf8(out: Vec<u8>) -> Result<str, u64> {
+    try { Result<str, u64>.Ok(std.text.from_utf8_slice(out)?) } catch { _ => Result<str, u64>.Err(bloodos.abi.EBADTEXT) }
 }

@@ -1,0 +1,32 @@
+namespace bigout
+
+// bigout: one mebibyte to the standard output, in lines of eighty bytes, so a
+// reader of a pipe has something to truncate. Byte k is 'a' plus k mod 26, and
+// every eightieth byte is a newline. When the pipe is full it waits for room.
+
+extern service U {
+    fn u_write_raw(h: u64, buf: [u8]) -> u64 = "u_write_raw";
+    fn u_wait(h: u64, want: u64) -> u64 = "u_wait";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let total: u64 = 1048576
+    let pos: u64 = 0
+    while pos < total {
+        let n: u64 = if total - pos < 512 { total - pos } else { 512 }
+        let b: Vec<u8> = Vec.with_capacity(512)
+        let k: u64 = 0
+        while k < n {
+            let p = pos + k
+            if p % 80 == 79 { b.push(10) } else { b.push(97 + (p % 26).to_u8()) }
+            k += 1
+        }
+        let r = U.u_write_raw(1, b).to_i64()
+        if r > 0 { pos += r.to_u64() }
+        else if r == -9 { let _ = U.u_wait(1, 1) }
+        else { return 1 }
+    }
+    0
+}

@@ -3,7 +3,7 @@
 PRINTS, the exact fault of each crash, the exit codes, that two programs
 computing for three seconds keep their registers and SSE state across ticks,
 and that the memory is flat after 200 programs."""
-import subprocess, time, os, socket, sys, re
+import subprocess, time, os, socket, sys, re, statistics
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMG = os.path.join(ROOT, "build", "proc.img")
@@ -116,6 +116,35 @@ def mem_used(text):
     hits = re.findall(r"mem: \d+ KiB total, (\d+) KiB used", text)
     return int(hits[-1]) if hits else None
 
+def ps_times(m, n):
+    """n typed `ps` lines, each timed from the raw send: the seconds to the header
+    line (the first line of the answer) and to the `key lag` line (the last one).
+    Returns two lists. Nothing is pumped inside the timing, so the figure is the
+    machine's own answer time, the bytes' trip over the serial line included."""
+    firsts, lasts = [], []
+    for _ in range(n):
+        m.pump(0.3)
+        m.buf = b""
+        t0 = time.time()
+        m.s.sendall(b"ps\n")
+        first = last = None
+        end = t0 + 4.0
+        while time.time() < end and b"key lag" not in m.buf:
+            try:
+                b = m.s.recv(65536)
+            except socket.timeout:
+                continue
+            if not b:
+                break
+            m.buf += b
+            if first is None and b"pid  program" in m.buf:
+                first = time.time() - t0
+        if b"key lag" in m.buf:
+            last = time.time() - t0
+        firsts.append(first if first is not None else 4.0)
+        lasts.append(last if last is not None else 4.0)
+    return firsts, lasts
+
 def quick(m):
         # ---- what hello prints, exactly ------------------------------------
         m.send("write /hello.txt hello file", 0.8)
@@ -127,6 +156,14 @@ def quick(m):
                   int(first_turn[0]) < 1000, "%s us" % first_turn[0])
         check("hello reads its file", b"the file said 11 bytes" in m.buf,
               repr(m.buf[-200:]))
+        m.buf = b""
+
+        # ---- maptest: 300 buffers in a map, read back (the thread-data trap) ---
+        m.send("run maptest", 1.5)
+        m.until(rb"maptest:", 5.0)
+        check("maptest reads 300 buffers back",
+              b"maptest: 300 buffers read back" in m.buf and b"maptest: WRONG" not in m.buf,
+              repr(m.buf[-160:]))
         m.buf = b""
 
         # ---- the exact fault of each crash ----------------------------------
@@ -161,6 +198,231 @@ def quick(m):
         check("badcall survives 100000", b"badcall: 100000 calls survived" in m.buf,
               repr(m.buf[-160:]))
         check("badcall leaves clean", b"ended: code 0" in m.buf)
+        m.buf = b""
+
+        # ---- the run door: a program of its own starts another --------------
+        m.send("run rundoor", 0.6)
+        m.until(rb"rundoors: ran spin", 5.0)
+        ran = b"rundoors: ran spin" in m.buf
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"key lag", 4.0)
+        listed = re.search(rb"pid \d+  spin", m.buf) is not None
+        m.buf = b""
+        m.send("killall spin")
+        m.until(rb"killed", 5.0)
+        killed = b"killed" in m.buf
+        m.buf = b""
+        m.send("run rundoor", 0.6)
+        m.until(rb"rundoors: ran spin", 5.0)
+        again = b"rundoors: ran spin" in m.buf
+        # the second spin is reaped too: the yardstick leaves nothing live
+        m.buf = b""
+        m.send("killall spin")
+        m.until(rb"killed", 5.0)
+        check("ok run door: ran, listed, killed", ran and listed and killed and again,
+              "ran=%s listed=%s killed=%s again=%s" % (ran, listed, killed, again))
+        m.buf = b""
+
+        # ---- the run door's five hostile runs: errors, never a trap ---------
+        m.send("run badrun", 0.6)
+        m.until(rb"badrun: survived", 10.0)
+        check("badrun: no such program -> -3", b"badrun: no such program -> -3" in m.buf,
+              repr(m.buf[-160:]))
+        check("badrun: empty name -> -7", b"badrun: empty name -> -7" in m.buf,
+              repr(m.buf[-160:]))
+        check("badrun: long name -> -3", b"badrun: long name -> -3" in m.buf,
+              repr(m.buf[-160:]))
+        check("badrun: outside pointer -> -2", b"badrun: outside pointer -> -2" in m.buf,
+              repr(m.buf[-160:]))
+        check("badrun: the door answered ENOSLOT", re.search(rb"badrun: ran \d+ times, the door answered -12", m.buf) is not None,
+              repr(m.buf[-160:]))
+        check("badrun leaves the machine", b"badrun: survived" in m.buf)
+        m.buf = b""
+        m.send("killall badrun")
+        m.until(rb"killed", 5.0)
+        m.buf = b""
+
+        # ---- the run door's pipes: hostile handles, a child that ends, a parent
+        #      that ends while its child writes, a hundred trips; afterwards the
+        #      handles, the pipes and the frames are where they were ----
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"pool: \d+ frames in use", 4.0)
+        h0 = re.search(rb"handles: (\d+) live", m.buf)
+        p0 = re.search(rb"pool: (\d+) frames in use", m.buf)
+        handles0 = int(h0.group(1)) if h0 else -1
+        pool_before = int(p0.group(1)) if p0 else -1
+        m.buf = b""
+        m.send("run pipebad", 0.6)
+        m.until(rb"pipebad: survived", 40.0)
+        m.pump(0.5)
+        pb = m.buf
+        for label, pat in [
+            ("other program's handle", rb"other program's handle -> -4"),
+            ("closed handle", rb"closed handle -> -4"),
+            ("file handle as input", rb"file handle as input -> -4"),
+            ("file handle as output", rb"file handle as output -> -4"),
+            ("write end as input, console out", rb"write end as input, console out -> -4"),
+            ("read end as input, console out is a pid", rb"read end as input, console out \(a pid is the right answer\) -> [1-9]\d*"),
+            ("write end as input", rb"pipebad: write end as input -> -4"),
+            ("read end as output", rb"read end as output -> -4"),
+            ("all ones", rb"all ones -> -4"),
+            ("a child that ends at once", rb"child that ends at once -> [1-9]\d*"),
+            ("a round trip", rb"round trip, child [1-9]\d*, got 5 of 5 bytes"),
+            ("a hundred trips", rb"a hundred trips, 100 ok"),
+            ("the program survives", rb"pipebad: survived"),
+        ]:
+            check("pipebad: %s" % label, re.search(pat, pb) is not None, repr(pb[-300:]))
+        m.buf = b""
+        # the parent ends while its child writes: the child must end by itself
+        m.send("run pipebad die", 0.6)
+        m.until(rb"program \d+ ended: code 0", 6.0)
+        m.pump(1.0)
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"pool: \d+ frames in use", 4.0)
+        dead_child = re.findall(rb"pid \d+  cat", m.buf) == []
+        check("pipebad die: its child ends with it", dead_child, repr(m.buf[-300:]))
+        m.buf = b""
+        # a program of another program's pipes by a guessed id: refused with EACCES
+        m.send("run pipebad hold &", 0.6)
+        m.until(rb"started pipebad", 2.0)
+        m.buf = b""
+        m.send("run pipebad guess", 0.6)
+        m.until(rb"pipebad guess: attached \d+", 40.0)
+        g = re.search(rb"pipebad guess: attached (\d+) pipe ids this program never made, first id (\d+)", m.buf)
+        hits = int(g.group(1)) if g else -1
+        check("pipebad guess: no pipe of another program attaches by a guessed id",
+              hits == 0,
+              "attached %s" % (g.group(1).decode() if g else "the guess did not run: %r" % m.buf[-200:]))
+        m.buf = b""
+        m.send("killall pipebad", 0.6)
+        m.until(rb"killed", 5.0)
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"pool: \d+ frames in use", 4.0)
+        handles1 = re.search(rb"handles: (\d+) live", m.buf)
+        pool_after = re.search(rb"pool: (\d+) frames in use", m.buf)
+        h1 = int(handles1.group(1)) if handles1 else -1
+        pa = int(pool_after.group(1)) if pool_after else -1
+        check("pipebad: handles, pipes and frames are back where they were",
+              h1 == handles0 and pa == pool_before,
+              "handles %d -> %d, pool %d -> %d" % (handles0, h1, pool_before, pa))
+        m.buf = b""
+
+        # ---- the Terminal: a ring-3 program that runs a named command over two pipes ----
+        def term_line(pat, tmo, label):
+            m.until(pat, tmo)
+            got = re.search(pat, m.buf)
+            return got, m.buf[-300:]
+        m.buf = b""
+        m.send("write /hello.txt hello file", 0.6)
+        m.until(rb"write /hello.txt", 3.0)
+        m.buf = b""
+        m.send("run term cat /hello.txt &", 0.6)
+        got, tail = term_line(rb"term: ran cat code 0 bytes 11", 40.0, "cat")
+        check("term: output complete (cat wrote 11 bytes, code 0)", got is not None, repr(tail))
+        m.buf = b""
+        m.send("run term crash &", 0.6)
+        got, tail = term_line(rb"term: ran crash code (\d+) bytes \d+", 40.0, "crash")
+        code_ok = got is not None and int(got.group(1)) >= 256
+        check("term: a crashing command ends with a fault code (256 + vector)", code_ok, repr(tail))
+        m.buf = b""
+        m.send("run term spin &", 0.6)
+        m.until(rb"started spin|started term", 3.0)
+        m.pump(1.0)
+        m.buf = b""
+        m.send("killall spin", 0.6)
+        got, tail = term_line(rb"term: ran spin code 130 bytes 0", 40.0, "spin")
+        check("term: an endless command is killed by killall, code 130", got is not None, repr(tail))
+        m.buf = b""
+        m.send("run term nosuchprog &", 0.6)
+        got, tail = term_line(rb"term: ran nosuchprog code -3 bytes 0", 20.0, "unknown")
+        check("term: an unknown command answers -3 and no bytes", got is not None, repr(tail))
+        m.buf = b""
+        m.send("killall term", 0.6)
+        m.until(rb"killed \d+ programs", 6.0)
+        m.buf = b""
+        m.send("run term bigout &", 0.6)
+        got, tail = term_line(rb"term: ran bigout code 0 bytes 1048576", 300.0, "bigout")
+        check("term: 1 MB of output arrives whole (1048576 bytes, code 0)", got is not None, repr(tail))
+        m.buf = b""
+        m.send("killall term", 0.6)
+        m.until(rb"killed \d+ programs", 6.0)
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"pool: \d+ frames in use", 4.0)
+        left = re.search(rb"handles: (\d+) live", m.buf)
+        check("term: no handle is left behind by the Terminal's runs",
+              left is not None and int(left.group(1)) == handles0,
+              "handles %s, before %d" % (left.group(1) if left else b"?", handles0))
+        m.buf = b""
+
+        # ---- the System monitor's doors: hostile calls answer, never trap ----
+        m.send("run badsysmon", 0.6)
+        m.until(rb"badsysmon: survived", 10.0)
+        tiny = re.search(rb"badsysmon: tiny buffer -> (-?\d+)", m.buf)
+        check("badsysmon: tiny buffer answers a count of at most 1",
+              tiny is not None and 0 <= int(tiny.group(1)) <= 1, repr(m.buf[-200:]))
+        check("badsysmon: long length answers a count within the buffer",
+              re.search(rb"badsysmon: long length -> (\d+)", m.buf) is not None
+              and 0 <= int(re.search(rb"badsysmon: long length -> (\d+)", m.buf).group(1)) <= 4096,
+              repr(m.buf[-200:]))
+        check("badsysmon: outside pointer -> -2", b"badsysmon: outside pointer -> -2" in m.buf,
+              repr(m.buf[-200:]))
+        check("badsysmon: null pointer -> -2, zero length -> -2",
+              b"badsysmon: null pointer -> -2, zero length -> -2" in m.buf, repr(m.buf[-200:]))
+        check("badsysmon: meminfo null and outside -> -2",
+              b"badsysmon: meminfo null -> -2, outside -> -2" in m.buf, repr(m.buf[-200:]))
+        check("badsysmon: power off false refused (-6)", b"badsysmon: power off false -> -6" in m.buf,
+              repr(m.buf[-200:]))
+        check("badsysmon leaves the machine", b"badsysmon: survived" in m.buf)
+        m.buf = b""
+        m.send("killall badsysmon")
+        m.until(rb"killed", 5.0)
+        m.buf = b""
+
+        # ---- the System monitor as a program: counts, speed, a clean end ----
+        m.send("run sysmon &", 0.6)
+        m.until(rb"sysmon: \d+ programs", 2.0)
+        hit = re.search(rb"sysmon: (\d+) programs", m.buf)
+        named = int(hit.group(1)) if hit else -1
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"key lag", 4.0)
+        listed = len(re.findall(rb"pid \d+  \w+", m.buf))
+        m.buf = b""
+        # a typed line answered while sysmon turns: five ps with sysmon running,
+        # each timed from the raw send to the header line and to the last line
+        with_first, with_last = ps_times(m, 5)
+        m.buf = b""
+        m.send("killall sysmon")
+        m.until(rb"killed", 5.0)
+        m.buf = b""
+        m.send("ps")
+        m.until(rb"pool: \d+ frames in use", 4.0)
+        pool = re.search(rb"pool: (\d+) frames in use", m.buf)
+        pool0 = int(pool.group(1)) if pool else -1
+        check("ok sysmon: counts match, pool 0",
+              named > 0 and named == listed and pool0 == 0,
+              "named=%d listed=%d pool=%d" % (named, listed, pool0))
+        m.buf = b""
+        # the same five with no sysmon: the baseline the speed is judged against
+        base_first, base_last = ps_times(m, 5)
+        m.buf = b""
+        med_first = statistics.median(with_first)
+        med_last = statistics.median(with_last)
+        base_med_last = statistics.median(base_last)
+        print("   sysmon speed, seconds: with first=%s last=%s | without first=%s last=%s" % (
+            ["%.3f" % x for x in with_first], ["%.3f" % x for x in with_last],
+            ["%.3f" % x for x in base_first], ["%.3f" % x for x in base_last]))
+        check("ok sysmon: ps answers under 100 ms, whole list no slower than without sysmon",
+              med_first < 0.1 and med_last <= base_med_last + 0.03,
+              "first-line median with=%.1f ms (wanted < 100) | last-line median with=%.1f ms, without=%.1f ms (wanted at most +30) | with first=%s last=%s | without first=%s last=%s" % (
+                  med_first * 1000, med_last * 1000, base_med_last * 1000,
+                  ["%.0f" % (x * 1000) for x in with_first], ["%.0f" % (x * 1000) for x in with_last],
+                  ["%.0f" % (x * 1000) for x in base_first], ["%.0f" % (x * 1000) for x in base_last]))
         m.buf = b""
 
         # ---- the exit codes --------------------------------------------------

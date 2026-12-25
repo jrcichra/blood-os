@@ -234,7 +234,11 @@ uint64_t u_arg_len(uint64_t argv, uint64_t i) {
 // string in the program's own buffer.
 // The path arrives as the buffer the program filled, and the buffer is
 // longer than the name in it: the length that counts is the name's own.
-long u_open(char *s, long n, long mode) { return sys(6, (long)s, (long)strlen(s), mode, 0, 0, 0); }
+long u_open(char *s, long n, long mode) {
+  long k = 0;
+  while (k < n && s[k]) k++;
+  return sys(6, (long)s, k, mode, 0, 0, 0);
+}
 long u_read(long h, char *buf) { return sys(7, h, (long)buf, 512, 0, 0, 0); }
 /* the slice's own length: a buffer of bytes need not end in a zero, so strlen
    would count past it into whatever the heap holds next */
@@ -242,6 +246,19 @@ long u_write_file(long h, char *buf, long n) { return sys(8, h, (long)buf, n, 0,
 long u_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
 long u_wait(long h, long want) { return sys(40, h, want, 0, 0, 0, 0); }
 long u_pipe_write(long h, char *buf, long n) { return sys(29, h, (long)buf, n, 0, 0, 0); }
+// The pipe calls a program makes for its own ends: create one, attach an end
+// (0 read, 1 write) by its id, read from an end. The answers are handles or ids.
+long u_pipe_create(void) { return sys(26, 0, 0, 0, 0, 0, 0); }
+long u_pipe_attach(long id, long end) { return sys(27, id, end, 0, 0, 0, 0); }
+long u_pipe_read(long h, char *buf, long n) { return sys(28, h, (long)buf, n, 0, 0, 0); }
+// The end code of a child started with SYS_RUN: its code once it ended,
+// EWOULDBLOCK while it runs (50).
+long u_child_exit(long pid) { return sys(50, pid, 0, 0, 0, 0, 0); }
+// Bytes out of a handle, raw: no NUL is taken as the end (write_file, 8). Handle 1 is
+// the program's standard output.
+long u_write_raw(long h, char *buf, long n) { return sys(8, h, (long)buf, n, 0, 0, 0); }
+// A 64-bit word written into the program's own memory, at an address it owns.
+void u_put64(long a, long v) { *(volatile uint64_t *)(uintptr_t)a = (uint64_t)v; }
 long u_net_send(long h, char *buf, long n) { return sys(66, h, (long)buf, n, 0, 0, 0); }
 long u_net_recv(long h, char *buf, long n) { return sys(67, h, (long)buf, n, 0, 0, 0); }
 long u_list(long h, char *buf) { return sys(10, h, (long)buf, 512, 0, 0, 0); }
@@ -261,6 +278,19 @@ long u_term_ch(long i) { if (i < 0 || i > 255) return -1; return (long)(unsigned
 long u_call(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
   return sys(n, a0, a1, a2, a3, a4, a5);
 }
+// The run door: a program of its own starts another, the way the shell's run
+// does; the answer is the pid, or the errno of the lie.
+long u_run(const char *path, long plen, uint64_t argv, long argc) { return sys(46, (long)path, plen, (long)argv, argc, 0, 0); }
+// The same door with the caller's pipe ends for the child: in_h a read end, out_h
+// a write end, 0 for the console (the child's stdin and stdout).
+long u_run_io(const char *path, long plen, uint64_t argv, long argc, long in_h, long out_h) { return sys(46, (long)path, plen, (long)argv, argc, in_h, out_h); }
+// The System monitor's numbers: the ps lines, the memory, and the power.
+long u_proc_list(char *out, long cap) { return sys(43, (long)out, cap, 0, 0, 0, 0); }
+long u_mem_info(uint64_t out) { return sys(44, (long)out, 0, 0, 0, 0, 0); }
+long u_power(long off) { return sys(45, off, 0, 0, 0, 0, 0); }
+// The machine's settings: the text as it is, and the text a program saves.
+long u_settings_get(char *out, long cap) { return sys(47, (long)out, cap, 0, 0, 0, 0); }
+long u_settings_put(const char *text, long len) { return sys(48, (long)text, len, 0, 0, 0, 0); }
 // ---- the arguments, as the programs want to look at them --------------------
 uint64_t u_arg_ptr(uint64_t argv, uint64_t i) { return ((uint64_t *)(uintptr_t)argv)[i]; }
 long u_arg_num(uint64_t argc, uint64_t argv, uint64_t i, long dflt) {
