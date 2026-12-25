@@ -1,0 +1,38 @@
+namespace bloodos.realfs
+
+/// The cache helpers on the host: the pure pieces of realfs, while the machine
+/// pieces (load_dir, load_head, load_file, flush) are checked in the machine,
+/// the way user/doors checks the doors they ride.
+test "the cache helpers join, find folders, read list fields and decode text" {
+    assert join("/", "x") == "/x"
+    assert join("/demo", "x") == "/demo/x"
+    assert folder_of("/demo/x") == "/demo"
+    assert folder_of("/x") == "/"
+    assert folder_of("/a/b/c") == "/a/b"
+    assert folder_of("x") == "/"
+    assert field("a.txt\t0\t12", 0) == "a.txt"
+    assert field("a.txt\t0\t12", 1) == "0"
+    assert field("a.txt\t0\t12", 2) == "12"
+    assert field("sub\t1\t0", 0) == "sub"
+    assert field("one", 0) == "one"
+    assert field("one", 1) == ""
+    assert num_of("12") == 12
+    assert num_of("0") == 0
+    assert num_of("1048576") == 1048576
+    assert num_of("") == 0
+    assert num_of("12x") == 12
+    assert decode(std.bytes.of_str("hello")) == "hello"
+    // a head that cut a character in two backs off to the boundary
+    let d: Vec<u8> = Vec.new()
+    d.push(97)
+    d.push(98)
+    d.push(0xC3)
+    assert decode(d) == "ab"
+    let w: Vec<u8> = Vec.new()
+    w.push(0xE2)
+    assert decode(w) == ""
+    assert why(bloodos.abi.ENOENT) == "no such file or folder"
+    assert why(bloodos.abi.EACCES) == "not allowed here"
+    assert why(bloodos.abi.ENOSPC) == "no room left"
+    assert why(0) == "the machine said no"
+}

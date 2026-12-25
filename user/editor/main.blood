@@ -53,6 +53,92 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     }
 }
 
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Editor", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(50)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let fmb = bloodos.mach.font_bytes(bloodos.user.FONT_MONO)
+    let tm = bloodos.user.face(fmb.view_of())
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let win = bloodos.wm.Window { id: id, title: "Editor", rect: r }
+    let b = bloodos.user.body_rect(win)
+    // The cache of the machine's tree. The one path of this window is loaded
+    // before any event; the journal is played back after it; on close the
+    // buffer is saved first, so the note is kept.
+    let path = bloodos.mach.arg_str(argv, 1) ?? "/untitled"
+    let fs = bloodos.fs.Fs.new()
+    let ed = bloodos.editor_app.Editor { path: path.clone(), buf: bloodos.edit.Buffer.from_text("") }
+    let ed = ed
+    let le = bloodos.realfs.load_file(mut fs, path.clone())
+    if le == "" {
+        let t = fs.read(path.clone()) ?? ""
+        ed.buf = bloodos.edit.Buffer.from_text(t)
+        ed.loaded = true
+        ed.msg = "opened $path"
+    } else {
+        ed.msg = "cannot open: $le"
+    }
+    fs.journal_on()
+    let first = true
+    let first = first
+    while true {
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE {
+                ed.loaded = true
+                let _ = bloodos.editor_app.save_editor(mut ed, mut fs)
+                let err = bloodos.realfs.flush(mut fs)
+                if err != "" { ed.msg = err }
+                return 0
+            }
+            if ev.kind == bloodos.user.KEY {
+                let clip = bloodos.clip.Clip.new()
+                bloodos.clip.copy(mut clip, bloodos.mach.clip_get(4096))
+                let _ = bloodos.editor_app.editor_key(mut ed, bloodos.mach.ev_key(ev), ev.c != 0, mut clip, mut fs, bloodos.mach.heap_free(), bloodos.mach.heap_total())
+                bloodos.mach.clip_put(bloodos.clip.paste(clip))
+            }
+            if ev.kind == bloodos.user.PRESS {
+                let (wc, _) = bloodos.editor_app.editor_click(mut ed, win, b, ev.a, ev.b, mut fs)
+                if wc {
+                    ed.loaded = true
+                    let _ = bloodos.editor_app.save_editor(mut ed, mut fs)
+                    let err = bloodos.realfs.flush(mut fs)
+                    if err != "" { ed.msg = err }
+                    return 0
+                }
+            }
+            let err = bloodos.realfs.flush(mut fs)
+            if err != "" { ed.msg = err }
+        }
+        cv.reset_clip()
+        cv.fill(r, bloodos.user.WIN_BG)
+        bloodos.editor_app.draw_editor(mut cv, mut tf, mut tm, win, b, ed)
+        let base = bloodos.mach.win_buffer(id)
+        if base == 0 { return 2 }
+        bloodos.mach.blit(base, cv.px, W * H)
+        bloodos.mach.win_present(id, 0, 0, W, H)
+        if first { first = false; bloodos.mach.puts("editor: presented\n") }
+    }
+    0
+}
+
+// What the shared logic in kernel/editor_app.blood needs from the cache, call
+// by call, and where umain loads it:
+//   editor_open's editor_path: fs.read and fs.is_dir of the typed name under
+//     /demo and under / — umain loads the one path of the window before any
+//     event, so a name that names it reads from the cache; a name naming
+//     anything else answers "cannot open: not loaded" and the status line says.
+//   editor_open: fs.read of the path — the one path, loaded before any event.
+//   save_editor and editor_save_as: fs.write — the journal; flush plays it to
+//     the machine after every event, and once more before the window closes.
+//   editor_key and editor_click never touch the tree except through the two
+//     above, so no event needs more than the one path already loaded.
+
 pub fn main() -> u8 {
     let h = bloodos.user.Host.new()
     run(mut h, Vec.new())

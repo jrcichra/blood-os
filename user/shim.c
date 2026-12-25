@@ -330,6 +330,15 @@ long sys_read(long h, char *out, long n) { return sys(7, h, (long)out, n, 0, 0, 
 long sys_write_file(long h, const char *p, long n) { return sys(8, h, (long)p, n, 0, 0, 0); }
 long sys_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
 long sys_list(const char *d, long dl, char *out, long cap) { return sys(10, (long)d, dl, (long)out, cap, 0, 0); }
+// The file doors of the library (TASK29): the list by handle, the open with a
+// mode, and the changes. The slice length is kept, as everywhere here.
+long sys_open_w(const char *p, long l, long mode) { return sys(6, (long)p, l, mode, 0, 0, 0); }
+long sys_list_h(long h, char *out, long cap) { return sys(10, h, (long)out, cap, 0, 0, 0); }
+long sys_truncate(long h, long size) { return sys(13, h, size, 0, 0, 0, 0); }
+long sys_mkdir(const char *p, long l) { return sys(14, (long)p, l, 0, 0, 0, 0); }
+long sys_remove(const char *p, long l) { return sys(15, (long)p, l, 0, 0, 0, 0); }
+long sys_rename(const char *f, long fl, const char *t, long tl) { return sys(16, (long)f, fl, (long)t, tl, 0, 0); }
+long sys_stat(const char *p, long l) { return sys(17, (long)p, l, 0, 0, 0, 0); }
 long sys_clip_get(char *out, long cap) { return sys(38, (long)out, cap, 0, 0, 0, 0); }
 long sys_clip_put(const char *p, long n) { return sys(39, (long)p, n, 0, 0, 0, 0); }
 long sys_alloc_buf(long n) { return (n <= 65536) ? (long)lbuf : 0; }

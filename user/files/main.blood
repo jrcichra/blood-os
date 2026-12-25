@@ -77,6 +77,211 @@ fn act(mut h: bloodos.user.Host, mut fi: bloodos.files_app.Files, mut fs: bloodo
     }
 }
 
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Files", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(50)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let font = bloodos.user.font(fb)
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let win = bloodos.wm.Window { id: id, title: "Files", rect: r }
+    let b = bloodos.user.body_rect(win)
+    // The cache of the machine's tree: loaded before every event, the shared
+    // logic runs on it, and the journal is played back after it.
+    let fs = bloodos.fs.Fs.new()
+    let e0 = bloodos.realfs.load_dir(mut fs, "/")
+    fs.journal_on()
+    let h0 = heads_of_dir(mut fs, "/")
+    let listed = bloodos.files_app.read_dir(fs, "/")
+    let msg0 = if e0 != "" { e0 } else { if h0 != "" { h0 } else { listed.2 } }
+    let fi = bloodos.files_app.Files { entries: listed.0, kinds: listed.1, msg: msg0 }
+    let fi = fi
+    let first = true
+    let first = first
+    while true {
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE { return 0 }
+            // 1. load what this event can need, from the state before it
+            let pre = load_for_event(mut fs, fi)
+            let skip = pre == "too large to copy here"
+            if pre != "" {
+                fi.msg = pre
+                if skip { fi.mode = 0 }
+            }
+            // 2. the shared logic, and what it asked for
+            if !skip {
+                if ev.kind == bloodos.user.KEY {
+                    let rk = bloodos.files_app.files_key(mut fi, mut fs, bloodos.mach.ev_key(ev))
+                    act_machine(mut fi, mut fs, rk)
+                }
+                if ev.kind == bloodos.user.PRESS {
+                    let rc = bloodos.files_app.files_click(mut fi, mut fs, b, ev.a, ev.b, bloodos.mach.ticks())
+                    act_machine(mut fi, mut fs, rc)
+                }
+                // 3. flush: the journal to the machine, an error to the line
+                let err = bloodos.realfs.flush(mut fs)
+                if err != "" { fi.msg = err }
+            }
+        }
+        cv.reset_clip()
+        cv.fill(r, bloodos.user.WIN_BG)
+        bloodos.files_app.draw_files(mut cv, font, mut tf, b, fi)
+        let base = bloodos.mach.win_buffer(id)
+        if base == 0 { return 2 }
+        bloodos.mach.blit(base, cv.px, W * H)
+        bloodos.mach.win_present(id, 0, 0, W, H)
+        if first { first = false; bloodos.mach.puts("files: presented\n") }
+    }
+    0
+}
+
+// What the shared logic in kernel/files_app.blood needs from the cache, call
+// by call, and where umain loads it:
+//   read_dir: fs.list(dir) and fs.head(path, 512) per file — the folder shown
+//     and the head of every file in it: load_for_event does both before every
+//     event, and act_machine does them before a cd into a new folder.
+//   cd: fs.is_dir(dir) plus read_dir — the target's listing, loaded in
+//     act_machine before the cd rides.
+//   count_files and remove_tree (the delete question): fs.list below the
+//     chosen entry, whole tree — load_for_event lists the subtree below the
+//     selection whenever the selection is a folder.
+//   run_job's mkdir: the parent is the folder shown, already loaded.
+//   run_job's rename and copy or move (rename_tree, copy_tree): fs.read of
+//     every file of the source — load_for_event loads the source tree whole
+//     when a job of mode 2, 3 or 4 is up, 4 MiB and 500 entries at most, and
+//     "too large to copy here" and nothing happens over that.
+//   del_yes: remove_tree below the selection — the subtree listing above.
+//   open_row_at: file_kind of the opened file — its head, already loaded with
+//     the folder shown.
+
+/// The head of every file of one folder: the kinds ride on them.
+fn heads_of_dir(mut fs: bloodos.fs.Fs, dir: str) -> str needs { bloodos.mach.M } {
+    let kids: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
+    let i: u64 = 0
+    while i < kids.len() {
+        let en = kids[i]
+        if !en.dir {
+            let e = bloodos.realfs.load_head(mut fs, bloodos.files_app.join(dir, en.name.clone()), 512)
+            if e != "" { return e }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The listing of a whole tree below `root`, folders and all, as stubs.
+fn load_tree_list(mut fs: bloodos.fs.Fs, root: str) -> str needs { bloodos.mach.M } {
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    while stack.len() > 0 {
+        let d = stack.pop() ?? ""
+        let e = bloodos.realfs.load_dir(mut fs, d.clone())
+        if e != "" { return e }
+        let kids: Vec<bloodos.fs.Entry> = try { fs.list(d)? } catch { _ => Vec.new() }
+        let i: u64 = 0
+        while i < kids.len() {
+            let en = kids[i]
+            if en.dir { stack.push(bloodos.files_app.join(d, en.name.clone())) }
+            i += 1
+        }
+    }
+    ""
+}
+
+/// A whole tree below `root` loaded: every folder listed and every file's
+/// bytes read, 4 MiB and 500 entries at most. "" when it went, "too large to
+/// copy here" over the limit, the machine's error text when it went wrong.
+fn load_tree_full(mut fs: bloodos.fs.Fs, root: str) -> str needs { bloodos.mach.M } {
+    let max_entries: u64 = 500
+    let max_bytes: u64 = 4194304
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    let nodes: u64 = 0
+    let bytes: u64 = 0
+    while stack.len() > 0 {
+        let d = stack.pop() ?? ""
+        let e = bloodos.realfs.load_dir(mut fs, d.clone())
+        if e != "" { return e }
+        let kids: Vec<bloodos.fs.Entry> = try { fs.list(d)? } catch { _ => Vec.new() }
+        let i: u64 = 0
+        while i < kids.len() {
+            let en = kids[i]
+            nodes += 1
+            if nodes > max_entries { return "too large to copy here" }
+            let p = bloodos.files_app.join(d, en.name.clone())
+            if en.dir {
+                stack.push(p)
+            } else {
+                if bytes + en.size > max_bytes { return "too large to copy here" }
+                bytes += en.size
+                if fs.is_stub(p) {
+                    let le = bloodos.realfs.load_file(mut fs, p)
+                    if le != "" { return le }
+                }
+            }
+            i += 1
+        }
+    }
+    ""
+}
+
+/// What one event can need, from the state before it: the folder shown and the
+/// head of every file in it; the source tree whole when a copy, move or rename
+/// job is up; the listing below the selection when the delete question can
+/// come. "" when all is loaded, else the text for the status line.
+fn load_for_event(mut fs: bloodos.fs.Fs, fi: bloodos.files_app.Files) -> str needs { bloodos.mach.M } {
+    let e = bloodos.realfs.load_dir(mut fs, fi.dir.clone())
+    if e != "" { return e }
+    let e2 = heads_of_dir(mut fs, fi.dir.clone())
+    if e2 != "" { return e2 }
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if fi.sel < up { return "" }
+    match fi.entries.get_cloned(fi.sel - up) {
+        .None => "",
+        .Some(en) => {
+            let p = bloodos.files_app.join(fi.dir.clone(), en.name.clone())
+            if fi.mode == 2 || fi.mode == 3 || fi.mode == 4 {
+                return load_tree_full(mut fs, p)
+            }
+            if en.dir { return load_tree_list(mut fs, p) }
+            ""
+        },
+    }
+}
+
+/// What the shared logic asked for: into a folder, load its listing and heads
+/// first, then ride; up to the parent; and the words to the status line.
+fn act_machine(mut fi: bloodos.files_app.Files, mut fs: bloodos.fs.Fs, r: Option<bloodos.files_app.FileOpen>) needs { bloodos.mach.M } {
+    match r {
+        .Some(.Dir(d)) => {
+            let e = bloodos.realfs.load_dir(mut fs, d.clone())
+            if e == "" {
+                let e2 = heads_of_dir(mut fs, d.clone())
+                if e2 != "" { fi.msg = e2 } else { bloodos.files_app.cd(mut fi, mut fs, d) }
+            } else { fi.msg = e }
+        },
+        .Some(.Up) => {
+            if fi.dir != "/" {
+                let p = bloodos.files_app.parent_of(fi.dir.clone())
+                let e = bloodos.realfs.load_dir(mut fs, p.clone())
+                if e == "" {
+                    let e2 = heads_of_dir(mut fs, p.clone())
+                    if e2 != "" { fi.msg = e2 } else { bloodos.files_app.cd(mut fi, mut fs, p) }
+                } else { fi.msg = e }
+            }
+        },
+        .Some(.Say(m)) => fi.msg = m.clone(),
+        .Some(.Sound(p)) => fi.msg = "sound needs the machine: $p",
+        .Some(.App(app, p)) => fi.msg = "opening $app with $p needs the machine",
+        .None => {}
+    }
+}
+
 pub fn main() -> u8 {
     let h = bloodos.user.Host.new()
     run(mut h, Vec.new())

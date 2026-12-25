@@ -27,6 +27,13 @@ extern service M {
     fn sys_write_file(h: u64, p: u64, n: u64) -> u64 = "sys_write_file";
     fn sys_close(h: u64) -> u64 = "sys_close";
     fn sys_list(d: [u8], out: u64, cap: u64) -> u64 = "sys_list";
+    fn sys_open_w(p: [u8], mode: u64) -> u64 = "sys_open_w";
+    fn sys_list_h(h: u64, out: u64, cap: u64) -> u64 = "sys_list_h";
+    fn sys_truncate(h: u64, size: u64) -> u64 = "sys_truncate";
+    fn sys_mkdir(p: [u8]) -> u64 = "sys_mkdir";
+    fn sys_remove(p: [u8]) -> u64 = "sys_remove";
+    fn sys_rename(f: [u8], t: [u8]) -> u64 = "sys_rename";
+    fn sys_stat(p: [u8]) -> u64 = "sys_stat";
     fn sys_clip_get(out: u64, cap: u64) -> u64 = "sys_clip_get";
     fn sys_clip_put(p: [u8]) -> u64 = "sys_clip_put";
     fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
@@ -34,9 +41,11 @@ extern service M {
     fn sys_cbuf() -> u64 = "sys_cbuf";
     fn sys_put8(a: u64, v: u64) -> u64 = "sys_put8";
     fn u_get8(a: u64) -> u64 = "u_get8";
+    fn u_arg_str(argv: u64, i: u64, buf: u64) -> u64 = "u_arg_str";
     fn u_more(pages: u64) -> u64 = "u_more";
     fn sys_font_map(index: u64) -> u64 = "sys_font_map";
     fn u_heap(what: u64) -> u64 = "u_heap";
+    fn u_mem_info(out: u64) -> u64 = "u_mem_info";
     fn u_get64(a: u64) -> u64 = "u_get64";
     fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
     fn u_settings_get(buf: u64, cap: u64) -> u64 = "u_settings_get";
@@ -98,6 +107,52 @@ pub fn win_event(wait_ms: u64) -> Option<Ev> needs { M } {
     .Some(Ev { kind: M.u_ev_kind(), a: M.u_ev_a(), b: M.u_ev_b(), c: M.u_ev_c() })
 }
 
+pub fn ev_key(e: Ev) -> bloodos.keyboard.Key {
+    if e.kind != bloodos.user.KEY { return bloodos.keyboard.Key.Escape }
+    if e.b != 0 { return bloodos.keyboard.Key.Char(e.b.to_u8()) }
+    match e.a {
+        13 => bloodos.keyboard.Key.Enter,
+        8 => bloodos.keyboard.Key.Backspace,
+        27 => bloodos.keyboard.Key.Escape,
+        33 => bloodos.keyboard.Key.Up,
+        34 => bloodos.keyboard.Key.Down,
+        35 => bloodos.keyboard.Key.Right,
+        36 => bloodos.keyboard.Key.Left,
+        37 => bloodos.keyboard.Key.Home,
+        38 => bloodos.keyboard.Key.PageUp,
+        39 => bloodos.keyboard.Key.PageDown,
+        40 => bloodos.keyboard.Key.End,
+        46 => bloodos.keyboard.Key.Delete,
+        9 => bloodos.keyboard.Key.Tab,
+        15 => bloodos.keyboard.Key.ShiftTab,
+        1 => bloodos.keyboard.Key.CtrlA,
+        3 => bloodos.keyboard.Key.CtrlC,
+        6 => bloodos.keyboard.Key.CtrlF,
+        12 => bloodos.keyboard.Key.CtrlL,
+        22 => bloodos.keyboard.Key.CtrlV,
+        24 => bloodos.keyboard.Key.CtrlX,
+        25 => bloodos.keyboard.Key.CtrlY,
+        26 => bloodos.keyboard.Key.CtrlZ,
+        _ => bloodos.keyboard.Key.Escape
+    }
+}
+
+/// The argv entry as text, None when the program got no such entry.
+pub fn arg_str(argv: u64, i: u64) -> Option<str> needs { M } {
+    let cap: u64 = 512
+    let b = M.sys_cbuf()
+    let n = M.u_arg_str(argv, i, b)
+    if n == 0 { return .None }
+    let v: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < n && k < cap {
+        v.push(M.u_get8(b + k).to_u8())
+        k += 1
+    }
+    let s = std.text.from_utf8_slice(v.view_of()) ?? ""
+    .Some(s)
+}
+
 /// One pixel of a buffer, at `base + i * 4`.
 pub fn put32(base: u64, i: u64, color: u64) -> () needs { M } {
     let _ = M.u_put32(base + i * 4, color)
@@ -140,25 +195,46 @@ pub fn clip_put(text: str) -> () needs { M } {
     let _ = M.sys_clip_put(text)
 }
 
-/// The bytes of one file, or none: open, read, close.
-pub fn read_file(path: str, cap: u64) -> Option<Vec<u8>> needs { M } {
+/// One read: the bytes and the raw answer of the open and of the read.
+pub struct Got { pub data: Vec<u8>, pub err: u64 }
+
+/// The bytes of one file read in pieces of 64 KiB until the end or `cap` bytes
+/// are had: a 1 MiB file comes whole. The raw answer rides along, so a caller
+/// can tell a gone file from an empty one.
+pub fn read_got(path: str, cap: u64) -> Got needs { M } {
     let h = M.sys_open(path)
-    if h >= ERR { return .None }
-    let buf = M.sys_alloc_buf(cap)
+    if h >= ERR { return Got { data: Vec.new(), err: h } }
+    let buf = M.sys_alloc_buf(65536)
     if buf == 0 {
         let _ = M.sys_close(h)
-        return .None
+        return Got { data: Vec.new(), err: h }
     }
-    let n = M.sys_read(h, buf, cap)
-    let _ = M.sys_close(h)
-    if n >= ERR { return .None }
     let out: Vec<u8> = Vec.new()
-    let k: u64 = 0
-    while k < n {
-        out.push(M.u_get8(buf + k).to_u8())
-        k += 1
+    while true {
+        if out.len() >= cap { break }
+        let want = if cap - out.len() < 65536 { cap - out.len() } else { 65536 }
+        let n = M.sys_read(h, buf, want)
+        if n >= ERR {
+            let _ = M.sys_close(h)
+            return Got { data: out, err: n }
+        }
+        if n == 0 { break }
+        let k: u64 = 0
+        while k < n {
+            out.push(M.u_get8(buf + k).to_u8())
+            k += 1
+        }
+        if n < want { break }
     }
-    .Some(out)
+    let _ = M.sys_close(h)
+    Got { data: out, err: 0 }
+}
+
+/// The bytes of one file, or none.
+pub fn read_file(path: str, cap: u64) -> Option<Vec<u8>> needs { M } {
+    let g = read_got(path, cap)
+    if g.err >= ERR { return .None }
+    .Some(g.data)
 }
 
 /// Writes a file: the kernel's write call appends, so this opens the handle
@@ -211,12 +287,26 @@ pub fn settings_put(text: str) -> bool needs { M } {
     r >= 0 && r < ERR
 }
 
-/// The names of one directory, newline apart as the kernel answers.
-pub fn list_dir(dir: str, cap: u64) -> Vec<str> needs { M } {
-    let buf = M.sys_alloc_buf(cap)
-    if buf == 0 { return Vec.new() }
-    let n = M.sys_list(dir, buf, cap)
-    if n >= ERR { return Vec.new() }
+/// One list call's answer: the lines and the raw answer of the call.
+pub struct Listing { pub lines: Vec<str>, pub err: u64 }
+
+/// The names of one directory, newline apart as the kernel answers: the folder
+/// is opened the way user/ls opens it, because the list call takes a handle and
+/// not a path, and one 64 KiB buffer holds 500 files with room to spare. The
+/// kernel's list has no further piece to ask for, so a folder too big for the
+/// buffer answers what fits. The raw answer rides along, so a caller can tell
+/// a gone folder from an empty one.
+pub fn list_raw(dir: str) -> Listing needs { M } {
+    let h = M.sys_open(dir)
+    if h >= ERR { return Listing { lines: Vec.new(), err: h } }
+    let buf = M.sys_alloc_buf(65536)
+    if buf == 0 {
+        let _ = M.sys_close(h)
+        return Listing { lines: Vec.new(), err: h }
+    }
+    let n = M.sys_list_h(h, buf, 65536)
+    let _ = M.sys_close(h)
+    if n >= ERR { return Listing { lines: Vec.new(), err: n } }
     let out: Vec<str> = Vec.new()
     let cur: Vec<u8> = Vec.new()
     let k: u64 = 0
@@ -230,7 +320,47 @@ pub fn list_dir(dir: str, cap: u64) -> Vec<str> needs { M } {
         }
         k += 1
     }
-    out
+    Listing { lines: out, err: 0 }
+}
+
+/// The lines of one directory, as they stand.
+pub fn list_dir(dir: str) -> Vec<str> needs { M } { list_raw(dir).lines }
+
+/// Opens for writing: the modes user/cp uses (0 read, 1 write that truncates,
+/// 2 create, 3 append). The raw answer: a handle, or an error above the line.
+pub fn open_w(path: str, mode: u64) -> u64 needs { M } { M.sys_open_w(path, mode) }
+
+pub fn close_handle(h: u64) -> u64 needs { M } { M.sys_close(h) }
+
+/// The changes, raw: 0 for well, an error above the line for not. Mkdir makes
+/// a folder, remove takes one away, rename moves it, truncate cuts the file
+/// behind the handle to a size, and stat answers the size packed with the dir
+/// flag in its top bit.
+pub fn mkdir(path: str) -> u64 needs { M } { M.sys_mkdir(path) }
+pub fn remove(path: str) -> u64 needs { M } { M.sys_remove(path) }
+pub fn rename(from: str, to: str) -> u64 needs { M } { M.sys_rename(from, to) }
+pub fn truncate(h: u64, size: u64) -> u64 needs { M } { M.sys_truncate(h, size) }
+pub fn stat(path: str) -> u64 needs { M } { M.sys_stat(path) }
+
+/// Writes `data` to the handle in pieces of 64 KiB until it is done: the whole
+/// count when all of it went, the first error above the line, or a short count.
+pub fn write_all(h: u64, data: Vec<u8>) -> u64 needs { M } {
+    let buf = M.sys_alloc_buf(65536)
+    if buf == 0 { return ERR }
+    let k: u64 = 0
+    while k < data.len() {
+        let n = if data.len() - k < 65536 { data.len() - k } else { 65536 }
+        let i: u64 = 0
+        while i < n {
+            M.sys_put8(buf + i, data[k + i].to_u64())
+            i += 1
+        }
+        let w = M.sys_write_file(h, buf, n)
+        if w >= ERR { return w }
+        if w < n { return w }
+        k += n
+    }
+    k
 }
 /// Two pages of heap, for the tests that watch the heap answer.
 pub fn more2() -> u64 needs { M } { M.u_more(2) }
@@ -253,6 +383,14 @@ pub fn font_bytes(index: u64) -> Vec<u8> needs { M } {
 
 /// The heap the program lives in: free, total, peak and live blocks.
 pub fn heap_free() -> u64 needs { M } { M.u_heap(0) }
+
+/// The machine's own heap free: what a viewer or a paint may claim for a
+/// decode. The program's own heap (heap_free) is a different, smaller thing.
+pub fn mem_free() -> u64 needs { M } {
+    let buf = M.sys_alloc_buf(40)
+    if M.u_mem_info(buf) >= ERR { return 0 }
+    M.u_get64(buf)
+}
 pub fn heap_total() -> u64 needs { M } { M.u_heap(1) }
 pub fn heap_peak() -> u64 needs { M } { M.u_heap(2) }
 pub fn heap_live() -> u64 needs { M } { M.u_heap(3) }

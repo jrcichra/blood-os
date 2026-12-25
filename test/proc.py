@@ -166,6 +166,31 @@ def quick(m):
               repr(m.buf[-160:]))
         m.buf = b""
 
+        # ---- doors: the file doors of the library, one check per wrapper ----
+        m.send("run doors", 2.0)
+        m.until(rb"doors: done", 60.0)
+        check("doors: mkdir answers 0", b"doors: mkdir 0" in m.buf, repr(m.buf[-160:]))
+        check("doors: stat says the folder is a dir", b"doors: stat-dir 1" in m.buf)
+        check("doors: write takes the ten bytes", b"doors: write 10" in m.buf)
+        check("doors: stat says the file is 10 bytes", b"doors: stat-file 10" in m.buf)
+        check("doors: truncate answers 0", b"doors: truncate 0" in m.buf)
+        check("doors: stat says 4 bytes after truncate", b"doors: stat-trunc 4" in m.buf)
+        check("doors: remove answers 0", b"doors: remove 0" in m.buf)
+        check("doors: stat of the gone file is an error", b"doors: err-noent yes" in m.buf)
+        check("doors: rename answers 0", b"doors: rename 0" in m.buf)
+        check("doors: the renamed file stands at 1 byte", b"doors: stat-renamed 1" in m.buf)
+        check("doors: the list by handle shows three files", b"doors: list 3" in m.buf)
+        check("doors: a 1 MiB file is written and read whole",
+              b"doors: read 1048576 wrote 1048576" in m.buf)
+        check("doors: mkdir of the folder that is there is an error", b"doors: err-exists yes" in m.buf)
+        check("doors: realfs loads a folder of the machine", b"doors: realfs load ok" in m.buf)
+        check("doors: realfs flushes a make and a write", b"doors: realfs flush1 ok ok1 y ok2 y" in m.buf)
+        check("doors: the machine shows the flushed file at 6 bytes", b"doors: realfs file 6" in m.buf)
+        check("doors: realfs flushes the removal", b"doors: realfs flush2 ok ok3 y ok4 y" in m.buf)
+        check("doors: the machine no longer has the folder", b"doors: realfs gone yes" in m.buf)
+        check("doors: done", b"doors: done" in m.buf)
+        m.buf = b""
+
         # ---- the exact fault of each crash ----------------------------------
         # n: (vector, error code, what the address must be)
         kinds = {
@@ -481,6 +506,20 @@ def quick(m):
         m.buf = b""
         m.send("run cat /tmp/copy.txt", 2.0)
         check("a program copies and reads back", b"Welcome to BloodOS" in m.buf,
+              repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cp /welcome.txt /settings.txt", 1.5)
+        check("a started program may not write the settings", b"cannot write the target" in m.buf,
+              repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cp /welcome.txt /bin/ls", 1.5)
+        check("a started program may not write /bin", b"cannot write the target" in m.buf,
+              repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cp /welcome.txt /tmp/grant.txt", 1.5)
+        m.buf = b""
+        m.send("run cat /tmp/grant.txt", 1.5)
+        check("a started program writes the person's folder", b"Welcome to BloodOS" in m.buf,
               repr(m.buf[-120:]))
         m.buf = b""
         m.buf = b""

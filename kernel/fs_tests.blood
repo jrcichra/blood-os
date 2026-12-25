@@ -11,6 +11,7 @@ fn code(e: FsError) -> u64 {
         .NotEmpty => 4
         .BadName => 5
         .TooBig => 6
+        .NotLoaded => 7
     }
 }
 
@@ -260,4 +261,42 @@ test "fs: deep children move along, a brother with the same start stays" {
     assert f.read("/z/b/c")? == "deep"
     assert f.read("/ab")? == "brother"
     assert !f.exists("/a/b/c")
+}
+
+test "a stub lists and is known but reads NotLoaded, and the journal records changes" {
+    let f = bloodos.fs.Fs.new()
+    bloodos.fs.Fs.mkdir(mut f, "/d")?
+    bloodos.fs.Fs.stub(mut f, "/d/a.txt", false, 12)
+    bloodos.fs.Fs.stub(mut f, "/d/sub", true, 0)
+    let kids = f.list("/d")?
+    assert kids.len() == 2
+    assert f.is_dir("/d/sub")
+    assert f.is_stub("/d/a.txt")
+    let got: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/d/a.txt")?) } catch { e => .Err(e) }
+    assert got.is_err()
+    if got is .Err(bloodos.fs.FsError.NotLoaded) { } else { assert false }
+    let h: Result<str, bloodos.fs.FsError> = try { .Ok(f.head("/d/a.txt", 4)?) } catch { e => .Err(e) }
+    assert h.is_err()
+    bloodos.fs.Fs.journal_on(mut f)
+    bloodos.fs.Fs.write(mut f, "/d/a.txt", "xy")?   // a write loads the stub: no stub after
+    assert !f.is_stub("/d/a.txt")
+    assert f.read("/d/a.txt")? == "xy"
+    bloodos.fs.Fs.write(mut f, "/d/b.txt", "hi")?
+    bloodos.fs.Fs.mkdir(mut f, "/d/e")?
+    let ops = f.take_log()
+    assert ops.len() == 3
+    let off = bloodos.fs.Fs.new()
+    bloodos.fs.Fs.write(mut off, "/x", "y")?
+    assert off.take_log().len() == 0
+    // a head loaded into a stub: head answers the bytes, read still says
+    // NotLoaded, and the size stands as the machine's
+    bloodos.fs.Fs.stub(mut f, "/d/c.txt", false, 20)
+    bloodos.fs.Fs.put_head(mut f, "/d/c.txt", "ab")
+    assert f.is_stub("/d/c.txt")
+    assert f.head("/d/c.txt", 8)? == "ab"
+    let h2: Result<str, bloodos.fs.FsError> = try { .Ok(f.read("/d/c.txt")?) } catch { e => .Err(e) }
+    assert h2.is_err()
+    let kids2 = f.list("/d")?
+    let ec = kids2.get_cloned(2).unwrap_or(bloodos.fs.Entry { name: "", dir: false, size: 0 })
+    assert ec.name == "c.txt" && ec.size == 20
 }

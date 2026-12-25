@@ -529,6 +529,13 @@ def main():
 
 
 def report(base, up):
+    # the whole serial text, so a fault's words can be read afterwards:
+    # build/soak kept nothing before
+    try:
+        with open(os.path.join("build", "soak", "serial.log"), "wb") as fh:
+            fh.write(bytes(serial_log))
+    except OSError:
+        pass
     if PANIC_RE.search(bytes(serial_log)):
         failures.append("the kernel panicked or faulted")
     level = up[1] if up is not None else base[1]

@@ -159,7 +159,10 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
             bloodos.hw.Hw.sys_ret(num(r))
             return true
         }
-        bloodos.hw.Hw.sys_ret(num(bloodos.handles.write(mut sys.handles, mut sys.files, hid, a0, data)))
+        let w = bloodos.handles.write(mut sys.handles, mut sys.files, hid, a0, data)
+        // the tree changed by a program's hand: a shutdown must save it
+        if w is .Ok(_) { sys.dirty = true }
+        bloodos.hw.Hw.sys_ret(num(w))
         return true
     }
     if num_ == bloodos.abi.SYS_CLOSE {
@@ -201,7 +204,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
     }
     if num_ == bloodos.abi.SYS_TRUNCATE {
         let r = bloodos.handles.truncate(mut sys.handles, mut sys.files, hid, a0, a1)
-        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_MKDIR {
@@ -209,7 +212,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
         let path = r ?? Vec.new()
         let r = bloodos.handles.mkdir(mut sys.handles, mut sys.files, hid, path)
-        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_REMOVE {
@@ -217,7 +220,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
         let path = r ?? Vec.new()
         let r = bloodos.handles.remove(mut sys.handles, mut sys.files, hid, path)
-        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_RENAME {
@@ -229,7 +232,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
         let to = r ?? Vec.new()
         let r = bloodos.handles.rename(mut sys.handles, mut sys.files, hid, from, to)
-        match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_STAT {

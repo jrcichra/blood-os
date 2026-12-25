@@ -1305,7 +1305,7 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     while i < bloodos.proc.count(sys.procs) {
         let p = bloodos.proc.get(sys.procs, i)
         let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
-        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap")
+        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap  ${p.frames.len()} frames")
         i += 1
     }
     // the list goes out now: the measurements below take a fifth of a second
@@ -1397,6 +1397,7 @@ pub fn explain(e: bloodos.fs.FsError) -> str {
         .NotEmpty => "directory is not empty",
         .BadName => "bad name",
         .TooBig => "too big",
+        .NotLoaded => "not loaded",
     }
 }
 
@@ -1590,6 +1591,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             if w == "programs" { sys.settings.apps_programs = true }
             else if w == "builtin" { sys.settings.apps_programs = false }
             else { sys.screen.println("apps: programs or builtin"); return }
+            sys.dirty = true
             let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
             sys.screen.println("apps: $w")
         },

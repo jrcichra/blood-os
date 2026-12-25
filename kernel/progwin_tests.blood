@@ -644,3 +644,31 @@ test "progwin: the frame calls check every hostile number" {
         assert Error.Full.errno() == -1
     }
 }
+
+test "progwin: every key a program can tell apart has a code of its own" {
+    let keys: Vec<bloodos.keyboard.Key> = Vec.new()
+    keys.push(.Enter); keys.push(.Backspace); keys.push(.Escape); keys.push(.Up); keys.push(.Down)
+    keys.push(.Right); keys.push(.Left); keys.push(.PageUp); keys.push(.PageDown); keys.push(.Home)
+    keys.push(.End); keys.push(.Delete); keys.push(.Tab); keys.push(.ShiftTab); keys.push(.CtrlA)
+    keys.push(.CtrlC); keys.push(.CtrlF); keys.push(.CtrlL); keys.push(.CtrlV); keys.push(.CtrlX)
+    keys.push(.CtrlY); keys.push(.CtrlZ)
+    for i in 0..keys.len() {
+        for j in 0..i { assert key_code(keys[i]) != key_code(keys[j]) }
+    }
+}
+
+test "progwin: a clock that stood still blames no program, and an answer redraws the title" {
+    let t = desk()
+    let id = id_of(t.open(1, "early", 10, 10))
+    let _ = Table.take_dirty(mut t, id)
+    t.resume(9000)
+    t.tick(9001)
+    assert !Table.not_responding(t, id)
+    let at = 9000u64
+    while at < 13000 { at += 100; t.tick(at) }
+    assert Table.not_responding(t, id)
+    let _ = Table.take_dirty(mut t, id)
+    let _ = t.fetch(id, 1)
+    assert !Table.not_responding(t, id)
+    assert Table.dirty(t, id) is .Some(_)
+}

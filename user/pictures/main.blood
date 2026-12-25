@@ -41,6 +41,124 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     }
 }
 
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Pictures", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(50)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let v = bloodos.viewer.Viewer.new()
+    let v = v
+    bloodos.viewer.set_room(mut v, bloodos.mach.mem_free())
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    // The cache of the machine's tree: the folder of argv (or /demo), the
+    // first picture of it shown at once, and before every key the folder
+    // listed again — which re-stubs every entry and so unloads the rest —
+    // with the shown picture and its neighbour on each side loaded.
+    let dir = bloodos.mach.arg_str(argv, 1) ?? "/demo"
+    let fs = bloodos.fs.Fs.new()
+    let _e0 = bloodos.realfs.load_dir(mut fs, dir.clone())
+    // The small files of the folder, loaded whole and bounded: the viewer's
+    // head probe then sees the pictures, and the shown picture and its
+    // neighbours read out of the cache
+    let kids0: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
+    let max_entries: u64 = 64
+    let max_bytes: u64 = 8388608
+    let shown = ""
+    let shown = shown
+    let i: u64 = 0
+    let used: u64 = 0
+    let loaded_n: u64 = 0
+    while i < kids0.len() {
+        let en = kids0[i]
+        if !en.dir && loaded_n < max_entries && used + en.size <= max_bytes {
+            let p = bloodos.files_app.join(dir.clone(), en.name.clone())
+            let _ = bloodos.realfs.load_file(mut fs, p.clone())
+            loaded_n += 1
+            used += en.size
+            if shown.len() == 0 {
+                let raw: Vec<u8> = try { bloodos.fsbin.decode(fs.head(p, 64)?) } catch { _ => Vec.new() }
+                if bloodos.viewer.is_picture(raw.view_of()) { shown = en.name.clone() }
+            }
+        }
+        i += 1
+    }
+    if shown.len() > 0 {
+        bloodos.viewer.load(mut v, fs, dir.clone(), shown.clone())
+    }
+    fs.journal_on()
+    let first = true
+    let first = first
+    while true {
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE {
+                let _ = bloodos.realfs.flush(mut fs)
+                return 0
+            }
+            if ev.kind == bloodos.user.KEY {
+                let _ = bloodos.realfs.load_dir(mut fs, dir.clone())
+                let kids: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
+                let h: u64 = 0
+                let used2: u64 = 0
+                let loaded2: u64 = 0
+                while h < kids.len() {
+                    let en = kids[h]
+                    if !en.dir && loaded2 < 64 && used2 + en.size <= 8388608 {
+                        let _ = bloodos.realfs.load_file(mut fs, bloodos.files_app.join(dir.clone(), en.name.clone()))
+                        loaded2 += 1
+                        used2 += en.size
+                    }
+                    h += 1
+                }
+                let now = bloodos.viewer.name(v)
+                // the listing is new: the viewer's list of pictures goes with
+                // it, so a picture saved since the last event can be stepped to
+                bloodos.viewer.load(mut v, fs, dir.clone(), now.clone())
+                let idx: i64 = -1
+                let j: u64 = 0
+                while j < kids.len() {
+                    if kids[j].name == now { idx = j.to_i64() }
+                    j += 1
+                }
+                if idx >= 0 {
+                    if idx > 0 { let _ = bloodos.realfs.load_file(mut fs, bloodos.files_app.join(dir.clone(), kids[idx.to_u64() - 1].name.clone())) }
+                    let _ = bloodos.realfs.load_file(mut fs, bloodos.files_app.join(dir.clone(), now.clone()))
+                    if idx.to_u64() + 1 < kids.len() { let _ = bloodos.realfs.load_file(mut fs, bloodos.files_app.join(dir.clone(), kids[idx.to_u64() + 1].name.clone())) }
+                }
+                let _ = bloodos.viewer.key(mut v, bloodos.mach.ev_key(ev), fs, r)
+            }
+            let _ = bloodos.realfs.flush(mut fs)
+        }
+        cv.reset_clip()
+        cv.fill(r, bloodos.user.WIN_BG)
+        let _ = bloodos.viewer.step(mut v, 131072)
+        bloodos.viewer.draw(mut cv, mut tf, r, v)
+        let base = bloodos.mach.win_buffer(id)
+        if base == 0 { return 2 }
+        bloodos.mach.blit(base, cv.px, W * H)
+        bloodos.mach.win_present(id, 0, 0, W, H)
+        if first { first = false; bloodos.mach.puts("pictures: presented\n") }
+    }
+    0
+}
+
+// What the shared logic in kernel/viewer.blood needs from the cache, call by
+// call, and where umain loads it:
+//   load: fs.read of the picture and fs.head of 16 bytes to see it is one —
+//     the folder is listed and the first picture loaded before the first
+//     event, so load finds both in the cache.
+//   show, reached by Left and Right in key: fs.read of the neighbour — umain
+//     loads the small files of the folder whole, 64 entries and 8 MiB at most,
+//     before every key, and load_dir re-stubs every entry, which unloads the
+//     rest of the cache again.
+//   the neighbour walk itself: fs.list of the folder — load_dir before every
+//     key puts the listing back.
+//   viewer never writes, so the journal stays empty and flush answers "".
+
 pub fn main() -> u8 {
     let h = bloodos.user.Host.new()
     run(mut h, Vec.new())

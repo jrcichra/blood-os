@@ -49,6 +49,7 @@ extern service U {
     fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
     fn u_win_event(wait: u64) -> u64 = "u_win_event";
     fn u_ev_kind() -> u64 = "u_ev_kind";
+    fn u_ev_a() -> i64 = "u_ev_a";
     fn u_ev_b() -> i64 = "u_ev_b";
     fn u_win_timer(ms: u64) -> u64 = "u_win_timer";
     fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
@@ -371,7 +372,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
         if got == 1 {
             let kind = U.u_ev_kind()
             if kind == 8 { let _ = U.sys_exit(0); return 0 }
-            if kind == 1 { key(mut t, U.u_ev_b()); dirty = true }
+            if kind == 1 {
+                // Enter and Backspace carry no character, only their code.
+                let ch = U.u_ev_b()
+                let code = U.u_ev_a()
+                key(mut t, if ch == 0 && (code == 13 || code == 8) { code } else { ch })
+                dirty = true
+            }
         }
         let now = U.sys_time()
         if dirty && now >= last + 25 {

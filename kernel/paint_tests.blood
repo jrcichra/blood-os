@@ -307,3 +307,55 @@ test "undo stops recording with a message when the heap is too small" {
     assert up(mut q)
     assert q.undo.len() == 1
 }
+
+/// True when `sub` stands inside `s`, by hand: the app's own namespace is
+/// the test's, so the message field is read here.
+priv fn saw(s: str, sub: str) -> bool {
+    if sub.len() > s.len() { return false }
+    let i: u64 = 0
+    while i + sub.len() <= s.len() {
+        let same = true
+        let k: u64 = 0
+        while k < sub.len() {
+            if s.byte(i + k) != sub.byte(k) { same = false; break }
+            k += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+test "fuzz over a cache of stubs: 2000 rounds leave no not loaded in sight" {
+    let f = bloodos.fs.Fs.new()
+    f.stub("/demo", true, 0)
+    f.stub("/demo/a.png", false, 5428)
+    f.stub("/demo/n.txt", false, 12)
+    // The one path the program was given: main.blood loads it before the
+    // first event, whole.
+    f.put_text("/demo/n.txt", "aGVsbG8gd29ybGQ=")
+    let p = Paint.new()
+    let r = seed(4242)
+    let rounds: u64 = 0
+    let held = false
+    while rounds < 2000 {
+        rounds += 1
+        let b = wb()
+        let pick = rnd(mut r) % 10
+        if pick == 0 {
+            held = click(mut p, b, (rnd(mut r) % 1200).to_i64() - 300, (rnd(mut r) % 700).to_i64() - 200)
+        } else if pick <= 4 && held {
+            move_to(mut p, b, (rnd(mut r) % 1200).to_i64() - 300, (rnd(mut r) % 700).to_i64() - 200)
+        } else if pick == 5 {
+            held = false
+            up(mut p)
+        } else if pick <= 8 {
+            key(mut p, rnd_key(mut r), mut f)
+        } else {
+            held = false
+            up(mut p)
+            click(mut p, b, (rnd(mut r) % 1200).to_i64() - 300, (rnd(mut r) % 700).to_i64() - 200)
+        }
+        assert !saw(p.msg, "not loaded")
+    }
+}

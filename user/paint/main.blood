@@ -43,6 +43,71 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     if bloodos.paint.take_saved(mut p) { bloodos.user.sync_fs(mut h, fs) }
 }
 
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Paint", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(50)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let p = bloodos.paint.Paint.new()
+    let p = p
+    bloodos.paint.set_room(mut p, bloodos.mach.mem_free())
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let b = bloodos.paint.body(r)
+    // The cache of the machine's tree. The one path of this window (argv) is
+    // loaded before any event, so an open in the window finds it in the
+    // cache; the journal is played back after every event, so a save rides to
+    // the machine at once.
+    let fs = bloodos.fs.Fs.new()
+    let path = bloodos.mach.arg_str(argv, 1)
+    if path is .Some(pt) {
+        let _ = bloodos.realfs.load_file(mut fs, pt.clone())
+    }
+    fs.journal_on()
+    let first = true
+    let first = first
+    while true {
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE {
+                let _ = bloodos.realfs.flush(mut fs)
+                return 0
+            }
+            if ev.kind == bloodos.user.KEY {
+                let _ = bloodos.paint.key(mut p, bloodos.mach.ev_key(ev), mut fs)
+            }
+            if ev.kind == bloodos.user.PRESS {
+                let _ = bloodos.paint.click(mut p, b, ev.a, ev.b)
+            }
+            let _ = bloodos.realfs.flush(mut fs)
+        }
+        cv.reset_clip()
+        cv.fill(r, bloodos.user.WIN_BG)
+        bloodos.paint.draw(mut cv, mut tf, b, p)
+        let base = bloodos.mach.win_buffer(id)
+        if base == 0 { return 2 }
+        bloodos.mach.blit(base, cv.px, W * H)
+        bloodos.mach.win_present(id, 0, 0, W, H)
+        if first { first = false; bloodos.mach.puts("paint: presented\n") }
+    }
+    0
+}
+
+// What the shared logic in kernel/paint.blood needs from the cache, call by
+// call, and where umain loads it:
+//   resolve_name: fs.read and fs.is_dir of the typed name under /demo and
+//     under / — umain loads the one path of the window (argv) before any
+//     event, so an open of that name reads from the cache; a name naming
+//     anything else answers "cannot open: not loaded" and the status line says.
+//   open_named: fs.read of the path — the one path, loaded before any event.
+//   save_named: fs.write — the journal; flush plays it to the machine after
+//     every event and once more before the window closes.
+//   key and click touch the tree nowhere else, so no event needs more than
+//     the one path already loaded.
+
 pub fn main() -> u8 {
     let h = bloodos.user.Host.new()
     run(mut h, Vec.new())

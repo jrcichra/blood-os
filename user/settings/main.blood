@@ -4,7 +4,7 @@ namespace usersettings
 // — the one file the kernel's window rides too — over the library's window,
 // loaded from and saved into the program's files.
 pub const W: u64 = 420
-pub const H: u64 = 260
+pub const H: u64 = 300
 
 pub fn frame(mut h: bloodos.user.Host, s: bloodos.settings.Settings, win: bloodos.wm.Window) {
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
@@ -43,6 +43,61 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
         t += 1
         if h.exited { break }
     }
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("Settings", W, H)
+    if id == 0 { return 1 }
+    bloodos.mach.win_timer(50)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let s = bloodos.settings.Settings.from_text(bloodos.mach.settings_get(4096))
+    let s = s
+    let win = bloodos.wm.Window { id: id, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let b = bloodos.user.body_rect(win)
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let first = true
+    let first = first
+    while true {
+        let drew = first
+        let drew = drew
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.PRESS {
+                if bloodos.settings.click(b, s, ev.a, ev.b) is .Some(n) {
+                    s = n
+                    let _ = bloodos.mach.settings_put(bloodos.settings.Settings.to_text(s))
+                }
+            }
+            if ev.kind == bloodos.user.CLOSE { return 0 }
+            drew = true
+        }
+        if drew {
+            cv.reset_clip()
+            cv.fill(r, bloodos.user.WIN_BG)
+            bloodos.settings.draw(mut cv, mut tf, b, s)
+            let base = bloodos.mach.win_buffer(id)
+            if base == 0 { return 2 }
+            let y = 0i64
+            while y < H.to_i64() {
+                let x = 0i64
+                while x < W.to_i64() {
+                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
+                    x += 1
+                }
+                y += 1
+            }
+            bloodos.mach.win_present(id, 0, 0, W, H)
+            if first {
+                first = false
+                bloodos.mach.puts("settings: presented\n")
+            }
+        }
+    }
+    0
 }
 
 pub fn main() -> u8 {

@@ -147,7 +147,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             while k < bloodos.proc.count(sys.procs) {
                 let p = bloodos.proc.get(sys.procs, k)
                 let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
-                let line = "pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap\n"
+                let line = "pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap  ${p.frames.len()} frames\n"
                 let j: u64 = 0
                 while j < line.len() { lines.push(line.byte(j)); j += 1 }
                 k += 1
@@ -226,6 +226,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
             let got = match bloodos.settings.Settings.parse_checked(text) { .Some(s) => s, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return } }
             sys.settings = got
+            // the settings file lives in the tree: a shutdown must save it
+            sys.dirty = true
             let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
             bloodos.hw.Hw.sys_ret(0)
         },

@@ -1,0 +1,168 @@
+namespace userdoors
+
+// The file doors of the library (TASK29), one line per wrapper, read by the
+// machine check in test/proc.py. Every path lives under /tmp, where a program
+// the shell starts may write; the run leaves nothing behind, so the machine's
+// tree stays as the boot made it.
+
+const BASE: str = "/tmp/doors"
+const BIG: u64 = 1048576                     // 1 MiB, the largest file the fs takes
+
+fn say(line: str) -> () needs { bloodos.mach.M } {
+    bloodos.mach.puts("${line}\n")
+}
+
+fn num(v: u64) -> str {
+    if v >= bloodos.mach.ERR { return "err" }
+    "${v}"
+}
+
+fn size_of(st: u64) -> str {
+    if st >= bloodos.mach.ERR { return "err" }
+    "${st & 0x0000_FFFF_FFFF_FFFF}"
+}
+
+fn is_dir(st: u64) -> str {
+    if st >= bloodos.mach.ERR { return "err" }
+    if st >= 0x8000_0000_0000_0000 { "1" } else { "0" }
+}
+
+/// Writes `text` to `path` whole: open for writing (1 truncates or makes),
+/// hand the bytes over in pieces, close. The count that went, or an error.
+fn put_file(path: str, text: str) -> u64 needs { bloodos.mach.M } {
+    let h = bloodos.mach.open_w(path, 1)
+    if h >= bloodos.mach.ERR { return h }
+    let w = bloodos.mach.write_all(h, std.bytes.of_str(text))
+    let _ = bloodos.mach.close_handle(h)
+    w
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    // 1. mkdir, on a clean start: whatever an earlier run left goes first.
+    let _ = bloodos.mach.remove(BASE)
+    let mk = bloodos.mach.mkdir(BASE)
+    say("doors: mkdir ${num(mk)}")
+    if mk >= bloodos.mach.ERR {
+        say("doors: done")
+        return 1
+    }
+
+    // 2. stat says the folder is a folder.
+    let st = bloodos.mach.stat(BASE)
+    say("doors: stat-dir ${is_dir(st)}")
+
+    // 3. open for writing, write, close: ten bytes into a file that was not there.
+    let f = "${BASE}/f.txt"
+    let w = put_file(f, "0123456789")
+    say("doors: write ${num(w)}")
+
+    // 4. stat says the file is ten bytes and not a folder.
+    let st = bloodos.mach.stat(f)
+    let sfile = size_of(st)
+    say("doors: stat-file ${sfile}")
+
+    // 5. truncate through an append handle: ten bytes cut to four.
+    let th = bloodos.mach.open_w(f, 3)
+    let tr = if th >= bloodos.mach.ERR { th } else { bloodos.mach.truncate(th, 4) }
+    if th < bloodos.mach.ERR { let _ = bloodos.mach.close_handle(th) }
+    say("doors: truncate ${num(tr)}")
+    let st = bloodos.mach.stat(f)
+    let strunc = size_of(st)
+    say("doors: stat-trunc ${strunc}")
+
+    // 6. remove takes the file away, and stat of the gone file is an error.
+    let rm = bloodos.mach.remove(f)
+    say("doors: remove ${num(rm)}")
+    let st = bloodos.mach.stat(f)
+    let noent = if st >= bloodos.mach.ERR { "yes" } else { "no" }
+    say("doors: err-noent ${noent}")
+
+    // 7. rename moves a file: the old path is gone, the new one is there.
+    let r1 = "${BASE}/r1.txt"
+    let r2 = "${BASE}/r2.txt"
+    let _ = put_file(r1, "x")
+    let rn = bloodos.mach.rename(r1, r2)
+    say("doors: rename ${num(rn)}")
+    let st = bloodos.mach.stat(r2)
+    let ren = size_of(st)
+    say("doors: stat-renamed ${ren}")
+
+    // 8. the list by handle shows the three files of a folder.
+    let ld = "${BASE}/ld"
+    let _ = bloodos.mach.mkdir(ld)
+    let _ = put_file("${ld}/a.txt", "a")
+    let _ = put_file("${ld}/b.txt", "b")
+    let _ = put_file("${ld}/c.txt", "c")
+    let names = bloodos.mach.list_dir(ld)
+    let nl = num(names.len())
+    say("doors: list ${nl}")
+
+    // 9. a 1 MiB file comes whole through the pieces of 64 KiB. The bytes are
+    // printable ASCII: the fs keeps text, and a write of bytes outside UTF-8
+    // would not survive the way round (the picture programs ride fsbin).
+    let big: Vec<u8> = Vec.with_capacity(BIG)
+    let i: u64 = 0
+    while i < BIG {
+        big.push(((i % 95) + 32).to_u8())
+        i += 1
+    }
+    let bp = "${BASE}/big.bin"
+    let bh = bloodos.mach.open_w(bp, 1)
+    let wr = if bh >= bloodos.mach.ERR { bh } else { bloodos.mach.write_all(bh, big) }
+    if bh < bloodos.mach.ERR { let _ = bloodos.mach.close_handle(bh) }
+    let back = bloodos.mach.read_file(bp, BIG)
+    let stb = bloodos.mach.stat(bp)
+    let sbig = size_of(stb)
+    say("doors: stat-big ${sbig}")
+    match back {
+        .Some(v) => {
+            let rl = num(v.len())
+            say("doors: read ${rl} wrote ${num(wr)}")
+        },
+        .None => say("doors: read none"),
+    }
+
+    // 10. mkdir of a folder that is there is an error above the line.
+    let e2 = bloodos.mach.mkdir(BASE)
+    let ex = if e2 >= bloodos.mach.ERR { "yes" } else { "no" }
+    say("doors: err-exists ${ex}")
+
+    // 11. leave nothing behind.
+    let _ = bloodos.mach.remove("${ld}/a.txt")
+    let _ = bloodos.mach.remove("${ld}/b.txt")
+    let _ = bloodos.mach.remove("${ld}/c.txt")
+    let _ = bloodos.mach.remove(ld)
+    let _ = bloodos.mach.remove(bp)
+    let _ = bloodos.mach.remove(r2)
+    let _ = bloodos.mach.remove(BASE)
+
+    // 12. realfs on the machine: a folder loaded into a cache, a change made on
+    // the cache, the journal played to the machine, and the change gone again.
+    let cf = bloodos.fs.Fs.new()
+    let l1 = bloodos.realfs.load_dir(mut cf, "/tmp")
+    let l1s = if l1 == "" { "ok" } else { l1 }
+    say("doors: realfs load ${l1s}")
+    bloodos.fs.Fs.journal_on(mut cf)
+    let ok1 = try { cf.mkdir("/tmp/realfs_t")?; true } catch { _ => false }
+    let ok2 = try { cf.write("/tmp/realfs_t/n.txt", "realfs")?; true } catch { _ => false }
+    let fl1 = bloodos.realfs.flush(mut cf)
+    let f1 = if fl1 == "" { "ok" } else { fl1 }
+    let o1 = if ok1 { "y" } else { "n" }
+    let o2 = if ok2 { "y" } else { "n" }
+    say("doors: realfs flush1 ${f1} ok1 ${o1} ok2 ${o2}")
+    let stn = bloodos.mach.stat("/tmp/realfs_t/n.txt")
+    say("doors: realfs file ${size_of(stn)}")
+    let ok3 = try { cf.remove("/tmp/realfs_t/n.txt")?; true } catch { _ => false }
+    let ok4 = try { cf.remove("/tmp/realfs_t")?; true } catch { _ => false }
+    let fl2 = bloodos.realfs.flush(mut cf)
+    let f2 = if fl2 == "" { "ok" } else { fl2 }
+    let o3 = if ok3 { "y" } else { "n" }
+    let o4 = if ok4 { "y" } else { "n" }
+    say("doors: realfs flush2 ${f2} ok3 ${o3} ok4 ${o4}")
+    let stg = bloodos.mach.stat("/tmp/realfs_t")
+    let gg = if stg >= bloodos.mach.ERR { "yes" } else { "no" }
+    say("doors: realfs gone ${gg}")
+    say("doors: done")
+    0
+}

@@ -1,0 +1,117 @@
+/// Tests for the Files app: the shared logic driven over a cache of stubs,
+/// the way user/files drives it. Pure logic: no hardware, no services.
+namespace bloodos.files_app
+
+/// A cache of the machine's tree as stubs: names, kinds and sizes known,
+/// content not loaded, and two files the cache holds whole so the app has
+/// content to work on.
+priv fn cache() -> bloodos.fs.Fs {
+    let f = bloodos.fs.Fs.new()
+    f.stub("/", true, 0)
+    f.stub("/a", true, 0)
+    f.stub("/a/b.txt", false, 12)
+    f.stub("/a/c.bin", false, 4096)
+    f.stub("/d", true, 0)
+    f.stub("/d/e.txt", false, 8)
+    f.stub("/t.txt", false, 5)
+    f.put_text("/t.txt", "hello")
+    f.put_text("/a/b.txt", "line one\nline two\n")
+    f
+}
+
+/// Printable filler of `n` bytes, so a head or a file has bytes at all.
+priv fn filler(n: u64) -> str {
+    let s = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(s.byte(i % 36))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// True when `sub` stands inside `s`, by hand.
+priv fn saw(s: str, sub: str) -> bool {
+    if sub.len() > s.len() { return false }
+    let i: u64 = 0
+    while i + sub.len() <= s.len() {
+        let same = true
+        let k: u64 = 0
+        while k < sub.len() {
+            if s.byte(i + k) != sub.byte(k) { same = false; break }
+            k += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn seed(s: u64) -> u64 { s | 1 }
+
+priv fn rnd(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}
+
+priv fn k_at(r: u64) -> bloodos.keyboard.Key {
+    let v = r % 16
+    if v < 7 { bloodos.keyboard.Key.Char((32 + r % 95).to_u8()) }
+    else if v == 7 { bloodos.keyboard.Key.Enter }
+    else if v == 8 { bloodos.keyboard.Key.Backspace }
+    else if v == 9 { bloodos.keyboard.Key.Escape }
+    else if v == 10 { bloodos.keyboard.Key.Up }
+    else if v == 11 { bloodos.keyboard.Key.Down }
+    else if v == 12 { bloodos.keyboard.Key.Left }
+    else if v == 13 { bloodos.keyboard.Key.Right }
+    else if v == 14 { bloodos.keyboard.Key.Delete }
+    else { bloodos.keyboard.Key.Tab }
+}
+
+priv fn wb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 320 } }
+
+/// What main.blood loads before an event: the folder shown, a head of every
+/// file in it, so the kinds stand without reading.
+priv fn heads_of(mut f: bloodos.fs.Fs, dir: str) {
+    let kids: Vec<bloodos.fs.Entry> = try { f.list(dir)? } catch { _ => Vec.new() }
+    let i: u64 = 0
+    while i < kids.len() {
+        let en = kids[i]
+        if !en.dir && f.is_stub(join(dir, en.name)) { f.put_head(join(dir, en.name), filler(64)) }
+        i += 1
+    }
+}
+
+/// What main.blood loads before a job: the chosen entry's bytes when it is a
+/// file, and the listing below it when it is a folder (the listing stands on
+/// stubs already, so only the file needs bytes).
+priv fn load_chosen(mut f: bloodos.fs.Fs, fi: Files) {
+    let kids: Vec<bloodos.fs.Entry> = try { f.list(fi.dir)? } catch { _ => Vec.new() }
+    if fi.sel >= kids.len() { return }
+    let en = kids[fi.sel]
+    if !en.dir { f.put_text(join(fi.dir, en.name), filler(128)) }
+}
+
+test "2000 random keys and clicks over a cache of stubs leave no not loaded" {
+    let f = cache()
+    let fi = Files { dir: "/" }
+    let r = seed(31337)
+    let rounds: u64 = 0
+    while rounds < 2000 {
+        rounds += 1
+        heads_of(mut f, fi.dir.clone())
+        if fi.mode >= 2 && fi.mode <= 4 { load_chosen(mut f, fi) }
+        let _ = files_key(mut fi, mut f, k_at(rnd(mut r)))
+        if rnd(mut r) % 5 == 3 {
+            let _ = files_click(mut fi, mut f, wb(), (rnd(mut r) % 800).to_i64(), (rnd(mut r) % 400).to_i64(), rounds)
+        }
+        assert !saw(fi.msg, "not loaded")
+    }
+    // The tree still stands: a stub cache that traps or lies is a failed test
+    // already, and the listing of the root is still a listing.
+    let kids: Vec<bloodos.fs.Entry> = try { f.list("/")? } catch { _ => Vec.new() }
+    assert kids.len() > 0
+}

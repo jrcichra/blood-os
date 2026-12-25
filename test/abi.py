@@ -38,7 +38,10 @@ for path in glob.glob("user/**/*.blood", recursive=True):
 # reason, and the day a line or a u_call appears for one, the entry is stale
 # and fails. This is the gap step 4's numbers must not widen.
 ledger = {}
+# 13 to 17 left the ledger: the shim speaks them by its own lines now
 for n in range(11, 19):
+    if n in (13, 14, 15, 16, 17):
+        continue
     ledger[n] = "file and folder ops handsys answers; programs reach them by u_call"
 for n in range(20, 26):
     ledger[n] = "name sockets, the browser's world; no program line yet"

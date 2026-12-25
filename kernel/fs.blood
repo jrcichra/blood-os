@@ -2,14 +2,71 @@
 namespace bloodos.fs
 
 @derive(Eq, Show)
-pub enum FsError { NotFound, Exists, NotDir, IsDir, NotEmpty, BadName, TooBig }
+pub enum FsError { NotFound, Exists, NotDir, IsDir, NotEmpty, BadName, TooBig, NotLoaded }
 
 pub struct Entry { name: str, dir: bool, size: u64 }
 
 /// One node: a directory or a file with its text. The path is the key.
-struct Node { path: str, dir: bool = false, text: str = "" }
+struct Node { path: str, dir: bool = false, text: str = "", stub: bool = false, size: u64 = 0 }
 
-pub struct Fs { nodes: Vec<Node>, test_fail_after: u64 }
+pub struct Fs { nodes: Vec<Node>, test_fail_after: u64, journ: bool = false, log: Vec<Op> = [] }
+
+/// One change the journal recorded, for realfs to play to the machine in order.
+pub enum Op { Write(str), Mkdir(str), Remove(str), Rename(str, str), Truncate(str, u64) }
+
+/// Turns the journal on: from now on every change that succeeds stands in the
+/// log. Off by default, so the kernel's own tree never journals.
+pub fn Fs.journal_on(mut f: Fs) { f.journ = true }
+
+/// The logged changes in order, and empties the log.
+pub fn Fs.take_log(mut f: Fs) -> Vec<Op> {
+    let l = f.log.clone()
+    f.log = Vec.new()
+    l
+}
+
+/// True when the node at `path` is a stub: name, kind and size known, content not loaded.
+pub fn Fs.is_stub(f: Fs, path: str) -> bool {
+    index_of(f, path) is .Some(i) && f.nodes[i].stub
+}
+
+/// Puts a stub at `path` (name, kind and size known, content not loaded),
+/// replacing whatever stood there.
+pub fn Fs.stub(mut f: Fs, path: str, dir: bool, size: u64) {
+    if index_of(f, path) is .Some(i) {
+        f.nodes[i].stub = true
+        f.nodes[i].dir = dir
+        f.nodes[i].size = size
+        return
+    }
+    f.nodes.push(Node { path: path.clone(), dir: dir, size: size, stub: true })
+}
+
+/// Puts loaded text at `path`, replacing a stub or a file.
+pub fn Fs.put_text(mut f: Fs, path: str, text: str) {
+    if index_of(f, path) is .Some(i) {
+        f.nodes[i].text = text.clone()
+        f.nodes[i].stub = false
+        return
+    }
+    f.nodes.push(Node { path: path.clone(), text: text.clone() })
+}
+
+/// Puts the head bytes at a stub: the node stays a stub — name, kind and size
+/// stand, the whole content is still not loaded — so read still answers
+/// .NotLoaded and the size stays the machine's, while head answers the bytes.
+pub fn Fs.put_head(mut f: Fs, path: str, text: str) {
+    if index_of(f, path) is .Some(i) {
+        if f.nodes[i].stub { f.nodes[i].text = text.clone() }
+        return
+    }
+    f.nodes.push(Node { path: path.clone(), text: text.clone(), stub: true, size: text.len() })
+}
+
+/// Drops the node at `path` from the cache: a machine entry that is gone.
+pub fn Fs.drop_path(mut f: Fs, path: str) {
+    if index_of(f, path) is .Some(i) { let _ = f.nodes.try_remove(i) }
+}
 
 /// For tests only: makes the `n`-th write from now on fail with TooBig, the
 /// way a full disk would, so a copy that stops half way can be checked for
@@ -115,7 +172,7 @@ fn find_or_fail(f: Fs, path: str) -> u64 fails { FsError } {
 }
 
 /// The size of a node: its text length for files, 0 for directories.
-fn size_of(n: Node) -> u64 { if n.dir { 0 } else { n.text.len() } }
+fn size_of(n: Node) -> u64 { if n.dir { 0 } else if n.stub { n.size } else { n.text.len() } }
 
 /// Creates the file at `path` with `text`, replacing any file already there. The parent
 /// directory must exist. Fails TooBig above MAX_FILE bytes.
@@ -130,12 +187,15 @@ pub fn Fs.write(mut f: Fs, path: str, text: str) fails { FsError } {
     if index_of(f, path) is .Some(i) {
         if f.nodes[i].dir { fail .IsDir }
         f.nodes[i].text = text.clone()
+        f.nodes[i].stub = false                     // the bytes are here now: no stub
+        if f.journ { f.log.push(.Write(path.clone())) }
         return
     }
     let parent = parent_of(path)
     let pi = find_or_fail(f, parent)?
     if !f.nodes[pi].dir { fail .NotDir }
     f.nodes.push(Node { path: path.clone(), text: text.clone() })
+    if f.journ { f.log.push(.Write(path.clone())) }
 }
 
 /// The first bytes of the file at `path`, at most `limit` of them, ending on a
@@ -145,6 +205,9 @@ pub fn Fs.head(f: Fs, path: str, limit: u64) -> str fails { FsError } {
     check_name(path)?
     let i = find_or_fail(f, path)?
     if f.nodes[i].dir { fail .IsDir }
+    // A stub answers its head bytes when a load_head put them there; with no
+    // head loaded it answers .NotLoaded, and read always does on a stub.
+    if f.nodes[i].stub && f.nodes[i].text.len() == 0 { fail .NotLoaded }
     let s = f.nodes[i].text
     if s.len() <= limit { return s.clone() }
     s[0..s.floor_char_boundary(limit)].clone()
@@ -155,6 +218,7 @@ pub fn Fs.read(f: Fs, path: str) -> str fails { FsError } {
     check_name(path)?
     let i = find_or_fail(f, path)?
     if f.nodes[i].dir { fail .IsDir }
+    if f.nodes[i].stub { fail .NotLoaded }
     f.nodes[i].text.clone()
 }
 
@@ -166,6 +230,7 @@ pub fn Fs.mkdir(mut f: Fs, path: str) fails { FsError } {
     let pi = find_or_fail(f, parent)?
     if !f.nodes[pi].dir { fail .NotDir }
     f.nodes.push(Node { path: path.clone(), dir: true })
+    if f.journ { f.log.push(.Mkdir(path.clone())) }
 }
 
 /// Removes the file at `path`, or a directory with no children. The root cannot be removed.
@@ -178,6 +243,7 @@ pub fn Fs.remove(mut f: Fs, path: str) fails { FsError } {
             if child_of(path, n.path) { fail .NotEmpty }
         }
     }
+    if f.journ { f.log.push(.Remove(path.clone())) }
     let _ = f.nodes.try_remove(i)
 }
 
@@ -231,12 +297,15 @@ pub fn Fs.truncate(mut f: Fs, path: str, size: u64) fails { FsError } {
     let old = f.nodes[i].text.len()
     if size <= old {
         f.nodes[i].text = f.nodes[i].text[0..f.nodes[i].text.floor_char_boundary(size)].clone()
+        if f.journ { f.log.push(.Truncate(path.clone(), size)) }
         return
     }
     let b = std.bytes.Bytes.new()
     b.push_str(f.nodes[i].text)
     while b.len() < size { b.push_byte(0) }
     f.nodes[i].text = b.to_str() ?? ""
+    f.nodes[i].stub = false                         // the bytes are here now: no stub
+    if f.journ { f.log.push(.Truncate(path.clone(), size)) }
 }
 
 /// Moves the node at `from` to `to`. The target must be free and its parent must
@@ -265,4 +334,5 @@ pub fn Fs.rename(mut f: Fs, from: str, to: str) fails { FsError } {
         }
     }
     f.nodes[i].path = to.clone()
+    if f.journ { f.log.push(.Rename(from.clone(), to.clone())) }
 }

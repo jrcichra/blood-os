@@ -1,0 +1,235 @@
+namespace bloodos.realfs
+
+// The machine side of a program's file cache (TASK29 B). The cache in
+// bloodos.fs.Fs is filled from the machine before an event (load_dir,
+// load_head, load_file), the shared logic runs on it with the journal on, and
+// flush plays the journal to the machine after it. Only this file knows the
+// machine; the logic in kernel/*_app.blood stays one effect-free piece.
+
+/// The largest file the file system takes: a load stops here, as the cache does.
+const MAX_FILE: u64 = 1048576
+
+/// Joins a folder and a name: "/" with "x" is "/x", not "//x".
+fn join(dir: str, name: str) -> str {
+    if dir == "/" { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+/// The folder of a path: everything before its last "/".
+fn folder_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    "/"
+}
+
+/// The machine's answer as text, for the app's status line.
+fn why(e: u64) -> str {
+    if e == bloodos.abi.ENOENT { return "no such file or folder" }
+    if e == bloodos.abi.EACCES { return "not allowed here" }
+    if e == bloodos.abi.ENOSPC { return "no room left" }
+    if e == bloodos.abi.ETOOBIG { return "too big" }
+    if e == bloodos.abi.EBADNAME { return "the name will not do" }
+    if e == bloodos.abi.EBADTEXT { return "text that is not UTF-8" }
+    if e == bloodos.abi.ENOMEM { return "out of memory" }
+    if e == bloodos.abi.ENOSLOT { return "too many open at once" }
+    "the machine said no"
+}
+
+/// One field of a list line: the bytes between the tabs.
+fn field(line: str, which: u64) -> str {
+    let n = line.len()
+    let k: u64 = 0
+    let seen: u64 = 0
+    let start: u64 = 0
+    while k < n {
+        if line.byte(k) == 9 {
+            if seen == which { return line[start..k].clone() }
+            seen += 1
+            start = k + 1
+        }
+        k += 1
+    }
+    if seen == which { return line[start..n].clone() }
+    ""
+}
+
+/// A run of digits as a number, 0 when there is none.
+fn num_of(s: str) -> u64 {
+    let n = s.len()
+    let k: u64 = 0
+    let v: u64 = 0
+    while k < n {
+        let b = s.byte(k)
+        if b < 48 { break }
+        if b > 57 { break }
+        v = v * 10 + (b - 48).to_u64()
+        k += 1
+    }
+    v
+}
+
+/// The first `k` bytes of `data` as their own vector.
+fn prefix(data: Vec<u8>, k: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < k {
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+/// Bytes as text, backing off to the last character boundary when a head cut
+/// a character in two: the cache keeps text, so the bytes must be text.
+fn decode(data: Vec<u8>) -> str {
+    let n = data.len()
+    let k: u64 = n
+    let tries: u64 = 0
+    while tries < 4 {
+        let s = std.text.from_utf8_slice(prefix(data, k)) ?? ""
+        if s.len() == k { return s }
+        if k == 0 { return "" }
+        k -= 1
+        tries += 1
+    }
+    std.text.from_utf8_slice(prefix(data, k)) ?? ""
+}
+
+/// Fills the cache from one folder of the machine: a stub for every entry the
+/// machine lists, and the entries the machine no longer has leave the cache.
+/// "" when it went, the error's text when it did not.
+pub fn load_dir(mut fs: bloodos.fs.Fs, dir: str) -> str needs { bloodos.mach.M } {
+    let ls = bloodos.mach.list_raw(dir)
+    if ls.err >= bloodos.mach.ERR { return why(ls.err) }
+    fs.stub(dir, true, 0)
+    let k: u64 = 0
+    while k < ls.lines.len() {
+        let name = field(ls.lines[k], 0)
+        if name != "" {
+            let p = join(dir, name)
+            let isdir = field(ls.lines[k], 1) == "1"
+            let size = num_of(field(ls.lines[k], 2))
+            // a node the cache already holds whole keeps its bytes; a stub takes
+            // the machine's kind and size, and its head bytes, if any, stay
+            if !fs.exists(p) || fs.is_stub(p) { fs.stub(p, isdir, size) }
+        }
+        k += 1
+    }
+    // the entries that are gone leave the cache
+    let kids: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
+    let j: u64 = 0
+    while j < kids.len() {
+        let kid = kids[j]
+        let gone = true
+        let m: u64 = 0
+        while m < ls.lines.len() {
+            if field(ls.lines[m], 0) == kid.name { gone = false }
+            m += 1
+        }
+        if gone { fs.drop_path(join(dir, kid.name)) }
+        j += 1
+    }
+    ""
+}
+
+/// Puts the first `n` bytes of one file of the machine into the cache, for the
+/// kinds and the magic bytes: "" when it went, the error's text when not. A
+/// file the cache already holds, whole or in head, is left alone.
+pub fn load_head(mut fs: bloodos.fs.Fs, path: str, n: u64) -> str needs { bloodos.mach.M } {
+    let got: Result<str, bloodos.fs.FsError> = try { .Ok(fs.head(path, n)?) } catch { e => .Err(e) }
+    if got.is_ok() { return "" }
+    let g = bloodos.mach.read_got(path, n)
+    if g.err >= bloodos.mach.ERR { return why(g.err) }
+    let s = decode(g.data)
+    fs.put_head(path, s)
+    ""
+}
+
+/// Puts the whole file into the cache, a megabyte at most: "" when it went,
+/// the error's text when not.
+pub fn load_file(mut fs: bloodos.fs.Fs, path: str) -> str needs { bloodos.mach.M } {
+    let g = bloodos.mach.read_got(path, MAX_FILE)
+    if g.err >= bloodos.mach.ERR { return why(g.err) }
+    let s = decode(g.data)
+    // a file cut short here would be saved short: refuse it, keep the machine's
+    if s.len() != g.data.len() { return "text that is not UTF-8" }
+    fs.put_text(path, s)
+    ""
+}
+
+/// One change of the journal to the machine: "" when it went, the error's text
+/// when not. A write hands the cache's own bytes over whole; a truncate plays
+/// through an append handle, so the file keeps its place but not its length.
+fn play(mut fs: bloodos.fs.Fs, op: bloodos.fs.Op) -> str needs { bloodos.mach.M } {
+    match op {
+        .Write(path) => {
+            let got: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(path)?) } catch { e => .Err(e) }
+            match got {
+                .Err(_) => return "the file is not loaded",
+                .Ok(text) => {
+                    let h = bloodos.mach.open_w(path, 1)
+                    if h >= bloodos.mach.ERR { return why(h) }
+                    let w = bloodos.mach.write_all(h, std.bytes.of_str(text))
+                    let _ = bloodos.mach.close_handle(h)
+                    if w >= bloodos.mach.ERR { return why(w) }
+                    if w != text.len() { return "only part of the file went" }
+                    return ""
+                },
+            }
+        },
+        .Mkdir(path) => {
+            let r = bloodos.mach.mkdir(path)
+            if r >= bloodos.mach.ERR { return why(r) }
+            ""
+        },
+        .Remove(path) => {
+            let r = bloodos.mach.remove(path)
+            if r >= bloodos.mach.ERR { return why(r) }
+            ""
+        },
+        .Rename(from, to) => {
+            let r = bloodos.mach.rename(from, to)
+            if r >= bloodos.mach.ERR { return why(r) }
+            ""
+        },
+        .Truncate(path, size) => {
+            let h = bloodos.mach.open_w(path, 3)
+            if h >= bloodos.mach.ERR { return why(h) }
+            let r = bloodos.mach.truncate(h, size)
+            let _ = bloodos.mach.close_handle(h)
+            if r >= bloodos.mach.ERR { return why(r) }
+            ""
+        },
+    }
+}
+
+/// Plays the journal to the machine in order and empties it. At the first
+/// error it stops, drops the rest, loads the folder of the failed change again
+/// so the cache tells the truth, and gives the error's text back: the app puts
+/// it in its status line. "" when the whole journal went.
+pub fn flush(mut fs: bloodos.fs.Fs) -> str needs { bloodos.mach.M } {
+    let ops = fs.take_log()
+    let k: u64 = 0
+    while k < ops.len() {
+        let err = play(mut fs, ops[k])
+        if err != "" {
+            let fold = match ops[k] {
+                .Write(p) => folder_of(p),
+                .Mkdir(p) => folder_of(p),
+                .Remove(p) => folder_of(p),
+                .Rename(a, _) => folder_of(a),
+                .Truncate(p, _) => folder_of(p),
+            }
+            let _ = load_dir(mut fs, fold)
+            return err
+        }
+        k += 1
+    }
+    ""
+}

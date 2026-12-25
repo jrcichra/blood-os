@@ -287,3 +287,69 @@ test "a picture the machine cannot hold is refused with a message" {
     assert busy(w)
     assert msg(w) == ""
 }
+
+/// The base64 of a small PNG, the first sixteen characters: enough for the
+/// viewer's head probe, which reads sixteen.
+const STUB_PNG_B64: str = "iVBORw0KGgoAAAAN"
+
+/// True when `sub` stands inside `s`, by hand: the app's own namespace is
+/// the test's, so the message field is read here.
+priv fn saw(s: str, sub: str) -> bool {
+    if sub.len() > s.len() { return false }
+    let i: u64 = 0
+    while i + sub.len() <= s.len() {
+        let same = true
+        let k: u64 = 0
+        while k < sub.len() {
+            if s.byte(i + k) != sub.byte(k) { same = false; break }
+            k += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+test "fuzz over a cache of stubs: 2000 rounds leave no not loaded in sight" {
+    let f = bloodos.fs.Fs.new()
+    f.stub("/demo", true, 0)
+    f.stub("/demo/one.png", false, 5428)
+    f.stub("/demo/two.png", false, 5428)
+    f.stub("/demo/n.txt", false, 12)
+    // The heads of sixteen, as load_head would leave them: enough for the
+    // viewer's probe to say one.png and two.png are pictures.
+    f.put_head("/demo/one.png", STUB_PNG_B64)
+    f.put_head("/demo/two.png", STUB_PNG_B64)
+    let c = bloodos.gfx.Canvas.new(500, 400)
+    let v = Viewer.new()
+    let r = seed(24680)
+    let rounds: u64 = 0
+    while rounds < 2000 {
+        rounds += 1
+        // What main.blood loads before the event: the folder listed again,
+        // and every file of it put whole, which unloads nothing the viewer
+        // needs and leaves the stubs' reads behind it.
+        let kids: Vec<bloodos.fs.Entry> = try { f.list("/demo")? } catch { _ => Vec.new() }
+        let i: u64 = 0
+        while i < kids.len() {
+            let en = kids[i]
+            if !en.dir && f.is_stub(bloodos.files_app.join("/demo", en.name)) {
+                f.put_text(bloodos.files_app.join("/demo", en.name), STUB_PNG_B64)
+            }
+            i += 1
+        }
+        let pick = rnd(mut r) % 10
+        if pick == 0 {
+            let n = if rnd(mut r) % 2 == 0 { "one.png" } else { "zzz.png" }
+            load(mut v, f, "/demo", n)
+        } else if pick <= 4 {
+            key(mut v, rnd_key(mut r), f, pick_rect(mut r))
+        } else if pick <= 7 {
+            drag(mut v, (rnd(mut r) % 2000001).to_i64() - 1000000, (rnd(mut r) % 2000001).to_i64() - 1000000)
+        } else {
+            step(mut v, 1 + rnd(mut r) % 300000)
+            draw(mut c, mut f2(), pick_rect(mut r), v)
+        }
+        assert !saw(v.msg, "not loaded")
+    }
+}

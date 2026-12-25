@@ -1,0 +1,79 @@
+/// Tests for the Editor app: the shared logic driven over a cache of stubs,
+/// the way user/editor drives it. Pure logic: no hardware, no services.
+namespace bloodos.editor_app
+
+/// True when `sub` stands inside `s`, by hand.
+priv fn saw(s: str, sub: str) -> bool {
+    if sub.len() > s.len() { return false }
+    let i: u64 = 0
+    while i + sub.len() <= s.len() {
+        let same = true
+        let k: u64 = 0
+        while k < sub.len() {
+            if s.byte(i + k) != sub.byte(k) { same = false; break }
+            k += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn seed(s: u64) -> u64 { s | 1 }
+
+priv fn rnd(mut r: u64) -> u64 {
+    r = r ^ (r << 13)
+    r = r ^ (r >> 7)
+    r = r ^ (r << 17)
+    r
+}
+
+priv fn k_at(r: u64) -> bloodos.keyboard.Key {
+    let v = r % 16
+    if v < 7 { bloodos.keyboard.Key.Char((32 + r % 95).to_u8()) }
+    else if v == 7 { bloodos.keyboard.Key.Enter }
+    else if v == 8 { bloodos.keyboard.Key.Backspace }
+    else if v == 9 { bloodos.keyboard.Key.Escape }
+    else if v == 10 { bloodos.keyboard.Key.Up }
+    else if v == 11 { bloodos.keyboard.Key.Down }
+    else if v == 12 { bloodos.keyboard.Key.Left }
+    else if v == 13 { bloodos.keyboard.Key.Right }
+    else if v == 14 { bloodos.keyboard.Key.Delete }
+    else { bloodos.keyboard.Key.Tab }
+}
+
+priv fn wb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 320 } }
+
+test "2000 random keys and clicks over a cache of stubs leave no not loaded" {
+    let f = bloodos.fs.Fs.new()
+    f.stub("/", true, 0)
+    f.stub("/a", true, 0)
+    f.stub("/a/b.txt", false, 12)
+    f.stub("/a/c.txt", false, 8)
+    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("ab") }
+    let win = bloodos.wm.Window { id: 1, title: "Editor", rect: wb() }
+    let win = win
+    let r = seed(20260827)
+    let rounds: u64 = 0
+    let clip = bloodos.clip.Clip.new()
+    let clip = clip
+    while rounds < 2000 {
+        rounds += 1
+        // What main.blood loads before the event: the one path, and the name
+        // an open ask is typing, when it names a file the cache holds as a
+        // stub.
+        if f.is_stub(ed.path) { f.put_text(ed.path, "line one\nline two\n") }
+        if ed.pending == 1 && ed.input.len() > 0 {
+            let p = editor_path(ed.input, f)
+            if f.exists(p) && f.is_stub(p) { f.put_text(p, "other text") }
+        }
+        let _ = editor_key(mut ed, k_at(rnd(mut r)), rnd(mut r) % 2 == 0, mut clip, mut f, 1048576, 65536)
+        if rnd(mut r) % 6 == 2 {
+            let _ = editor_click(mut ed, win, wb(), (rnd(mut r) % 800).to_i64(), (rnd(mut r) % 400).to_i64(), mut f)
+        }
+        assert !saw(ed.msg, "not loaded")
+    }
+    // The path the program was given still holds what it was loaded with, or
+    // what the editor typed over it.
+    assert ed.path.len() > 0
+}
