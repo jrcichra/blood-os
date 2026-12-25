@@ -1559,7 +1559,7 @@ pub fn web_slice(mut b: Browser, now_ms: u64, quantum: u64) -> bool {
 /// clock and not by a constant -- the slice that fits the time that stands.
 /// The document stands in the engine while the machine runs and back in the
 /// parsed page between runs.
-pub fn step_web(mut b: Browser, now_ms: u64, per_ms: u64) -> bloodos.js.JsRun needs { bloodos.hw.Hw, std.Unsafe } {
+pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per_ms: u64) -> bloodos.js.JsRun needs { bloodos.hw.Hw, std.Unsafe } {
     if !b.scripts_on || !b.js_set { return .Ok("".clone()) }
     // The machine's stack stands measured at the turn's head: the compile and
     // the run check their room against it, and host tests stand zero, off.
@@ -1600,11 +1600,12 @@ pub fn step_web(mut b: Browser, now_ms: u64, per_ms: u64) -> bloodos.js.JsRun ne
     // reads.
     if b.js.page.con.len() > 0 {
         let fresh = std.mem.replace(mut b.js.page.con, Vec.new())
-        let scr = bloodos.screen.Screen { serial: true }
         let i: u64 = 0
         while i < fresh.len() {
             b.con.push(fresh[i].clone())
-            scr.println("[js] ${fresh[i]}")
+            // the machine's console, not a screen of its own: the line stands
+            // whole on the queue under the browser's hand, like every writer's
+            scr.push_line("[js] ${fresh[i]}\n", bloodos.screen.W_PROGRAM)
             i += 1
         }
         if b.con.len() > 200 { b.con = b.con.slice(200, b.con.len()) }

@@ -571,3 +571,76 @@ test "progwin: 60 presents a second of 720x480 leave room to spare" {
     assert frames == 60
     assert spent < 60 * 50_000_000
 }
+test "progwin: a resize swaps the frames and the old ones wait to be freed" {
+    provide { std.Unsafe } {
+        let pool: bloodos.frame.Alloc = bloodos.frame.new(0x4000_0000, 32 * 4096)
+        let frames: Vec<u64> = Vec.new()
+        let k: u64 = 0
+        while k < 8 {
+            let f = bloodos.frame.alloc(mut pool) ?? 0
+            frames.push(f)
+            k += 1
+        }
+        let t: Table = Table.new(640, 480)
+        let id = id_of(Table.open_frames(mut t, 1, "grow", 64, 64, frames.clone(), 4))
+        // 32 by 32 is one page a buffer: two frames.
+        let fresh: Vec<u64> = Vec.new()
+        let k: u64 = 0
+        while k < 2 {
+            let f = bloodos.frame.alloc(mut pool) ?? 0
+            fresh.push(f)
+            k += 1
+        }
+        assert Table.set_frames(mut t, id, 32, 32, fresh, 1).is_ok()
+        let old = Table.take_old(mut t, id)
+        assert old.len() == 8
+        // Once taken, they wait for no one.
+        assert Table.take_old(mut t, id).len() == 0
+        // The program is told, and the size is the new one.
+        match Table.fetch(mut t, id, 1) {
+            .Ok(.Some(ev)) => assert ev.kind == EV_RESIZE && ev.a == 32 && ev.b == 32,
+            _ => assert false,
+        }
+        let inf = Table.info(t, id) ?? Info { owner: 0, title: "", w: 0, h: 0, not_resp: false, queued: 0, frame: false, shown: false, pages_a: 0 }
+        assert inf.w == 32 && inf.h == 32 && inf.frame && inf.pages_a == 1
+    }
+}
+
+test "progwin: the frame calls check every hostile number" {
+    provide { std.Unsafe } {
+        let pool: bloodos.frame.Alloc = bloodos.frame.new(0x4000_0000, 64 * 4096)
+        let t: Table = Table.new(640, 480)
+        // No owner, no window, sizes outside 1..screen, and a full table.
+        match Table.open_frames(mut t, 0, "x", 8, 8, Vec.new(), 1) { .Err(e) => assert e.errno() == -4, _ => assert false }
+        match Table.open_frames(mut t, 1, "x", 0, 8, Vec.new(), 1) { .Err(e) => assert e.errno() == -5, _ => assert false }
+        match Table.open_frames(mut t, 1, "x", 8, 641, Vec.new(), 1) { .Err(e) => assert e.errno() == -5, _ => assert false }
+        match Table.open_frames(mut t, 1, "x", 641, 8, Vec.new(), 1) { .Err(e) => assert e.errno() == -5, _ => assert false }
+        match Table.open_frames(mut t, 1, "x", 8, 8, Vec.new(), 1) { .Err(e) => assert e.errno() == -5, _ => assert false }
+        assert Table.frames_of(t, 999).is_none()
+        assert Table.id_of_owner(t, 1).is_none()
+        let n = 0
+        while n < MAX_WINS {
+            // 1 by 1: one page a buffer.
+            let f = bloodos.frame.alloc(mut pool) ?? 0
+            let g = bloodos.frame.alloc(mut pool) ?? 0
+            let pair: Vec<u64> = Vec.new()
+            pair.push(f)
+            pair.push(g)
+            let id = id_of(Table.open_frames(mut t, 100 + n, "w$n", 1, 1, pair, 1))
+            assert id != 0
+            n += 1
+        }
+        let pf = bloodos.frame.alloc(mut pool) ?? 0
+        let pg = bloodos.frame.alloc(mut pool) ?? 0
+        let pair2: Vec<u64> = Vec.new()
+        pair2.push(pf)
+        pair2.push(pg)
+        match Table.open_frames(mut t, 999, "full", 1, 1, pair2, 1) { .Err(e) => assert e.errno() == -1, _ => assert false }
+        // The errnos are the ABI's negative numbers.
+        assert Error.NoWindow.errno() == -3
+        assert Error.NotOwner.errno() == -4
+        assert Error.BadSize.errno() == -5
+        assert Error.BadRect.errno() == -2
+        assert Error.Full.errno() == -1
+    }
+}

@@ -42,6 +42,8 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // the cookies a previous life kept, if the file is whole enough
     sys.online.load_cookies(sys.files)
     sys.screen.color(.LightGreen, "$note\n")
+    // the calibration rests on the tick: the note stands on the port first
+    sys.screen.ser_drain()
     // the CPU clock against the tick: so a turn can be
     // said in microseconds
     let c0 = bloodos.hw.Hw.tsc()
@@ -56,6 +58,9 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         // the programs turn together
         let turn0 = bloodos.hw.Hw.tsc()
         bloodos.proc.schedule(mut sys, 1)
+        // the console queue is drained whole here while the desktop does not
+        // turn; when the desktop turns, its own draw drains, never both
+        sys.screen.ser_drain()
         bloodos.netprog.pump(mut sys)
         // the foreground that gave the machine back can still be interrupted
         if sys.fg_pid != 0 && sys.ctrl_c() {
@@ -78,6 +83,9 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
             continue
         }
         sys.screen.color(.LightGreen, "\n> ")
+        // the prompt waits for the user, and the queue must reach the port
+        // before the wait: a line still on it would hold the prompt back
+        sys.screen.ser_drain()
         let line = sys.read_line()
         sys.run(line)
         let turn1 = bloodos.hw.Hw.tsc()
@@ -103,6 +111,9 @@ pub fn kfault(vector: u64, code: u64, rip: u64, addr: u64) -> () {
             bloodos.screen.text_at(2, row, line, .White, .Red)
             log.println(line)
         }
+        // the machine halts after this: the queue must stand on the port
+        // now, or the fault's own words never leave the machine
+        log.ser_drain()
     }
 }
 

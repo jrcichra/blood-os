@@ -56,6 +56,8 @@ anything else on it is left alone.
 This is an experiment in AI-written software. **Claude Opus 5.6** orchestrates: it plans, writes the briefs,
 reviews, merges and tests. Up to four **Qwen4 35B** (`qwen4-35b-a3b`) agents, running on a home GPU, write the
 modules. Opus wrote the first boot code, shell and drivers itself, before handing the coding over.
+For most of 2026-12-24 a Qwen4 35B also led the work. Since that evening Opus leads again, with four **Claude Haiku 5.5**
+agents writing the modules.
 
 ## Run it
 

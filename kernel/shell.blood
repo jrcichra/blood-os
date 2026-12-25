@@ -22,6 +22,21 @@ pub struct System {
     cwd: str = "/"
     /// Earlier command lines, oldest first.
     history: Vec<str> = []
+    /// The programs a Terminal window started: (pid, the window's id), and
+    /// the console ones — started without `&`, whose keys come from the window
+    /// and whose Ctrl-C ends them. The words they wrote wait in `term_out`
+    /// for their window; `prog_pend` is the line under way; `term_keys` are
+    /// the keys a window sent its program.
+    term_children: Vec<(u64, u64)> = Vec.new()
+    term_console: Vec<(u64, u64)> = Vec.new()
+    term_out: Vec<(u64, str)> = Vec.new()
+    term_keys: Vec<(u64, u64)> = Vec.new()
+    prog_pend: Vec<u8> = Vec.new()
+    /// The line a program has written to the serial queue and not closed yet.
+    ser_pend: Vec<u8> = Vec.new()
+    prog_pend_pid: u64 = 0
+    /// The pid the last `run` started, for the desk and the tests.
+    last_pid: u64 = 0
     heap: u64
     /// The multiboot information block the loader handed over, zero on -kernel-less boots.
     info: u64 = 0
@@ -354,6 +369,11 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
         let next = match sys.keys.poll() {
             .Some(k) => k,
             .None => {
+                // the queue must stand on the port before anything here waits,
+                // busy or not: a line this command queued (format's question,
+                // say) must leave now, not at the next key. A busy machine
+                // spins through here without resting, so it drains each pass.
+                sys.screen.ser_drain()
                 if !bloodos.proc.busy(sys.procs) {
                     // the halt is the machine resting; its ticks are counted so
                     // the share the sleepers leave free can be read out of ps
@@ -383,6 +403,14 @@ pub fn System.read_line(mut sys: System) -> str needs { bloodos.hw.Hw, std.Unsaf
     ""
 }
 
+/// Waits for one key with the console queue stood on the port first: a part
+/// of the machine that waits here must not hold back a line another part
+/// queued, the way a game's question waits on a key.
+pub fn System.read_key(mut sys: System) -> bloodos.keyboard.Key needs { bloodos.hw.Hw } {
+    sys.screen.ser_drain()
+    sys.keys.next()
+}
+
 /// The sound card, looked for once: true when there is one to play through.
 pub fn System.sound_ready(mut sys: System) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
     if sys.snd_tried { return sys.snd.present }
@@ -407,6 +435,7 @@ pub fn System.play_sound(mut sys: System, move src: Vec<u8>) -> () needs { blood
     while sys.snd.playing {
         if bloodos.keyboard.Keyboard.cancel_wait(mut sys.keys) { bloodos.sound.stop(mut sys.snd); return }
         bloodos.sound.tick(mut sys.snd)
+        sys.screen.ser_drain()
         bloodos.hw.sleep(10)
     }
 }
@@ -755,6 +784,55 @@ pub fn user_image(name: str) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsaf
     let i = 0
     while i < len { bytes.push(m.read_at(i)); i += 1 }
     .Some(bytes)
+}
+
+/// The words of a `run` line: the name, the arguments with the name as
+/// argv[0], and whether `&` asked for the background.
+priv fn run_words(rest: str) -> (str, Vec<str>, bool) {
+    let toks: Vec<str> = Vec.new()
+    let background = false
+    for w in rest.split(" ") {
+        if w.len() == 0 { continue }
+        if w == "&" { background = true; continue }
+        toks.push(w.clone())
+    }
+    if toks.len() == 0 { return ("", Vec.new(), background) }
+    let name = toks[0].clone()
+    let args: Vec<str> = Vec.new()
+    args.push(name.clone())
+    let i = 1
+    while i < toks.len() { args.push(toks[i].clone()); i += 1 }
+    (name, args, background)
+}
+
+/// Starts `rest` as a program of its own and answers its pid, or 0 when it
+/// could not start. `bg` prints the started line and leaves the program to
+/// the scheduler; the foreground one takes the machine's Ctrl-C with it.
+pub fn System.start_program(mut sys: System, rest: str, bg: bool) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    let (name, args, saw_bg) = run_words(rest)
+    if name.len() == 0 { sys.screen.println("run: which program?"); return 0 }
+    let bytes = match program_bytes(mut sys, name) {
+        .Ok(b) => b,
+        .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); return 0 },
+    }
+    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
+    let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return 0 } }
+    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
+        .Some(p) => p,
+        .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return 0 },
+    }
+    let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
+    let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
+    if hid != 0 { bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd) }
+    if hid != 0 {
+        match bloodos.proc.find(sys.procs, pid) {
+            .Some(i) => bloodos.proc.set_stdio(mut sys.procs, i, hid, 0, 0),
+            .None => {},
+        }
+    }
+    sys.last_pid = pid
+    if bg || saw_bg { sys.screen.println("started $name, pid $pid") } else { sys.fg_pid = pid }
+    pid
 }
 
 /// `run NAME [args...] [&]`: start a program of its own. In the background
@@ -1518,6 +1596,7 @@ priv fn System.basic(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } 
             while sys.snd.playing {
                 if bloodos.keyboard.Keyboard.cancel_wait(mut sys.keys) { bloodos.sound.stop(mut sys.snd); break }
                 bloodos.sound.tick(mut sys.snd)
+                sys.screen.ser_drain()
                 bloodos.hw.sleep(10)
             }
         }

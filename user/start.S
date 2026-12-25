@@ -15,6 +15,13 @@ _start:
     // argc and argv, where a program expects them
     mov (%rsp), %rdi
     lea 8(%rsp), %rsi
+    // the program's name, for the runtime's trap hook
+    push %rdi
+    push %rsi
+    mov %rsi, %rdi
+    call shim_note_argv
+    pop %rsi
+    pop %rdi
     call umain
     // the answer is the exit code
     mov %rax, %rbx
@@ -35,6 +42,9 @@ _setjmp:
     xor %eax, %eax
     ret
 _longjmp:
+    // every unwind of the runtime is a trap: it leaves by a name, what and a
+    // code that is not zero, never by a quiet 0
+    call shim_unwind_report
     mov %esi, %eax
     test %eax, %eax
     jnz 1f

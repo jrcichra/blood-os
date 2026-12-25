@@ -20,100 +20,55 @@ static long sys(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
 }
 static void exit_code(int c) { sys(0, c, 0, 0, 0, 0, 0); for (;;) __asm__ volatile("cli; hlt"); }
 
-static void *take(size_t need, size_t align);
+// A trap in a program must never leave by code 0: the runtime's weak
+// blood_restore_abnormal_exit is replaced here, and every trap leaves with the
+// program's name, what it was, and a code that is not zero. The runtime's last
+// words are kept as they are written, so "what" is the runtime's own message.
+static const char *prog_name = "program";
+static char last_msg[512];
+static int last_msg_len;
+static int heap_oom;
+void shim_note_argv(char **argv) { if (argv && argv[0]) prog_name = argv[0]; }
+static void note_msg(const char *s, size_t n) {
+  if (n > sizeof last_msg - 1) n = sizeof last_msg - 1;
+  for (size_t i = 0; i < n; i++) last_msg[i] = s[i];
+  last_msg_len = (int)n;
+  last_msg[n] = 0;
+}
+static void out_s(const char *s) { long n = 0; while (s[n]) n++; sys(1, 1, (long)s, n, 0, 0, 0); }
+void shim_unwind_report(void) {
+  out_s(prog_name);
+  out_s(": ");
+  if (last_msg_len > 0) out_s(last_msg);
+  else if (heap_oom) out_s("out of memory");
+  else out_s("trap");
+  out_s("\n");
+  exit_code(3);
+  __builtin_unreachable();
+}
+void blood_restore_abnormal_exit(void) {
+  shim_unwind_report();
+}
+
+void *take(size_t need, size_t align);
+void *malloc(size_t n);
+void free(void *p);
+void heap_oom_flag(void) { heap_oom = 1; }
 void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 void *memmove(void *d, const void *s, size_t n);
 
-// ---- the heap: more_heap pages, a real free list -----------------------------
-// The same shape as boot/shim.c: one address-ordered free list with
-// coalescing, so a program that allocates and frees for an hour stays flat
-// instead of growing. Pages come from more_heap; a block spans the pages a
-// grow handed over and joins the list in address order.
-typedef struct block { size_t size; struct block *next; } block; // size includes header
-static block *freelist;
-static size_t heap_total, heap_free, heap_peak, heap_live;
-static uintptr_t end;
-
-static block *link(block *b) {
-  block **pp = &freelist;
-  while (*pp && *pp < b) pp = &(*pp)->next;
-  b->next = *pp;
-  *pp = b;
-  return b;
-}
-static uintptr_t more(uintptr_t n) {
+// ---- the heap lives in user/alloc.c; the machine side grows it ------------
+uintptr_t alloc_more(uintptr_t n) {
   uintptr_t pages = (n + 4095) / 4096;
   long r = sys(2, (long)pages, 0, 0, 0, 0, 0);
   if (r < 0) return 0;
-  uintptr_t at = (uintptr_t)r - pages * 4096;
-  end = (uintptr_t)r;
-  block *b = (block *)at;
-  b->size = end - at;
-  b->next = 0;
-  link(b);
-  heap_total += b->size;
-  heap_free += b->size;
-  return end;
+  return (uintptr_t)r;
 }
-static void *take(size_t n, size_t align) {
-  size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;
-  for (block **pp = &freelist; *pp; pp = &(*pp)->next) {
-    block *b = *pp;
-    uintptr_t start = (uintptr_t)b + 16, at = (start + align - 1) & ~(uintptr_t)(align - 1);
-    size_t skip = at - start;
-    if (b->size < skip + need) continue;
-    if (skip) {
-      block *c = (block *)(at - 16);
-      c->size = b->size - skip; c->next = b->next;
-      b->size = skip; b->next = c; pp = &b->next; b = c;
-    }
-    if (b->size - need >= 32) {
-      block *rest = (block *)((char *)b + need);
-      rest->size = b->size - need; rest->next = b->next;
-      b->size = need; *pp = rest;
-    } else *pp = b->next;
-    heap_free -= b->size;
-    size_t used = heap_total - heap_free;
-    if (used > heap_peak) heap_peak = used;
-    heap_live++;
-    return (char *)b + 16;
-  }
-  if (n > 1 << 30) return 0;
-  if (!more(need)) return 0;
-  return take(need, align);
-}
-void *malloc(size_t n) { return take(n, 16); }
-void free(void *p) {
-  if (!p) return;
-  block *b = (block *)((char *)p - 16), *prev = 0, *n = freelist;
-  heap_free += b->size;
-  heap_live--;
-  while (n && n < b) { prev = n; n = n->next; }
-  if (n && (char *)b + b->size == (char *)n) { b->size += n->size; n = n->next; }
-  b->next = n;
-  if (prev && (char *)prev + prev->size == (char *)b) { prev->size += b->size; prev->next = b->next; }
-  else if (prev) prev->next = b;
-  else freelist = b;
-}
-long u_heap(long what) {
-  switch (what) {
-  case 0: return (long)heap_free;
-  case 1: return (long)heap_total;
-  case 2: return (long)heap_peak;
-  case 3: return (long)heap_live;
-  default: return 0;
-  }
-}
+
 void *calloc(size_t a, size_t b) {
   size_t n; if (__builtin_mul_overflow(a, b, &n)) return 0;
   void *p = malloc(n); if (p) memset(p, 0, n); return p;
-}
-void *realloc(void *p, size_t n) {
-  if (!p) return malloc(n);
-  size_t old = ((block *)((char *)p - 16))->size - 16;
-  if (old >= n) return p;
-  void *q = malloc(n); if (q) { memcpy(q, p, old); free(p); } return q;
 }
 int posix_memalign(void **out, size_t align, size_t n) {
   if (align < 16) align = 16;
@@ -123,11 +78,6 @@ void *mmap(void *a, size_t n, int prot, int flags, int fd, long off) {
   (void)a; (void)prot; (void)flags; (void)off;
   void *p = malloc((n + 4095) & ~4095UL);
   return p ? p : (void *)-1;
-}
-int munmap(void *p, size_t n) {
-  block *b = (block *)((char *)p - 16);
-  if (b->size == ((n + 4095) & ~4095UL) + 16) free(p);
-  return 0;
 }
 int mprotect(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
 int madvise(void *p, size_t n, int f) { (void)p; (void)n; (void)f; return 0; }
@@ -180,8 +130,8 @@ static int fmt(char *out, size_t cap, const char *f, va_list ap) {
   if (cap) out[n < cap ? n : cap - 1] = 0;
   return n;
 }
-int snprintf(char *o, size_t c, const char *f, ...) { va_list a; va_start(a, f); int n = fmt(o, c, f, a); va_end(a); return n; }
-static int emit(const char *f, va_list a) { char b[512]; int n = fmt(b, sizeof b, f, a); write(1, b, strlen(b)); return n; }
+int snprintf(char *o, size_t c, const char *f, ...) { va_list a; va_start(a, f); int n = fmt(o, c, f, a); va_end(a); note_msg(o, n < 0 ? 0 : (size_t)n); return n; }
+static int emit(const char *f, va_list a) { char b[512]; int n = fmt(b, sizeof b, f, a); note_msg(b, strlen(b)); write(1, b, strlen(b)); return n; }
 int printf(const char *f, ...) { va_list a; va_start(a, f); int n = emit(f, a); va_end(a); return n; }
 int dprintf(int fd, const char *f, ...) { (void)fd; va_list a; va_start(a, f); int n = emit(f, a); va_end(a); return n; }
 
@@ -255,6 +205,13 @@ void u_crash(int n) {
   }
 }
 long u_puts(const char *s, long len) { return sys(1, 1, (long)s, len, 0, 0, 0); }
+long u_more(long pages) {
+  long r = sys(2, pages, 0, 0, 0, 0, 0);
+  return r < 0 ? 0 : r;                 // 0 when the machine refused: the room
+}                                      // left, or none, and the errno is not
+                                       // something a program can test for
+long u_sleep(long ms) { return sys(5, ms, 0, 0, 0, 0, 0); }
+
 // The pipe buffer: where a program's read and write calls move bytes. One page
 // of it in, one page of it out, so a program never needs a pointer of its own.
 static unsigned char iobuf[131072];
@@ -267,12 +224,7 @@ uint64_t u_arg_len(uint64_t argv, uint64_t i) {
   while (s[n]) n++;
   return n;
 }
-long u_more(long pages) {
-  long r = sys(2, pages, 0, 0, 0, 0, 0);
-  return r < 0 ? 0 : r;                 // 0 when the machine refused: the room
-}                                      // left, or none, and the errno is not
-                                       // something a program can test for
-long u_sleep(long ms) { return sys(5, ms, 0, 0, 0, 0, 0); }
+
 // The handles calls by name: open, read, write, close, and an argument as a
 // string in the program's own buffer.
 // The path arrives as the buffer the program filled, and the buffer is
@@ -293,6 +245,12 @@ uint64_t u_arg_str(uint64_t argv, uint64_t i, char *buf) {
   buf[n] = 0;
   return n;
 }
+
+// The keys a Terminal window sent: drained into a static buffer, one call a
+// turn, so a program needs no buffer of its own to read them.
+static char tbuf[256];
+long u_term_poll() { return sys(49, (long)tbuf, 256, 0, 0, 0, 0); }
+long u_term_ch(long i) { if (i < 0 || i > 255) return -1; return (long)(unsigned char)tbuf[i]; }
 long u_call(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
   return sys(n, a0, a1, a2, a3, a4, a5);
 }

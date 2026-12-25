@@ -17,6 +17,9 @@ extern service U {
     fn u_crash(n: u64) -> u64 = "u_crash";
     fn u_get8(a: u64) -> u64 = "u_get8";
     fn u_get64(a: u64) -> u64 = "u_get64";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_term_poll() -> u64 = "u_term_poll";
+    fn u_term_ch(i: u64) -> i64 = "u_term_ch";
 }
 
 const W: u64 = 640
@@ -89,11 +92,18 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
     let ty: i64 = 0
     let asked = false
     let typed: str = ""
-    // `run windemo crash &` opens its window, draws a few frames, and dies.
-    let crashy = false
+    // The word after the name picks the mode: crash dies after a few frames,
+    // keys reads the Terminal it was started from, flood writes a megabyte,
+    // hang stops answering.
+    let mode: u64 = 0
+    // The name is argv[0] as every C program expects; the words after it are
+    // the arguments.
     if argc >= 2 {
         let p = U.u_get64(argv + 8)
-        if U.u_get8(p) == 99 && U.u_get8(p + 1) == 114 { crashy = true }
+        if U.u_get8(p) == 99 && U.u_get8(p + 1) == 114 { mode = 1 }
+        else if U.u_get8(p) == 107 && U.u_get8(p + 1) == 101 { mode = 2 }
+        else if U.u_get8(p) == 102 && U.u_get8(p + 1) == 108 { mode = 3 }
+        else if U.u_get8(p) == 104 && U.u_get8(p + 1) == 97 { mode = 4 }
     }
     let turns: u64 = 0
     while true {
@@ -117,12 +127,52 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
         word(base, 8, 8, typed, INK)
         if asked { word(base, 8, 22, "close? click the close button again", ASK) }
         let _ = U.u_win_present(id, 0, 0, W, H)
-        if crashy && turns >= 5 { U.u_crash(1) }
+        if mode == 1 && turns >= 5 { U.u_crash(1) }
+        if mode == 3 && turns >= 3 {
+            // A megabyte of words, in lines of four kilobytes: the desktop
+            // must stay moving while it goes, and a hundred and sixty thousand
+            // calls of sixty bytes would take longer than the test may run.
+            let unit: str = "flood flood flood flood flood flood flood flood flood\n"
+            let line: str = unit
+            let k: u64 = 0
+            while k < 63 { line = "${line}${unit}"; k += 1 }
+            let written: u64 = 0
+            while written < 1048576 {
+                let _ = U.u_puts(line, line.len())
+                written += line.len()
+            }
+            return 0
+        }
+        if mode == 4 && turns >= 5 {
+            // No event is fetched any more: the window stops answering.
+            while true { U.u_sleep(100) }
+        }
         turns += 1
-        // One event at a time, sleeping past the wait; the desktop wakes the
-        // program when an event, the timer or the wait is over.
-        let got = U.u_win_event(8)
-        if got == 1 {
+        if mode == 2 {
+            // The keys of the Terminal it was started from show as text.
+            let n = U.u_term_poll()
+            let i: u64 = 0
+            let v: Vec<u8> = Vec.new()
+            while i < n {
+                let c = U.u_term_ch(i)
+                if c > 31 && c < 127 { v.push(c.to_u8()) }
+                i += 1
+            }
+            if v.len() != 0 {
+                let piece = std.text.from_utf8_slice(v) ?? ""
+                // The words the Terminal sent go out as well, under a mark the
+                // test can look for: the serial line and the window that
+                // started it carry the proof.
+                let msg = "KEY: ${piece}"
+                let _ = U.u_puts(msg, msg.len())
+                if typed.len() + piece.len() < 80 { typed = "${typed}${piece}" }
+            }
+        }
+        // Events one by one, sleeping past the wait; the desktop wakes the
+        // program when an event, the timer or the wait is over. What queues
+        // while the program sleeps is drained before it sleeps again.
+        let got: u64 = U.u_win_event(8)
+        while got == 1 {
             let kind = U.u_ev_kind()
             let a = U.u_ev_a()
             let b = U.u_ev_b()
@@ -163,6 +213,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
                 if asked { return 0 }
                 asked = true
             }
+            // Drain what is queued before sleeping again.
+            got = U.u_win_event(0)
         }
     }
     0

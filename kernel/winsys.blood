@@ -27,6 +27,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, i: u64, num: u64, a0: u64, a1: u6
         bloodos.abi.SYS_CLIP_GET => clip_get(mut sys, i, a0, a1),
         bloodos.abi.SYS_CLIP_PUT => clip_put(mut sys, i, a0, a1),
         bloodos.abi.SYS_FONT_MAP => font_map(mut sys, i, a0),   // FONT_MAP: the fonts' one read-only copy
+        bloodos.abi.SYS_TERM_READ => term_read(mut sys, i, pid, a0, a1),   // TERM_READ: the keys a Terminal sent
         _ => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM),
     }
 }
@@ -47,7 +48,17 @@ priv fn pages_of(w: u64, h: u64) -> u64 {
 /// buffers cleared and mapped at the fixed place.
 priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let title = match title_of(sys, i, ptr, len) { .Some(t) => t, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return } }
+    // One window for each program for now: a second ask gets the first.
+    if bloodos.progwin.Table.id_of_owner(sys.wins, pid) is .Some(had) {
+        bloodos.hw.Hw.sys_ret(had)
+        return
+    }
     let pages = pages_of(w, h)
+    // The window's memory counts for the program: it must fit its heap room.
+    if 2 * pages * bloodos.pagemap.PAGE > bloodos.proc.heap_room(bloodos.proc.get(sys.procs, i)) {
+        bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
+        return
+    }
     // The frames first, so a table that refuses the size costs nothing.
     let frames: Vec<u64> = Vec.new()
     let k = 0
@@ -81,6 +92,9 @@ priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len:
     }
     sys.procs.procs[i].store = store
     if !bloodos.proc.sync_tables(mut sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM); return }
+    // the window is on the desktop now, and it takes the focus: the line says so
+    // on the serial port, so a test can wait for it instead of a fixed delay
+    sys.screen.println("win $title")
     bloodos.hw.Hw.sys_ret(id)
 }
 
@@ -277,6 +291,115 @@ priv fn errno_of(e: bloodos.progwin.Error) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// The Terminal a program was started from: its words, its keys
+// ---------------------------------------------------------------------------
+
+/// One byte of a program's write: the serial port as always, and the line
+/// under way of the Terminal that started the program when it has one. A line
+/// goes to that window whole on its newline; the queue stays small, so a
+/// flood of output cannot stall the desktop.
+pub fn serial_out(mut sys: bloodos.shell.System, i: u64, b: u8) needs { bloodos.hw.Hw } {
+    let pid = bloodos.proc.pid_of(bloodos.proc.get(sys.procs, i))
+    // A program that writes while another's line is under way ends it.
+    if sys.prog_pend_pid != 0 && sys.prog_pend_pid != pid { drop_line(mut sys) }
+    sys.prog_pend_pid = pid
+    if sys.prog_pend.len() < 4096 { sys.prog_pend.push(b) }
+    if sys.ser_pend.len() < 4096 { sys.ser_pend.push(b) }
+    if b == 10 {
+        // The line stands whole on the queue; the drainer gives the port its
+        // carriage return, so no tick splits it between two writers.
+        let line = std.text.from_utf8_slice(sys.ser_pend.clone()) ?? ""
+        sys.ser_pend = Vec.new()
+        sys.screen.push_line(line, bloodos.screen.W_PROGRAM)
+        drop_line(mut sys)
+        return
+    }
+}
+
+/// What a program wrote and did not close with a newline still goes on the
+/// queue at the end of its write: the line stands whole when the drainer takes
+/// it, and a newline later on closes what the queue already carries.
+pub fn serial_flush(mut sys: bloodos.shell.System) {
+    if sys.ser_pend.len() == 0 { return }
+    let line = std.text.from_utf8_slice(sys.ser_pend.clone()) ?? ""
+    sys.ser_pend = Vec.new()
+    sys.screen.push_line(line, bloodos.screen.W_PROGRAM)
+}
+
+/// The line under way becomes a word of its Terminal's output: the newest
+/// lines stay and the oldest go, so a program that never stops talking only
+/// costs its window the scrollback.
+priv fn drop_line(mut sys: bloodos.shell.System) {
+    let pid = sys.prog_pend_pid
+    sys.prog_pend_pid = 0
+    if sys.prog_pend.len() == 0 { return }
+    let bytes = sys.prog_pend.clone()
+    sys.prog_pend = Vec.new()
+    // A line cut short by another writer stands whole on the queue too,
+    // partial as it is; the drainer gives the port what is there.
+    if sys.ser_pend.len() > 0 {
+        let part = std.text.from_utf8_slice(sys.ser_pend.clone()) ?? ""
+        sys.ser_pend = Vec.new()
+        sys.screen.push_line(part, bloodos.screen.W_PROGRAM)
+    }
+    let line = std.text.from_utf8_slice(bytes) ?? ""
+    let text = line
+    let slot = 0
+    let k: u64 = 0
+    while k < sys.term_children.len() {
+        let e = sys.term_children[k]
+        if e.0 == pid { slot = e.1 }
+        k += 1
+    }
+    if slot == 0 { return }
+    sys.term_out.push((slot, text))
+    while sys.term_out.len() > 256 { sys.term_out = sys.term_out.slice(1, sys.term_out.len()) }
+}
+
+/// `term_read(ptr, len)`: the keys a Terminal sent this program, into its
+/// buffer; 0 when there are none, and never a trap. The bytes go through the
+/// scratch and the copy out: the program's pages are not the kernel's to
+/// write, whatever the checks say.
+priv fn term_read(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let scratch = bloodos.hw.Hw.scratch()
+    let n = if len < 256 { len } else { 256 }
+    let mine: u64 = 0
+    let k: u64 = 0
+    while k < sys.term_keys.len() {
+        if sys.term_keys[k].0 == pid { mine += 1 }
+        k += 1
+    }
+    let got = std.num.min(n, mine)
+    if got == 0 { bloodos.hw.Hw.sys_ret(0); return }
+    if !bloodos.proc.may_write(sys.procs, i, ptr, got) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+    // the first `got` keys of this program, into the scratch in order
+    let out: u64 = 0
+    let k2: u64 = 0
+    while k2 < sys.term_keys.len() && out < got {
+        let e = sys.term_keys[k2]
+        if e.0 == pid {
+            let m = std.ffi.MutPtr.from_raw<u8>(scratch + out)
+            m.write_at(0, e.1.to_u8())
+            out += 1
+        }
+        k2 += 1
+    }
+    bloodos.hw.Hw.copyout(ptr, scratch, got)
+    // what went out is no longer queued
+    let rest: Vec<(u64, u64)> = Vec.new()
+    let dropped: u64 = 0
+    let j: u64 = 0
+    let n2 = sys.term_keys.len()
+    while j < n2 {
+        let e = sys.term_keys[j]
+        if e.0 == pid && dropped < got { dropped += 1 } else { rest.push(e) }
+        j += 1
+    }
+    sys.term_keys = rest
+    bloodos.hw.Hw.sys_ret(got)
+}
+
+// ---------------------------------------------------------------------------
 // The end of a program, and the doors the desktop uses: the table lives in
 // `System.wins`, and only these carry a mutation of it, so no copy drifts.
 // ---------------------------------------------------------------------------
@@ -430,6 +553,6 @@ pub fn resize_wins(mut sys: bloodos.shell.System, id: u64, w: u64, h: u64) -> bo
         n += 1
     }
     sys.procs.procs[i].store = store
-    bloodos.proc.sync_tables(mut sys.procs, i)
+    if !bloodos.proc.sync_tables(mut sys.procs, i) { return false }
     true
 }

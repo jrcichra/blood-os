@@ -17,7 +17,30 @@ pub struct Screen {
     fg: Color = .Gray
     /// Copy text to the serial port. Full-screen programs turn this off.
     serial: bool = true
+    /// The line under way on the serial side, and the lines waiting: every
+    /// writer puts its line here and one drainer per turn takes them to the
+    /// port whole, so no tick can split a line between two writers. A line a
+    /// writer leaves open stands open under its writer's hand: the next piece
+    /// of the same writer's line joins it, and another writer's line stands
+    /// closed first, on a line of its own.
+    pend: Vec<u8> = Vec.new()
+    q: Vec<Line> = Vec.new()
 }
+
+/// One queued line: the bytes, whether a newline closed it, whose it is, and
+/// how many bytes the drainer has already given the port.
+pub struct Line {
+    text: str = "",
+    term: bool = false,
+    writer: u8 = 0,
+    sent: u64 = 0,
+}
+
+/// The writers of the queue: the screen's own text, a program's serial side,
+/// and the desktop's heartbeat.
+pub const W_SCREEN: u8 = 0
+pub const W_PROGRAM: u8 = 1
+pub const W_HEARTBEAT: u8 = 2
 
 priv fn code(c: Color) -> u16 {
     match c {
@@ -80,9 +103,17 @@ priv fn Screen.newline(mut s: Screen) -> () needs { std.Unsafe } {
 
 priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     if s.serial {
-        if b == '\n' { serial('\r') }
-        serial(b)
-        if b == 8 { serial(' '); serial(8) }
+        // The serial side takes lines, not bytes: the line stands whole on the
+        // queue and the drainer gives the port its \r\n.
+        s.pend.push(b)
+        if b == '\n' {
+            let line = std.text.from_utf8_slice(s.pend.clone()) ?? ""
+            s.pend = Vec.new()
+            // a long answer (a big file, say) goes out as it grows: a full
+            // queue would drop its lines
+            if s.q.len() >= 512 { s.ser_drain() }
+            s.push_line(line, W_SCREEN)
+        }
     }
     if b == '\n' { s.newline() }
     else if b == 8 { if s.x > 0 { s.x -= 1; put_at(s.x, s.y, ' ', .Gray, .Black) } }
@@ -95,12 +126,78 @@ priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsaf
 
 pub fn Screen.print(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     for i in 0..t.len() { s.byte(t.byte(i)) }
+    // A line the writer leaves open (the prompt, say) still goes to the queue:
+    // the drainer gives the port what is there, and the next newline closes it.
+    if s.serial && s.pend.len() > 0 {
+        let line = std.text.from_utf8_slice(s.pend.clone()) ?? ""
+        s.pend = Vec.new()
+        s.push_line(line, W_SCREEN)
+    }
     s.cursor()
+}
+
+/// One piece of a writer's text onto the queue: the same writer's next piece
+/// joins the line it left open; another writer's line stands closed first, so
+/// no line ever carries a fragment of another.
+pub fn Screen.push_line(mut s: Screen, move text: str, writer: u8) -> () {
+    if text.len() == 0 { return }
+    if s.q.len() > 0 {
+        let i = s.q.len() - 1
+        let e = s.q[i]
+        if !e.term && e.writer == writer {
+            let merged = "${e.text}${text}"
+            let closed = text.ends_with("\n")
+            s.q[i] = Line { text: merged, term: closed, writer, sent: e.sent }
+            return
+        }
+        if !e.term {
+            s.q[i] = Line { text: e.text, term: true, writer: e.writer, sent: e.sent }
+        }
+    }
+    if s.q.len() < 1024 {
+        s.q.push(Line { text, term: text.ends_with("\n"), writer, sent: 0 })
+    }
 }
 
 pub fn Screen.println(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     s.print(t)
     s.print("\n")
+}
+
+/// One drainer per turn: the queued lines go to the port whole, each ending
+/// with the carriage return the serial console expects.
+pub fn Screen.ser_drain(mut s: Screen) -> () needs { bloodos.hw.Hw } {
+    let lines = s.q.clone()
+    s.q = Vec.new()
+    let keep: Vec<Line> = Vec.new()
+    let li: u64 = 0
+    while li < lines.len() {
+        let line: Line = lines[li].clone()
+        li += 1
+        let n = line.text.len()
+        let k = line.sent
+        // what the line has grown since the last drain stands on the same port
+        // line under it, raw: a closed line ends with the carriage return the
+        // console expects, and its own newline stands before it
+        let ends = n > 0 && line.text.byte(n - 1) == '\n'
+        let upto = if ends { n - 1 } else { n }
+        while k < upto {
+            serial(line.text.byte(k))
+            k += 1
+        }
+        if line.term {
+            serial('\r')
+            serial('\n')
+            k = upto
+        } else {
+            keep.push(Line { text: line.text, term: false, writer: line.writer, sent: k })
+        }
+    }
+    let hi: u64 = 0
+    while hi < keep.len() {
+        if s.q.len() < 1024 { s.q.push(keep[hi].clone()) }
+        hi += 1
+    }
 }
 
 pub fn Screen.color(mut s: Screen, fg: Color, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {

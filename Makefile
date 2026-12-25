@@ -9,7 +9,10 @@ FONTS := $(wildcard vendor/fonts/*)
 BROTLI_DATA := $(wildcard vendor/brotli/*)
 WEB_DATA := $(wildcard kernel/web/*.js)
 
-all: $(B)/bloodos.elf $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
+# iso and usb are recipes, not file rules: they name no file, so they always run
+# and rebuild bloodos.iso and bloodos-usb.img from the kernel just built. Listing
+# the image files here (as before) left them stale: no rule rebuilt them.
+all: $(B)/bloodos.elf $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64) iso usb
 
 # Baseline x86-64: the boot code only turns on SSE, not AVX.
 $(B)/libbloodos.a: package.blood $(wildcard kernel/*.blood)
@@ -58,11 +61,13 @@ test: all
 	( sh test/getnet.sh && sh test/brotnet.sh && sh test/bootiso.sh && BLOOD=$(BLOOD) sh test/webpcheck.sh && sh test/webprelude.sh ) & p3=$$!; \
 	( BLOOD=$(BLOOD) sh test/brotlicheck.sh && sh test/pngcheck.sh && sh test/monkey.sh short && sh test/persist.sh ) & p4=$$!; \
 	( BLOOD_CPU=generic $(BLOOD) test --skip-tag speed --skip-tag slow && BLOOD_CPU=generic $(BLOOD) test --tag slow && BLOOD_CPU=generic $(BLOOD) test --timeout 2 -k "one megabyte of comment lines" ) & p5=$$!; \
+	( sh test/progwin.sh && sh test/termwin.sh && sh test/wmwin.sh && sh test/conline.sh && sh test/alloc.sh && sh test/apps.sh ) & p6=$$!; \
 	wait $$p1 || { echo "test: lane 1 (boot) failed"; fail=1; }; \
 	wait $$p2 || { echo "test: lane 2 (web) failed"; fail=1; }; \
 	wait $$p3 || { echo "test: lane 3 (net and iso) failed"; fail=1; }; \
 	wait $$p4 || { echo "test: lane 4 (pictures and stores) failed"; fail=1; }; \
 	wait $$p5 || { echo "test: lane 5 (units) failed"; fail=1; }; \
+	wait $$p6 || { echo "test: lane 6 (windows) failed"; fail=1; }; \
 	sh test/speed.sh && sh test/gifpage.sh && sh test/sound.sh; \
 	test $$fail = 0
 
@@ -85,10 +90,11 @@ $(B)/user-%.a: user/%/package.blood $(wildcard user/*/*.blood)
 # the package file is a prerequisite here too: make does not carry staleness
 # from the .a's own prerequisites up through it, and a program edited after
 # its link would otherwise stay stale in the image
-$(B)/user-%.elf64: $(B)/user-%.a user/start.S user/shim.c user/linker.ld user/%/package.blood
+$(B)/user-%.elf64: $(B)/user-%.a user/start.S user/shim.c user/alloc.c user/linker.ld user/%/package.blood
 	clang -c user/start.S -o $(B)/user-$*-start.o
 	clang -c $(CFLAGS) -mcmodel=large user/shim.c -o $(B)/user-$*-shim.o
-	ld -n -static -T user/linker.ld -o $@ $(B)/user-$*-start.o $(B)/user-$*-shim.o $(B)/user-$*.a
+	clang -c $(CFLAGS) -mcmodel=large user/alloc.c -o $(B)/user-$*-alloc.o
+	ld -n -static -T user/linker.ld -o $@ $(B)/user-$*-start.o $(B)/user-$*-shim.o $(B)/user-$*-alloc.o $(B)/user-$*.a
 
 $(B)/userprogs.c: $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
 	python3 tools/mkuserprog.py $(shell echo $(USER_PROGS) | tr ' ' ,) $(B)/userprogs.c

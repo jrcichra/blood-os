@@ -13,7 +13,7 @@ pub const MAX_WINS: u64 = 16
 pub const QUEUE_MAX: u64 = 64
 /// A program that has not fetched events for this many milliseconds is not
 /// responding, and its title says so.
-pub const NOT_RESPONDING_MS: u64 = 5000
+pub const NOT_RESPONDING_MS: u64 = 3000
 
 /// The event kinds of WIN-ABI.md.
 pub const EV_KEY: u64 = 1
@@ -290,6 +290,7 @@ pub fn Table.open(mut t: Table, owner: u64, title: str, w: u64, h: u64) -> Resul
 pub fn Table.open_frames(mut t: Table, owner: u64, title: str, w: u64, h: u64, move frames: Vec<u64>, pages_a: u64) -> Result<u64, Error> {
     if owner == 0 { return .Err(.NotOwner) }
     if w < 1 || w > t.max_w || h < 1 || h > t.max_h { return .Err(.BadSize) }
+    if pages_a < 1 || frames.len() < 2 * pages_a { return .Err(.BadSize) }
     if t.wins.len() >= MAX_WINS { return .Err(.Full) }
     let id = t.next_id
     t.wins.push(Win {
@@ -366,11 +367,13 @@ priv fn px_at(t: Table, i: u64, at: u64) -> u32 needs { std.Unsafe } {
         let px = if t.wins[i].shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
         return if at < px.len() { px[at] } else { BG }
     }
-    // Frames need not lie side by side: read the page by page.
+    // Frames need not lie side by side: read the page by page. A page holds
+    // 1024 pixels of four bytes.
     let shown = t.wins[i].shown
     let base = if shown { 0 } else { t.wins[i].pages_a }
-    let page = at / bloodos.pagemap.PAGE
-    let off = (at % bloodos.pagemap.PAGE) * 4
+    let per_page: u64 = bloodos.pagemap.PAGE / 4
+    let page = at / per_page
+    let off = (at % per_page) * 4
     let f = t.wins[i].frames[base + page]
     std.ffi.MutPtr.from_raw<u32>(f + off).read_at(0)
 }
@@ -706,18 +709,39 @@ pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect
     let by1 = std.num.min(ry + ch, bh)
     if bx1 <= rx || by1 <= ry { return false }
     let copied = false
-    for y in ry..by1 {
-        let dy = body.y + (y - ry).to_i64()
-        if dy < 0 || dy >= c.h.to_i64() { continue }
-        let row = y * win_w + rx
-        for x in rx..bx1 {
-            let dx = body.x + (x - rx).to_i64()
-            if dx < 0 || dx >= c.w.to_i64() { continue }
-            let at = row + (x - rx)
-            let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
-            if base < c.px.len() {
-                c.px[base] = px_at(t, i, at)
-                copied = true
+    if t.wins[i].frames.len() == 0 {
+        // Vec windows keep their slice once.
+        let px = if t.wins[i].shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+        for y in ry..by1 {
+            let dy = body.y + (y - ry).to_i64()
+            if dy < 0 || dy >= c.h.to_i64() { continue }
+            let row = y * win_w + rx
+            for x in rx..bx1 {
+                let dx = body.x + (x - rx).to_i64()
+                if dx < 0 || dx >= c.w.to_i64() { continue }
+                let at = row + (x - rx)
+                let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
+                if base < c.px.len() && at < px.len() {
+                    c.px[base] = px[at]
+                    copied = true
+                }
+            }
+        }
+    } else {
+        // Frame windows read page by page: the frames need not lie together.
+        for y in ry..by1 {
+            let dy = body.y + (y - ry).to_i64()
+            if dy < 0 || dy >= c.h.to_i64() { continue }
+            let row = y * win_w + rx
+            for x in rx..bx1 {
+                let dx = body.x + (x - rx).to_i64()
+                if dx < 0 || dx >= c.w.to_i64() { continue }
+                let at = row + (x - rx)
+                let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
+                if base < c.px.len() {
+                    c.px[base] = px_at(t, i, at)
+                    copied = true
+                }
             }
         }
     }

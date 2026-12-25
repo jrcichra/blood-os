@@ -74,6 +74,17 @@ def pool_in_use(txt):
     return int(nums[-1]) if nums else None
 
 
+import atexit
+# every machine this script starts is reaped at exit, on every path: a crash
+# or a missed wait must not leave a QEMU standing
+_machines = []
+def _reap_machines():
+    for m in _machines:
+        try:
+            m.kill()
+        except Exception:
+            pass
+atexit.register(_reap_machines)
 def main():
     keep = "--keep" in sys.argv
     sock = "/tmp/apps-%d.sock" % os.getpid()

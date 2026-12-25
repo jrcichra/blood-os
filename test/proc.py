@@ -172,6 +172,128 @@ def quick(m):
         check("exitc leaves 3", re.search(rb"program \d+ ended: code 3\b", m.buf) is not None,
               repr(m.buf[-160:]))
         m.buf = b""
+        # ---- the damaged files, under ten seconds ----------------------------
+        t0 = time.time()
+        m.send("runbad 2000", 9.0)
+        took = time.time() - t0
+        hits = re.findall(rb"runbad: (\d+) files, (\d+) loaded, (\d+) refused, 0 traps", m.buf)
+        check("runbad reported", len(hits) == 1, repr(m.buf[-120:]))
+        if hits:
+            n, loaded, refused = (int(x) for x in hits[0])
+            check("every damaged file refused", n == 2000 and loaded == 0 and refused == 2000,
+                  "%d %d %d" % (n, loaded, refused))
+            check("2000 damaged files under ten seconds", took < 10.0, "%.1f s" % took)
+        m.buf = b""
+
+        # ---- a pipeline: three programs and two pipes between them ----
+        m.buf = b""
+        m.send("run cat /welcome.txt | upper | wc", 0.6)
+        m.until(rb"\d+ \d+ \d+\n", 6.0)
+        hits = re.findall(rb"(\d+) (\d+) (\d+)\r?\n", m.buf)
+        check("the pipeline counts the file", len(hits) == 1 and hits[0][2] == b"141",
+              repr(m.buf[-120:]))
+        check("the pipeline's programs all ended", m.buf.count(b"ended: code 0") == 3,
+              repr(m.buf[-160:]))
+        m.buf = b""
+        # ---- redirects, grants and the ends: test/pipe2.txt and test/grant.txt --
+        m.send("run cat < /welcome.txt", 0.6)
+        m.until(rb"Welcome to BloodOS", 3.0)
+        check("a file feeds the first program", b"Welcome to BloodOS" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cat /welcome.txt > /demo/out.txt", 2.0)
+        m.buf = b""
+        m.send("run cat /demo/out.txt", 0.6)
+        m.until(rb"Welcome to BloodOS", 3.0)
+        check("a file takes the last program", b"Welcome to BloodOS" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run upper < /welcome.txt | wc", 0.6)
+        m.until(rb"5 18 141", 4.0)
+        check("a redirected pipeline counts", b"5 18 141" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run ls /demo | wc", 3.0)
+        m.until(rb"\d+ \d+ \d+\r?\n", 4.0)
+        hits = re.findall(rb"(\d+) (\d+) (\d+)\r?\n", m.buf)
+        check("a pipeline of two counts the folder", len(hits) == 1, repr(m.buf[-120:]))
+        m.buf = b""
+        m.send("run cp /welcome.txt /tmp/copy.txt", 2.0)
+        m.buf = b""
+        m.send("run cat /tmp/copy.txt", 2.0)
+        check("a program copies and reads back", b"Welcome to BloodOS" in m.buf,
+              repr(m.buf[-120:]))
+        m.buf = b""
+        m.buf = b""
+        m.send("run nosuchthing", 1.0)
+        check("a missing program is refused", b"no such program" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        m.buf = b""
+
+def long(m):
+        # ---- the sleepers cost nothing ---------------------------------------
+        naps = []
+        for _ in range(10):
+            m.send("run napper &", 0.3)
+            naps = re.findall(rb"started napper, pid (\d+)", m.buf)
+        m.pump(1.0)
+        # a sleeper that never wakes costs nothing: the table counts wakeups,
+        # and over four seconds ten sleepers must wake not even once
+        m.send("ps")
+        m.until(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", 6)
+        first = re.findall(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", m.buf)[-1]
+        time.sleep(4)
+        m.send("ps")
+        m.until(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", 6)
+        last = re.findall(rb"wakes (\d+) idle: (\d+)% halt (\d+) ticks (\d+)", m.buf)[-1]
+        w1, i1, h1, t1 = (int(x) for x in first)
+        w2, i2, h2, t2 = (int(x) for x in last)
+        share = (h2 - h1) * 100 // max(t2 - t1, 1)
+        print("ok   sleepers: %d wakeups in 4 s, idle %d%% -> %d%% of ticks halted" % (w2 - w1, i1, i2))
+        check("sleepers cost under one percent", w2 - w1 == 0, "%d wakeups" % (w2 - w1))
+        for pid in naps:
+            m.send("kill %s" % pid.decode(), 0.2)
+        m.buf = b""
+
+        # ---- five eaters against a pool that cannot hold five ----
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.send("run eat &", 0.4)
+        m.pump(3.0)
+        started = len(re.findall(rb"started eat, pid \d+", m.buf))
+        refused = len(re.findall(rb"run: not enough memory for this program", m.buf))
+        check("five eaters: some start, some are refused", started + refused == 5 and started >= 1,
+              "%d started, %d refused" % (started, refused))
+        check("no panic with five eaters", b"KERNEL PANIC" not in m.buf)
+        m.buf = b""
+        m.send("ps", 1.5)
+        check("the machine answers ps with five eaters", b"pid  program" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        for pid in re.findall(rb"started eat, pid (\d+)", m.buf_all):
+            m.send("kill %s" % pid.decode(), 0.3)
+        m.pump(1.0)
+
+        # ---- programs from the disk: saved, run, and two thousand damaged ----
+        m.send("save hello /hello.b64", 1.5)
+        m.until(rb"saved /hello\.b64", 6)
+        m.send("run /hello.b64", 2.5)
+        check("a program from the disk runs", b"hello from ring 3" in m.buf,
+              repr(m.buf[-160:]))
+        m.buf = b""
+        m.send("corrupt 2000", 4.0)
+        check("2000 damaged files made", b"corrupt: 2000" in m.buf, repr(m.buf[-120:]))
+        m.buf = b""
+        t0 = time.time()
+        m.send("runbad 2000", 0.6)
+        m.until(rb"runbad: \d+ files", 12.0)
+        took = time.time() - t0
+        hits = re.findall(rb"runbad: (\d+) files, (\d+) loaded, (\d+) refused, 0 traps", m.buf)
+        check("runbad reported", len(hits) == 1, repr(m.buf[-120:]))
+        if hits:
+            n, loaded, refused = (int(x) for x in hits[0])
+            check("every damaged file refused", n == 2000 and loaded == 0 and refused == 2000,
+                  "%d %d %d" % (n, loaded, refused))
+            check("2000 damaged files under ten seconds", took < 10.0, "%.1f s" % took)
+        m.buf = b""
 
         # ---- a pipeline: three programs and two pipes between them ----
         m.buf = b""

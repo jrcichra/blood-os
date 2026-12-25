@@ -24,11 +24,12 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             let k = 0
             while k < n {
                 let b = m.read_at(k)
-                // the debug line goes to the serial port, one byte at a time
-                loop { if bloodos.hw.Hw.inb(0x3FD) & 0x20 != 0 { break } }
-                bloodos.hw.Hw.outb(0x3F8, b)
+                // the debug line goes to the serial port, one byte at a time,
+                // and to the Terminal that started the program (winsys)
+                bloodos.winsys.serial_out(mut sys, i, b)
                 k += 1
             }
+            bloodos.winsys.serial_flush(mut sys)
             bloodos.hw.Hw.sys_ret(n)
         },
         bloodos.abi.SYS_MORE_HEAP => {
@@ -48,7 +49,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             bloodos.proc.set_sleep(mut sys, i, bloodos.hw.Hw.ticks() + ms * bloodos.hw.HZ / 1000)
             bloodos.hw.Hw.sys_ret(0)
         },
-        bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
+        bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP | bloodos.abi.SYS_TERM_READ => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
         _ => bloodos.hw.Hw.sys_ret(0xFFFF_FFFF_FFFF_FFFF - num),   // an unknown call: -1 - n
     }
 }

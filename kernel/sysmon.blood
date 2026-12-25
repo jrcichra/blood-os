@@ -8,6 +8,8 @@ namespace bloodos.sysmon
 pub struct Row {
     pub title: str = "",
     pub part: u64 = 0,
+    /// The pid of a program row; 0 for a window row.
+    pub pid: u64 = 0,
 }
 
 /// The monitor's sample: what the window shows.
@@ -19,6 +21,8 @@ pub struct Mon {
     pub up: u64 = 0,
     /// The open windows, in opening order, with their time share.
     pub wins: Vec<Row> = [],
+    /// The programs of their own, with their memory and their time share.
+    pub progs: Vec<Row> = [],
     /// The network and the disk, as words.
     pub net: str = "",
     pub disk: str = "",
@@ -91,7 +95,44 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
         let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y + UI.to_i64() - 3, pt, UI, 0x97909Fu32, b)
         y = y + ROW
     }
+    // The programs of their own: a click on a row ends it (the desktop).
+    y = y + 6
+    if y + UI.to_i64() <= b.y + b.h {
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "Programs", UI, 0x97909Fu32, b)
+    }
+    y = y + ROW
+    if m.progs.len() == 0 {
+        if y + UI.to_i64() <= b.y + b.h {
+            let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "none running", UI, 0x97909Fu32, b)
+        }
+        return
+    }
+    for r in m.progs {
+        if y + UI.to_i64() > b.y + b.h { break }
+        let title = bloodos.type.fit(tf, r.title, UI, b.w - 110)
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y + UI.to_i64() - 3, title, UI, 0xDCD6E2u32, b)
+        let pt = part_text(r)
+        let pw = bloodos.type.width(tf, pt, UI).to_i64()
+        let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y + UI.to_i64() - 3, pt, UI, 0x97909Fu32, b)
+        y = y + ROW
+    }
 }
+
+/// The row of the program list under `y`, or none: the rows follow the
+/// windows' in the same order the monitor draws them.
+pub fn prog_row_at(b: bloodos.gfx.Rect, m: Mon, y: i64) -> u64 {
+    let ry = b.y + 4 + 4 * ROW + 6 + ROW
+    let k: u64 = 0
+    while k < m.wins.len() { ry = ry + ROW; k += 1 }
+    ry = ry + ROW
+    if y < ry { return MAX_ROW }
+    let idx = ((y - ry) / ROW).to_u64()
+    if idx >= m.progs.len() { return MAX_ROW }
+    idx
+}
+
+/// Nothing under the pointer.
+pub const MAX_ROW: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// One labelled line: the label dim at the left, the value bright after it.
 /// `y` is the top of the row. Returns the y the next row starts at.
