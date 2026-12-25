@@ -107,7 +107,7 @@ priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsaf
         // queue and the drainer gives the port its \r\n.
         s.pend.push(b)
         if b == '\n' {
-            let line = std.text.from_utf8_slice(s.pend.clone()) ?? ""
+            let line = text_of(s.pend.clone())
             s.pend = Vec.new()
             // a long answer (a big file, say) goes out as it grows: a full
             // queue would drop its lines
@@ -129,8 +129,9 @@ pub fn Screen.print(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsa
     // A line the writer leaves open (the prompt, say) still goes to the queue:
     // the drainer gives the port what is there, and the next newline closes it.
     if s.serial && s.pend.len() > 0 {
-        let line = std.text.from_utf8_slice(s.pend.clone()) ?? ""
+        let line = text_of(s.pend.clone())
         s.pend = Vec.new()
+        if s.q.len() >= 512 { s.ser_drain() }
         s.push_line(line, W_SCREEN)
     }
     s.cursor()
@@ -154,9 +155,60 @@ pub fn Screen.push_line(mut s: Screen, move text: str, writer: u8) -> () {
             s.q[i] = Line { text: e.text, term: true, writer: e.writer, sent: e.sent }
         }
     }
-    if s.q.len() < 1024 {
-        s.q.push(Line { text, term: text.ends_with("\n"), writer, sent: 0 })
+    // No cap here: a line is never dropped. The writers that can drain (the
+    // screen's own, and the program side) keep the queue short by draining it
+    // at 512 lines, so it stays small without losing anything.
+    s.q.push(Line { text, term: text.ends_with("\n"), writer, sent: 0 })
+}
+
+/// The bytes of a line as text. Each byte that does not stand in valid UTF-8
+/// becomes '?', so a line always goes out, whatever a writer sent.
+pub fn text_of(b: Vec<u8>) -> str {
+    let out: Vec<u8> = Vec.new()
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < 128 {
+            out.push(c)
+            i += 1
+        } else {
+            let need: u64 = if c >= 194 && c <= 223 { 1 } else if c >= 224 && c <= 239 { 2 } else if c >= 240 && c <= 244 { 3 } else { 9 }
+            let ok = need < 9 && i + need < n
+            if ok {
+                let k: u64 = 1
+                while k <= need {
+                    if b[i + k] & 192 != 128 { ok = false }
+                    k += 1
+                }
+            }
+            // the ranges that the standard leaves out: no overlong forms, no surrogates
+            if ok && c == 224 && b[i + 1] < 160 { ok = false }
+            if ok && c == 237 && b[i + 1] >= 160 { ok = false }
+            if ok && c == 240 && b[i + 1] < 144 { ok = false }
+            if ok && c == 244 && b[i + 1] >= 144 { ok = false }
+            if ok {
+                let k: u64 = 0
+                while k <= need {
+                    out.push(b[i + k])
+                    k += 1
+                }
+                i += need + 1
+            } else {
+                out.push(63)
+                i += 1
+            }
+        }
     }
+    // the text is copied out of `out`: a borrow of it would outlive the vector
+    let t: str = std.text.from_utf8_slice(out) ?? "?"
+    t.clone()
+}
+
+/// Drains the queue to the port when it has grown to 512 lines: a writer that
+/// writes a long answer in one turn stands its lines on the port as it goes.
+pub fn Screen.room(mut s: Screen) -> () needs { bloodos.hw.Hw } {
+    if s.q.len() >= 512 { s.ser_drain() }
 }
 
 pub fn Screen.println(mut s: Screen, t: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
@@ -195,7 +247,7 @@ pub fn Screen.ser_drain(mut s: Screen) -> () needs { bloodos.hw.Hw } {
     }
     let hi: u64 = 0
     while hi < keep.len() {
-        if s.q.len() < 1024 { s.q.push(keep[hi].clone()) }
+        s.q.push(keep[hi].clone())
         hi += 1
     }
 }

@@ -16,5 +16,11 @@ SECTIONS {
   .bss : { *(.bss .bss.*) *(.lbss .lbss.*) *(COMMON) } :data
   __tdata_size = SIZEOF(.tdata);
   __tls_size = ALIGN(ADDR(.tbss) + SIZEOF(.tbss) - ADDR(.tdata), 64);
+  /* The linker resolves the thread-local symbols of this script (no PT_TLS
+     segment) against the unaligned end of the block, so the thread pointer has
+     to stand there: the aligned size would shift every TLS access by the
+     padding, and the initial values of .tdata (the runtime's budgets) would
+     never reach the slots read. */
+  __tls_raw_size = ADDR(.tbss) + SIZEOF(.tbss) - ADDR(.tdata);
   /DISCARD/ : { *(.comment .note*) *(.eh_frame .eh_frame.*) }
 }

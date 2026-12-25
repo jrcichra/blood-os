@@ -187,7 +187,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The windows of the programs: the table the program side of WIN-ABI.md
     // is built on, and the built-in demo the `windemo` command opens.
     let pw = bloodos.progwin.Table.new(g.w, g.h)
-    sys.wins = bloodos.progwin.Table.new(g.w, g.h)
+    // A program started from the shell before the desktop came up already holds
+    // its window table (the shell makes it at its first start): a new table here
+    // would drop that program's window, and its next call would fail. Keep it.
+    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(g.w, g.h) }
     let demo = bloodos.progwin.Demo.new(0, 0, 0, 0)
     let stopped: str = ""
     let stopped_until: u64 = 0
@@ -1157,11 +1160,29 @@ priv fn ch(c: u8) -> str {
 /// the machine's table, the process from the proc table; the window arrives
 /// with the program and the turn adopts it.
 priv fn start_program(mut sys: bloodos.shell.System, name: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let bytes = match bloodos.shell.user_image(name) { .Some(b) => b, .None => { ser_hb(mut sys, "start: no image $name\n"); return } }
-    ser_hb(mut sys, "start: $name ${bytes.len()} bytes\n")
-    let load = try { bloodos.elf.load(bytes)? } catch { _ => return }
-    let args: Vec<str> = Vec.new()
-    let _ = bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, 8 << 20)
+    // The same start as `run NAME` in a Terminal: any program of the image, with
+    // its handles and its place in the process table. An unknown name answers
+    // "run: no such program" on the console instead of starting anything.
+    let _ = sys.start_program(name, true)
+}
+
+/// The program of the image that a launcher entry starts, when it has one: the
+/// entry's name is the window's, the program's is the image's. Empty for the
+/// entries that are the desktop's own (Files, About and the rest of the menu).
+priv fn program_of(name: str) -> str {
+    match name {
+        "Calculator" => "calc",
+        "Mines" => "mines",
+        "System monitor" => "sysmon",
+        "Terminal" => "term",
+        "Files" => "files",
+        "Editor" => "editor",
+        "Browser" => "browser",
+        "Pictures" => "pictures",
+        "Paint" => "paint",
+        "Settings" => "settings",
+        _ => "",
+    }
 }
 
 /// Opens a window for `name` and starts its app in it. `path` is the file an Editor
@@ -1170,9 +1191,10 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
     // When the settings say so and the machine holds the program, the menu
     // starts the program of its own: its window is adopted when it appears,
     // and a crash of the program closes its window and nothing else.
-    if sys.settings.apps_programs && (name == "Calculator" || name == "Mines") {
-        let prog = if name == "Calculator" { "calc" } else { "mines" }
-        if bloodos.shell.user_image(prog).is_some() { start_program(mut sys, prog); return }
+    let prog = program_of(name)
+    if sys.settings.apps_programs && prog.len() > 0 && bloodos.shell.user_image(prog).is_some() {
+        start_program(mut sys, prog)
+        return
     }
     if !bloodos.wm.WM.can_open(wm) { return }   // the heap would run out first
     ser_hb(mut sys, "win $name\n")

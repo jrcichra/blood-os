@@ -304,12 +304,16 @@ pub fn serial_out(mut sys: bloodos.shell.System, i: u64, b: u8) needs { bloodos.
     if sys.prog_pend_pid != 0 && sys.prog_pend_pid != pid { drop_line(mut sys) }
     sys.prog_pend_pid = pid
     if sys.prog_pend.len() < 4096 { sys.prog_pend.push(b) }
-    if sys.ser_pend.len() < 4096 { sys.ser_pend.push(b) }
+    // A line longer than the piece the queue takes goes out in pieces: the
+    // piece stands open on the queue, and the rest of the line joins it.
+    if sys.ser_pend.len() >= 4096 { serial_flush(mut sys) }
+    sys.ser_pend.push(b)
     if b == 10 {
         // The line stands whole on the queue; the drainer gives the port its
         // carriage return, so no tick splits it between two writers.
-        let line = std.text.from_utf8_slice(sys.ser_pend.clone()) ?? ""
+        let line = bloodos.screen.text_of(sys.ser_pend.clone())
         sys.ser_pend = Vec.new()
+        sys.screen.room()
         sys.screen.push_line(line, bloodos.screen.W_PROGRAM)
         drop_line(mut sys)
         return
@@ -319,10 +323,12 @@ pub fn serial_out(mut sys: bloodos.shell.System, i: u64, b: u8) needs { bloodos.
 /// What a program wrote and did not close with a newline still goes on the
 /// queue at the end of its write: the line stands whole when the drainer takes
 /// it, and a newline later on closes what the queue already carries.
-pub fn serial_flush(mut sys: bloodos.shell.System) {
+/// Output without newlines keeps the queue short too: every piece makes room first.
+pub fn serial_flush(mut sys: bloodos.shell.System) needs { bloodos.hw.Hw } {
     if sys.ser_pend.len() == 0 { return }
-    let line = std.text.from_utf8_slice(sys.ser_pend.clone()) ?? ""
+    let line = bloodos.screen.text_of(sys.ser_pend.clone())
     sys.ser_pend = Vec.new()
+    sys.screen.room()
     sys.screen.push_line(line, bloodos.screen.W_PROGRAM)
 }
 

@@ -61,7 +61,7 @@ test: all
 	( sh test/getnet.sh && sh test/brotnet.sh && sh test/bootiso.sh && BLOOD=$(BLOOD) sh test/webpcheck.sh && sh test/webprelude.sh ) & p3=$$!; \
 	( BLOOD=$(BLOOD) sh test/brotlicheck.sh && sh test/pngcheck.sh && sh test/monkey.sh short && sh test/persist.sh ) & p4=$$!; \
 	( BLOOD_CPU=generic $(BLOOD) test --skip-tag speed --skip-tag slow && BLOOD_CPU=generic $(BLOOD) test --tag slow && BLOOD_CPU=generic $(BLOOD) test --timeout 2 -k "one megabyte of comment lines" ) & p5=$$!; \
-	( sh test/progwin.sh && sh test/termwin.sh && sh test/wmwin.sh && sh test/conline.sh && sh test/alloc.sh && sh test/apps.sh ) & p6=$$!; \
+	( sh test/progwin.sh && sh test/termwin.sh && sh test/wmwin.sh && sh test/conline.sh && python3 test/lines.py && sh test/alloc.sh && sh test/apps.sh ) & p6=$$!; \
 	wait $$p1 || { echo "test: lane 1 (boot) failed"; fail=1; }; \
 	wait $$p2 || { echo "test: lane 2 (web) failed"; fail=1; }; \
 	wait $$p3 || { echo "test: lane 3 (net and iso) failed"; fail=1; }; \
@@ -74,7 +74,7 @@ test: all
 # ---- the programs of their own --------------------------------------------------
 # Each is a Blood package with its own start, libc and layout, linked at the
 # program's base; the built ELFs are packed into the kernel as the /bin table.
-USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get
+USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get lines
 # every source of every program is a prerequisite of its ELF: make does not
 # carry staleness from the .a's own prerequisites up through it
 $(foreach p,$(USER_PROGS),$(eval $(B)/user-$(p).elf64: $(wildcard user/$(p)/*.blood) $(wildcard user/$(p)/package.blood)))

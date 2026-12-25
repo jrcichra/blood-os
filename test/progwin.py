@@ -25,6 +25,134 @@ atexit.register(_reap_machines)
 def step(msg):
     print(msg, flush=True)
 
+def early_checks():
+    """Two checks that need a machine of their own, started before the desktop:
+    a program the shell started keeps its window when the desktop comes up (the
+    failure was exit code 5), and the launcher starts a program of the image by
+    its name once the apps setting says programs. Returns the failures."""
+    ffails = []
+    ESER = os.path.join(ROOT, "build", "progwin-early.ser")
+    EMON = os.path.join(ROOT, "build", "progwin-early.mon")
+    ESHOT = os.path.join(ROOT, "build", "shots", "progwin-early.ppm")
+    ESHOT2 = os.path.join(ROOT, "build", "shots", "progwin-early2.ppm")
+    for f in (ESER, EMON):
+        if os.path.exists(f):
+            os.unlink(f)
+    q = subprocess.Popen(["qemu-system-x86_64", "-m", "128", "-kernel",
+                          os.path.join(ROOT, "build", "bloodos.elf"), "-no-reboot",
+                          "-display", "none",
+                          "-serial", "unix:%s,server,nowait" % ESER,
+                          "-monitor", "unix:%s,server,nowait" % EMON],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _machines.append(q)
+    ser = mon = None
+    for _ in range(40):
+        try:
+            ser = socket.socket(socket.AF_UNIX)
+            ser.connect(ESER)
+            mon = socket.socket(socket.AF_UNIX)
+            mon.connect(EMON)
+            break
+        except Exception:
+            time.sleep(0.25)
+    if ser is None:
+        q.kill()
+        return ["early: the machine never came up"]
+    ser.settimeout(0.5)
+    mon.settimeout(0.5)
+    buf = bytearray()
+
+    def pump(t):
+        end = time.time() + t
+        while time.time() < end:
+            try:
+                b = ser.recv(65536)
+            except socket.timeout:
+                continue
+            except Exception:
+                return
+            if not b:
+                return
+            buf.extend(b)
+
+    def say(line, t=0.6):
+        ser.sendall(line.encode() + b"\n")
+        pump(t)
+
+    def key(k, t=0.12):
+        mon.sendall(("sendkey %s\n" % k).encode())
+        time.sleep(t)
+
+    def until(needle, limit, why):
+        end = time.time() + limit
+        while time.time() < end:
+            if needle in buf:
+                return True
+            pump(0.2)
+        ffails.append("timeout waiting for %s (%s)" % (needle.decode(), why))
+        return False
+
+    try:
+        step("early: a program the shell started, then the desktop")
+        pump(1.5)
+        if b"> " not in buf:
+            ffails.append("early: no prompt")
+            return ffails
+        say("apps programs")
+        say("run windemo &", 0.4)
+        if not until(b"started windemo", 5, "the shell started the program"):
+            return ffails
+        pump(0.8)                         # its window is made in the shell's table
+        say("desktop", 0.0)
+        pump(3.0)
+        pm = re.findall(rb"started windemo, pid (\d+)", buf)
+        if not pm:
+            ffails.append("early: the windemo pid never showed to watch")
+            return ffails
+        pid = pm[-1].decode()
+        if re.search(rb"ended: code 5", buf):
+            ffails.append("the desktop dropped a program's window (exit code 5)")
+        if re.search(rb"program %s ended" % pid.encode(), buf):
+            ffails.append("the program started before the desktop ended with the desktop")
+        mon.sendall(("screendump %s\n" % ESHOT).encode())
+        pump(0.8)
+
+        step("early: the launcher starts Calculator by name, with apps programs")
+        key("esc", 0.6)                   # the menu; Calculator is its seventh entry
+        for _ in range(6):
+            key("down", 0.2)
+        key("ret", 0.4)
+        if not until(b"started calc, pid", 8, "the launcher started the program"):
+            pass
+        else:
+            until(b"win Calculator", 8, "the calculator window came up")
+            # the program must stay up after its window opens: it is not enough
+            # that it started
+            cm = re.findall(rb"started calc, pid (\d+)", buf)
+            if not cm:
+                ffails.append("early: the calc pid never showed to watch")
+            else:
+                cpid = cm[-1].decode()
+                pump(3.0)
+                if re.search(rb"program %s ended" % cpid.encode(), buf):
+                    trap = re.search(rb"calc: trap: [a-z_]+", buf)
+                    ffails.append("the launched calc stopped on the desktop: %s"
+                                  % (trap.group(0).decode() if trap else "no trap line"))
+        pump(0.8)
+        mon.sendall(("screendump %s\n" % ESHOT2).encode())
+        pump(0.8)
+    finally:
+        q.kill()
+    for src in (ESHOT, ESHOT2):
+        if os.path.exists(src):
+            subprocess.run(["magick", src, src[:-4] + ".png"], check=False)
+    if ffails or os.environ.get("PROGWIN_DEBUG"):
+        print(buf.decode(errors="replace")[-1200:], flush=True)
+    for f in (ESER, EMON):
+        if os.path.exists(f):
+            os.unlink(f)
+    return ffails
+
 def main():
     for f in (SER, MON, SHOT):
         if os.path.exists(f):
@@ -253,6 +381,8 @@ def main():
     pump(ser, 1.0)
     alive = q.poll() is None
     q.kill()
+    # The two checks of their own machine, after this one is down.
+    fails.extend(early_checks())
     # The shots, before the scratch files go.
     import shutil
     for src in (SHOT, SHOT2, SHOT3):

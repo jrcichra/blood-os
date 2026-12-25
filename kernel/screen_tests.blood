@@ -1,0 +1,39 @@
+namespace bloodos.screen
+
+test "a line of valid text comes out as it went in" {
+    let v: Vec<u8> = Vec.new()
+    v.push(104)
+    v.push(105)
+    v.push(10)
+    assert text_of(v) == "hi\n"
+    let e: Vec<u8> = Vec.new()
+    e.push(195)
+    e.push(169)
+    assert text_of(e) == "é"
+}
+
+test "a byte that is not valid UTF-8 becomes ? and the rest of the line stays" {
+    let v: Vec<u8> = Vec.new()
+    v.push(97)
+    v.push(255)
+    v.push(98)
+    v.push(10)
+    assert text_of(v) == "a?b\n"
+    // a lead byte at the end of the line has no continuation
+    let t: Vec<u8> = Vec.new()
+    t.push(120)
+    t.push(195)
+    assert text_of(t) == "x?"
+    // an overlong form and a lone continuation byte
+    let o: Vec<u8> = Vec.new()
+    o.push(224)
+    o.push(128)
+    o.push(128)
+    assert text_of(o) == "???"
+}
+
+test "the queue keeps every line: nothing is dropped past 1024" {
+    let s = Screen {}
+    for _ in 0..1500 { s.push_line("x\n", W_SCREEN) }
+    assert s.q.len() == 1500
+}

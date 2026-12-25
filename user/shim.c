@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-extern char __tdata_start[], __tdata_size[], __tls_size[];
+extern char __tdata_start[], __tdata_size[], __tls_size[], __tls_raw_size[];
 extern uint64_t umain(uint64_t argc, uint64_t argv);
 
 // ---- the way out -----------------------------------------------------------
@@ -177,7 +177,12 @@ void user_tls_init(void) {
   if (block < tdata) block = tdata;
   memcpy((void *)tp0, __tdata_start, tdata);
   memset((char *)tp0 + tdata, 0, block - tdata);
-  uintptr_t tp = tp0 + block;
+  // The thread pointer stands at the unaligned end of the block, where the
+  // linker resolved the thread-local symbols of user/linker.ld: the aligned
+  // size would shift every TLS access by the padding, and the budgets of the
+  // runtime (initialised to -1 in .tdata) would read as 0 and trap the first
+  // buffer copy of every program.
+  uintptr_t tp = tp0 + (size_t)__tls_raw_size;
   *(uintptr_t *)tp = tp;
   *(uint64_t *)(tp + 0x28) = 0x5bd1e995a7c3f00dULL;   // stack-protector slot
   sys(41, (long)tp, 0, 0, 0, 0, 0);
@@ -231,7 +236,9 @@ uint64_t u_arg_len(uint64_t argv, uint64_t i) {
 // longer than the name in it: the length that counts is the name's own.
 long u_open(char *s, long n, long mode) { return sys(6, (long)s, (long)strlen(s), mode, 0, 0, 0); }
 long u_read(long h, char *buf) { return sys(7, h, (long)buf, 512, 0, 0, 0); }
-long u_write_file(long h, char *buf) { return sys(8, h, (long)buf, (long)strlen(buf), 0, 0, 0); }
+/* the slice's own length: a buffer of bytes need not end in a zero, so strlen
+   would count past it into whatever the heap holds next */
+long u_write_file(long h, char *buf, long n) { return sys(8, h, (long)buf, n, 0, 0, 0); }
 long u_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
 long u_wait(long h, long want) { return sys(40, h, want, 0, 0, 0, 0); }
 long u_pipe_write(long h, char *buf, long n) { return sys(29, h, (long)buf, n, 0, 0, 0); }

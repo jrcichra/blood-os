@@ -1,0 +1,63 @@
+/// lines: the numbers 1 to 5000, one to a line. `lines FILE` writes them into
+/// FILE; `lines -` (or no name) writes them to the standard output, which is the
+/// serial line when the shell gave no pipe. The test of the console queue reads
+/// them back with `cat` and from the port, and checks every line arrives once,
+/// in order. `lines +` writes 20000 single letters without a newline.
+namespace lines
+
+extern service U {
+    fn u_open(path: [u8], mode: u64) -> u64 = "u_open";
+    fn u_close(h: u64) -> u64 = "u_close";
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_write_file(h: u64, buf: [u8]) -> u64 = "u_write_file";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+}
+
+const OUT: u64 = 1
+const COUNT: u64 = 5000
+
+/// The decimal digits of n and a newline, as bytes.
+priv fn line_of(n: u64) -> Vec<u8> {
+    let digits: Vec<u8> = Vec.new()
+    let v = n
+    if v == 0 { digits.push(48) }
+    while v > 0 {
+        digits.push(48 + (v % 10).to_u8())
+        v = v / 10
+    }
+    let line: Vec<u8> = Vec.new()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        line.push(digits[i])
+    }
+    line.push(10)
+    line
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let name: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256u64 { name.push(0) }
+    let named = U.u_arg_str(argv, 1, mut name)
+    if named.to_i64() > 0 && name[0] == 43 {
+        let x: Vec<u8> = Vec.new()
+        x.push(120)
+        for _ in 0..20000u64 { let _ = U.u_write_file(OUT, x) }
+        return 0
+    }
+    let to_file = named.to_i64() > 0 && name[0] != 45
+    if !to_file {
+        for k in 1..(COUNT + 1) { let _ = U.u_write_file(OUT, line_of(k)) }
+        return 0
+    }
+    let h = U.u_open(name, 2)
+    if h.to_i64() < 0 {
+        let s = "lines: cannot write the file\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    for k in 1..(COUNT + 1) { let _ = U.u_write_file(h, line_of(k)) }
+    let _ = U.u_close(h)
+    0
+}
