@@ -74,10 +74,12 @@ pub fn start(name: str, fs: bloodos.fs.Fs, wm: bloodos.wm.WM, id: u64) -> bloodo
     let nb = bloodos.browser.Browser.new()
     // The prelude stands read once, for the window's pages to load.
     nb.prelude = bloodos.web.prelude_source()
-    bloodos.browser.set_room(mut nb, bloodos.hw.Hw.heap_free())
+    bloodos.browser.set_room(mut nb, bloodos.mem.room())
     if name == "Browser" {
         if bloodos.wm.WM.window(wm, id) is .Some(win) {
+            let ot = bloodos.hw.Hw.ticks()
             bloodos.browser.open(mut nb, fs, "about:home", win.rect)
+            nb.sp_parse = nb.sp_parse + (bloodos.hw.Hw.ticks() - ot)
         }
     }
     nb
@@ -86,7 +88,7 @@ pub fn start(name: str, fs: bloodos.fs.Fs, wm: bloodos.wm.WM, id: u64) -> bloodo
 /// One event for the browser windows. True when the desktop should redraw
 /// because of it; today the page takes its keys and clicks silently and the
 /// desktop's own loop already marks the frame.
-pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut online: bloodos.online.Online, fs: bloodos.fs.Fs) -> bool {
+pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut online: bloodos.online.Online, fs: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
     match e {
         .Up => {
             for s in mut slots {
@@ -123,7 +125,9 @@ pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut
             for s in mut slots {
                 if s.id == id && s.kind == .Browser {
                     if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                        let kt = bloodos.hw.Hw.ticks()
                         bloodos.browser.key(mut s.browser, k, win.rect, fs)
+                        s.browser.sp_parse = s.browser.sp_parse + (bloodos.hw.Hw.ticks() - kt)
                     }
                 }
             }
@@ -132,7 +136,9 @@ pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut
             for s in mut slots {
                 if s.id == id && s.kind == .Browser {
                     if bloodos.wm.WM.window(wm, id) is .Some(win) {
+                        let ct = bloodos.hw.Hw.ticks()
                         bloodos.browser.click(mut s.browser, win.rect, x, y, fs)
+                        s.browser.sp_parse = s.browser.sp_parse + (bloodos.hw.Hw.ticks() - ct)
                     }
                     break
                 }
@@ -548,12 +554,16 @@ priv fn set_status(mut slots: Vec<bloodos.desktop.Slot>, id: u64, text: str) -> 
 
 /// Puts an answer in the window it was fetched for: a page, or the picture of
 /// the page it already shows.
-priv fn put_answer(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer, was_pic: bool) -> () {
+priv fn put_answer(mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, id: u64, a: bloodos.online.Answer, was_pic: bool) -> () needs { bloodos.hw.Hw } {
     for s in mut slots {
         if s.id == id && s.kind == .Browser {
             if bloodos.wm.WM.window(wm, id) is .Some(win) {
                 if was_pic { bloodos.browser.pic_answer(mut s.browser, a, win.rect) }
-                else { bloodos.browser.finish(mut s.browser, a, win.rect) }
+                else {
+                    let ft = bloodos.hw.Hw.ticks()
+                    bloodos.browser.finish(mut s.browser, a, win.rect)
+                    s.browser.sp_parse = s.browser.sp_parse + (bloodos.hw.Hw.ticks() - ft)
+                }
             }
         }
     }

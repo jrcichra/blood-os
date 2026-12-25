@@ -33,3 +33,16 @@ test "mem: a program's account never wraps and refuses past the room" {
     assert !can_hold(0, 0, 1)
     assert can_hold(0, 0, 0)
 }
+
+test "mem: a cap is a power of two, so the push that would double past it never comes" {
+    // 73 MiB of room and boxes of 464 bytes: 41,000 would fit a quarter, but
+    // the 32,769th asks for a block of 65,536.
+    assert cap_of(73 << 20, 464) == 32768
+    for room in [0u64, 1000, 100_000, 5_000_000, 73_000_000] {
+        for size in [8u64, 88, 168, 464, 968] {
+            let c = cap_of(room, size)
+            assert c & (c - 1) == 0
+            assert c == 1 || c * size <= room / 4
+        }
+    }
+}

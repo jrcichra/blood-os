@@ -61,7 +61,7 @@ static void putx(size_t v) {
   while (v) { int d = v & 15; t[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; }
   while (i) put(t[--i]);
 }
-static void oom_note(size_t n, void *ra) {
+static void oom_note(size_t n, void *ra, void *ra1, void *ra2, void *ra3) {
   static int notes;
   if (notes >= 8) return;
   notes++;
@@ -69,6 +69,12 @@ static void oom_note(size_t n, void *ra) {
   putn(n);
   for (const char *p = " bytes at "; *p; p++) put(*p);
   putx((size_t)(uintptr_t)ra);
+  for (const char *p = " caller "; *p; p++) put(*p);
+  putx((size_t)(uintptr_t)ra1);
+  for (const char *p = " caller2 "; *p; p++) put(*p);
+  putx((size_t)(uintptr_t)ra2);
+  for (const char *p = " caller3 "; *p; p++) put(*p);
+  putx((size_t)(uintptr_t)ra3);
   put('\n');
 }
 
@@ -137,7 +143,7 @@ uint64_t hw_alloc_probe(void) {
 }
 
 static void *take(size_t n, size_t align) {
-  if (n > heap_total) { oom_note(n, __builtin_return_address(0)); return 0; }
+  if (n > heap_total) { oom_note(n, __builtin_return_address(0), __builtin_return_address(1), __builtin_return_address(2), __builtin_return_address(3)); return 0; }
   size_t need = ((n ? n : 1) + 15) / 16 * 16 + 16;
   for (block **pp = &freelist; *pp; pp = &(*pp)->next) {
     block *b = *pp;
@@ -160,7 +166,7 @@ static void *take(size_t n, size_t align) {
     heap_live++;
     return (char *)b + 16;
   }
-  oom_note(n, __builtin_return_address(0));
+  oom_note(n, __builtin_return_address(0), __builtin_return_address(1), __builtin_return_address(2), __builtin_return_address(3));
   return 0;
 }
 void free(void *p) {

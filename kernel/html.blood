@@ -7,6 +7,16 @@ namespace bloodos.html
 @derive(Copy, Eq, Show)
 pub enum Style { Normal, Bold, Code, Link, H1, H2, H3, Italic }
 
+/// The measured true size in bytes of the page's elements, measured with
+/// std.mem.size_of; layout_sizes_tests.blood re-measures each and fails when a
+/// struct has grown, so a stale guess is caught before it can stand behind a
+/// cap or a budget. The picture, field and form are charged the same way.
+pub const ITEM_BYTES: u64 = 168
+pub const BOXDECO_BYTES: u64 = 128
+pub const PICTURE_BYTES: u64 = 240
+pub const FIELD_BYTES: u64 = 256
+pub const FORM_BYTES: u64 = 56
+
 /// The TrueType faces a page is laid out with: the sans family -- regular,
 /// bold and oblique siblings -- and the monospace face. With no faces the
 /// page falls back to the 8x16 pixel font: eight pixels a character, three
@@ -150,6 +160,9 @@ pub fn stick_shift(p: Page, k: i64, top: i64) -> i64 {
 pub const PX_BUDGET: u64 = 2 * 1024 * 1024
 
 pub struct Page {
+    /// The room ended and the page was cut: the window stands up to the cut,
+    /// with one line saying so, never a trap and never an empty window.
+    cut: bool = false,
     title: str,
     items: Vec<Item>,
     rules: Vec<Rule>,
@@ -1125,7 +1138,7 @@ pub fn ParsedDoc.empty() -> ParsedDoc {
 
 /// Parses `html` once, the way `relayout_doc` lays it out again: the charset,
 /// the main-text rearrangement into two documents, and the whole page.
-pub fn parse_page(html: [u8]) -> ParsedDoc {
+pub fn parse_page(html: [u8], room: u64 = 18446744073709551615) -> ParsedDoc {
     let hlim: u64 = if html.len() > MAX_INPUT { MAX_INPUT } else { html.len() }
     let cs = charset_scan(html, hlim)
     let uv = decode_to_utf8(html, hlim, cs)
@@ -1157,38 +1170,38 @@ pub fn parse_page(html: [u8]) -> ParsedDoc {
             if r.0 >= ra64 && r.1 <= rb64 { p2b.push_bytes(uvv[r.0..r.1]) }
         }
         p2b.push_bytes(uvv[rb64..end])
-        let d1 = bloodos.parse.parse_html(p1b.view_of())
-        let d2 = bloodos.parse.parse_html(p2b.view_of())
+        let d1 = bloodos.parse.parse_html(p1b.view_of(), room / 2)
+        let d2 = bloodos.parse.parse_html(p2b.view_of(), room / 2)
         return ParsedDoc { doc: bloodos.dom.Doc.new(), has_full: false, doc_main: d1, doc_menus: d2, rearranged: true, in_main, own_style: own, text }
     }
-    ParsedDoc { doc: bloodos.parse.parse_html(uvv[0..end]), has_full: true, doc_main: bloodos.dom.Doc.new(), doc_menus: bloodos.dom.Doc.new(), rearranged: false, in_main: true, own_style: own, text }
+    ParsedDoc { doc: bloodos.parse.parse_html(uvv[0..end], room), has_full: true, doc_main: bloodos.dom.Doc.new(), doc_menus: bloodos.dom.Doc.new(), rearranged: false, in_main: true, own_style: own, text }
 }
 
 /// Parses the whole page when a sheet has arrived and the rearrangement, which
 /// stands only for pages that bring no sheet, no longer does.
-pub fn ensure_full(mut pd: ParsedDoc) {
+pub fn ensure_full(mut pd: ParsedDoc, room: u64 = 18446744073709551615) {
     if pd.has_full { return }
     let uvv: [u8] = std.bytes.of_str(pd.text.clone()).view_of()
     let end: u64 = if uvv.len() > MAX_INPUT { MAX_INPUT } else { uvv.len() }
-    pd.doc = bloodos.parse.parse_html(uvv[0..end])
+    pd.doc = bloodos.parse.parse_html(uvv[0..end], room)
     pd.has_full = true
 }
 
 /// Lays a parsed document out for a page `width` pixels wide, as a resize, a
 /// picture or a sheet arriving does: the text is parsed once, at `parse_page`.
-pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>, js_off: bool = false) -> Page {
+pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> Page {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     if pd.rearranged && sheets.len() == 0 && !pd.own_style {
-        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone(), js_off)
-        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets, js_off)
+        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone(), js_off, room)
+        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets, js_off, room)
         return combine(p1.0, p2.0, w)
     }
-    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets, js_off).0
+    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets, js_off, room).0
 }
 
 /// Lays a document out for a page `width` pixels wide: the layout half of
 /// `render_pass`, for a page whose text was parsed once already.
-pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false) -> (Page, Vec<bloodos.layout.ERec>) {
+pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> (Page, Vec<bloodos.layout.ERec>) {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     let sz: Vec<(str, u64, u64)> = Vec.new()
     for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
@@ -1201,6 +1214,7 @@ pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, 
         drop_first: drop_first,
         quirks: doc.quirks,
         js_off: js_off,
+        room: room,
     }
     bloodos.layout.render(doc, o)
 }

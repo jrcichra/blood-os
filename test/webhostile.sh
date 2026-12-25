@@ -27,6 +27,19 @@ sleep 1
     printf 'var i = 0; for (var k = 0; k < 1000000; k++) { i = i + 1; }\n</script>\n</body></html>\n'
 } > "$dir/evil8.html"
 
+# The text page: 983077 bytes, one word with no space in it, after a script
+# that says the page loaded. Its text is one run that the layout must break and
+# shape, so a table growing with the text meets the same limit as the others.
+{
+    printf '<html><body><script>console.log("huge loaded");</script><div>'
+    i=0
+    while [ $i -lt 15 ]; do
+        head -c 65536 /dev/zero | tr '\0' a
+        i=$((i + 1))
+    done
+    printf '</div></body></html>\n'
+} > "$dir/huge.html"
+
 M=build/shots/web-hostile.mon
 {
     echo "sleep 1"
@@ -67,7 +80,7 @@ M=build/shots/web-hostile.mon
     echo "mouse_move 0 -84"
     echo "sleep 0.3"
     # One page after another: click the address bar, type, and stand Enter.
-    for page in evil2 evil3 evil4 evil5 evil6 evil7 evil8 evil9 evil10 js1 evil1; do
+    for page in evil2 evil3 evil4 evil5 evil6 evil7 evil8 evil9 evil10 huge js1 evil1; do
         echo "mouse_button 1"
         echo "mouse_button 0"
         echo "sleep 0.2"
@@ -90,6 +103,20 @@ M=build/shots/web-hostile.mon
         echo "sendkey ret"
         echo "gap 0.15"
         echo "sleep 2"
+        if [ "$page" = huge ]; then
+            echo "sleep 3"
+            # A person resizes the window by its right edge: the page over its
+            # script limit stands laid out anew for the window, the machine
+            # lives, and the page typed behind it stands loaded.
+            echo "mouse_move 278 200"
+            echo "mouse_button 1"
+            echo "gap 0.1"
+            echo "mouse_move 150 0"
+            echo "mouse_button 0"
+            echo "mouse_move -150 0"
+            echo "mouse_move -278 -200"
+            echo "sleep 3"
+        fi
         # The churning pages leave the machine busy a while: the address stands
         # clicked and typed a second time, over whatever the first stood lost.
         case $page in
@@ -147,7 +174,7 @@ sh test/shot.sh web-hostile "$M"
 rc=$?
 grep -q "KERNEL FAULT\|KERNEL PANIC" build/shots/web-hostile.log && { echo "webhostile: the kernel faulted"; rc=1; }
 # Every hostile page stands loaded, and the page after them all with it.
-for page in evil2 evil3 evil4 evil5 evil6 evil7 evil8 evil9 evil10 js1 evil1; do
+for page in evil2 evil3 evil4 evil5 evil6 evil7 evil8 evil9 evil10 huge js1 evil1; do
     grep -q "${page} loaded" build/shots/web-hostile.log || { echo "webhostile: missing: ${page} loaded"; rc=1; }
 done
 exit $rc

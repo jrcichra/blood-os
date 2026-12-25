@@ -3100,3 +3100,58 @@ test "browser: a script in the way never keeps the page from showing" {
         assert took < 3000000000
     }
 }
+
+test "the page over its script limit stands laid out anew for a person, not for a script" {
+    provide { std.sys.Host } {
+        // A page of long lines, one picture and one field: the reader of a
+        // page over its script limit is a person, and a person's window,
+        // picture and typing stand laid out anew, and a script's does not.
+        let html = std.bytes.Bytes.new()
+        html.push_str("<html><body><form><input value=\"\"></form><p>")
+        for i in 0..300u64 { html.push_str("word ") }
+        html.push_str("</p><img src=\"data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22512%22%20height=%22512%22%3E%3Crect%20width=%22512%22%20height=%22512%22%20fill=%22rgb(32,128,64)%22/%3E%3C/svg%3E\">")
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/doc.txt", html.to_str() ?? "")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///doc.txt", r)
+        // The page stands full: its scripts are ended and it stands as it is.
+        page_full(mut b)
+        let laid0 = b.laid
+        let h0 = b.page.height
+        let glyphs: Vec<u8> = Vec.new()
+        for _ in 0..4096u64 { glyphs.push(0) }
+        let f = bloodos.gfx.Font.new(glyphs)
+        let c = bloodos.gfx.Canvas.new(720, 480)
+        // A script's change stands laid out for nothing now.
+        dom_changed(mut b)
+        draw(mut c, f, r, mut b)
+        assert b.laid == laid0
+        // Text typed in a field stands shown to the reader.
+        assert b.page.fields.len() == 1
+        focus_field(mut b, 0)
+        assert b.focus == 0
+        key(mut b, bloodos.keyboard.Key.Char(113), r, fs)
+        assert b.vals[0].len() == 1
+        assert b.human
+        assert b.dirty
+        assert b.budget_hit
+        assert b.room_ok
+        draw(mut c, f, r, mut b)
+        assert b.laid > laid0
+        laid0 = b.laid
+        // A picture that arrives late stands shown to the reader.
+        wake_pics(mut b)
+        take_pics(mut b, r, 40)
+        draw(mut c, f, r, mut b)
+        let shown = false
+        for p in b.pics { if !p.gone && p.img.width == 512 { shown = true } }
+        assert shown
+        assert b.page.images[0].w == 512
+        // A person's window: the lines stand broken anew.
+        let rn = bloodos.gfx.Rect { x: 0, y: 0, w: 360, h: 480 }
+        draw(mut c, f, rn, mut b)
+        assert b.laid > laid0
+        assert b.page.height > h0
+    }
+}

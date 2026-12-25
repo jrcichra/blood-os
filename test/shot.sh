@@ -68,14 +68,14 @@ feed() {
     }
 }
 if command -v qemu-system-x86_64 >/dev/null; then
-    feed | timeout 180 qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot \
+    feed | timeout "${SHOT_TIMEOUT:-180}" qemu-system-x86_64 -m 128 -kernel build/bloodos.elf -no-reboot \
         -display none -serial file:build/shots/$name.log -monitor stdio $net -accel $accel $cpu \
         >/dev/null 2>&1
 else
     command -v docker >/dev/null || { echo "shot: no qemu and no docker"; exit 1; }
     docker image inspect bloodos-qemu >/dev/null 2>&1 ||
         printf 'FROM alpine:3\nRUN apk add --no-cache qemu-system-x86_64\n' | docker build -q -t bloodos-qemu - >/dev/null
-    feed | timeout 180 docker run --rm -i --user $(id -u):$(id -g) $kvm \
+    feed | timeout "${SHOT_TIMEOUT:-180}" docker run --rm -i --user $(id -u):$(id -g) $kvm \
         -v "$PWD/build:/build" -w / bloodos-qemu \
         qemu-system-x86_64 -m 128 -kernel /build/bloodos.elf -no-reboot \
         -display none -serial file:/build/shots/$name.log -monitor stdio $net -accel $accel $cpu \

@@ -65,6 +65,20 @@ const MAX_ANCHORS: u64 = 5000
 const MAX_FIELDS: u64 = 200
 const MAX_FORMS: u64 = 64
 const MAX_OPTIONS: u64 = 100
+
+/// The measured true size in bytes of every element the layout's tables hold,
+/// measured with std.mem.size_of; layout_sizes_tests.blood re-measures each and
+/// fails when a struct has grown, so a stale guess is caught before it can stand
+/// behind a cap or a budget. A doubling asks the allocator for the new capacity
+/// in one block, and these are the bytes each element stands.
+pub const BOX_BYTES: u64 = 464
+pub const RUN_BYTES: u64 = 88
+pub const FRAG_BYTES: u64 = 56
+pub const FL_BYTES: u64 = 40
+pub const EREC_BYTES: u64 = 104
+/// The small element kinds the page's tables also hold.
+pub const U64_BYTES: u64 = 8
+pub const STR_BYTES: u64 = 24
 const MAX_PIC_H: i64 = 2000
 const MAX_DIM: u64 = 1000000
 const MAX_ROWS: u64 = 20
@@ -180,6 +194,20 @@ priv struct Fl { right: bool, x0: i64, y0: i64, x1: i64, y1: i64 }
 /// height, the faces, the picture sizes the window loaded, the style sheets
 /// of the page in document order (the browser's defaults stand in front), and
 /// whether the first skip-to-content link drops.
+/// The most boxes and items one layout may stand: a doubling of a vector at
+/// these counts asks the allocator for eight megabytes and change, which any
+/// heap that can lay a page out can give in one block. The room-derived cap
+/// stands over these; the tighter of the two wins, and a page that outgrows
+/// either is cut with one line, never trapped.
+/// The most boxes and items one layout may stand: a doubling of a vector at
+/// these counts asks the allocator for eight megabytes and change, which any
+/// heap that can lay a page out can give in one block. The room-derived cap
+/// stands over these; the tighter of the two wins, and a page that outgrows
+/// either is cut with one line, never trapped.
+const LAY_BOX_CAP: u64 = 65000
+const LAY_ITEM_CAP: u64 = 50000
+const LAY_CHILD_CAP: u64 = 65536
+
 pub struct Opts {
     width: i64,
     vp_h: i64,
@@ -191,6 +219,9 @@ pub struct Opts {
     quirks: bool = false,
     /// True when the page's scripts stand off: a noscript shows its content.
     js_off: bool = false,
+    /// The room the page's containers may grow in: the caps of the boxes and
+    /// the items are read from it, and a page that outgrows the room is cut.
+    room: u64 = 18446744073709551615,
 }
 
 /// The element rect of a laid out element, for the window's measurements and
@@ -270,6 +301,15 @@ priv struct Ctx {
     grp_of: Vec<i64> = Vec.new(),
     /// The pixels rasterized so far, against the page's budget.
     px: u64 = 0,
+    /// The caps of the boxes and the items, read from the room, and the word
+    /// that the room ended and the page was cut.
+    cap: u64 = 18446744073709551615,
+    icap: u64 = 18446744073709551615,
+    rcap: u64 = 400000,
+    fcap: u64 = 200000,
+    ecap: u64 = 18446744073709551615,
+    ccap: u64 = 18446744073709551615,
+    cut: bool = false,
     // Sizing.
     runs: Vec<Run> = Vec.new(),
     frags: Vec<Frag> = Vec.new(),
@@ -307,6 +347,14 @@ pub fn layout(doc: bloodos.dom.Doc, o: Opts) -> bloodos.html.Page {
 
 /// Lays out `doc` and gives the page and the rect of every element.
 pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
+    // The room was read before the page came in: its tree, the text beside it
+    // and the copies of both stand in it already, and only the rest is shared
+    // out. A page of ordinary size loses next to nothing by this.
+    // Measured on pages of 65,536 nodes: the tree stands three times at the
+    // widest point (the page's, the script engine's and the one laid out), and
+    // each node's own small lists take about 160 bytes more.
+    let held = doc.count() * (bloodos.dom.NODE_BYTES * 3 + 160)
+    let room = if o.room > held { o.room - held } else { 0 }
     let ctx = Ctx {
         doc: doc.clone(),
         width: std.num.min(std.num.max(o.width, MIN_WIDTH), 100000),
@@ -319,11 +367,21 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         drop_first: o.drop_first,
         js_off: o.js_off,
         quirks: o.quirks,
+        cap: std.num.min(bloodos.mem.cap_of(room, BOX_BYTES), LAY_BOX_CAP),
+        // These stand beside the boxes at the same time, so each takes its
+        // share of half the room, not of the whole.
+        icap: std.num.min(bloodos.mem.cap_of(room / 2, bloodos.html.ITEM_BYTES), LAY_ITEM_CAP),
+        rcap: std.num.min(bloodos.mem.cap_of(room / 2, RUN_BYTES), 400000),
+        fcap: std.num.min(bloodos.mem.cap_of(room / 4, FRAG_BYTES), 200000),
+        ecap: bloodos.mem.cap_of(room / 4, EREC_BYTES),
+        ccap: bloodos.mem.cap_of(room / 4, bloodos.css.COMPUTED_BYTES),
     }
     let hrefs: Vec<str> = Vec.new()
     let css = sheet_text(ctx, mut hrefs)
     ctx.styled = css.len() > UA_SHEET.len() || hrefs.len() > 0
     ctx.sheet = bloodos.css.parse(css, ctx.width)
+    // A tree that stopped at its limit is a cut page too.
+    if ctx.doc.count() >= ctx.doc.cap { ctx.cut = true }
     ctx.vars.push(Vec.new())
     for _ in 0..ctx.doc.count() {
         ctx.styles.push(0)
@@ -377,6 +435,7 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         height: ctx.height,
         geo: geo,
         cstyle: cstyle,
+        cut: ctx.cut,
     }
     (page, ctx.erecs)
 }
@@ -1278,6 +1337,11 @@ priv fn style_node(mut ctx: Ctx, n: u64, tag: str) -> (bloodos.css.Computed, Opt
 /// A fresh box under `parent`, filed among its children; the index back. An
 /// anonymous or text box has the style of the nearest element.
 priv fn new_box(mut ctx: Ctx, parent: i64, kind: u64, node: u64) -> u64 {
+    if !bloodos.mem.may_take(ctx.boxes.len(), ctx.cap) {
+        // The room ended: the page stands cut here, and the machine lives on.
+        ctx.cut = true
+        return if ctx.boxes.len() > 0 { ctx.boxes.len() - 1 } else { 0 }
+    }
     let i = ctx.boxes.len()
     let b = Box { parent: parent, children: Vec.new(), node: node, kind: kind, sty: i, cbx: parent }
     if parent >= 0 {
@@ -1286,10 +1350,20 @@ priv fn new_box(mut ctx: Ctx, parent: i64, kind: u64, node: u64) -> u64 {
         b.link = ctx.boxes[p].link
         b.heading = ctx.boxes[p].heading
         b.code = ctx.boxes[p].code
-        ctx.boxes[p].children.push(i)
+        if bloodos.mem.may_take(ctx.boxes[p].children.len(), LAY_CHILD_CAP) {
+            ctx.boxes[p].children.push(i)
+        } else {
+            ctx.cut = true
+        }
     }
     ctx.boxes.push(b)
     i
+}
+
+/// Files one item: the items stand capped by the room, and a page that
+/// outgrows the room is cut, never trapped.
+priv fn put_item(mut ctx: Ctx, move it: bloodos.html.Item) -> () {
+    if !bloodos.mem.may_take(ctx.items.len(), ctx.icap) { ctx.cut = true } else { ctx.items.push(it) }
 }
 
 /// Files a style and gives its place back. Rows of a list or a table mostly
@@ -1301,6 +1375,7 @@ priv fn file_style(mut ctx: Ctx, move c: bloodos.css.Computed) -> u64 {
         i -= 1
         if ctx.comps[i] == c { return i }
     }
+    if !bloodos.mem.may_take(n, ctx.ccap) { ctx.cut = true; return n - 1 }
     ctx.comps.push(c)
     n
 }
@@ -2989,7 +3064,7 @@ priv fn put(mut ctx: Ctx, mut l: Ln, p: Piece) {
 
 /// Adds a fragment to the inline box `c`.
 priv fn add_frag(mut ctx: Ctx, c: u64, move f: Frag) {
-    if ctx.frags.len() >= 200000 { return }
+    if !bloodos.mem.may_take(ctx.frags.len(), ctx.fcap) { ctx.cut = true; return }
     ctx.frags.push(f)
     let i = ctx.frags.len().to_i64() - 1
     let last = ctx.boxes[c].r1
@@ -3078,7 +3153,7 @@ priv fn end_line(mut ctx: Ctx, mut l: Ln, force: bool) {
             line_frag(mut ctx, p.b, l.b, x0, px_of(x) + ctx.boxes[p.b].pr + ctx.boxes[p.b].br, base)
             x += p.w
         } else if p.k == Q_TEXT {
-            if ctx.runs.len() < 400000 {
+            if !bloodos.mem.may_take(ctx.runs.len(), ctx.rcap) { ctx.cut = true } else {
                 ctx.runs.push(Run { lb: l.b, s: p.s, e: p.e, x: px_of(x), y: top, w: px_of(x + p.w) - px_of(x), h: h, base: base, sh: p.sh, up: p.up, next: -1 })
                 let i = ctx.runs.len().to_i64() - 1
                 let last = ctx.boxes[p.b].r1
@@ -4273,25 +4348,25 @@ priv fn emit_text(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<i6
             ell_at = std.num.min(x + acc, clip.x1 - ctx.boxes[b].pr - ctx.boxes[b].br - ell_w)
         }
         if faces {
-            ctx.items.push(bloodos.html.Item { x: x, y: top, text: text, style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
+            put_item(mut ctx, bloodos.html.Item { x: x, y: top, text: text, style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
                 bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: w2, h: lh2, asc: rup2, base: bl, alpha: al, grp: ctx.grp_of[b],
                 strike: c.strike, deco_col: c.deco_col, letter: c.letter,
                 fixed: fix, stick: ctx.stick_of[b] })
         } else {
             let h = (16 * f.scale * sc) / 64
             let y = bl - rup2
-            ctx.items.push(bloodos.html.Item { x: x, y: y, text: text, style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
+            put_item(mut ctx, bloodos.html.Item { x: x, y: y, text: text, style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
                 underline: under, w: w2, h: h, asc: h, base: y + h, alpha: al, grp: ctx.grp_of[b],
                 strike: c.strike, deco_col: c.deco_col, letter: c.letter,
                 fixed: fix, stick: ctx.stick_of[b] })
         }
         if ell_at >= 0 {
             if faces {
-                ctx.items.push(bloodos.html.Item { x: ell_at, y: top, text: "…", style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
+                put_item(mut ctx, bloodos.html.Item { x: ell_at, y: top, text: "…", style: style, scale: 1, link: link, size: fs2, q: f.q, mono: f.mono,
                     bold: bold, italic: f.italic, color: color, bg: bg, underline: under, w: ell_w, h: lh2, asc: rup2, base: bl, alpha: al })
             } else {
                 let h = (16 * f.scale * sc) / 64
-                ctx.items.push(bloodos.html.Item { x: ell_at, y: bl - rup2, text: "…", style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
+                put_item(mut ctx, bloodos.html.Item { x: ell_at, y: bl - rup2, text: "…", style: style, scale: ((f.scale * sc) / 64).to_u64(), link: link, color: color, bg: bg,
                     underline: under, w: ell_w, h: h, asc: h, base: bl, alpha: al })
             }
         }
@@ -4360,6 +4435,7 @@ priv fn emit_inline(mut ctx: Ctx, b: u64, dx: i64, dy: i64, clip: Clip, ax: Vec<
 priv fn file_rect(mut ctx: Ctx, b: u64, x: i64, y: i64, w: i64, h: i64) {
     let n = ctx.boxes[b].node
     if n == NO_NODE || n >= ctx.doc.count() || !bloodos.dom.Doc.is_element(ctx.doc, n) { return }
+    if !bloodos.mem.may_take(ctx.erecs.len(), ctx.ecap) { ctx.cut = true; return }
     let class = class_of(ctx, n)
     let key = if class.len() > 0 { class } else { attr(ctx, n, "id") }
     ctx.erecs.push(ERec { tag: bloodos.dom.Doc.tag_of(ctx.doc, n), key: key, x: x, y: y, w: w, h: h, node: n, fixed: b < ctx.fix_of.len() && ctx.fix_of[b] >= 0, depth: bloodos.dom.Doc.depth_of(ctx.doc, n) })
@@ -4949,10 +5025,10 @@ priv fn file_marker(mut ctx: Ctx, b: u64, x: i64, y: i64, clip: Clip, al: u64, s
     if base <= clip.y0 || base - f.up / 2 >= clip.y1 || mx >= clip.x1 || mx + w <= clip.x0 { return }
     let c = ctx.comps[ctx.boxes[b].cx].color
     if faces {
-        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], size: f.size, q: f.q, mono: f.mono,
+        put_item(mut ctx, bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], size: f.size, q: f.q, mono: f.mono,
             bold: f.bold, italic: f.italic, color: c, w: w, h: f.up + f.dn, asc: f.up, base: base, alpha: al, stick: ctx.stick_of[b] })
     } else {
-        ctx.items.push(bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], color: c, w: w, h: 16, asc: 16, base: base - f.up + 16, alpha: al, stick: ctx.stick_of[b] })
+        put_item(mut ctx, bloodos.html.Item { x: mx, y: base - f.up, text: t, style: bloodos.html.Style.Normal, scale: 1, link: -1, mark: mark, grp: ctx.grp_of[b], color: c, w: w, h: 16, asc: 16, base: base - f.up + 16, alpha: al, stick: ctx.stick_of[b] })
     }
 }
 

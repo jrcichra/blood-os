@@ -21,6 +21,11 @@ pub const MAX_TEXT: u64 = 1048576
 pub const ELEMENT: u64 = 0
 pub const TEXT: u64 = 1
 
+/// The measured true size of Node in bytes (std.mem.size_of), which the
+/// document's node table charges per node; re-measured by
+/// layout_sizes_tests.blood, which fails when the struct has grown.
+pub const NODE_BYTES: u64 = 136
+
 /// One node: an element with its tag, attributes and children, or a run of
 /// text. Children and the parent are indices into `Doc.nodes`; -1 is no node.
 pub struct Node {
@@ -57,6 +62,9 @@ pub struct Doc {
     /// page that grows without end stands ended before the machine's heap
     /// stands out of room.
     bytes: u64 = 0,
+    /// The most nodes this document may hold: the fixed limit, or less when the
+    /// machine has no room for one block of so many.
+    pub cap: u64 = MAX_NODES,
 }
 
 /// An empty document with its root.
@@ -199,7 +207,7 @@ pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
         d.nodes[v] = Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "", dead: false, gen, holds: 0 }
         return v
     }
-    if d.nodes.len() >= MAX_NODES { return 0 }
+    if d.nodes.len() >= d.cap { return 0 }
     d.nodes.push(Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
     d.bytes = d.bytes + 96
     d.nodes.len() - 1
@@ -217,7 +225,7 @@ pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
         d.nodes[v] = Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t, dead: false, gen, holds: 0 }
         return v
     }
-    if d.nodes.len() >= MAX_NODES { return 0 }
+    if d.nodes.len() >= d.cap { return 0 }
     let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
     let tl = t.len()
     d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t })
@@ -576,7 +584,7 @@ pub fn Doc.clone_node(mut d: Doc, n: u64, deep: bool) -> u64 {
             let q = c1
             while q > 0 { q -= 1; stack.push((src.children[q], idx)) }
             while stack.len() > 0 {
-                if d.count() >= MAX_NODES { break }
+                if d.count() >= d.cap { break }
                 let last = stack.len() - 1
                 let entry = stack[last]
                 stack.truncate(last)
@@ -643,7 +651,7 @@ pub fn Doc.set_inner_html(mut d: Doc, n: u64, html: str) {
     let q = tops.len()
     while q > 0 { q -= 1; stack.push((tops[q], n)) }
     while stack.len() > 0 {
-        if d.count() >= MAX_NODES { break }
+        if d.count() >= d.cap { break }
         let last = stack.len() - 1
         let entry = stack[last]
         stack.truncate(last)

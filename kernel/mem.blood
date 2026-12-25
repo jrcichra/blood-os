@@ -31,6 +31,25 @@ pub fn may(n: u64) -> bool needs { bloodos.hw.Hw } {
     n <= room_of(bloodos.hw.Hw.heap_free(), bloodos.hw.Hw.heap_max())
 }
 
+/// The cap of a container whose elements stand `esize` bytes. The std buffer
+/// doubles: one element past a power of two asks for a block twice as large,
+/// so the cap is the largest power of two whose block fits a quarter of the
+/// room, and the push that would double past it never comes. One helper stands
+/// for every container that grows with the page: a page that outgrows the
+/// room is cut at the helper's word, and the machine lives on.
+pub fn cap_of(room: u64, esize: u64) -> u64 {
+    if esize < 1 { return 18446744073709551615 }
+    let most = (room / 4) / esize
+    let c: u64 = 1
+    while c <= most / 2 { c *= 2 }
+    c
+}
+
+/// Whether a container that already holds `cur` elements may take one more:
+/// the cap was read from the room, and the guard stands before the push,
+/// before the doubling.
+pub fn may_take(cur: u64, cap: u64) -> bool { cur < cap }
+
 /// The line a window shows when `what` would not fit.
 pub fn sorry(what: str) -> str { "not enough memory for $what" }
 /// The account of one program after it takes `n` more bytes. The account never

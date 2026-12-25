@@ -878,6 +878,15 @@ pub struct Browser {
     /// True when the page's document changed since the last layout: the next
     /// redraw lays it out once, and only then.
     dirty: bool = false,
+    /// True when a person, not a script, changed what the page shows since
+    /// the last layout: a window resized, a picture arrived, a field typed
+    /// in. A page over its script limit stands laid out again for these and
+    /// for nothing a script does, and only with the room for a layout.
+    human: bool = false,
+    /// The room a layout needs, as the last turn's head stood it: the draw
+    /// stands not a heap query of its own, and the turn's check is the one
+    /// place the machine's heap stands read.
+    room_ok: bool = true,
     /// The listeners of the page, by type and node.
     ev: bloodos.events.Reg = bloodos.events.Reg.new(),
     /// The node the cursor stands over, and the last one clicked: hover and
@@ -903,6 +912,13 @@ pub struct Browser {
     /// The heap's free bytes when this page began: the budget counts what the
     /// page has taken from the heap since, measured and not guessed.
     heap0: u64 = 0,
+    /// The page's standing times, measured in ticks at the machine: the HTML
+    /// parse, the scripts' compile and their run. One [speed] line stands
+    /// printed when the page's scripts stand done.
+    sp_lex: u64 = 0,
+    sp_parse: u64 = 0,
+    sp_exec: u64 = 0,
+    sp_fired: bool = false,
     /// The page's engine: it stands empty until the first page whose scripts
     /// stand on, and `Js.open` gives it its realm. For a page whose scripts
     /// stand off, no engine is ever made.
@@ -962,6 +978,9 @@ pub struct Browser {
     /// The free heap the last check saw, endless until it is measured: pages are laid
     /// out whatever the cost then.
     room: u64 = 0xFFFF_FFFF_FFFF,
+    /// The one line the cut page keeps: a page is cut once and says so once.
+    cut_said: bool = false,
+    probe_said: bool = false,
 }
 
 /// Tells the window how much heap is free: a page the heap cannot lay out
@@ -1039,6 +1058,14 @@ pub fn Browser.new() -> Browser {
 
 /// Lays the page out for the window's width, with the sizes of the pictures
 /// that have arrived, and keeps the scroll in range.
+/// The line that stands when the room ended and the page was cut: never a trap,
+/// never an empty window, and never a second line for one page. The status bar,
+/// the page's own foot and the serial port all carry this one line, so the
+/// reader and any check read the same words.
+priv fn say_cut(mut b: Browser) -> () {
+    if (b.page.cut || b.budget_hit) && !b.cut_said { b.cut_said = true; b.js.page.con.push("page cut: not enough memory for all of it".clone()) }
+}
+
 priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     // The layout reads the parsed document: the page's document stands back
     // in it, whatever turn of the machine came before.
@@ -1048,13 +1075,14 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     let w = page_width(r)
     // Text that changed since the last parse: parse it once, here.
     if b.pd_of != b.html {
-        b.pd = bloodos.html.parse_page(std.bytes.of_str(b.html))
+        b.pd = bloodos.html.parse_page(std.bytes.of_str(b.html), b.room)
         b.pd_of = b.html.clone()
     }
     // A sheet has arrived: the main-text rearrangement no longer stands, and
     // the whole page is parsed for the first time.
-    if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd) }
-    b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone(), !b.scripts_on)
+    if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd, b.room) }
+    b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone(), !b.scripts_on, b.room)
+    say_cut(mut b)
     // The budget stands over what the page rasterized itself and over the
     // pictures the window holds, counted together: each at exactly what it
     // holds, the pixels it stands at plus the scaled copy of its last frame.
@@ -1070,6 +1098,15 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     // The geometry and the cascade stand copied into the page for the machine
     // to read: __geo and getComputedStyle reach them here, and never a copy
     // of a copy: the layout stands them once, here.
+    copy_geo(mut b)
+}
+
+/// Stands the page's geometry and cascade in the machine's page for it to
+/// read: __geo and getComputedStyle reach them here, and never a copy of a
+/// copy. The layout stands them once, in relayout; the engine's realm is
+/// given them here when it stands made, so no turn's layout stands wasted on
+/// a page whose scripts change nothing.
+priv fn copy_geo(mut b: Browser) {
     let g: Vec<(u64, i64, i64, i64, i64)> = Vec.new()
     for e in b.page.geo { g.push((e.node, e.x, e.y, e.w, e.h)) }
     b.js.page.geo = g
@@ -1119,6 +1156,9 @@ priv fn sync_fields(mut b: Browser) {
 /// focused field, by its node.
 priv fn note_field(mut b: Browser) {
     if b.focus < 0 { return }
+    // Text typed in a field stands shown to the reader of a page over its
+    // script limit: the layout stands renewed for the person, with room.
+    if b.budget_hit { b.human = true; b.dirty = true }
     let i = b.focus.to_u64()
     if i >= b.page.fields.len() { return }
     let node = b.page.fields[i].node
@@ -1281,11 +1321,17 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
     b.scripts_todo = Vec.new()
     b.ev = bloodos.events.Reg.new()
     b.budget_hit = false
+    b.human = false
+    b.cut_said = false
     b.slices = 0
     b.heap0 = 0
     // The text is parsed once, here; every layout after this one lays the
-    // same document out again.
-    b.pd = bloodos.html.parse_page(std.bytes.of_str(b.html))
+    // same document out again. Its time stands measured for the speed line.
+    b.sp_lex = 0
+    b.sp_parse = 0
+    b.sp_exec = 0
+    b.sp_fired = false
+    b.pd = bloodos.html.parse_page(std.bytes.of_str(b.html), b.room)
     b.pd_of = b.html.clone()
     b.pics = Vec.new()
     b.sizes = Vec.new()
@@ -1335,6 +1381,8 @@ priv fn new_page(mut b: Browser, r: bloodos.gfx.Rect) {
 /// the prelude, stands without an engine at all.
 pub fn begin_web(mut b: Browser) {
     b.budget_hit = false
+    b.human = false
+    b.cut_said = false
     b.slices = 0
     b.heap0 = 0
     if !b.scripts_on || b.prelude.len() == 0 { return }
@@ -1389,9 +1437,10 @@ pub fn begin_web(mut b: Browser) {
         }
     }
     b.js_set = true
-    // The page's scripts stand queued: the first turn lays the document out
-    // again, so the machine reads geometry and cascade that stand current.
-    b.dirty = true
+    // The page's scripts stand queued, and the machine reads geometry and
+    // cascade that stand current: they are copied from the layout the page
+    // just stood, and no turn's layout stands wasted on the copy.
+    copy_geo(mut b)
 }
 
 /// Moves the page's document into the engine's page, for a turn of the
@@ -1465,10 +1514,11 @@ pub fn web_slice(mut b: Browser, now_ms: u64, quantum: u64) -> bool {
     // A changed document stands laid out once a turn: the turn's draw comes
     // after the last slice, and the change stands waited for until then, so
     // the last change of a turn stands drawn in this very turn.
-    if b.dirty && !b.relaid {
+    if b.dirty && !b.relaid && (!b.budget_hit || (b.human && b.room_ok)) {
         let r = b.last_rect
         relayout(mut b, r)
         b.relaid = true
+        b.human = false
     }
     bloodos.web.set_now(mut b.js.page, now_ms)
     // The page standing its own navigation: location.href or a reload. The
@@ -1488,7 +1538,7 @@ pub fn web_slice(mut b: Browser, now_ms: u64, quantum: u64) -> bool {
         match r {
             .Running => return true,
             .Err { line, msg } => { b.js.page.con.push("${msg} (${b.cur_src}:${line})".clone()); b.running = false; b.dirty = true },
-            _ => { b.running = false; b.dirty = true },
+            _ => { b.running = false; if b.js.page.mut_seen { b.js.page.mut_seen = false; b.dirty = true } },
         }
         return true
     }
@@ -1508,7 +1558,14 @@ pub fn web_slice(mut b: Browser, now_ms: u64, quantum: u64) -> bool {
         web_hold(mut b)
         let r = bloodos.js.Js.load(mut b.js, item.text.clone(), quantum)
         web_release(mut b)
-        b.dirty = true
+        // The script changed the document when it changed it: a script that
+        // stands only reads stands no reason to lay the page out again, and a
+        // page whose text stands big stands every layout counted against its
+        // budget -- the same trust the timer's callback stands under.
+        if b.js.page.mut_seen {
+            b.js.page.mut_seen = false
+            b.dirty = true
+        }
         let _ = dlen
         match r {
             .Running => b.running = true,
@@ -1579,22 +1636,43 @@ pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per
     // can fail the host's allocation -- and a failed allocation must never
     // end the machine.
     let free_now = bloodos.hw.Hw.heap_free()
-    if (spent > PAGE_BUDGET || b.slices >= PAGE_SLICES || free_now < PAGE_FLOOR) && !b.budget_hit {
-        b.budget_hit = true
-        b.js.page.con.push("out of memory: the page stands full".clone())
-        b.running = false
-        b.qi = b.queue.len()
-        b.tq = Vec.new()
+    // The room a layout needs stands read here, where the machine's heap can
+    // be read, and stands carried to the draw behind.
+    b.room_ok = bloodos.mem.may(PAGE_ROOM)
+    // The room a turn needs stands counted too, the largest free block with
+    // the rest: a table's doubling asks the host for one block, and a heap with
+    // room in many small pieces cannot give it. A layout's tables grow the same
+    // way, and a turn's layouts stand under this room.
+    if (spent > PAGE_BUDGET || b.slices >= PAGE_SLICES || free_now < PAGE_FLOOR || !bloodos.mem.may(PAGE_ROOM)) && !b.budget_hit {
+        page_full(mut b)
     }
     let t0 = bloodos.hw.Hw.tsc()
     // One slice of a fixed number of steps, and the loop stands gone on while
     // the eight milliseconds stand and the work stands left: the limit counts
     // steps, never time, and a slice used up stands gone on in the next turn.
+    // A slice's own churn stands counted against the headroom: with little
+    // left over the floor, a short slice stands run so that one slice cannot
+    // spend the headroom between two turns' checks and fail an allocation.
+    let quantum = if free_now.to_i64() - PAGE_FLOOR.to_i64() < 8 * 1024 * 1024 { 2000 } else { 20000 }
     loop {
         let el = if per_ms > 0 { (bloodos.hw.Hw.tsc() - t0) / per_ms } else { 999 }
-        if el >= 8 { break }
-        if !web_slice(mut b, now_ms, 20000) { break }
+        // The turn's time stands spent on a script that runs; a queued script
+        // that has not stood run yet stands given its slice even past the
+        // time, bounded by its own quantum, so a page's scripts stand run
+        // before a turn's budget can end them.
+        if el >= 8 && (b.running || b.qi >= b.queue.len()) { break }
+        let was_run = b.running
+        let ts = bloodos.hw.Hw.ticks()
+        let went = web_slice(mut b, now_ms, quantum)
+        let dt = bloodos.hw.Hw.ticks() - ts
+        if was_run { b.sp_exec = b.sp_exec + dt }
+        else if b.qi < b.queue.len() { b.sp_lex = b.sp_lex + dt }
+        if !went { break }
         b.slices = b.slices + 1
+    }
+    if !b.sp_fired && b.sp_lex + b.sp_exec > 0 && b.qi >= b.queue.len() && !b.running {
+        b.sp_fired = true
+        scr.push_line("[speed] lex=${b.sp_lex} parse=${b.sp_parse} exec=${b.sp_exec}", bloodos.screen.W_PROGRAM)
     }
     // The console lines the turn made stand moved: to the serial port, with
     // "[js] " before them, and to the ring of the newest 200 that about:console
@@ -1682,6 +1760,10 @@ const PIC_PIXELS_MAX: u64 = bloodos.html.PX_BUDGET
 /// What every moving picture of a page may keep together: canvases, the frame
 /// each disposes back to, and their bytes. One that does not fit stays on its
 /// first frame, so a page of big GIFs cannot eat the machine.
+/// The pictures one window holds: a page of a hundred thousand pictures by
+/// address stands capped here, and the machine lives on.
+const MAX_PICS: u64 = 4096
+
 const ANIM_BYTES_MAX: u64 = 24 * 1024 * 1024
 
 /// Decodes picture bytes. The format is found in the bytes and never in the
@@ -2714,6 +2796,33 @@ const PAGE_SLICES: u64 = 2000
 /// stand ended when less stands free, so no table's doubling ever asks the
 /// host for more than the heap can give.
 const PAGE_FLOOR: u64 = 16 * 1024 * 1024
+
+/// The room a page turn must find on the machine before it runs: the heap's
+/// free bytes less the desktop's reserve, and the largest free block, both at
+/// least this. The engine's tables stop at its sixteen-megabyte limit and a
+/// layout's at its caps, so one turn's growth stands under it; a page that
+/// finds less stands ended, never refused by the host's allocator.
+const PAGE_ROOM: u64 = 16 * 1024 * 1024
+
+/// Ends the page's scripts with the one line the page keeps: the page stands
+/// as it is, and nothing it runs from now on can take the machine's memory.
+priv fn page_full(mut b: Browser) {
+    b.budget_hit = true
+    b.js.page.con.push("out of memory: the page stands full".clone())
+    say_cut(mut b)
+    b.running = false
+    b.qi = b.queue.len()
+    b.tq = Vec.new()
+    // The page stands as it is: a script's change lays it out for nothing now,
+    // the budget standing hit and the layout gated behind it; a person's own
+    // change -- a window resized, a picture arrived, a field typed in -- stands
+    // laid out again with the room for it, and stands not laid out without, no
+    // trap. It stands marked changed once, so the cut line in the bar and at
+    // the page's foot stands drawn for the reader before the machine rests.
+    b.dirty = true
+    b.relaid = false
+    b.human = false
+}
 const SCRIPT_BYTES_MAX: u64 = 4 * 1024 * 1024
 
 /// The addresses of the external scripts the page still needs, in document
@@ -2887,7 +2996,9 @@ pub fn step_pics(mut b: Browser, budget: u64) -> bool {
             b.psrc = src
             set_pend_state(mut b, url.clone(), 3)
             b.purl = url
-            b.pbody = body
+            let pb: Vec<u8> = body
+            if b.room / 4 < pb.len() { pb.truncate(1048576) }
+            b.pbody = pb
             let low = std.text.lower(ctype)
             b.pkind = if low.contains("webp") { 1 } else if low.contains("jpeg") || low.contains("jpg") { 0 } else { 2 }
             // The job of the decoder of its kind, begun here and stepped a
@@ -2969,6 +3080,9 @@ pub fn step_pics(mut b: Browser, budget: u64) -> bool {
             b.pctype = ""
             b.pbody = Vec.new()
             moved = true
+            // A picture that arrived late stands shown to the reader of a page
+            // over its script limit: its box stands measured anew, with room.
+            if b.budget_hit { b.human = true; b.dirty = true }
         }
     }
     moved
@@ -3070,9 +3184,9 @@ priv fn stand_picture(mut b: Browser, src: str, url: str, move img: bloodos.imag
             .Err(_) => ()
         }
     }
-    b.pics.push(Pic { src: src.clone(), img: held_img, scaled: scaled0, held, anim_est: if anim_on0 { est } else { 0 }, anim: anim0, anim_on: anim_on0, anim_at: 0, src_id: img_id_of(b, src) })
+    if bloodos.mem.may_take(b.pics.len(), MAX_PICS) { b.pics.push(Pic { src: src.clone(), img: held_img, scaled: scaled0, held, anim_est: if anim_on0 { est } else { 0 }, anim: anim0, anim_on: anim_on0, anim_at: 0, src_id: img_id_of(b, src) }) }
     // The layout's natural size stays the original's, never the kept copy's.
-    b.sizes.push((src.clone(), ow, oh))
+    if bloodos.mem.may_take(b.sizes.len(), MAX_PICS) { b.sizes.push((src.clone(), ow, oh)) }
     drop_pend(mut b, url)
     // The page is laid out again with the real size, and the scroll stays on
     // the text the reader was looking at. A picture the layout already gave a
@@ -3292,8 +3406,17 @@ pub fn refit(mut b: Browser, r: bloodos.gfx.Rect) needs { bloodos.hw.Hw } {
     // the TrueType faces come in, once, and the page is laid out again.
     load_fonts(mut b)
     if page_width(r) != b.laid_width {
-        relayout(mut b, r)
-        let _ = fire(mut b, "resize", body_node(b), 0, 0, "", "", 0)
+        // A person resized the window: the lines stand broken anew. A page
+        // over its script limit stands laid out anew with the room for it and
+        // stands as it is without, no trap standing in the wanting.
+        b.human = true
+        b.dirty = true
+        if !b.budget_hit || bloodos.mem.may(PAGE_ROOM) {
+            relayout(mut b, r)
+            b.dirty = false
+            b.human = false
+            let _ = fire(mut b, "resize", body_node(b), 0, 0, "", "", 0)
+        }
     } else { b.scroll = clamp_scroll(b.scroll, b.page.height, view_height(r)) }
 }
 
@@ -3491,8 +3614,13 @@ priv fn fire(mut b: Browser, typ: str, target: u64, x: i64, y: i64, key: str, co
         }
         let canceled = bloodos.web.event_canceled(b.js.page, ev)
         bloodos.web.retire_once(mut b.js.page, liss.view_of())
-        // A listener may have changed the document: the next frame lays it out.
-        b.dirty = true
+        // A listener may have changed the document: the next frame lays it
+        // out -- and only then. A walk that changed nothing stands no reason
+        // to lay the page out again, as the timer's callback stands under.
+        if !b.js_set || b.js.page.mut_seen {
+            b.js.page.mut_seen = false
+            b.dirty = true
+        }
         let done = bloodos.js.Js.global(b.js, "__event_done")
         let dargs: Vec<bloodos.js.JsVal> = Vec.new()
         dargs.push(bloodos.js.JsVal.Num(ev.to_f64()))
@@ -3593,6 +3721,7 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
             } else if b.post.len() > 0 && !b.ask_post {
                 b.ask_post = true
                 b.status = "press Reload again to send the form again"
+                if b.budget_hit { b.human = true; b.dirty = true }
             } else {
                 b.ask_post = false
                 b.force = true
@@ -4261,7 +4390,9 @@ priv fn caret_line_col(text: str, room: i64, caret: u64) -> (i64, i64) {
 pub fn draw(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, mut b: Browser) {
     b.view_h = body_rect(r).h
     // The page changed since the last frame: lay it out once, and only then.
-    if b.dirty { relayout(mut b, r); b.dirty = false }
+    // A page whose scripts stand ended stands as it is, and the machine's own
+    // churn drawing it stands not its growth.
+    if b.dirty && (!b.budget_hit || (b.human && b.room_ok)) { relayout(mut b, r); b.dirty = false; b.human = false }
     // The one mousemove of the frame, at the newest place the pointer reached;
     // the hover moves with it, as a click's does.
     if b.pmx >= 0 {
@@ -4914,6 +5045,17 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
         if rc.y + rc.h <= top || rc.y >= top + p.h { continue }
         c.corner_cover(bloodos.gfx.Rect { x: x0 + rc.x, y: p.y + rc.y - top, w: rc.w, h: rc.h }, rc.rad, rc.cover)
     }
+    // The page's foot: when the room or the budget cut the page, the cut line
+    // stands as the page's last line, at the end of its content. It is held in
+    // view so the reader meets it at the page's bottom however long the page stands.
+    if b.page.cut || b.budget_hit {
+        let ly = p.y + b.page.height - top
+        let lyy = if ly > p.y + p.h - 16 { p.y + p.h - 16 } else { ly }
+        if lyy >= p.y {
+            c.fill(bloodos.gfx.Rect { x: p.x, y: lyy - 4, w: p.w, h: 20 }, PAPER)
+            let _ = c.text(f, x0, lyy, "page cut: not enough memory for all of it", INK)
+        }
+    }
     c.reset_clip()
     let sb = scrollbar_rect(r)
     c.fill(sb, TRACK)
@@ -4923,7 +5065,10 @@ priv fn draw_page(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx
 
 priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect, b: Browser) {
     let s = status_rect(r)
-    if s.h <= 0 || b.status.len() == 0 { return }
+    // A page the room cut stands the cut in the bar, whatever its title is: the
+    // reader should see the page is not whole, not only its title.
+    let st = if b.page.cut || b.budget_hit { "page cut: not enough memory for all of it".clone() } else { b.status.clone() }
+    if s.h <= 0 || st.len() == 0 { return }
     c.fill(s, STATUS_BG)
     let fonts = b.fonts.clone()
     let size: u64 = 13
@@ -4931,13 +5076,13 @@ priv fn draw_status(mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.g
     if fonts.on() {
         // The whole status in the smooth face, cut to the bar at its left.
         let bl = ui_baseline(fonts, s.y, s.h, size, false)
-        let _ = ui_text(mut c, f, fonts, s.x + 6, bl, b.status.clone(), size, false, STATUS_INK, s)
+        let _ = ui_text(mut c, f, fonts, s.x + 6, bl, st.clone(), size, false, STATUS_INK, s)
         c.set_clip(bloodos.gfx.Rect { x: 0, y: 0, w: r.w, h: r.h })
         return
     }
     let max_ch = (s.w - 12) / 8
     if max_ch <= 0 { return }
-    let raw = if b.status.len().to_i64() > max_ch { b.status.len() - max_ch.to_u64() } else { 0 }
-    let from = b.status.floor_char_boundary(raw)
-    let _ = c.text(f, s.x + 6, s.y + 1, b.status[from..b.status.len()].clone(), STATUS_INK)
+    let raw = if st.len().to_i64() > max_ch { st.len() - max_ch.to_u64() } else { 0 }
+    let from = st.floor_char_boundary(raw)
+    let _ = c.text(f, s.x + 6, s.y + 1, st[from..st.len()].clone(), STATUS_INK)
 }

@@ -3286,10 +3286,20 @@ pub const MAX_STR_LEN: u64 = 4 * 1024 * 1024
 pub const MAX_MAT: u64 = 4 * 1024 * 1024
 pub const MAX_ARR_LEN: u64 = 4294967295
 pub const MAX_SOURCE: u64 = 2 * 1024 * 1024
+/// What one slot of a queue or a registry a script can grow stands charged:
+/// a microtask, a timer, a task, a symbol, a try region, a generator's or a
+/// captured scope's entry. Every such table stands charged where it grows, so
+/// a page that grows one ends at the memory limit and never at the host's
+/// allocator.
+pub const QUEUE_SLOT: u64 = 64
 
 /// Charge n bytes of the script's memory; the machine stops at the limit.
 fn Js.charge(mut js: Js, n: u64) -> () {
-    js.mem = js.mem + n
+    // The charge saturates at the top of the address space: a length a script
+    // asked for far past the limit ends the run at the memory line, and the
+    // sum never wraps into a small number that stands under the limit.
+    let room: u64 = 18446744073709551615 - js.mem
+    js.mem = js.mem + if n > room { room } else { n }
     if js.mem > js.mem_limit { js.oomed = true }
 }
 
@@ -3305,6 +3315,10 @@ fn Js.throw(mut js: Js, name: str, msg: str, line: u64) -> JsErr {
 
 /// A fresh object in the heap arena.
 fn Js.heap_obj(mut js: Js, move o: Obj) -> u64 {
+    // An object stands charged where it is made, before the arena grows: the
+    // charge is monotonic for the realm, for the engine has no collector that
+    // stands and gives one object back.
+    js.charge(32)
     // the machine's Obj slot is ~215 B and the objs vector's doubling peak
     // is ~3x its length, so one object is charged at twice its real size:
     // the 16 MiB limit then ends a script while real memory stays near 8 MB
@@ -3571,6 +3585,14 @@ fn Js.prop_set(mut js: Js, id: u64, move name: str, move v: JsVal) -> () fails {
     // sealed or non-extensible: a new key simply does not appear
     let fresh = js.objs[id].fields.lookup(name.clone()) is .None && js.objs[id].descs.lookup(name.clone()) is .None
     if fresh && (js.objs[id].sealed || js.objs[id].noext) { return }
+    // A new key stands charged where it is made, before the map grows: an
+    // object's growth ends the run at the memory line, not at the host's
+    // allocator.
+    if fresh {
+        let est: u64 = match v { .Str(vs) => vs.len(), _ => 8 }
+        js.charge(16 + name.len() / 4 + est)
+        if js.oomed { fail .Abort { line: 0, msg: "out of memory".clone() } }
+    }
     if js.objs[id].kind == ObjKind.Arr && name == "length" {
         let f = js.num_of(v.clone())
         let l = f2u(f)
@@ -4394,7 +4416,7 @@ fn Js.do_call(mut js: Js, callee: JsVal, move this_val: JsVal, move args: Vec<Js
                 if js.tmpls[t].uses_args && !is_arrow { js.setup_args_obj(e, args) }
                 // a generator frame collects its yields under its frame id
                 let fid2 = js.next_id()
-                if js.tmpls[t].is_gen { js.gen_colls.insert(fid2, []) }
+                if js.tmpls[t].is_gen { js.charge(QUEUE_SLOT); js.gen_colls.insert(fid2, []) }
                 js.frames.push(Frame { fn_obj: id2, pc: 0, base: js.stack.len(), env: e, id: fid2, tmpl: t, new_obj: new_obj, base_depth: js.envs[e].depth })
                 js.frames_args.push(args)
                 return
@@ -4423,6 +4445,11 @@ pub enum RunV {
 /// region when there is one; other errors fail out.
 fn Js.vm_run(mut js: Js, stop: u64) -> RunV fails { JsErr } {
     loop {
+        // The memory limit ends the run at the top of every turn of this loop,
+        // the microtask and timer-task turns included: those turns `continue`
+        // back here and never reach the checks further down, so a job that
+        // queues another job would grow the heap until the machine ran out.
+        if js.oomed { fail .Abort { line: 0, msg: "out of memory".clone() } }
         if js.frames.len() <= stop {
             if stop > 0 || js.slice_call {
                 // the call we were waiting for returned (slice_call: the
@@ -4468,7 +4495,6 @@ fn Js.vm_run(mut js: Js, stop: u64) -> RunV fails { JsErr } {
             continue
         }
         if js.steps >= js.budget { return .Paused }
-        if js.oomed { fail .Abort { line: 0, msg: "out of memory".clone() } }
         // a host function that failed on the host's side throws here
         if js.throw_pending is .Some(_) {
             let tval: Option<JsErr> = js.throw_pending.clone()
@@ -4605,6 +4631,7 @@ fn Js.promise_settle(mut js: Js, tid: u64, st: u64, v: JsVal, depth: u64) -> () 
             if is_fn {
                 let av: Vec<JsVal> = [v.clone()]
                 let rpu: u64 = if rp is .Obj(xr) { xr } else { NOBJ }
+                js.charge(QUEUE_SLOT)
                 js.micro.push((cb, .Undefined, av, rpu))
             } else {
                 if rp is .Obj(rid2) { js.promise_settle(rid2, st, v.clone(), depth + 1) }
@@ -4675,7 +4702,7 @@ fn Js.js_call_value(mut js: Js, callee: JsVal, move this_val: JsVal, move args: 
                 let e = js.env_new(ce, tv, true, home)
                 if js.tmpls[t].uses_args && !is_arrow { js.setup_args_obj(e, args) }
                 let fid3 = js.next_id()
-                if js.tmpls[t].is_gen { js.gen_colls.insert(fid3, []) }
+                if js.tmpls[t].is_gen { js.charge(QUEUE_SLOT); js.gen_colls.insert(fid3, []) }
                 js.frames.push(Frame { fn_obj: id2, pc: 0, base: s0, env: e, id: fid3, tmpl: t, new_obj: NOBJ, base_depth: js.envs[e].depth })
                 js.frames_args.push(args)
                 let save_stop = js.run_stop
@@ -5583,6 +5610,7 @@ fn Js.exec(mut js: Js, instr: Instr, fr: Frame, fi: u64, line: u64) -> () fails 
         }
         .TryBegin(catch_pc, fin_pc) => {
             let t = Try { frame: fr.id, catch_pc: catch_pc, fin_pc: fin_pc, st_len: js.stack.len(), frames_len: js.frames.len(), tries_len: js.tries.len(), env: fr.env }
+            js.charge(QUEUE_SLOT)
             js.tries.push(t)
         }
         .PendSet(t, fins) => {
@@ -5624,6 +5652,7 @@ fn Js.exec(mut js: Js, instr: Instr, fr: Frame, fi: u64, line: u64) -> () fails 
             js.stack[base + slot] = arr
         }
         .MakeFun(t) => {
+            js.charge(QUEUE_SLOT)
             js.captured.insert(fr.env)
             // one more live reference to this template: a load may only
             // reclaim its code while no function object points at it
@@ -5876,6 +5905,7 @@ fn Js.exec(mut js: Js, instr: Instr, fr: Frame, fi: u64, line: u64) -> () fails 
             if gcl is .Some(coll3) {
                 let ncoll: Vec<JsVal> = coll3
                 ncoll.push(v)
+                js.charge(QUEUE_SLOT)
                 js.gen_colls.insert(gid, ncoll)
                 js.stack.push(.Undefined)
             } else {
@@ -6469,12 +6499,16 @@ fn Js.bin_op(mut js: Js, code: u8, a: JsVal, b: JsVal, line: u64) -> Result<JsVa
                         // cap before building: unbounded concatenation must not eat native memory
                         let la: u64 = if pa2 is .Str(x) { x.len() } else { 64 }
                         let lb: u64 = if pb2 is .Str(y) { y.len() } else { 64 }
+                        // The charge stands before the allocation and before
+                        // the length guard: a growth past the limit ends the
+                        // run at the memory line, and the allocator is never
+                        // asked for the new string beside the old.
+                        js.charge(la + lb + 64)
+                        if js.oomed { return .Err(js.err("out of memory")) }
                         if la + lb > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
                         let ta = js.to_text(pa2)
                         let tb = js.to_text(pb2)
                         if ta.len() + tb.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
-                        // +64: the result is one arena string with a header
-                        js.charge(ta.len() + tb.len() + 64)
                         return .Ok(.Str("${ta}${tb}"))
                     }
                     return .Ok(.Num(js.to_number(pa2) + js.to_number(pb2)))
@@ -6486,11 +6520,14 @@ fn Js.bin_op(mut js: Js, code: u8, a: JsVal, b: JsVal, line: u64) -> Result<JsVa
         if a is .Str(_) || b is .Str(_) {
             let la: u64 = if a is .Str(x) { x.len() } else { 64 }
             let lb: u64 = if b is .Str(y) { y.len() } else { 64 }
+            // The charge stands before the allocation and before the length
+            // guard, as the other concatenation stands.
+            js.charge(la + lb + 64)
+            if js.oomed { return .Err(js.err("out of memory")) }
             if la + lb > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
             let ta = js.to_text(a)
             let tb = js.to_text(b)
             if ta.len() + tb.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
-            js.charge(ta.len() + tb.len() + 64)
             return .Ok(.Str("${ta}${tb}"))
         }
         return .Ok(.Num(js.to_number(a) + js.to_number(b)))
@@ -7614,6 +7651,7 @@ fn Js.native_dispatch(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) ->
         }
         let t = Timer { id: js.timer_next, due: wadd(js.now, delay), interval: interval, fn_obj: fid, args: [] }
         js.timer_next = js.timer_next + 1
+        js.charge(QUEUE_SLOT)
         js.timers.push(t)
         return .Ok(.Num(js.timer_next.to_f64() - 1.0))
     }
@@ -7771,6 +7809,7 @@ fn Js.native_dispatch(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) ->
                 let cb = if st6 == 1 { onf } else { onr }
                 if cb is .Obj(_) && js.objs[if cb is .Obj(x) { x } else { NOBJ }].kind == ObjKind.Fun {
                     let av: Vec<JsVal> = [v6.clone()]
+                    js.charge(QUEUE_SLOT)
                     js.micro.push((cb, .Undefined, av, rid))
                 } else {
                     js.promise_settle(rid, st6, v6.clone(), 0)
@@ -8036,7 +8075,7 @@ fn Js.native_dispatch(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) ->
             let hit = js.sym_for_key(key.clone())
             if hit != NOBJ { return .Ok(.Obj(hit)) }
             let s = js.make_sym(key.clone())
-            if s is .Obj(sid) { js.sym_reg.push((key, sid)) }
+            if s is .Obj(sid) { js.charge(QUEUE_SLOT); js.sym_reg.push((key, sid)) }
             return .Ok(s)
         }
         if id == N_SYMBOL_KEYFOR {
@@ -8427,6 +8466,7 @@ fn Js.array_generic(mut js: Js, id: u64, move this_val: JsVal, args: Vec<JsVal>)
     }
     let len2 = elems.len()
     js.charge(len2 * 96 + 128)
+    if js.oomed { return .Err(js.err("out of memory")) }
     // the hard mutators stay refused: unshift and splice move whole ranges
     if id == N_UNSHIFT || id == N_SPLICE {
         return .Err(.Throw { val: .Str("array method on a non-array".clone()), line: 0 })
@@ -8435,8 +8475,9 @@ fn Js.array_generic(mut js: Js, id: u64, move this_val: JsVal, args: Vec<JsVal>)
         // gather, append, and store the new length back on the receiver
         let all: Vec<JsVal> = elems.clone()
         for a in args { all.push(a.clone()) }
+        js.charge(args.len() * 96 + all.len() + 64)
+        if js.oomed { return .Err(js.err("out of memory")) }
         if all.len() > MAX_ARR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid array length".clone(), 0)) }
-        js.charge(args.len() * 96 + 64)
         let i: u64 = 0
         while i < all.len() {
             if this_val is .Obj(goid2) { js.objs[goid2].fields.insert(idx_str(i), all[i].clone()) }
@@ -8500,6 +8541,10 @@ fn Js.array_method(mut js: Js, id: u64, tid: u64, this_val: JsVal, args: Vec<JsV
     }
     let len = if js.objs[tid].ext is .ArrLen(x) { x } else { 0 }
     if id == N_PUSH {
+        // Every stored element stands charged where it is stored, before the
+        // map grows: an array pushed without end ends at the memory line.
+        js.charge(args.len() * 160)
+        if js.oomed { return .Err(js.err("out of memory")) }
         let n = len
         for a in args {
             if n >= MAX_ARR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid array length".clone(), 0)) }
@@ -8665,8 +8710,9 @@ fn Js.array_method(mut js: Js, id: u64, tid: u64, this_val: JsVal, args: Vec<JsV
                         }
                     } else { js.to_text_call(e) }
                 }
-            if out.len() + t.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
             js.charge(t.len() + 1)
+            if js.oomed { return .Err(js.err("out of memory")) }
+            if out.len() + t.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
             js_bytes_append(mut out, t)
             i = i + 1
         }
@@ -9061,6 +9107,8 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
         // str_at already counts negative indices from the end and clamps
         let a = js.arg_num(arg_at(args, 0))
         let b = if args.len() > 1 { js.arg_num(arg_at(args, 1)) } else { slen.to_f64() }
+        js.charge(s.len())
+        if js.oomed { return .Err(js.err("out of memory")) }
         return .Ok(.Str(str_at(s, f2i(a), f2i(b))))
     }
     if id == N_STR_SUBSTRING {
@@ -9071,6 +9119,8 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
         if a > slen.to_f64() { a = slen.to_f64() }
         if b > slen.to_f64() { b = slen.to_f64() }
         if a > b { let t = a; a = b; b = t }
+        js.charge(s.len())
+        if js.oomed { return .Err(js.err("out of memory")) }
         return .Ok(.Str(str_at(s, f2i(a), f2i(b))))
     }
     if id == N_STR_SUBSTR {
@@ -9091,6 +9141,8 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
     if id == N_STR_TRIM_END { return .Ok(.Str(s.trim_end().clone())) }
     if id == N_STR_SPLIT {
         let sep = arg_at(args, 0)
+        js.charge(s.len() + 128)
+        if js.oomed { return .Err(js.err("out of memory")) }
         let out: Vec<JsVal> = []
         if sep is .Undefined {
             out.push(.Str(s))
@@ -9182,9 +9234,12 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
                     me = b
                     caps = c
                 }
+                let rt = js.repl_text(repl, ms, me, caps, s)
+                js.charge(me - ms + rt.len() + 64)
+                if js.oomed { return .Err(js.err("out of memory")) }
                 if out.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
                 js_bytes_append(mut out, str_slice_bytes(s, start, ms))
-                js_bytes_append(mut out, js.repl_text(repl, ms, me, caps, s))
+                js_bytes_append(mut out, rt)
                 start = me
                 if me == ms {
                     // an empty match: step one character to make progress
@@ -9203,6 +9258,7 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
         if pat_str.len() == 0 {
             // empty pattern: replace between every character
             js.charge(s.len() * 8 + 64)
+            if js.oomed { return .Err(js.err("out of memory")) }
             js_bytes_append(mut out, js.repl_text(repl, 0, 0, [], s))
             let idx: u64 = 0
             while idx < s.len() {
@@ -9249,8 +9305,12 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
     }
     if id == N_STR_REPEAT {
         let n = js.arg_index(arg_at(args, 0))
+        // The charge stands before the length guard and the allocation: a
+        // repeat past the limit ends the run at the memory line.
+        let est: u64 = if n > 1000000000000u64 { 1000000000000u64 } else { n * s.len() }
+        js.charge(est)
+        if js.oomed { return .Err(js.err("out of memory")) }
         if n > MAX_STR_LEN / (s.len() + 1) { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
-        js.charge(n * s.len())
         let out = std.bytes.Bytes.new()
         let i: u64 = 0
         while i < n { js_bytes_append(mut out, s); i = i + 1 }
@@ -9261,8 +9321,9 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
         let pad = if args.len() > 1 { js.arg_str(args[1].clone()) } else { " ".clone() }
         if target <= slen || pad.len() == 0 { return .Ok(.Str(s)) }
         let need = target - slen
-        if need > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
         js.charge(need + pad.len())
+        if js.oomed { return .Err(js.err("out of memory")) }
+        if need > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
         // pad counts UTF-16 units: repeat whole pad strings, then cut at `need`
         let pads = std.bytes.Bytes.new()
         let punits = str_len16(pad)
@@ -9283,8 +9344,9 @@ fn Js.string_method(mut js: Js, id: u64, this_val: JsVal, args: Vec<JsVal>) -> R
     if id == N_STR_CONCAT {
         let total: u64 = s.len()
         for a in args { let ta = js.to_text(a.clone()); total = total + ta.len() }
-        if total > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
         js.charge(total)
+        if js.oomed { return .Err(js.err("out of memory")) }
+        if total > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
         let out = std.bytes.Bytes.new()
         js_bytes_append(mut out, s)
         for a in args { js_bytes_append(mut out, js.to_text(a)) }
@@ -10800,8 +10862,9 @@ fn js_indent(mut out: std.bytes.Bytes, gap: str, d: u64) -> () {
 fn Js.json_write(mut js: Js, v: JsVal, mut out: std.bytes.Bytes, depth: u64, gap: str) -> Result<(), JsErr> {
     if depth > 160 { return .Err(.Abort { line: 0, msg: "JSON.stringify: too deep".clone() }) }
     // the output is bounded like any other string, and charged as it grows
+    js.charge(64 + if v is .Str(sv2) { sv2.len() } else { 0 })
+    if js.oomed { return .Err(js.err("out of memory")) }
     if out.len() > MAX_STR_LEN { return .Err(js.throw("RangeError".clone(), "Invalid string length".clone(), 0)) }
-    js.charge(64)
     if v is .Null { js_bytes_append(mut out, "null"); return .Ok(()) }
     if v is .Bool(b) {
         if b { js_bytes_append(mut out, "true") } else { js_bytes_append(mut out, "false") }

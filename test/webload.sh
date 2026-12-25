@@ -4,15 +4,17 @@
 # the serial log -- the same picture as without the load. The loops stand
 # ended afterwards.
 cd "$(dirname "$0")/.." || exit 1
+# A second server on port 8977 is the other origin: test/web/jqe.html, served
+# from the first, loads jQuery from it.
 port=8945
 mkdir -p build/shots
 ( cd test/web && exec python3 -I -m http.server $port --bind 127.0.0.1 </dev/null >/dev/null 2>&1 ) &
 SRV1=$!
-( cd build/review && exec python3 -I -m http.server 8977 --bind 127.0.0.1 </dev/null >/dev/null 2>&1 ) &
+( cd test/web && exec python3 -I -m http.server 8977 --bind 127.0.0.1 </dev/null >/dev/null 2>&1 ) &
 SRV2=$!
 pids=/tmp/webload.pids
 rm -f $pids
-trap 'kill $SRV1 $SRV2 2>/dev/null; wait $SRV1 $SRV2 2>/dev/null; for p in $(cat $pids 2>/dev/null); do kill $p 2>/dev/null; done' EXIT INT TERM
+trap 'kill $SRV1 $SRV2 2>/dev/null; wait $SRV1 $SRV2 2>/dev/null; for p in $(cat $pids 2>/dev/null); do kill $p 2>/dev/null; done; rm -f "$pids" /tmp/webload-ij0.png /tmp/webload-ij1.png' EXIT INT TERM
 sleep 1
 
 type_chars() {
@@ -85,7 +87,7 @@ fail=0
 # Without the load first, so the picture stands known.
 run_mon wload-i1 "http://10.0.2.2:$port/w1d.html" 12
 run_mon wload-i5 "http://10.0.2.2:$port/w5d.html" 25
-run_mon wload-ij "http://10.0.2.2:8977/jq.html" 30
+run_mon wload-ij "http://10.0.2.2:$port/jqe.html" 30
 # Now with three busy loops beside the machine: every one of them stands
 # under a timeout of its own and its pid stands in the trap above, so no
 # loop outlives the run that started it.
@@ -98,13 +100,16 @@ done
 sleep 0.5
 run_mon wload-l1 "http://10.0.2.2:$port/w1d.html" 12
 run_mon wload-l5 "http://10.0.2.2:$port/w5d.html" 40
-run_mon wload-lj "http://10.0.2.2:8977/jq.html" 30
+run_mon wload-lj "http://10.0.2.2:$port/jqe.html" 30
 for p in $(cat $pids); do kill $p 2>/dev/null; done
 
 for want in "w1d adds 3" "w1d timer" "w1d promise 7" "w1d tick 5" "w1d click"; do
     grep -aq "$want" build/shots/wload-l1.log || { echo "webload: missing under load: $want"; fail=1; }
 done
 grep -aq "w5 FINISHED" build/shots/wload-l5.log || { echo "webload: w5 did not finish under load"; fail=1; }
+for l in ij lj; do
+    grep -aq "jqe ready" build/shots/wload-$l.log || { echo "webload: jQuery from the other origin did not run ($l)"; fail=1; }
+done
 # jq: the same picture with and without the load, the page region compared.
 if [ -f build/shots/wload-ij.png ] && [ -f build/shots/wload-lj.png ] && command -v magick >/dev/null; then
     magick build/shots/wload-ij.png -crop 600x400+120+60 +repage /tmp/webload-ij0.png 2>/dev/null

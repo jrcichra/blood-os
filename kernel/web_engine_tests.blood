@@ -383,3 +383,49 @@ test "engine: one megabyte of comment lines stands lexed and parsed in linear ti
         assert m == "ok"
     }
 }
+
+/// The eight growths TASK25 names: each stands ended at the engine's own
+/// memory limit, with the one line the page keeps, and never at the host's
+/// allocator: the charge stands before the allocation, so the old string and
+/// the new never stand made together past the heap.
+test "js: the eight growths of a script stand ended at the memory line" {
+    provide { std.sys.Host } {
+        // s = s + s, without end.
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "var s = \"a\"; while (true) { s = s + s; }", 400000000)
+        assert zz_oom(r)
+        // An array pushed without end.
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "var a = []; while (true) { a.push(1); }", 400000000)
+        assert zz_oom(r)
+        // The join of a large array.
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "var a = []; for (var i = 0; i < 100000; i++) { a.push(\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"); } a.join(\"\")", 400000000)
+        assert zz_oom(r)
+        // repeat(1e9).
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "\"a\".repeat(1000000000)", 400000000)
+        assert zz_oom(r)
+        // padStart(1e9).
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "\"a\".padStart(1000000000)", 400000000)
+        assert zz_oom(r)
+        // replace with a growing result.
+        let js = zz_open()
+let r = bloodos.js.Js.load(mut js, "var a = []; for (var i = 0; i < 50000; i++) { a.push(1); } var s = \"ab\".repeat(500000); s.replace(/a/g, \"01234567890123456789012345678901\")", 400000000)
+        assert zz_oom(r)
+        // JSON.stringify of a large tree.
+        let js = zz_open()
+let r = bloodos.js.Js.load(mut js, "var x = \"x\".repeat(1000000); var o = {}; o.a = x; o.b = x; o.c = x; o.d = x; o.e = x; o.f = x; o.g = x; o.h = x; o.i = x; o.j = x; o.k = x; o.l = x; JSON.stringify(o)", 400000000)
+        assert zz_oom(r)
+        // Template strings, without end.
+        let js = zz_open()
+        let r = bloodos.js.Js.load(mut js, "var s = \"a\"; while (true) { s = `$${s}$${s}`; }", 400000000)
+        assert zz_oom(r)
+    }
+}
+
+/// Whether a run stands ended at the engine's memory line.
+priv fn zz_oom(r: bloodos.js.JsRun) -> bool {
+    match r { .Err { msg } => msg == "out of memory", _ => false }
+}
