@@ -173,13 +173,29 @@ fn play(mut fs: bloodos.fs.Fs, op: bloodos.fs.Op) -> str needs { bloodos.mach.M 
             match got {
                 .Err(_) => return "the file is not loaded",
                 .Ok(text) => {
-                    let h = bloodos.mach.open_w(path, 1)
+                    // the new text goes to a name beside the old one and the
+                    // rename steps over it in one go: a write that fails, or a
+                    // kill in between, leaves the whole old or the whole new
+                    // text and never half of both
+                    let tmp = "${path}.saving~"
+                    let h = bloodos.mach.open_w(tmp, 1)
                     if h >= bloodos.mach.ERR { return why(h) }
                     let w = bloodos.mach.write_all(h, std.bytes.of_str(text))
                     let _ = bloodos.mach.close_handle(h)
-                    if w >= bloodos.mach.ERR { return why(w) }
-                    if w != text.len() { return "only part of the file went" }
-                    return ""
+                    if w >= bloodos.mach.ERR {
+                        let _ = bloodos.mach.remove(tmp)
+                        return why(w)
+                    }
+                    if w != text.len() {
+                        let _ = bloodos.mach.remove(tmp)
+                        return "only part of the file went"
+                    }
+                    let r = bloodos.mach.rename(tmp, path)
+                    if r >= bloodos.mach.ERR {
+                        let _ = bloodos.mach.remove(tmp)
+                        return why(r)
+                    }
+                    ""
                 },
             }
         },

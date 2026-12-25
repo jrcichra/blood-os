@@ -77,10 +77,27 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 return 0
             }
             if ev.kind == bloodos.user.KEY {
+                // a save-as name names a folder the cache may not hold yet:
+                // the machine knows it, and this file is where the machine is
+                if p.pending == 2 && bloodos.mach.ev_key(ev) == bloodos.keyboard.Key.Enter {
+                    let name = p.input.clone()
+                    let cut: i64 = -1
+                    let k: u64 = 0
+                    while k < name.len() {
+                        if name.byte(k) == 47 { cut = k.to_i64() }
+                        k += 1
+                    }
+                    let folder = if cut <= 0 { "/" } else { name[0..cut.to_u64()].clone() }
+                    let _ = bloodos.realfs.load_dir(mut fs, folder)
+                }
                 let _ = bloodos.paint.key(mut p, bloodos.mach.ev_key(ev), mut fs)
             }
             if ev.kind == bloodos.user.PRESS {
                 let _ = bloodos.paint.click(mut p, b, ev.a, ev.b)
+            }
+            // the pointer moved under a stroke: the canvas follows it
+            if ev.kind == bloodos.user.MOVE {
+                let _ = bloodos.paint.move_to(mut p, b, ev.a, ev.b)
             }
             let _ = bloodos.realfs.flush(mut fs)
         }

@@ -78,6 +78,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     if le == "" {
         let t = fs.read(path.clone()) ?? ""
         ed.buf = bloodos.edit.Buffer.from_text(t)
+        ed.witness = t.clone()
         ed.loaded = true
         ed.msg = "opened $path"
     } else {
@@ -97,6 +98,19 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 return 0
             }
             if ev.kind == bloodos.user.KEY {
+                // a save-as name names a folder the cache may not hold yet:
+                // the machine knows it, and this file is where the machine is
+                if ed.pending == 2 && bloodos.mach.ev_key(ev) == bloodos.keyboard.Key.Enter {
+                    let name = ed.input.clone()
+                    let cut: i64 = -1
+                    let k: u64 = 0
+                    while k < name.len() {
+                        if name.byte(k) == 47 { cut = k.to_i64() }
+                        k += 1
+                    }
+                    let folder = if cut <= 0 { "/" } else { name[0..cut.to_u64()].clone() }
+                    let _ = bloodos.realfs.load_dir(mut fs, folder)
+                }
                 let clip = bloodos.clip.Clip.new()
                 bloodos.clip.copy(mut clip, bloodos.mach.clip_get(4096))
                 let _ = bloodos.editor_app.editor_key(mut ed, bloodos.mach.ev_key(ev), ev.c != 0, mut clip, mut fs, bloodos.mach.heap_free(), bloodos.mach.heap_total())

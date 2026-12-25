@@ -308,18 +308,26 @@ pub fn Fs.truncate(mut f: Fs, path: str, size: u64) fails { FsError } {
     if f.journ { f.log.push(.Truncate(path.clone(), size)) }
 }
 
-/// Moves the node at `from` to `to`. The target must be free and its parent must
-/// be a directory; a directory moves with every child under it.
+/// Moves the node at `from` to `to`. A file may take the place of a file; any
+/// other target must be free. The target's parent must be a directory; a directory moves with every child under it.
 pub fn Fs.rename(mut f: Fs, from: str, to: str) fails { FsError } {
     if from == "/" { fail .BadName }
     check_name(from)?
     check_name(to)?
     let i = find_or_fail(f, from)?
-    if index_of(f, to) is .Some(_) { fail .Exists }
     if to.starts_with("${from}/") { fail .BadName }      // a folder into itself
+    if from == to { return }                             // nothing moves, nothing is lost
     let tp = parent_of(to)
     let tpi = find_or_fail(f, tp)?
     if !f.nodes[tpi].dir { fail .NotDir }
+    // a file takes the place of a file in one step, so a save that writes a
+    // new name beside the old one and renames over it never loses the old
+    // text. Everything that can refuse has done so before the old one goes.
+    if index_of(f, to) is .Some(j) {
+        if f.nodes[j].dir || f.nodes[i].dir { fail .Exists }
+        f.drop_path(to)
+        i = find_or_fail(f, from)?
+    }
     if f.nodes[i].dir {
         let n = f.nodes.len()
         let k: u64 = 0

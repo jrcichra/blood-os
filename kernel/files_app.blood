@@ -283,6 +283,9 @@ pub fn run_job(mut fi: Files, mut fs: bloodos.fs.Fs) -> Option<FileOpen> {
             .Some(e) => {
                 let old = join(fi.dir.clone(), e.name.clone())
                 let new = join(fi.dir.clone(), typed)
+                // the kernel's rename replaces a file now, so the folder keeps
+                // the old rule of its own: a name here is not overwritten
+                if fs.exists(new) { fi.msg = "$typed is already here"; return .None }
                 let ok: bool = try { rename_tree(mut fs, old, new)?; true } catch { err => { fi.msg = bloodos.shell.explain(err); false } }
                 if ok { fi.msg = "renamed ${e.name} to $typed"; fi.touched = true; relist_self(mut fi, fs) }
             }
@@ -296,6 +299,8 @@ pub fn run_job(mut fi: Files, mut fs: bloodos.fs.Fs) -> Option<FileOpen> {
     let target = bloodos.fs.resolve(fi.dir.clone(), typed)
     if !fs.is_dir(target) { fi.msg = "$typed is not a directory"; return .None }
     let dst = join(target, base_of(src))
+    // a move over a name that is here would overwrite it without a word
+    if mode == 4 && fs.exists(dst) { fi.msg = "$typed is already here"; return .None }
     let ok: bool = try {
         copy_tree(mut fs, src, dst)?
         if mode == 4 { remove_tree(mut fs, src)? }

@@ -205,6 +205,20 @@ priv fn push_ev(mut t: Table, i: u64, move ev: Event) -> bool {
             }
         }
     }
+    if ev.kind == EV_TIMER {
+        // Timers merge too: the newest tick replaces the queued one, so a
+        // program that redraws slower than its own timer never floods its
+        // queue, and the close and the keys of the desk still get through.
+        for j in 0..n {
+            if t.wins[i].events[j].kind == EV_TIMER {
+                t.wins[i].events[j].a = ev.a
+                t.wins[i].events[j].b = ev.b
+                t.wins[i].events[j].c = ev.c
+                t.wins[i].events[j].time = ev.time
+                return true
+            }
+        }
+    }
     if n >= QUEUE_MAX {
         // Drop the oldest move to make room; releases, keys and closes stay.
         let drop_at: i64 = -1

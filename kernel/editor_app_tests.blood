@@ -77,3 +77,87 @@ test "2000 random keys and clicks over a cache of stubs leave no not loaded" {
     // what the editor typed over it.
     assert ed.path.len() > 0
 }
+test "editor: a save that fails keeps the text and the changed mark and says why" {
+    // a full disk: the write stops with TooBig and nothing is lost
+    let f = bloodos.fs.Fs.new()
+    f.mkdir("/a")?
+    f.write("/a/b.txt", "old")?
+    f.fail_writes_after(1)
+    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("new text") }
+    ed.loaded = true
+    ed.witness = "old"
+    ed.buf.modified = true
+    let ok = bloodos.editor_app.save_editor(mut ed, mut f)
+    assert !ok
+    assert ed.buf.modified
+    assert ed.buf.to_text() == "new text"
+    assert ed.msg.len() > 12 && ed.msg.starts_with("save failed")
+    // and the file on the tree keeps the whole old text
+    assert f.read("/a/b.txt")? == "old"
+    // a file of 1 MiB + 1: too big, and again the old text and the mark stay
+    let g = bloodos.fs.Fs.new()
+    g.mkdir("/a")?
+    g.write("/a/b.txt", "old")?
+    let bb: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < 1048577 { bb.push(97); k += 1 }
+    let big = std.text.from_utf8_slice(bb.view_of()) ?? ""
+    let ed2 = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text(big) }
+    ed2.loaded = true
+    ed2.witness = "old"
+    ed2.buf.modified = true
+    let ok2 = bloodos.editor_app.save_editor(mut ed2, mut g)
+    assert !ok2
+    assert ed2.buf.modified
+    assert g.read("/a/b.txt")? == "old"
+}
+
+test "editor: a save over another program's change asks first" {
+    let f = bloodos.fs.Fs.new()
+    f.mkdir("/a")?
+    f.write("/a/b.txt", "one")?
+    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("three") }
+    ed.loaded = true
+    ed.witness = "one"
+    ed.buf.modified = true
+    // cp changed the file behind the editor's back
+    f.write("/a/b.txt", "two")?
+    let ok = bloodos.editor_app.save_editor(mut ed, mut f)
+    assert !ok
+    assert ed.other
+    assert ed.msg.len() > 0
+    assert f.read("/a/b.txt")? == "two"
+    // Save anyway takes the buffer over, once, and the witness moves with it
+    ed.forced = true
+    let ok2 = bloodos.editor_app.save_editor(mut ed, mut f)
+    ed.forced = false
+    assert ok2
+    assert f.read("/a/b.txt")? == "three"
+    assert ed.witness == "three"
+    // a save that finds the same text as the witness does not ask
+    f.write("/a/b.txt", "three")?
+    let ok3 = bloodos.editor_app.save_editor(mut ed, mut f)
+    assert ok3
+    assert !ed.other
+    // Cancel keeps the file as the other program left it
+    let ed2 = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("four") }
+    ed2.loaded = true
+    ed2.witness = "three"
+    f.write("/a/b.txt", "five")?
+    let _ = bloodos.editor_app.save_editor(mut ed2, mut f)
+    assert ed2.other
+    assert f.read("/a/b.txt")? == "five"
+}
+
+test "editor: ctrl-v pastes the clipboard at the cursor" {
+    let f = bloodos.fs.Fs.new()
+    f.mkdir("/a")?
+    f.write("/a/b.txt", "")?
+    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("abc") }
+    ed.loaded = true
+    ed.witness = "abc"
+    let clip2 = bloodos.clip.Clip.new()
+    bloodos.clip.copy(mut clip2, "abc")
+    let _ = bloodos.editor_app.editor_key(mut ed, bloodos.keyboard.Key.CtrlV, false, mut clip2, mut f, 1048576, 1048576)
+    assert ed.buf.to_text() == "abcabc"
+}

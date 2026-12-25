@@ -71,6 +71,12 @@
 .set LSI,    0x7B60               // position in the VBE mode list
 .set KLTRY,  0x7B62               // read retries left for this chunk
 .set SHIFT,  0x7B63               // log2 of the drive's INT 13h sector size
+.set CHB,    0x7B6C               // bytes in the kernel chunk being read now
+.set CHW,    0x7B6E               // words in that chunk
+.set KATT,   0x7B70               // kernel re-reads so far
+.set TOTB,   0x7B74               // kernel image bytes
+.set CSZ,    0x7B78               // bytes per chunk, halved on each re-read
+.set SO,     0x7B7A               // the chunk's offset inside BUF
 .set E8TRY,  0x7B64               // INT 15h E820 retries left for this entry
 .set CS16,   0x7B66               // the CS the loader was entered with
 .set RETOFF, 0x7B68               // far pointer back into real mode: offset
@@ -557,6 +563,8 @@ e8next:
 // and a far jump back into real mode that reloads CS. The window is repeated
 // for every chunk, because a BIOS call may reset the segment limits.
 kernel_load:
+    movb  $0, KATT
+kl_body:
     // A BIOS may offer this drive in CHS mode only: without the disk
     // extensions there is no way to read the kernel, so say so plainly.
     sti
@@ -576,8 +584,17 @@ kl_ext:
     movw  CS16, %ax
     movw  %ax, RETSEG
     movl  $0, DONE
-    movl  $KERNEL_SECTORS, LEFT
-    shrl  $2, LEFT                   // chunks of 2048 bytes, not sectors
+    // The chunk: 2048 bytes at first, half again on every re-read. The
+    // window below pays a fixed price per chunk and the chunks cannot grow
+    // past what the BIOS reads at once, so a bad read is retried smaller
+    // each time rather than given up on at once.
+    movl  $2048, %eax
+    movb  KATT, %cl
+    shrl  %cl, %eax
+    movw  %ax, CSZ
+    movl  $KERNEL_SECTORS, %eax
+    shll  $9, %eax
+    movl  %eax, TOTB
     xorw  %bp, %bp                   // running sum: BP = low 16 bits,
     xorw  %bx, %bx                   // BX = how often it carried
     // The disk address packet at 0x7B00, in the layout GRUB and SeaBIOS use:
@@ -588,27 +605,42 @@ kl_ext:
     movw  $0, 0x7B04
     movw  $0x500, 0x7B06
     movl  $0, 0x7B0C                // the LBA is a quad: clear its top half too
-    // One chunk per trip: 2048 bytes, which is one block on a CD and four
-    // sectors on a disk. The packet's count holds 1 or 4 accordingly.
-    movb  SHIFT, %cl
-    negb  %cl
-    addb  $11, %cl                 // cl = 11 - SHIFT: 0 on a CD, 2 on a disk
-    xorl  %eax, %eax
-    movb  $1, %al
-    shll  %cl, %eax
-    movw  %ax, 0x7B02
 kl_loop:
-    movl  LEFT, %ecx
-    testl %ecx, %ecx
+    movl  TOTB, %eax
+    subl  DONE, %eax
+    testl %eax, %eax
     jz    kl_bss
 #ifdef DEBUG_LOADER
-    testb $0xFF, %cl
+    testb $0xFF, %al
     jnz   kl_dot
     movb  $0x2E, %al                 // '.'
     call  ser_put
 kl_dot:
 #endif
-    // One chunk per trip; the packet's count is already in place.
+    // This chunk: a whole one while the image holds it, else what is left.
+    movzwl CSZ, %ecx
+    cmpl  %eax, %ecx
+    jbe   1f
+    movl  %eax, %ecx                 // a part chunk at the end
+1:  movw  %cx, CHB
+    movzwl %cx, %eax
+    shrl  $1, %eax
+    movw  %ax, CHW
+    // The packet: the drive's unit (a sector, or a CD's block), the count
+    // this chunk spans, and the first unit of it.
+    movb  SHIFT, %cl
+    movl  $1, %eax
+    shll  %cl, %eax                  // the unit's bytes
+    decl  %eax
+    movl  DONE, %esi
+    andl  %eax, %esi                 // the chunk's offset inside its unit
+    movw  %si, SO
+    movzwl CHB, %ecx
+    addl  %esi, %ecx
+    addl  %eax, %ecx                 // offset + chunk + unit - 1
+    movb  SHIFT, %cl
+    shrl  %cl, %ecx
+    movw  %cx, 0x7B02
     movl  DONE, %eax
     movb  SHIFT, %cl
     shrl  %cl, %eax
@@ -638,8 +670,6 @@ kl_pause2:
     jnz   kl_pause1
     jmp   kl_retry
 kl_read:
-    movl  $1024, %eax
-    movl  %eax, WORDS
     // --- the protected-mode window: copy the chunk to 0x100000 + DONE ---
     movw  $kl_rt16, RETOFF
     cli
@@ -653,9 +683,10 @@ kl_pm1:
     movw  %ax, %ds
     movw  %ax, %es
     movl  $BUF, %esi
+    addl  SO, %esi
     movl  DONE, %edi
     addl  $0x100000, %edi
-    movl  $1024, %ecx
+    movzwl CHW, %ecx
     .byte 0x67                      // addr32: ESI/EDI as 32-bit pointers
     rep movsw
     movw  $0x18, %ax                 // a 64 KiB segment, like real mode
@@ -671,9 +702,10 @@ kl_rt16:
     movw  %ax, %es
     cld
     sti
-    // Add the chunk's words into the running sum (DS = 0, SI walks BUF).
-    movw  $BUF, %si
-    movl  WORDS, %ecx
+    // Add the chunk's words into the running sum (SI walks BUF + the offset).
+    movl  $BUF, %esi
+    addl  SO, %esi
+    movzwl CHW, %ecx
 kl_sum1:
     lodsw
     addw  %ax, %bp
@@ -681,9 +713,9 @@ kl_sum1:
     incw  %bx
 kl_sum2:
     loop  kl_sum1
-    // DONE += 2048 bytes; one chunk done.
-    addl  $2048, DONE
-    subl  $1, LEFT
+    // DONE += this chunk's bytes; one chunk done.
+    movzwl CHB, %eax
+    addl  %eax, DONE
     jmp   kl_loop
 kl_bss:
     // Zero what is past the end of the file: the kernel's .bss. It starts
@@ -700,7 +732,7 @@ kl_bss:
     movl  %eax, %cr0
     jmp   kl_bss1
 kl_bss1:
-    movw  $0x10, %ax
+    movw  $0x10, %ax                 // flat 4 GiB data
     movw  %ax, %ds
     movw  %ax, %es
     movl  $0x100000, %edi
@@ -726,11 +758,17 @@ kl_rt16b:
 kl_sum:
     // The sum must match: BP holds the low 16 bits, BX the carry count.
     cmpw  $SUMLO_EXP, %bp
-    jne   sum_fail
+    jne   kl_reread
     cmpw  $SUMHI_EXP, %bx
-    jne   sum_fail
+    jne   kl_reread
     ret
-
+kl_reread:
+    // The sum is not the image's: the read was bad. Read again at half the
+    // chunk, three times, before giving up.
+    cmpb  $3, KATT
+    jae   sum_fail
+    incb  KATT
+    jmp   kl_body
 // ---- the text-mode glyphs ---------------------------------------------------------
 // glyph_copy: copy the 8x16 font out of the VGA glyph plane (plane 2, 32 bytes
 // per glyph slot, first 16 bytes used) into GLYPH, before a graphics mode

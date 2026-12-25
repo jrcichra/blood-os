@@ -189,16 +189,16 @@ def main():
     key("ret", 0.1)
     until("no such program", 4, "Ctrl-C ended the console program", b)
 
-    step("a program that stops answering is ended from its title bar")
+    step("a program that stops answering is asked, and End it ends it")
     term()
     type_word("run windemo hang")
     key("ret", 0.1)
-    # it stops fetching within a few frames; the desktop calls a program not
-    # responding after five seconds without a fetch (not_resp_wins), so the ask
-    # must come after that: 6.5 seconds leaves a margin for a loaded machine
-    pump(ser, 6.5)
-    shot(SHOT)                            # its title says so
-    key("alt-f4", 0.2)                    # the ask: not responding, so end it
+    pump(ser, 1.0)
+    key("alt-f4", 0.3)                    # the close goes to the program, which stands
+    pump(ser, 2.6)                        # and two seconds later the desk asks
+    shot(SHOT)                            # the question, in the desk's own style
+    key("left", 0.2)                      # End it is the first button; Keep it is the default
+    key("ret", 0.3)
     pump(ser, 1.0)
     pid = last_pid("windemo")
     b = len(sout)

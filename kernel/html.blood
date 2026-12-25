@@ -217,7 +217,9 @@ pub struct Page {
     geo: Vec<GeoRec> = Vec.new(),
     /// The cascade's result for every element that stands for one: the node
     /// and the computed style as a string of properties.
-    cstyle: Vec<(u64, str)> = Vec.new(),
+    cstyle: Vec<(u64, u64)> = Vec.new(),
+    /// The text of each style, by the number `cstyle` names; 0 is no text.
+    ctexts: Vec<str> = Vec.new(),
 }
 
 /// The laid out boxes of this page: the budget counts them with the nodes
@@ -1098,7 +1100,7 @@ priv fn render_pass(html: [u8], width: i64, vp_h: i64, sizes: [(str, u64, u64)],
         quirks: doc.quirks,
         js_off: js_off,
     }
-    bloodos.layout.render(doc, o)
+    bloodos.layout.render(mut doc, o)
 }
 
 /// A page's text, parsed once. The browser keeps one of these per page, so a
@@ -1189,19 +1191,19 @@ pub fn ensure_full(mut pd: ParsedDoc, room: u64 = 18446744073709551615) {
 
 /// Lays a parsed document out for a page `width` pixels wide, as a resize, a
 /// picture or a sheet arriving does: the text is parsed once, at `parse_page`.
-pub fn relayout_doc(pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> Page {
+pub fn relayout_doc(mut pd: ParsedDoc, width: i64, sizes: Vec<(str, u64, u64)>, move fonts: Fonts, vp_h: i64, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> Page {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     if pd.rearranged && sheets.len() == 0 && !pd.own_style {
-        let p1 = render_doc(pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone(), js_off, room)
-        let p2 = render_doc(pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets, js_off, room)
+        let p1 = render_doc(mut pd.doc_main, w, vp_h, sizes, pd.in_main, fonts.clone(), sheets.clone(), js_off, room)
+        let p2 = render_doc(mut pd.doc_menus, w, vp_h, sizes, !pd.in_main, fonts, sheets, js_off, room)
         return combine(p1.0, p2.0, w)
     }
-    render_doc(pd.doc, w, vp_h, sizes, true, fonts, sheets, js_off, room).0
+    render_doc(mut pd.doc, w, vp_h, sizes, true, fonts, sheets, js_off, room).0
 }
 
 /// Lays a document out for a page `width` pixels wide: the layout half of
 /// `render_pass`, for a page whose text was parsed once already.
-pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> (Page, Vec<bloodos.layout.ERec>) {
+pub fn render_doc(mut doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, u64, u64)>, drop_first: bool, move fonts: Fonts, sheets: Vec<str>, js_off: bool = false, room: u64 = 18446744073709551615) -> (Page, Vec<bloodos.layout.ERec>) {
     let w: i64 = if width < MIN_WIDTH { MIN_WIDTH } else { width }
     let sz: Vec<(str, u64, u64)> = Vec.new()
     for z in sizes { sz.push((z.0.clone(), z.1, z.2)) }
@@ -1216,7 +1218,7 @@ pub fn render_doc(doc: bloodos.dom.Doc, width: i64, vp_h: i64, sizes: Vec<(str, 
         js_off: js_off,
         room: room,
     }
-    bloodos.layout.render(doc, o)
+    bloodos.layout.render(mut doc, o)
 }
 
 /// True when the text carries a `<style>` of its own.

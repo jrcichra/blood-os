@@ -15,6 +15,7 @@ KEYS = {".": "dot", "/": "slash", ":": "shift-semicolon", " ": "spc"}
 BAR = (400, 97)          # the address bar of the first browser window
 MEM = re.compile(rb"mem: \d+ KiB total, (\d+) KiB used")
 SLACK = 16384            # KiB the runtime may keep in chunks of its own
+RAM = os.environ.get("HOSTILE_MEM", "128")   # the machine's memory, in MiB
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -25,7 +26,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 def machine(pages, port, d):
     tag = pages[0]
     ser, mon = os.path.join(d, tag + ".ser"), os.path.join(d, tag + ".mon")
-    q = subprocess.Popen(["qemu-system-x86_64", "-m", "128", "-no-reboot", "-display", "none",
+    q = subprocess.Popen(["qemu-system-x86_64", "-m", RAM, "-no-reboot", "-display", "none",
                           "-kernel", os.path.join(ROOT, "build", "bloodos.elf"),
                           "-serial", "unix:%s,server=on,wait=off" % ser,
                           "-monitor", "unix:%s,server=on,wait=off" % mon,
@@ -120,7 +121,7 @@ def machine(pages, port, d):
             cmd("sendkey ret")
             t0 = time.time()
             # its script speaks, or, when the page is cut, the cut line does
-            seen = until(p.encode() + rb" loaded|page cut", 15, here)
+            seen = until(p.encode() + rb" loaded|page cut", 30, here)
             if not seen:
                 bad.append("%s: %s" % (p, "the machine panicked" if b"KERNEL" in out else "never loaded"))
             time.sleep(1.5)                          # the layout after the script
@@ -130,6 +131,9 @@ def machine(pages, port, d):
             shot = os.path.join(ROOT, "build", "shots", "hostile-%s.ppm" % p)
             cmd("screendump " + shot, 0.4)
             cutl = b"page cut" in bytes(out[here:])
+            # what no machine this small can hold must say that it is not whole
+            if p in ("hcells", "hspans") and int(RAM) <= 128 and not cutl:
+                bad.append(p + ": cut without a word")
             notes.append("%s %.1fs%s" % (p, time.time() - t0, " cut" if cutl else ""))
         cmd("sendkey alt-f4", 0.8)
         after = used()

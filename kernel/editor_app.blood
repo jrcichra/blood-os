@@ -30,6 +30,13 @@ pub struct Editor {
     /// The ask-before-replacing question is up: "All" with an empty
     /// replacement would take every match out without a word.
     pub ask_replace: bool = false,
+    /// The text as it was loaded: a save compares size and content with it
+    /// before writing, so another program's change is not taken over silently.
+    pub witness: str = "",
+    /// The ask "changed by another program" is up.
+    pub other: bool = false,
+    /// Save anyway was chosen: the compare is skipped for that one save.
+    pub forced: bool = false,
 }
 
 // ---- the desktop's colours and small UI helpers, the editor's own copies ----
@@ -165,6 +172,23 @@ pub fn dialog_buttons(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.
     (sv, dd, cc)
 }
 
+/// The ask when another program changed the file: its box and its two buttons.
+pub fn other_dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
+    let bw = if win.rect.w - 40 < 360 { win.rect.w - 40 } else { 360 }
+    let bw = if bw < 160 { 160 } else { bw }
+    let bh: i64 = 110
+    let bx = win.rect.x + (win.rect.w - bw) / 2
+    let by = win.rect.y + bloodos.wm.TITLE_H + (win.rect.h - bloodos.wm.TITLE_H - bh) / 2
+    if by < win.rect.y + bloodos.wm.TITLE_H + 4 { by = win.rect.y + bloodos.wm.TITLE_H + 4 }
+    let y = by + bh - 32
+    let bwd = (bw - 36) / 2
+    (
+        bloodos.gfx.Rect { x: bx, y: by, w: bw, h: bh },
+        bloodos.gfx.Rect { x: bx + 12, y: y, w: bwd, h: 24 },
+        bloodos.gfx.Rect { x: bx + 24 + bwd, y: y, w: bwd, h: 24 },
+    )
+}
+
 /// The ask-before-closing dialog: its box and its three buttons.
 pub fn dialog(win: bloodos.wm.Window) -> (bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect, bloodos.gfx.Rect) {
     let bw = if win.rect.w - 40 < 360 { win.rect.w - 40 } else { 360 }
@@ -238,9 +262,21 @@ pub fn save_editor(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
     }
     let path = ed.path.clone()
     let text = ed.buf.to_text()
+    // another program may have changed the file since it was loaded: size and
+    // content are compared with the witness, and a difference asks first
+    if !ed.forced {
+        let cur: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(path)?) } catch { e => .Err(e) }
+        if cur is .Ok(c) && c != ed.witness {
+            ed.other = true
+            ed.msg = "changed by another program: Save anyway or Cancel"
+            return false
+        }
+    }
     try {
         fs.write(path, text)?
         ed.buf.modified = false
+        ed.witness = text.clone()
+        ed.other = false
         ed.msg = "saved $path"
     } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
     true
@@ -259,6 +295,7 @@ pub fn editor_save_as(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
         fs.write(path, text)?
         ed.path = path.clone()
         ed.buf.modified = false
+        ed.witness = text.clone()
         ed.msg = "saved $path"
     } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
     true
@@ -281,7 +318,10 @@ pub fn editor_goto(mut ed: Editor) {
 pub fn editor_key(mut ed: Editor, k: bloodos.keyboard.Key, shift: bool, mut clip: bloodos.clip.Clip, mut fs: bloodos.fs.Fs, free: u64, max_block: u64) -> bool {
     let wrote = false
     let wrote = wrote
-    if ed.confirm {
+    if ed.other {
+        // the ask about another program's change: Escape cancels it
+        if k == .Escape { ed.other = false; ed.msg = "not saved: another program changed the file" }
+    } else if ed.confirm {
         // The ask-before-closing dialog: Escape cancels it.
         if k == .Escape { ed.confirm = false }
     } else if ed.ask_replace {
@@ -341,7 +381,13 @@ pub fn editor_key(mut ed: Editor, k: bloodos.keyboard.Key, shift: bool, mut clip
             }
             .CtrlV => {
                 let t = bloodos.clip.paste(clip)
-                if t.len() > 0 { if t.len() * 8 <= bloodos.mem.room_of(free, max_block) { ed.buf.insert_text(t) } else { ed.msg = bloodos.mem.sorry("typing") } }
+                // a paste is bounded by the clipboard, so a small guard on the
+                // heap that receives it is enough; the machine reserve guards
+                // the desktop's own work, not a program's paste
+                let gf = if free > 8192 { free - 8192 } else { 0 }
+                let gb = if max_block > 8192 { max_block - 8192 } else { 0 }
+                let room = if gf < gb { gf } else { gb }
+                if t.len() > 0 { if t.len() * 8 <= room { ed.buf.insert_text(t) } else { ed.msg = bloodos.mem.sorry("typing") } }
             }
             .CtrlZ => { let _ = ed.buf.undo() }
             .CtrlY => { let _ = ed.buf.redo() }
@@ -364,6 +410,19 @@ pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect,
     let want_close = want_close
     let wrote = false
     let wrote = wrote
+    if ed.other {
+        let (_, sb, cb) = other_dialog(win)
+        if sb.contains(x, y) {
+            ed.other = false
+            ed.forced = true
+            wrote = save_editor(mut ed, mut fs)
+            ed.forced = false
+        } else if cb.contains(x, y) {
+            ed.other = false
+            ed.msg = "not saved: another program changed the file"
+        }
+        return (want_close, wrote)
+    }
     if ed.confirm {
         let (sv, dd, cc) = dialog_buttons(win)
         if sv.contains(x, y) {
@@ -572,6 +631,19 @@ pub fn draw_editor(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, mut tm:
             let m = bloodos.type.fit(tm, ed.msg, TS, room)
             let _ = bloodos.type.draw(mut c, mut tm, mx, sb, m, TS, DIM, cl)
         }
+    }
+    if ed.other {
+        c.blend(body, 0x000000u32, 130)
+        let (box, sb, cb) = other_dialog(win)
+        c.round(box, 6, POP)
+        let q = bloodos.type.fit(tf, "changed by another program:", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q), box.y + 24, q, TEXT)
+        let q2 = bloodos.type.fit(tf, "Save anyway or Cancel?", UI, box.w - 24)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, box.x + 12, box.x + box.w - 12, q2), box.y + 44, q2, TEXT)
+        c.round(sb, 4, ACCENT)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, sb.x, sb.x + sb.w, "Save anyway"), ui_base(sb.y, sb.h), "Save anyway", TEXT)
+        c.round(cb, 4, BAR_BTN)
+        let _ = ui_text(mut c, mut tf, ui_mid(tf, cb.x, cb.x + cb.w, "Cancel"), ui_base(cb.y, cb.h), "Cancel", TEXT)
     }
     if ed.confirm {
         c.blend(body, 0x000000u32, 130)

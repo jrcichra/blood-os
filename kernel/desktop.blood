@@ -13,7 +13,7 @@ const BAR_BTN: u32 = 0x241c28
 /// Below this much room the background windows give their pictures back, so a
 /// page on screen gets them before the machine runs out.
 const GIVE_TIGHT: u64 = 32 * 1024 * 1024
-const WIN_BG: u32 = 0x211b26
+const WIN_BG: u32 = 0x2E2636
 const WIN_EDGE: u32 = 0x4d4256
 const TITLE_OFF: u32 = 0x322a38
 const ACCENT: u32 = 0x8c2334
@@ -96,6 +96,8 @@ enum Ask {
     Editor(u64),
     /// The final save failed; asking whether to turn off anyway.
     SaveFailed,
+    /// A program that did not answer its close in time; the window's id.
+    End(u64),
 }
 
 /// A shutdown in progress: the way out (`power`: true for a power off, false
@@ -108,6 +110,9 @@ struct Going {
     ask: Ask = .None,
     sel: u64 = 0,
     answered: Vec<u64> = [],
+    /// The program windows whose close stands open: the window's id and the
+    /// time the close event went to it, for the two-second rule.
+    close_at: Vec<(u64, u64)> = [],
 }
 
 /// Runs the desktop until Restart or Power off is chosen: the text console does
@@ -166,6 +171,15 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     // The turn times of the loop, for the machine test's speed line: once a
     // second while programs run, the serial line carries how long a turn took.
     let pass0: u64 = 0
+    let ev_at: u64 = 0
+    let dr_at: u64 = 0
+    let ev_sum: u64 = 0
+    let dr_sum: u64 = 0
+    let fl_sum: u64 = 0
+    let pg_at: u64 = 0
+    let pg_sum: u64 = 0
+    let b_at: u64 = 0
+    let b_sum: u64 = 0
     let turn_sum: u64 = 0
     let turn_max: u64 = 0
     let turn_n: u64 = 0
@@ -237,6 +251,9 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
     let clock_at: u64 = 0
     // The shutdown in progress, if any.
     let going = Going { power: false, active: false, ask: .None, sel: 0 }
+    // Whether a program has run since the desk came up, for the quiet line.
+    let had_progs = false
+    let had_progs = had_progs
     // The browser side of the desktop: which window is on its way in, which
     // pictures are a batch, and what the turn changed. The glue lives in
     // bloodos.browser_app; the desktop only calls its five.
@@ -292,7 +309,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             if open is .Some(o) { open_app(mut wm, mut slots, mut sys, o.0, o.1) }
                             if holds { app_drag = .Some((id, mouse.x, mouse.y)) }
                         }
-                        .Close(id) => { ask_close(mut sys, mut slots, mut wm, mut pw, id); menu_open = false }
+                        .Close(id) => { ask_close(mut sys, mut slots, mut wm, mut pw, mut going, id); menu_open = false }
                         .Minimize(id) => { bloodos.wm.WM.minimize(mut wm, id); menu_open = false }
                         .Maximize(id) => {
                             bloodos.wm.WM.focus(mut wm, id)
@@ -347,7 +364,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             menu_open = false
                         }
                         .CloseFocused => {
-                            if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut sys, mut slots, mut wm, mut pw, id) }
+                            if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut sys, mut slots, mut wm, mut pw, mut going, id) }
                             menu_open = false
                         }
                         .TaskWindow(id) => {
@@ -499,7 +516,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         // to the next while Alt stays held.
                         if bloodos.wm.WM.alt_tab(mut wm, sys.keys.alt_held()) is .Some(id) { relist(mut slots, mut sys, id) }
                     } else if act == .CloseFocused {
-                        if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut sys, mut slots, mut wm, mut pw, id) }
+                        if bloodos.wm.WM.focused_id(wm) is .Some(id) { ask_close(mut sys, mut slots, mut wm, mut pw, mut going, id) }
                     } else if route(mut sys, mut slots, mut wm, mut clip, k) is .Some(open) {
                         open_app(mut wm, mut slots, mut sys, open.0, open.1)
                     }
@@ -594,6 +611,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 k += 1
             }
         }
+        pg_at = bloodos.hw.Hw.tsc()
         // The programs: the clock runs, the demo steps, the desktop's moves
         // and sizes reach them, and a program that ended takes its windows.
         let tms = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
@@ -642,6 +660,11 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             let names: Vec<str> = Vec.new()
             for s in mut slots {
                 if s.kind == .Program && s.pw_src == 1 && s.pw_name.len() != 0 {
+                    // a window the reader closed went as asked: only an end
+                    // nobody asked for is news
+                    let asked = false
+                    for (wid, _) in going.close_at { if wid == s.pw_id { asked = true } }
+                    if asked { continue }
                     for cid in closed { if s.pw_id == cid { names.push(s.pw_name.clone()) } }
                 }
             }
@@ -661,6 +684,15 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             }
             slots = keep
             event = true
+        }
+        // When the last program is gone the desk speaks the state it returns
+        // to: windows, frames, handles and live blocks, once per quiet.
+        let np = bloodos.proc.count(sys.procs)
+        if np != 0 {
+            had_progs = true
+        } else if had_progs {
+            had_progs = false
+            ser_hb(mut sys, "desk: ${bloodos.winsys.stat_wins(sys)} windows, ${bloodos.frame.in_use(sys.procs.frames)} frames, ${bloodos.handles.count(sys.handles)} handles, ${bloodos.hw.Hw.heap_live()} live blocks\n")
         }
         // A window of a program without a slot yet gets one.
         for wid in bloodos.winsys.ids(mut sys) {
@@ -710,7 +742,10 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 .None => {},
             }
         }
-        {
+        // A slot only leaves when a program ends: cloning every slot stands
+        // heavy, and on a quiet turn with ten windows beside it that weight
+        // stands most of the turn
+        if ended_w != 0 || closed.len() != 0 {
             let kept = Vec.new()
             for s in mut slots {
                 if s.kind == .Program {
@@ -772,6 +807,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             }
         }
         }
+        if close_asks(mut sys, mut slots, mut going) { event = true }
         if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ {
             let next = clock_str(sys.settings)
             if next != clock { clock = next; event = true }
@@ -792,9 +828,12 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             tick_acc.clear()
             clock_at = t
         }
+        ev_at = bloodos.hw.Hw.tsc()
         if event || anim_draw {
             draw(mut sys, mut canvas, font, mut tf, mut tm, wm, mut slots, menu_open, menu_sel, clock, mouse.x, mouse.y, going, top_col, bot_col, mut tick_acc, mut pw, stopped)
+            dr_at = bloodos.hw.Hw.tsc()
             let _ = flush(mut canvas, mut prev, g)
+            fl_sum += bloodos.hw.Hw.tsc() - dr_at
             // The page stands drawn: the change this turn made stands waited
             // for no more, and the next change stands laid out in its own turn.
             for s in mut slots {
@@ -807,15 +846,22 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             let spent = if bloodos.hw.Hw.tsc() > pass0 { bloodos.hw.Hw.tsc() - pass0 } else { 0 }
             turn_sum += spent
             turn_n += 1
+            if pg_at > pass0 { ev_sum += pg_at - pass0 }
+            if ev_at > pg_at { pg_sum += ev_at - pg_at }
+            if dr_at > ev_at { dr_sum += dr_at - ev_at }
             if spent > turn_max { turn_max = spent }
             let now_ms = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
             if now_ms >= turn_at + 1000 {
                 turn_at = now_ms
                 let avg = if turn_n != 0 { turn_sum / turn_n } else { 0 }
-                ser_hb(mut sys, "turn: ${avg / tsc_per_ms} ms avg, ${turn_max / tsc_per_ms} ms max, ${turn_n} passes, ${bloodos.proc.count(sys.procs)} programs\n")
+                ser_hb(mut sys, "turn: ${avg / tsc_per_ms} ms avg, ${turn_max / tsc_per_ms} ms max, ${turn_n} passes, ${bloodos.proc.count(sys.procs)} programs, ev ${ev_sum / tsc_per_ms / turn_n} ms, progs ${pg_sum / tsc_per_ms / turn_n} ms, draw ${dr_sum / tsc_per_ms / turn_n} ms, flush ${fl_sum / tsc_per_ms / turn_n} ms\n")
                 turn_sum = 0
                 turn_max = 0
                 turn_n = 0
+                ev_sum = 0
+                pg_sum = 0
+                dr_sum = 0
+                fl_sum = 0
             }
         }
         // A turn with nothing to draw waits for the next tick; a picture batch
@@ -1055,8 +1101,17 @@ priv fn shut_choose(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut goi
     match going.ask {
         .Editor(_) => answer_editor(mut sys, mut slots, mut going, btn),
         .SaveFailed => answer_failed(mut sys, mut going, btn),
+        .End(_) => answer_end(mut sys, mut going, btn),
         .None => {}
     }
+}
+
+/// Answers the not-answering question: End it ends the program of its window,
+/// Keep it lets the program stand and its window with it.
+priv fn answer_end(mut sys: bloodos.shell.System, mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
+    let wid = match going.ask { .End(id) => id, _ => 0 }
+    if btn == 0 { bloodos.winsys.request_end_wins(mut sys, wid) }
+    going.ask = .None
 }
 
 /// Answers the unsaved-editor question: Save writes the buffer and the tree;
@@ -1094,7 +1149,7 @@ priv fn answer_failed(mut sys: bloodos.shell.System, mut going: Going, btn: u64)
 /// The button index that is the default for `ask`: Cancel in both questions,
 /// so an accidental Enter never loses work or powers off unexpectedly.
 priv fn shut_default(ask: Ask) -> u64 {
-    match ask { .Editor(_) => 2, .SaveFailed => 1, .None => 0 }
+    match ask { .Editor(_) => 2, .SaveFailed => 1, .End(_) => 1, .None => 0 }
 }
 
 /// The buttons of the shutdown dialog for `ask`, left to right.
@@ -1103,6 +1158,7 @@ priv fn shut_labels(ask: Ask) -> Vec<str> {
     match ask {
         .Editor(_) => { b.push("Save"); b.push("Discard"); b.push("Cancel") }
         .SaveFailed => { b.push("Turn off anyway"); b.push("Cancel") }
+        .End(_) => { b.push("End it"); b.push("Keep it") }
         .None => {}
     }
     b
@@ -1116,6 +1172,10 @@ priv fn shut_question(slots: Vec<Slot>, ask: Ask) -> str {
             "There are unsaved changes."
         }
         .SaveFailed => "Could not save. Turn off anyway?"
+        .End(id) => {
+            for s in slots { if s.kind == .Program && s.pw_id == id { return "${s.pw_name} does not answer. End it?" } }
+            "The program does not answer. End it?"
+        }
         .None => ""
     }
 }
@@ -1160,11 +1220,15 @@ priv fn ch(c: u8) -> str {
 /// Starts the program of its own by the name the menu uses: the image from
 /// the machine's table, the process from the proc table; the window arrives
 /// with the program and the turn adopts it.
-priv fn start_program(mut sys: bloodos.shell.System, name: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn start_program(mut sys: bloodos.shell.System, name: str, path: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // The same start as `run NAME` in a Terminal: any program of the image, with
-    // its handles and its place in the process table. An unknown name answers
+    // its handles and its place in the process table; `path`, when the caller
+    // holds one, stands as the program's one argument. An unknown name answers
     // "run: no such program" on the console instead of starting anything.
-    let _ = sys.start_program(name, true)
+    let args: Vec<str> = Vec.new()
+    args.push(name.clone())
+    if path.len() > 0 { args.push(path.clone()) }
+    let _ = sys.start_named(name, args, true)
 }
 
 /// The program of the image that a launcher entry starts, when it has one: the
@@ -1194,7 +1258,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
     // and a crash of the program closes its window and nothing else.
     let prog = program_of(name)
     if sys.settings.apps_programs && prog.len() > 0 && bloodos.shell.user_image(prog).is_some() {
-        start_program(mut sys, prog)
+        start_program(mut sys, prog, path)
         return
     }
     if !bloodos.wm.WM.can_open(wm) { return }   // the heap would run out first
@@ -1600,20 +1664,19 @@ priv fn relist(mut slots: Vec<Slot>, mut sys: bloodos.shell.System, id: u64) {
     }
 }
 
-/// Closes a window; an editor with unsaved changes asks first.
-priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, mut pw: bloodos.progwin.Table, id: u64) needs { bloodos.hw.Hw } {
+/// Closes a window; an editor with unsaved changes asks first, and a program
+/// window's close goes to the program as an event with the two-second rule.
+priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: bloodos.wm.WM, mut pw: bloodos.progwin.Table, mut going: Going, id: u64) needs { bloodos.hw.Hw, std.Unsafe } {
     for s in mut slots {
         if s.id == id && s.kind == .Program {
-            // The close is an event of the program's: it ends itself, and
-            // the end of the process closes the window. A program that has
-            // not answered for five seconds is ended from the title bar.
-            let real = s.pw_src == 1
-            let nr = if real { bloodos.winsys.not_resp_wins(sys, s.pw_id) } else { bloodos.progwin.Table.not_responding(pw, s.pw_id) }
-            if nr {
-                if real { bloodos.winsys.request_end_wins(mut sys, s.pw_id) } else { pw.request_end(s.pw_id) }
-            } else {
-                if real { bloodos.winsys.post_close_wins(mut sys, s.pw_id) } else { pw.post_close(s.pw_id) }
-            }
+            // The close is an event of the program's: it ends itself, and the
+            // end of the process closes the window. A program that stands up
+            // two seconds after its close is asked, in the desktop's own style,
+            // whether to be ended: yes ends it, no lets it stand.
+            let posted = if s.pw_src == 1 { bloodos.winsys.post_close_wins(mut sys, s.pw_id) } else { pw.post_close(s.pw_id) }
+            let now = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+            sys.screen.println("close: click id $id pw ${s.pw_id} post $posted t $now")
+            going.close_at.push((s.pw_id, now))
             return
         }
     }
@@ -1624,6 +1687,33 @@ priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
         }
     }
     close_slot(mut sys, mut slots, mut wm, id)
+}
+
+/// The closes due: a program window that stands up two seconds after its close
+/// event is asked whether to be ended; a window gone ends its entry and any
+/// question about it. True when the question stood up or fell, so the turn
+/// redraws on the news.
+priv fn close_asks(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let now = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+    let keep: Vec<(u64, u64)> = Vec.new()
+    let due: u64 = 0
+    for (wid, at) in going.close_at {
+        let gone = true
+        for s in slots { if s.kind == .Program && s.pw_id == wid { gone = false } }
+        if gone { continue }
+        // one question at a time: the next one due waits for its turn
+        if now - at >= 2000 && due == 0 && going.ask is .None { due = wid; continue }
+        keep.push((wid, at))
+    }
+    going.close_at = keep
+    let changed: bool = false
+    if going.ask is .End(wid) {
+        let gone = true
+        for s in slots { if s.kind == .Program && s.pw_id == wid { gone = false } }
+        if gone { going.ask = .None; changed = true }
+    }
+    if due != 0 && going.ask is .None { going.ask = .End(due); going.sel = shut_default(.End(due)); changed = true; sys.screen.println("close: ask $due t $now") }
+    changed
 }
 
 /// Puts the file name and the unsaved mark in an editor window's title.
@@ -2044,7 +2134,7 @@ priv fn mem_str() -> str needs { bloodos.hw.Hw, std.Unsafe } {
     let line = "mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks, largest free ${bloodos.hw.Hw.heap_max() / 1024} KiB"
     let scr = bloodos.screen.Screen { serial: true }
     scr.println(line)
-    // a screen of its own has a queue of its own: nobody else sends it out
+    // the screen made here has a queue of its own: it stands on the port now
     scr.ser_drain()
     line
 }

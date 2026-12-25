@@ -1,0 +1,58 @@
+/// stuck: the small program of the close question: its window opens and stays
+/// up, and a close event is read and ignored, so the program stands until the
+/// desktop's two-second rule asks whether to end it. Not in the launcher's
+/// list; it is a test program of the close rule.
+namespace stuck
+
+const W: u64 = 320
+const H: u64 = 200
+
+extern service U {
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_write_file(h: u64, buf: [u8]) -> u64 = "u_write_file";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, stuck.U } {
+    // `stuck quit` ends itself on the close; plain `stuck` stands, so the
+    // two-second rule and the question can be seen and answered.
+    let arg: Vec<u8> = Vec.with_capacity(16)
+    for _ in 0..16u64 { arg.push(0) }
+    let an = U.u_arg_str(argv, 1, mut arg)
+    let quiet = an.to_i64() == 4 && arg[0] == 113 && arg[1] == 117 && arg[2] == 105 && arg[3] == 116
+    // One letter of its own, so two stuck windows side by side say which of
+    // them a key reached: `stuck A` echoes A, `stuck B` echoes B.
+    let tag: u64 = if an.to_i64() == 1 { arg[0].to_u64() } else { 0 }
+    let id = bloodos.mach.win_open("Stuck", W, H)
+    if id == 0 { return 1 }
+    let base = bloodos.mach.win_buffer(id)
+    let px: Vec<u32> = Vec.with_capacity(W * H)
+    let i: u64 = 0
+    while i < W * H { px.push(0x3A3A42FFu32); i += 1 }
+    bloodos.mach.blit(base, px, px.len())
+    bloodos.mach.win_present(id, 0, 0, W, H)
+    bloodos.mach.win_timer(50)
+    while true {
+        let e = bloodos.mach.win_event(50)
+        // the kinds the close rule cares about echo to the serial, for the
+        // test that drives the window; the close is read and ignored
+        if e is .Some(ev) {
+            if ev.kind == 1 && tag != 0 {
+                // the tag, the key, the line end: one write, three bytes
+                let m: Vec<u8> = Vec.with_capacity(3)
+                for _ in 0..3u64 { m.push(0) }
+                m[0] = tag.to_u8()
+                m[1] = ev.b.to_u8()
+                m[2] = 10u8
+                let _ = U.u_write_file(1, m)
+            }
+            if ev.kind == 8 {
+                let _ = U.u_puts("stuck: close\n")
+                if quiet { bloodos.mach.do_exit(0) }
+                continue
+            }
+        }
+    }
+    0
+}

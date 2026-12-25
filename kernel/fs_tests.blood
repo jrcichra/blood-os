@@ -230,9 +230,13 @@ test "fs: rename moves files and whole folders" {
     assert !f.exists("/d")
     assert f.read("/g/e")? == "1"
     assert f.read("/g/f")? == "2"
-    // the target must be free and its parent a directory
+    // a file target is replaced in one step; a folder keeps its rule
     f.write("/b2", "y")?
-    assert write_code_code(mut f, "/b", "/b2") == code(.Exists)
+    f.rename("/b", "/b2")?
+    assert !f.exists("/b")
+    assert f.read("/b2")? == "x"
+    f.mkdir("/d2")?
+    assert write_code_code(mut f, "/b2", "/d2") == code(.Exists)
     assert write_code_code(mut f, "/nope/x", "/y") == code(.NotFound)
     assert write_code_code(mut f, "/", "/y") == code(.BadName)
 }
@@ -264,7 +268,7 @@ test "fs: deep children move along, a brother with the same start stays" {
 }
 
 test "a stub lists and is known but reads NotLoaded, and the journal records changes" {
-    let f = bloodos.fs.Fs.new()
+    let f = Fs.new()
     bloodos.fs.Fs.mkdir(mut f, "/d")?
     bloodos.fs.Fs.stub(mut f, "/d/a.txt", false, 12)
     bloodos.fs.Fs.stub(mut f, "/d/sub", true, 0)
@@ -299,4 +303,22 @@ test "a stub lists and is known but reads NotLoaded, and the journal records cha
     let kids2 = f.list("/d")?
     let ec = kids2.get_cloned(2).unwrap_or(bloodos.fs.Entry { name: "", dir: false, size: 0 })
     assert ec.name == "c.txt" && ec.size == 20
+}
+
+test "fs: a rename that cannot be done loses nothing" {
+    let f = Fs.new()
+    let ok = try {
+        f.write("/a", "one")?
+        f.write("/b", "two")?
+        f.mkdir("/d")?
+        f.rename("/a", "/a")?
+        assert f.read("/a")? == "one"
+        assert !(try { f.rename("/d", "/b")?; true } catch { _ => false })
+        assert !(try { f.rename("/a", "/none/b")?; true } catch { _ => false })
+        assert f.read("/a")? == "one" && f.read("/b")? == "two"
+        f.rename("/a", "/b")?
+        assert f.read("/b")? == "one"
+        true
+    } catch { _ => false }
+    assert ok
 }

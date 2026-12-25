@@ -113,15 +113,18 @@ with open(img, 'rb') as fh:
 open(snap, 'wb').write(out)
 " "$1" "$2" "$SLOT_BYTES"
 }
-# first_change <image> <snapshot> <limit_seconds>: waits until one of those two
-# sectors differs from the snapshot, i.e. until the first byte of a save reaches
-# the image. Exits 0 when it changed, 1 when the limit passed without a change.
-# A save now takes only tens of milliseconds, so this must already be running
-# when the write is sent: starting it after would spend the whole window.
+# first_change <image> <snapshot> <limit_seconds> <aim_ms> <end>: waits until
+# one of those two sectors differs from the snapshot, i.e. until the first byte
+# of a save reaches the image, and then sleeps the aim the kill stands inside
+# the save. The aim is slept here and not by the shell, because the watcher
+# starts a python behind the shell and its start would stand inside the save:
+# the sleep must begin at the detection, not at the command. <end> 1 aims at
+# the very end of the save, where the header goes.
 first_change() {
     python3 -c "
 import sys, time
 img, snap, limit, slot_bytes = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
+aim_ms, end = int(sys.argv[5]), sys.argv[6]
 want = open(snap, 'rb').read()
 start = time.time()
 while time.time() - start < limit:
@@ -130,10 +133,14 @@ while time.time() - start < limit:
         for slot in (0, 1):
             fh.seek(slot * slot_bytes + 512)
             now += fh.read(512)
-    if now != want: sys.exit(0)
+    if now != want:
+        if end == '1':
+            aim_ms = max(0, aim_ms - 2 - (int.from_bytes(open('/dev/urandom', 'rb').read(2), 'little') % 7))
+        time.sleep(aim_ms / 1000.0)
+        sys.exit(0)
     time.sleep(0.001)
 sys.exit(1)
-" "$1" "$2" "$3" "$SLOT_BYTES"
+" "$1" "$2" "$3" "$SLOT_BYTES" "$5" "$6"
 }
 
 worker() {
@@ -172,7 +179,7 @@ worker() {
         # its first byte on the disk to the prompt that follows it.
         first_probe $img $snap
         at_time=$(wc -c <"$log1" 2>/dev/null || echo 0)
-        first_change $img $snap 30 >$D/fc$w.out 2>&1 &
+        first_change $img $snap 30 0 0 >$D/fc$w.out 2>&1 &
         fc_pid=$!
         printf 'write /probe %s\r' "$gen" >&3
         wait $fc_pid
@@ -186,24 +193,22 @@ worker() {
         # watcher after would spend the window on the watcher.
         first_probe $img $snap
         at_send=$(wc -c <"$log1" 2>/dev/null || echo 0)
-        first_change $img $snap 30 >$D/fc$w.out 2>&1 &
+        # Every fourth kill aims at the very end of the save, a few
+        # milliseconds before it ends, where the header goes; the rest land
+        # somewhere in the payload. The aim is in milliseconds because the
+        # slop of watching and of sleeping is a few milliseconds, not a
+        # percentage of the save, and the watcher sleeps it from the moment
+        # the save stands on the image.
+        if [ $((i % 4)) = 0 ]; then
+            first_change $img $snap 30 $save_ms 1 >$D/fc$w.out 2>&1 &
+        else
+            first_change $img $snap 30 $(( save_ms * $(rand 76) / 100 )) 0 >$D/fc$w.out 2>&1 &
+        fi
         fc_pid=$!
         printf 'write /marker %s\r' "$new" >&3
         wait $fc_pid
         if [ $? = 0 ]; then
             changed=1
-            # Every fourth kill aims at the very end of the save, a few
-            # milliseconds before it ends, where the header goes; the rest land
-            # somewhere in the payload. The aim is in milliseconds because the
-            # slop of watching and of sleeping is a few milliseconds, not a
-            # percentage of the save.
-            if [ $((i % 4)) = 0 ]; then
-                delay=$(( save_ms - 2 - $(rand 7) ))
-                [ $delay -lt 0 ] && delay=0
-            else
-                delay=$(( save_ms * $(rand 76) / 100 ))
-            fi
-            sleep_ms $delay
         else
             changed=0
         fi

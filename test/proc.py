@@ -524,7 +524,7 @@ def quick(m):
         m.buf = b""
         m.buf = b""
         m.send("run nosuchthing", 1.0)
-        check("a missing program is refused", b"no such program" in m.buf, repr(m.buf[-120:]))
+        check("a missing program is refused", b"no program by that name" in m.buf, repr(m.buf[-120:]))
         m.buf = b""
         m.buf = b""
 
@@ -634,7 +634,7 @@ def long(m):
         m.buf = b""
         m.buf = b""
         m.send("run nosuchthing", 1.0)
-        check("a missing program is refused", b"no such program" in m.buf, repr(m.buf[-120:]))
+        check("a missing program is refused", b"no program by that name" in m.buf, repr(m.buf[-120:]))
         m.buf = b""
         m.buf = b""
 

@@ -1,8 +1,9 @@
 /// lines: the numbers 1 to 5000, one to a line. `lines FILE` writes them into
 /// FILE; `lines -` (or no name) writes them to the standard output, which is the
-/// serial line when the shell gave no pipe. The test of the console queue reads
-/// them back with `cat` and from the port, and checks every line arrives once,
-/// in order. `lines +` writes 20000 single letters without a newline.
+/// serial line when the shell gave no pipe; `lines +` writes them the same but
+/// the last line stays open (no newline), so the queue has to close it at the
+/// end of the write. The test of the console queue reads them back with `cat`
+/// and from the port, and checks every line arrives once, in order.
 namespace lines
 
 extern service U {
@@ -16,8 +17,8 @@ extern service U {
 const OUT: u64 = 1
 const COUNT: u64 = 5000
 
-/// The decimal digits of n and a newline, as bytes.
-priv fn line_of(n: u64) -> Vec<u8> {
+/// The decimal digits of n, as bytes.
+priv fn digits_of(n: u64) -> Vec<u8> {
     let digits: Vec<u8> = Vec.new()
     let v = n
     if v == 0 { digits.push(48) }
@@ -31,6 +32,12 @@ priv fn line_of(n: u64) -> Vec<u8> {
         i -= 1
         line.push(digits[i])
     }
+    line
+}
+
+/// The decimal digits of n and a newline, as bytes.
+priv fn line_of(n: u64) -> Vec<u8> {
+    let line: Vec<u8> = digits_of(n)
     line.push(10)
     line
 }
@@ -40,14 +47,14 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
     let name: Vec<u8> = Vec.with_capacity(256)
     for _ in 0..256u64 { name.push(0) }
     let named = U.u_arg_str(argv, 1, mut name)
-    if named.to_i64() > 0 && name[0] == 43 {
-        let x: Vec<u8> = Vec.new()
-        x.push(120)
-        for _ in 0..20000u64 { let _ = U.u_write_file(OUT, x) }
-        return 0
-    }
-    let to_file = named.to_i64() > 0 && name[0] != 45
+    let to_file = named.to_i64() > 0 && name[0] != 45 && name[0] != 43
     if !to_file {
+        if named.to_i64() > 0 && name[0] == 43 {
+            // the last line stays open: the queue closes it at the end of the write
+            for k in 1..COUNT { let _ = U.u_write_file(OUT, line_of(k)) }
+            let _ = U.u_write_file(OUT, digits_of(COUNT))
+            return 0
+        }
         for k in 1..(COUNT + 1) { let _ = U.u_write_file(OUT, line_of(k)) }
         return 0
     }

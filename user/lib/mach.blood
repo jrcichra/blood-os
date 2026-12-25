@@ -35,7 +35,7 @@ extern service M {
     fn sys_rename(f: [u8], t: [u8]) -> u64 = "sys_rename";
     fn sys_stat(p: [u8]) -> u64 = "sys_stat";
     fn sys_clip_get(out: u64, cap: u64) -> u64 = "sys_clip_get";
-    fn sys_clip_put(p: [u8]) -> u64 = "sys_clip_put";
+    fn sys_clip_put(p: u64, n: u64) -> u64 = "sys_clip_put";
     fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
     fn sys_wbuf() -> u64 = "sys_wbuf";
     fn sys_cbuf() -> u64 = "sys_cbuf";
@@ -169,9 +169,11 @@ pub fn blit(base: u64, px: Vec<u32>, n: u64) -> () needs { M } {
 
 /// The clipboard, as text.
 pub fn clip_get(cap: u64) -> str needs { M } {
-    let buf = M.sys_alloc_buf(cap)
+    // the syscall answers into the clip buffer, and the bytes are read from there
+    let buf = M.sys_cbuf()
     if buf == 0 { return "" }
-    let n = M.sys_clip_get(M.sys_cbuf(), cap)
+    // the buffer holds 4096 bytes, whatever the caller asks for
+    let n = M.sys_clip_get(buf, if cap < 4096 { cap } else { 4096 })
     if n >= ERR || n == 0 { return "" }
     let k: u64 = 0
     let out: Vec<u8> = Vec.new()
@@ -192,7 +194,7 @@ pub fn clip_put(text: str) -> () needs { M } {
         M.sys_put8(buf + k, text.byte(k).to_u64())
         k += 1
     }
-    let _ = M.sys_clip_put(text)
+    let _ = M.sys_clip_put(buf, n)
 }
 
 /// One read: the bytes and the raw answer of the open and of the read.

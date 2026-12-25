@@ -9,7 +9,15 @@ may be taken over. KVM runs every session when /dev/kvm is writable — that is
 the proof that the loader works on a real processor, whose segment limits the
 emulator never enforces — plus one ISO and one USB session under TCG.
 Sessions run two at a time; each one gets a 40 s deadline and fails if it
-blows it. Usage: timeout 120 python3 test/bootiso.py
+blows it. With `many` the yardstick too: 24 USB boots, four machines at a time, all of
+them from the one read-only USB image, and every one of them must reach the
+prompt. KVM runs every session when /dev/kvm is writable — that is
+the proof that the loader works on a real processor, whose segment limits the
+emulator never enforces — plus one ISO and one USB session under TCG.
+Known: about one USB boot in
+twenty on a busy host stops after "BloodOS loader", its kernel read wrong; the
+yardstick stays out of the usual run until that is found.
+Usage: timeout 600 python3 test/bootiso.py [many]
 """
 import hashlib
 import os
@@ -108,7 +116,7 @@ def run(name, qemu_args, commands, expects):
     for e in expects:
         if e.encode() not in out:
             ok = False
-            print("bootiso: MISSING in %s: %s" % (name, e), flush=True)
+            print("bootiso: MISSING in %s: %s; it said %r" % (name, e, out[-160:]), flush=True)
     if not ok:
         print("bootiso: FAIL %s" % name, flush=True)
     return ok, out
@@ -200,6 +208,17 @@ def main():
         ok2, _ = run("blank2", ISO + IDE(os.path.join(D, "blank.img")) + KVMARGS,
                      ["sync", "cat hello.txt"], ["sync: saved", "hello"])
         ok &= ok2
+    if "many" in sys.argv[1:]:
+        # The yardstick: 24 USB boots, four machines at a time, one read-only
+        # image shared by all of them, and every one of them reaching the prompt.
+        usb_ro = ["-device", "usb-ehci", "-device",
+                  "usb-storage,drive=u0", "-drive", "if=none,id=u0,file=" +
+                  os.path.join(ROOT, "build", "bloodos-usb.img") +
+                  ",format=raw,readonly=on"]
+        with ThreadPoolExecutor(max_workers=4) as pool2:
+            loads = [pool2.submit(run, "load-%d" % i, usb_ro + KVMARGS, [],
+                                  ["BloodOS 0.1", "> "]) for i in range(24)]
+            ok &= all(f.result()[0] for f in loads)
     print("bootiso: ok" if ok else "bootiso: FAILED", flush=True)
     return 0 if ok else 1
 

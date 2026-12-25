@@ -1081,7 +1081,13 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
     // A sheet has arrived: the main-text rearrangement no longer stands, and
     // the whole page is parsed for the first time.
     if b.sheets.len() > 0 { bloodos.html.ensure_full(mut b.pd, b.room) }
-    b.page = bloodos.html.relayout_doc(b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone(), !b.scripts_on, b.room)
+    // The old item list is moved out and dropped before the new layout stands:
+    // two lists of items never stand beside each other, so the runtime never
+    // has a shared list to copy and the peak holds one list, not two.
+    {
+        let old_items = std.mem.replace(mut b.page.items, Vec.new())
+    }
+    b.page = bloodos.html.relayout_doc(mut b.pd, w, b.sizes.clone(), b.fonts.clone(), view_height(r), b.sheets.clone(), !b.scripts_on, b.room)
     say_cut(mut b)
     // The budget stands over what the page rasterized itself and over the
     // pictures the window holds, counted together: each at exactly what it
@@ -1111,6 +1117,7 @@ priv fn copy_geo(mut b: Browser) {
     for e in b.page.geo { g.push((e.node, e.x, e.y, e.w, e.h)) }
     b.js.page.geo = g
     b.js.page.cstyle = b.page.cstyle.clone()
+    b.js.page.ctexts = b.page.ctexts.clone()
 }
 
 /// Marks the page changed: the next redraw lays the document out once.
@@ -1393,6 +1400,8 @@ pub fn begin_web(mut b: Browser) {
     // memory would poison every page after it.
     b.js = bloodos.js.Js.new()
     b.js.page = bloodos.web.Page.at(bloodos.dom.Doc.new(), b.url.clone(), local)
+    // The console began anew with the realm: a page already cut says so here.
+    say_cut(mut b)
     bloodos.js.Js.set_host(mut b.js, "__dom")
     bloodos.js.Js.set_host(mut b.js, "__time")
     bloodos.js.Js.set_host(mut b.js, "__listen")
@@ -3346,6 +3355,27 @@ pub fn reset_picture_report(mut b: Browser) { b.reported = false; b.pause_us = 0
 
 /// The pictures the window has, for the drawing.
 pub fn picture_count(b: Browser) -> u64 { b.pics.len() }
+
+/// Lets go of the page on screen, now that the answer that replaces it is
+/// here: its tree, its layout, its engine and its pictures. Called before the
+/// room is read, or a heavy page would leave the next one next to nothing.
+pub fn let_go(mut b: Browser) {
+    b.pd = bloodos.html.parse_page(std.bytes.of_str(""))
+    b.pd_of = ""
+    b.html = ""
+    b.page.items = Vec.new()
+    b.page.erecs = Vec.new()
+    b.page.nstyles = Vec.new()
+    b.page.pcomps = Vec.new()
+    b.page.geo = Vec.new()
+    b.page.cstyle = Vec.new()
+    b.page.ctexts = Vec.new()
+    b.js = bloodos.js.Js.new()
+    b.js_set = false
+    b.running = false
+    b.pics = Vec.new()
+    b.sizes = Vec.new()
+}
 
 /// Puts an answer in the window: the page, the address bar and the status line.
 /// The visit goes into the history, and the address is the one the answer

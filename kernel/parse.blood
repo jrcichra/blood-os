@@ -114,12 +114,14 @@ priv struct P {
     saved_mode: u64,
     done: bool,
     cap: u64,
+    cut: bool = false,
 }
 
 // limits that keep hostile input linear and bounded
 priv const MAX_NODES: u64 = 131000          // a list of 131072 would double again
 priv const FLAT_DEPTH: u64 = 200           // deeper elements become neighbours
 // The depth cap of open elements is bloodos.dom.MAX_DEPTH, one constant.
+priv const PAGE_NODE_BYTES: u64 = 3400       // what a node costs a drawn page, in all
 priv const MAX_FMT: u64 = 768             // list of active formatting elements
 priv const MAX_ATTRS: u64 = 100000        // attributes on one tag
 priv const MAX_ADOPT: u64 = 10000         // adoption agency inner loop steps
@@ -1026,7 +1028,7 @@ priv fn pop_to(mut p: P, name: str) {
 
 /// Adds a node as the last child of `parent` and returns its index.
 priv fn add_node(mut p: P, parent: u64, kind: u64, move name: str, move text: str, move attrs: Vec<Attr>) -> u64 {
-    if p.nodes.len() >= p.cap { p.done = true; return NONE }
+    if p.nodes.len() >= p.cap { p.done = true; p.cut = true; return NONE }
     let idx = p.nodes.len()
     p.nodes.push(NodeRec { kind, name, text, attrs, kids: Vec.new(), parent })
     p.nodes[parent].kids.push(idx)
@@ -1076,7 +1078,7 @@ priv fn insert_text(mut p: P, target: u64, move text: str) {
 /// Inserts an element for the token, foster parenting when `foster` is set,
 /// and returns its index. The element is not pushed on the stack here.
 priv fn insert_el(mut p: P, move name: str, move attrs: Vec<Attr>, foster: bool) -> u64 {
-    if p.nodes.len() >= p.cap { p.done = true; return NONE }
+    if p.nodes.len() >= p.cap { p.done = true; p.cut = true; return NONE }
     // Nested too deeply: it becomes the neighbour of the innermost one.
     if p.stack.len() >= bloodos.dom.MAX_DEPTH { pop_top(mut p) }
     let (par, at) = if (foster || p.foster) && is_table_ctx(node_name(p, cur(p))) { foster_pos(p) } else { (cur(p), p.nodes[cur(p)].kids.len()) }
@@ -1241,7 +1243,7 @@ priv fn adoption_agency(mut p: P, name: str) -> bool {
             drop_fmt(mut p, at)
             return true
         }
-        if p.nodes.len() + p.fmt.len() + 1 >= p.cap { p.done = true; return true }
+        if p.nodes.len() + p.fmt.len() + 1 >= p.cap { p.done = true; p.cut = true; return true }
         let fb = p.stack[bi]
         let ca = p.stack[si - 1]
         let mark = at
@@ -1355,7 +1357,7 @@ priv fn insert_text_at(mut p: P, parent: u64, at: u64, move text: str) {
             return
         }
     }
-    if p.nodes.len() >= p.cap { p.done = true; return }
+    if p.nodes.len() >= p.cap { p.done = true; p.cut = true; return }
     let t = cut(text)
     let idx = p.nodes.len()
     p.nodes.push(NodeRec { kind: K_TEXT, name: "", text: t, attrs: Vec.new(), kids: Vec.new(), parent })
@@ -2033,6 +2035,7 @@ priv fn finish(p: P) -> bloodos.dom.Doc {
     let doc = bloodos.dom.Doc.new()
     doc.quirks = p.quirks
     doc.cap = p.cap
+    doc.cut = p.cut
     // the html element: the first element child of the document node
     let html_idx: u64 = NONE
     let rk = p.nodes[0].kids.view_of()
@@ -2052,7 +2055,7 @@ priv fn finish(p: P) -> bloodos.dom.Doc {
     let work: Vec<(u64, u64, u64)> = Vec.new()
     work.push((html_idx, 0u64, 1u64))
     while work.len() > 0 {
-        if doc.count() >= doc.cap { break }
+        if doc.count() >= doc.cap { doc.cut = true; break }
         let last = work.len() - 1
         let entry = work[last]
         work.truncate(last)
@@ -2173,7 +2176,7 @@ priv fn finish_frag(p: P, seed: u64) -> bloodos.dom.Doc {
     let z = t
     while z > 0 { z -= 1; work.push((tops[z], 0u64, 1u64)) }
     while work.len() > 0 {
-        if doc.count() >= doc.cap { break }
+        if doc.count() >= doc.cap { doc.cut = true; break }
         let last = work.len() - 1
         let entry = work[last]
         work.truncate(last)
@@ -2215,10 +2218,10 @@ priv fn finish_frag(p: P, seed: u64) -> bloodos.dom.Doc {
 /// input never traps: every index, slice and count is guarded, the formatting
 /// list and the adoption loops are capped, and text is cut at MAX_TEXT on a
 /// character boundary.
-/// `room` is the memory the machine has left: the tree being built and the
-/// document made from it stand at the same time, and every node brings boxes,
-/// styles and lines with it, so the nodes' own block gets a sixteenth: 32,768
-/// nodes on a machine of 128 MiB, the fixed limit from 512 MiB on.
+/// `room` is the memory the machine has left. Measured on pages of table
+/// cells, a node costs about 3 KiB by the time the page is drawn: its place in
+/// two trees, its box, its style, its line and its item. The nodes stop where
+/// that sum would, and where one more doubling of their own block would not fit.
 pub fn parse_html(html: [u8], room: u64 = 18446744073709551615) -> bloodos.dom.Doc {
     let p = P {
         html,
@@ -2239,7 +2242,7 @@ pub fn parse_html(html: [u8], room: u64 = 18446744073709551615) -> bloodos.dom.D
         esc: 0,
         saved_mode: M_IN_BODY,
         done: false,
-        cap: std.num.min(bloodos.mem.cap_of(room / 4, bloodos.dom.NODE_BYTES), MAX_NODES),
+        cap: std.num.min(std.num.min(bloodos.mem.cap_of(room / 4, bloodos.dom.NODE_BYTES), room / PAGE_NODE_BYTES), MAX_NODES),
     }
     // the document node: its children are the html element, and any white
     // space or comment that came before it

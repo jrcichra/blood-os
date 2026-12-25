@@ -813,29 +813,47 @@ priv fn run_words(rest: str) -> (str, Vec<str>, bool) {
 /// the scheduler; the foreground one takes the machine's Ctrl-C with it.
 pub fn System.start_program(mut sys: System, rest: str, bg: bool) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
     let (name, args, saw_bg) = run_words(rest)
+    System.start_named(mut sys, name, args, bg || saw_bg)
+}
+
+/// Starts `name` with `args` as its argv, args[0] the program's own name: the
+/// shell's `run` and the desktop's launcher both come here, and a program's
+/// SYS_RUN too. The pid, or 0 when the machine refused the start. Every word
+/// of the start stands on `System.spawn_named`, the one way a program starts
+/// another: this is its console face, the line the shell and the desk speak.
+pub fn System.start_named(mut sys: System, name: str, args: Vec<str>, bg: bool) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
     if name.len() == 0 { sys.screen.println("run: which program?"); return 0 }
-    let bytes = match program_bytes(mut sys, name) {
-        .Ok(b) => b,
-        .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); return 0 },
-    }
-    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
-    let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return 0 } }
-    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
-        .Some(p) => p,
-        .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return 0 },
-    }
-    let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
-    let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
-    if hid != 0 { bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd) }
-    if hid != 0 {
-        match bloodos.proc.find(sys.procs, pid) {
-            .Some(i) => bloodos.proc.set_stdio(mut sys.procs, i, hid, 0, 0),
-            .None => {},
-        }
+    let pid = match System.spawn_named(mut sys, name, args.clone()) {
+        .Ok(p) => p,
+        .Err(e) => { sys.screen.color(.LightRed, "run: ${start_why(e)}\n"); return 0 },
     }
     sys.last_pid = pid
-    if bg || saw_bg { sys.screen.println("started $name, pid $pid") } else { sys.fg_pid = pid }
+    if bg {
+        // the arguments stand on the line too: a path with spaces has to stay
+        // one argument, and the console is where that can be seen
+        let argstr = std.bytes.Bytes.new()
+        if args.len() > 1 {
+            argstr.push_str(", arg ")
+            let k = 1
+            while k < args.len() {
+                if k > 1 { argstr.push_byte(32) }
+                argstr.push_str(args[k])
+                k += 1
+            }
+        }
+        let tail = argstr.to_str() ?? ""
+        sys.screen.println("started $name, pid $pid$tail")
+    } else { sys.fg_pid = pid }
     pid
+}
+
+/// Why the machine refused a start, in the shell's own words.
+priv fn start_why(e: u64) -> str {
+    if e == bloodos.abi.ENOENT { return "no program by that name" }
+    if e == bloodos.abi.EBADTEXT { return "the image is not one the loader accepts" }
+    if e == bloodos.abi.ENOSLOT { return "the table of programs is full" }
+    if e == bloodos.abi.ENOMEM { return "not enough memory for this program" }
+    return "the machine refused the start"
 }
 
 /// `run NAME [args...] [&]`: start a program of its own. In the background
@@ -857,30 +875,10 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
     args.push(name.clone())
     let i = 1
     while i < toks.len() { args.push(toks[i].clone()); i += 1 }
-    let bytes = match program_bytes(mut sys, name) {
-        .Ok(b) => b,
-        .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); return },
-    }
-    // The window table belongs to the machine, not to the desktop: a program
-    // started from the shell before the desktop has one must still open.
-    if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
-    let load = try { bloodos.elf.load(bytes)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); return } }
-    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
-        .Some(p) => p,
-        .None => { sys.screen.color(.LightRed, "run: not enough memory for this program\n"); return },
-    }
-    let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
-    let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
-    // the shell's grants: read everything, write under home, tmp and cwd
-    if hid != 0 { bloodos.handles.shell_grants(mut sys.handles, hid, sys.cwd) }
-    if hid != 0 {
-        match bloodos.proc.find(sys.procs, pid) {
-            .Some(i) => bloodos.proc.set_stdio(mut sys.procs, i, hid, 0, 0),
-            .None => {},
-        }
-    }
-    if background { sys.screen.println("started $name, pid $pid"); return }
-    sys.run_fg(pid)
+    // the one start: `run` and the launcher stand on the same function
+    let pid = System.start_named(mut sys, name, args, background)
+    if pid == 0 { return }
+    if !background { sys.run_fg(pid) }
 }
 
 /// The one way a program starts another: the run door (SYS_RUN 46) stands on
@@ -995,7 +993,7 @@ pub fn System.run_fg(mut sys: System, pid: u64) -> () needs { bloodos.hw.Hw, std
                 }
                 match why {
                     .Exit => {
-                        sys.screen.println("program $pid ended: code ${bloodos.hw.Hw.exit_code()}")
+                        sys.screen.println("program $pid ended: code ${bloodos.hw.Hw.exit_code()} t ${bloodos.hw.Hw.ticks()}")
                         sys.reap(i)
                         bloodos.proc.remove_dead(mut sys.procs)
                         break
@@ -1230,13 +1228,15 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
                         let why = bloodos.proc.run_slice(bloodos.proc.get(sys.procs, i), 1)
                         match why {
                             .Exit => {
-                                sys.screen.println("program ${pids[q]} ended: code ${bloodos.hw.Hw.exit_code()}")
+                                sys.screen.println("program ${pids[q]} ended: code ${bloodos.hw.Hw.exit_code()} t ${bloodos.hw.Hw.ticks()}")
                                 sys.reap(i)
+                                bloodos.proc.remove_dead(mut sys.procs)
                                 pids[q] = 0
                             },
                             .Fault => {
                                 let (v, c, rip, addr) = bloodos.proc.fault_what()
                                 sys.reap(i)
+                                bloodos.proc.remove_dead(mut sys.procs)
                                 sys.screen.color(.LightRed, "program ${pids[q]} faulted: vector $v at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
                                 pids[q] = 0
                             },
@@ -1579,7 +1579,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         "mem" => {
             let total = bloodos.hw.Hw.heap_total()
             let free = bloodos.hw.Hw.heap_free()
-            sys.screen.println("mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks")
+            sys.screen.println("mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.hw.Hw.heap_peak() / 1024} KiB, ${bloodos.hw.Hw.heap_live()} live blocks, ${bloodos.winsys.stat_wins(sys)} windows, ${bloodos.frame.in_use(sys.procs.frames)} frames, ${bloodos.handles.count(sys.handles)} handles")
         }
         "cpu" => sys.screen.println(cpu_name()),
         "chaos" => { sys.chaos = true; sys.screen.println("chaos on") }

@@ -65,6 +65,8 @@ pub struct Doc {
     /// The most nodes this document may hold: the fixed limit, or less when the
     /// machine has no room for one block of so many.
     pub cap: u64 = MAX_NODES,
+    /// True when the page had more than the cap allowed.
+    pub cut: bool = false,
 }
 
 /// An empty document with its root.
@@ -207,7 +209,7 @@ pub fn Doc.create_element(mut d: Doc, tag: str) -> u64 {
         d.nodes[v] = Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "", dead: false, gen, holds: 0 }
         return v
     }
-    if d.nodes.len() >= d.cap { return 0 }
+    if d.nodes.len() >= d.cap { d.cut = true; return 0 }
     d.nodes.push(Node { kind: ELEMENT, tag: tag.clone(), attrs: Vec.new(), children: Vec.new(), parent: -1, text: "" })
     d.bytes = d.bytes + 96
     d.nodes.len() - 1
@@ -225,7 +227,7 @@ pub fn Doc.create_text(mut d: Doc, text: str) -> u64 {
         d.nodes[v] = Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t, dead: false, gen, holds: 0 }
         return v
     }
-    if d.nodes.len() >= d.cap { return 0 }
+    if d.nodes.len() >= d.cap { d.cut = true; return 0 }
     let t = if text.len() > MAX_TEXT { text[0..text.floor_char_boundary(MAX_TEXT)].clone() } else { text }
     let tl = t.len()
     d.nodes.push(Node { kind: TEXT, tag: "", attrs: Vec.new(), children: Vec.new(), parent: -1, text: t })
@@ -584,7 +586,7 @@ pub fn Doc.clone_node(mut d: Doc, n: u64, deep: bool) -> u64 {
             let q = c1
             while q > 0 { q -= 1; stack.push((src.children[q], idx)) }
             while stack.len() > 0 {
-                if d.count() >= d.cap { break }
+                if d.count() >= d.cap { d.cut = true; break }
                 let last = stack.len() - 1
                 let entry = stack[last]
                 stack.truncate(last)
@@ -651,7 +653,7 @@ pub fn Doc.set_inner_html(mut d: Doc, n: u64, html: str) {
     let q = tops.len()
     while q > 0 { q -= 1; stack.push((tops[q], n)) }
     while stack.len() > 0 {
-        if d.count() >= d.cap { break }
+        if d.count() >= d.cap { d.cut = true; break }
         let last = stack.len() - 1
         let entry = stack[last]
         stack.truncate(last)

@@ -97,15 +97,20 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             bloodos.calc.draw(mut cv, f, mut tf, r, c)
             let base = bloodos.mach.win_buffer(id)
             if base == 0 { return 2 }
+            // One bulk copy, not one syscall a pixel: a frame of forty thousand
+            // pixels a syscall at a time leaves the program standing too long
+            // to answer its close, and the desk asks whether to end it.
+            let px: Vec<u32> = Vec.with_capacity(W * H)
             let y = 0i64
             while y < H.to_i64() {
                 let x = 0i64
                 while x < W.to_i64() {
-                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
+                    px.push(cv.get(x, y))
                     x += 1
                 }
                 y += 1
             }
+            bloodos.mach.blit(base, px, px.len())
             bloodos.mach.win_present(id, 0, 0, W, H)
         }
         if stop { return 0 }

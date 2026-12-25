@@ -1,0 +1,81 @@
+/// runask: the small program of the SYS_RUN ask: `runask NAME [path...]` asks
+/// the machine to start NAME with the words after NAME joined with spaces as
+/// its argv — argv is [NAME, path], as the launcher's own ask for a file is —
+/// and says on the console what the machine answered: the pid, or the errno.
+/// The door is the machine's (SYS_RUN 46, user/shim.c): `u_ask_run` carries
+/// the name and the path as the bytes here and stands the argv array [name,
+/// path] in its own scratch, so the program never needs an address of its own.
+namespace runask
+
+extern service U {
+    fn u_ask_run(name: [u8], path: [u8]) -> u64 = "u_ask_run";
+    fn u_arg_str(argv: u64, i: u64, mut buf: [u8]) -> u64 = "u_arg_str";
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+}
+
+const MAX: u64 = 256
+
+/// The decimal digits of n into the bytes, a minus when it is below zero.
+priv fn digits(mut out: std.bytes.Bytes, n: i64) {
+    let neg = n < 0
+    let u: u64 = if neg { (-n).to_u64() } else { n.to_u64() }
+    let ds: Vec<u8> = Vec.new()
+    if u == 0 { ds.push(48) }
+    while u > 0 { ds.push(48 + (u % 10).to_u8()); u = u / 10 }
+    if neg { out.push_byte(45) }
+    let i = ds.len()
+    while i > 0 { i -= 1; out.push_byte(ds[i]) }
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    // the words of the argv come in through a buffer of its own; the name and
+    // the path are copies of their own, with the lengths the ask carries
+    let buf: Vec<u8> = Vec.with_capacity(MAX)
+    for _ in 0..MAX { buf.push(0) }
+    let n = U.u_arg_str(argv, 1, mut buf)
+    if n.to_i64() <= 0 {
+        let s = "runask: usage: runask NAME [path...]\n"
+        let _ = U.u_puts(s)
+        return 1
+    }
+    let name: Vec<u8> = Vec.new()
+    let i = 0
+    while i < n { name.push(buf[i]); i += 1 }
+    let path: Vec<u8> = Vec.new()
+    let w2 = U.u_arg_str(argv, 2, mut buf)
+    if w2 == 4 && buf[0] == 108 && buf[1] == 111 && buf[2] == 110 && buf[3] == 103 {
+        // "long": the path of 200 characters with spaces, built here: the
+        // shell's own line stands at 70 bytes, so a long path never arrives
+        // by typing, and the ask carries it from the program's own memory
+        let w: u64 = 0
+        while w < 67 {
+            if w > 0 { path.push(32u8) }
+            path.push(97u8)
+            path.push(98u8)
+            w += 1
+        }
+    } else {
+        let k = 2u64
+        while k < argc {
+            let wn = U.u_arg_str(argv, k, mut buf)
+            if wn.to_i64() > 0 {
+                if path.len() > 0 && path.len() + 1 < MAX { path.push(32) }
+                let j = 0
+                while j < wn && path.len() + 1 < MAX { path.push(buf[j]); j += 1 }
+            }
+            k += 1
+        }
+    }
+    let pid = U.u_ask_run(name, path)
+    let b = std.bytes.Bytes.new()
+    b.push_str("runask: ")
+    let m = 0
+    while m < name.len() { b.push_byte(name[m]); m += 1 }
+    b.push_str(" -> ")
+    digits(mut b, pid.to_i64())
+    b.push_str("\n")
+    let s = b.to_str() ?? ""
+    let _ = U.u_puts(s)
+    0
+}

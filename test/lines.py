@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The console queue under volume: 5000 numbered lines reach the serial port
 once each and in order, from two writers. The shell's own `cat` prints a file
-that `lines` wrote, and `lines -` writes the numbers from a program's serial
-side. Every line is checked: none lost, none doubled, none out of order."""
+that `lines` wrote, `lines -` writes the numbers from a program's serial
+side, and `lines +` writes them with the last line open, which the queue
+closes at the end of the write. Every line is checked: none lost, none
+doubled, none out of order."""
 import os, re, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,14 +105,25 @@ def main():
     mark = command("run lines -", 120, "the program writes to the serial line")
     if mark is not None:
         check("the program's own writes", mark)
-
-    mark = command("run lines +", 60, "20000 letters without a newline")
+    mark = command("run lines +", 120, "the program writes with its last line open")
     if mark is not None:
-        n = bytes(sout[mark:]).count(b"x")
-        if n == 20000:
-            print("lines: 20000 letters without a newline: all there", flush=True)
+        # the last line stands open on the port: its bytes go out raw, right
+        # after 4999's newline, and get no newline of their own
+        text = bytes(sout[mark:]).replace(b"\r", b"").decode("latin-1")
+        closed = [ln for ln in text.split("\n") if re.fullmatch(r"\d+", ln)]
+        want = [str(k) for k in range(1, COUNT)]
+        if closed != want:
+            fails.append("lines +: got %d closed lines, want %d; first difference at line %d"
+                         % (len(closed), len(want),
+                            next((i + 1 for i, (g, w) in enumerate(zip(closed, want)) if g != w),
+                                 min(len(closed), len(want)) + 1)))
+        elif not re.search(r"\n4999\n5000", text):
+            fails.append("lines +: the open last line never reached the port")
+        elif text.split("\n4999\n5000", 1)[1].startswith("\n"):
+            fails.append("lines +: the open last line got a newline of its own")
         else:
-            fails.append("without a newline: %d letters of 20000" % n)
+            print("lines: the program's writes without a closing newline: all %d lines "
+                  "once, in order, the last standing open" % COUNT, flush=True)
 
     ser.sendall(b"off\n")
     pump(1.0)

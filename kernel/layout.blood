@@ -341,22 +341,23 @@ priv struct Ctx {
 // ---------------------------------------------------------------- the entry
 
 /// Lays out `doc` and files the page.
-pub fn layout(doc: bloodos.dom.Doc, o: Opts) -> bloodos.html.Page {
-    render(doc, o).0
+pub fn layout(mut doc: bloodos.dom.Doc, o: Opts) -> bloodos.html.Page {
+    render(mut doc, o).0
 }
 
 /// Lays out `doc` and gives the page and the rect of every element.
-pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
+pub fn render(mut doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
     // The room was read before the page came in: its tree, the text beside it
     // and the copies of both stand in it already, and only the rest is shared
     // out. A page of ordinary size loses next to nothing by this.
-    // Measured on pages of 65,536 nodes: the tree stands three times at the
-    // widest point (the page's, the script engine's and the one laid out), and
-    // each node's own small lists take about 160 bytes more.
-    let held = doc.count() * (bloodos.dom.NODE_BYTES * 3 + 160)
+    // Measured on pages of 65,536 nodes: the tree stands twice at the widest
+    // point (the page's and the script engine's), and each node's own small
+    // lists take about 160 bytes more. The tree is lent, never copied: it
+    // moves into the layout by std.mem.replace and back out before the return.
+    let held = doc.count() * (bloodos.dom.NODE_BYTES * 2 + 160)
     let room = if o.room > held { o.room - held } else { 0 }
     let ctx = Ctx {
-        doc: doc.clone(),
+        doc: std.mem.replace(mut doc, bloodos.dom.Doc.new()),
         width: std.num.min(std.num.max(o.width, MIN_WIDTH), 100000),
         vp_h: std.num.min(std.num.max(o.vp_h, 0), 100000),
         fonts: o.fonts.clone(),
@@ -367,21 +368,26 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
         drop_first: o.drop_first,
         js_off: o.js_off,
         quirks: o.quirks,
-        cap: std.num.min(bloodos.mem.cap_of(room, BOX_BYTES), LAY_BOX_CAP),
-        // These stand beside the boxes at the same time, so each takes its
-        // share of half the room, not of the whole.
-        icap: std.num.min(bloodos.mem.cap_of(room / 2, bloodos.html.ITEM_BYTES), LAY_ITEM_CAP),
-        rcap: std.num.min(bloodos.mem.cap_of(room / 2, RUN_BYTES), 400000),
-        fcap: std.num.min(bloodos.mem.cap_of(room / 4, FRAG_BYTES), 200000),
-        ecap: bloodos.mem.cap_of(room / 4, EREC_BYTES),
-        ccap: bloodos.mem.cap_of(room / 4, bloodos.css.COMPUTED_BYTES),
     }
     let hrefs: Vec<str> = Vec.new()
     let css = sheet_text(ctx, mut hrefs)
     ctx.styled = css.len() > UA_SHEET.len() || hrefs.len() > 0
-    ctx.sheet = bloodos.css.parse(css, ctx.width)
+    // The style rules come first and take a quarter of the room at most; what
+    // they leave is what the boxes and the tables beside them share.
+    ctx.sheet = bloodos.css.parse(css, ctx.width, room / 4)
+    if ctx.sheet.cut { ctx.cut = true }
+    let used = ctx.sheet.bytes + css.len() * 2
+    let left = if room > used { room - used } else { 0 }
+    ctx.cap = std.num.min(bloodos.mem.cap_of(left, BOX_BYTES), LAY_BOX_CAP)
+    // These stand beside the boxes at the same time, so each takes its share
+    // of half the room, not of the whole.
+    ctx.icap = std.num.min(bloodos.mem.cap_of(left / 2, bloodos.html.ITEM_BYTES), LAY_ITEM_CAP)
+    ctx.rcap = std.num.min(bloodos.mem.cap_of(left / 2, RUN_BYTES), 400000)
+    ctx.fcap = std.num.min(bloodos.mem.cap_of(left / 4, FRAG_BYTES), 200000)
+    ctx.ecap = bloodos.mem.cap_of(left / 4, EREC_BYTES)
+    ctx.ccap = bloodos.mem.cap_of(left / 4, bloodos.css.COMPUTED_BYTES)
     // A tree that stopped at its limit is a cut page too.
-    if ctx.doc.count() >= ctx.doc.cap { ctx.cut = true }
+    if ctx.doc.cut { ctx.cut = true }
     ctx.vars.push(Vec.new())
     for _ in 0..ctx.doc.count() {
         ctx.styles.push(0)
@@ -398,45 +404,57 @@ pub fn render(doc: bloodos.dom.Doc, o: Opts) -> (bloodos.html.Page, Vec<ERec>) {
     // The geometry and the cascade, stood for the page side: every box that
     // stands for a node, and the computed style the cascade gave it.
     let geo: Vec<bloodos.html.GeoRec> = Vec.new()
-    let cstyle: Vec<(u64, str)> = Vec.new()
+    let cstyle: Vec<(u64, u64)> = Vec.new()
+    // One text for each style, and every element holds its number: a page of
+    // 16,000 like elements held 32,000 texts of 300 bytes before.
+    let texts: Vec<str> = Vec.new()
+    for _ in 0..ctx.comps.len() { texts.push("") }
     for bi in 0..ctx.boxes.len() {
         let n = ctx.boxes[bi].node
         if n == NO_NODE { continue }
         geo.push(bloodos.html.GeoRec { node: n, x: ctx.boxes[bi].x, y: ctx.boxes[bi].y, w: ctx.boxes[bi].w, h: ctx.boxes[bi].h })
         let cx = ctx.boxes[bi].cx
-        let cs = if cx > 0 && cx < ctx.comps.len() { cstyle_of(ctx.comps[cx]) } else { "".clone() }
-        cstyle.push((n, cs))
+        let known = cx > 0 && cx < ctx.comps.len()
+        if known && texts[cx].len() == 0 { texts[cx] = cstyle_of(ctx.comps[cx]) }
+        cstyle.push((n, if known { cx } else { 0 }))
     }
     let nsty: Vec<(u64, u64)> = Vec.new()
     for i in 0..ctx.styles.len() { nsty.push((i, ctx.styles[i])) }
+    // The boxes have done their work, and the page's lists are handed over,
+    // never copied: a list of items stood three times here before.
+    ctx.boxes = Vec.new()
     let page = bloodos.html.Page {
         erecs: ctx.erecs.clone(),
         nstyles: nsty,
-        pcomps: ctx.comps.clone(),
+        pcomps: std.mem.replace(mut ctx.comps, Vec.new()),
         title: ctx.title,
-        items: ctx.items,
-        rules: ctx.rules,
-        links: ctx.links,
-        images: ctx.images,
-        anchors: ctx.anchors,
-        fields: ctx.fields,
-        forms: ctx.forms,
-        boxes: ctx.decos,
-        rounds: ctx.rounds,
-        shadows: ctx.shadows,
-        grads: ctx.grads,
-        sticks: ctx.sticks,
-        svgs: ctx.svgs,
-        masks: ctx.masks,
-        groups: ctx.grps,
+        items: std.mem.replace(mut ctx.items, Vec.new()),
+        rules: std.mem.replace(mut ctx.rules, Vec.new()),
+        links: std.mem.replace(mut ctx.links, Vec.new()),
+        images: std.mem.replace(mut ctx.images, Vec.new()),
+        anchors: std.mem.replace(mut ctx.anchors, Vec.new()),
+        fields: std.mem.replace(mut ctx.fields, Vec.new()),
+        forms: std.mem.replace(mut ctx.forms, Vec.new()),
+        boxes: std.mem.replace(mut ctx.decos, Vec.new()),
+        rounds: std.mem.replace(mut ctx.rounds, Vec.new()),
+        shadows: std.mem.replace(mut ctx.shadows, Vec.new()),
+        grads: std.mem.replace(mut ctx.grads, Vec.new()),
+        sticks: std.mem.replace(mut ctx.sticks, Vec.new()),
+        svgs: std.mem.replace(mut ctx.svgs, Vec.new()),
+        masks: std.mem.replace(mut ctx.masks, Vec.new()),
+        groups: std.mem.replace(mut ctx.grps, Vec.new()),
         px: ctx.px,
         page_bg: ctx.page_bg,
         sheets: hrefs,
         height: ctx.height,
         geo: geo,
         cstyle: cstyle,
+        ctexts: texts,
         cut: ctx.cut,
     }
+    // The tree goes back to the caller before the return: it stood in the
+    // layout by a move, and the caller keeps it for the next turn of the page.
+    doc = std.mem.replace(mut ctx.doc, bloodos.dom.Doc.new())
     (page, ctx.erecs)
 }
 

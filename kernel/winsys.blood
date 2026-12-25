@@ -76,7 +76,7 @@ priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len:
         return
     }
     let open_r = bloodos.progwin.Table.open_frames(mut sys.wins, pid, title, w, h, frames.clone(), pages)
-    let id = match open_r { .Ok(id) => id, .Err(_) => 0 }
+    let id = match open_r { .Ok(id) => id, .Err(_) => { 0 } }
     if id == 0 {
         for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }
         bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
@@ -133,6 +133,7 @@ priv fn win_event(mut sys: bloodos.shell.System, i: u64, pid: u64, out: u64, wai
     let r = bloodos.progwin.Table.fetch(mut sys.wins, wid, pid)
     match r {
         .Ok(.Some(ev)) => {
+            if ev.kind == 8 { let nowt = (bloodos.hw.Hw.ticks() * 1000) / bloodos.hw.HZ; sys.screen.println("close: fetch pid $pid wid $wid t $nowt") }
             let bytes = bloodos.progwin.Event.pack(ev)
             if !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), out, EV_BYTES) {
                 bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
@@ -323,7 +324,6 @@ pub fn serial_out(mut sys: bloodos.shell.System, i: u64, b: u8) needs { bloodos.
 /// What a program wrote and did not close with a newline still goes on the
 /// queue at the end of its write: the line stands whole when the drainer takes
 /// it, and a newline later on closes what the queue already carries.
-/// Output without newlines keeps the queue short too: every piece makes room first.
 pub fn serial_flush(mut sys: bloodos.shell.System) needs { bloodos.hw.Hw } {
     if sys.ser_pend.len() == 0 { return }
     let line = bloodos.screen.text_of(sys.ser_pend.clone())
@@ -484,10 +484,13 @@ pub fn post_button_wins(mut sys: bloodos.shell.System, id: u64, down: bool, x: i
     bloodos.progwin.Table.post_button(mut sys.wins, id, down, x, y, button)
 }
 
+/// The number of windows in the machine's table.
+pub fn stat_wins(sys: bloodos.shell.System) -> u64 { bloodos.progwin.Table.ids(sys.wins).len() }
+
 /// The windows of a program that is gone: its frames back to the pool, the
 /// windows closed. Answers the ids that closed, so the desktop can drop
 /// their slots and say the name has stopped.
-pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw } {
+pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let closed: Vec<u64> = Vec.new()
     for id in ids(mut sys) {
         let gone = match win_info(sys, id) {
@@ -498,6 +501,7 @@ pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw } {
             for f in all_frames(mut sys, id) { bloodos.frame.free(mut sys.procs.frames, f) }
             let owner = match win_info(sys, id) { .Some(inf) => inf.owner, .None => 0 }
             let _ = bloodos.progwin.Table.close(mut sys.wins, id, owner)
+            sys.screen.println("close: reap id $id t ${bloodos.hw.Hw.ticks()}")
             closed.push(id)
         }
     }
@@ -511,11 +515,10 @@ pub fn end_process(mut sys: bloodos.shell.System, owner: u64) needs { bloodos.hw
         .Some(i) => { sys.reap(i); bloodos.proc.remove_dead(mut sys.procs) },
         .None => {},
     }
-    for id in ids(mut sys) {
-        let mine = match win_info(sys, id) { .Some(inf) if inf.owner == owner => true, _ => false }
-        if mine { for f in all_frames(mut sys, id) { bloodos.frame.free(mut sys.procs.frames, f) } }
-    }
-    let _ = bloodos.progwin.Table.close_owner(mut sys.wins, owner)
+    // The windows of the process stand in the table for now: `reap` sees the
+    // owner gone, frees their frames, closes them and names them on the desk.
+    // Closing them here would hide them from reap, and the desk would keep
+    // the slot and the window of a program that is already gone.
 }
 
 /// Every frame of window `id`, the ones a resize left behind too.

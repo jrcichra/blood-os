@@ -94,7 +94,8 @@ void hw_pool_init(size_t want) {
   pool_at = 0; pool_len = 0;
   size_t keep = 8 << 20;                       // the heap itself still needs room
   if (heap_free < keep + (16 << 20)) return;   // a small machine gets a small pool
-  size_t old = ((block *)freelist)->size;
+  size_t old = freelist->size;
+  block *after = freelist->next;
   size_t take = want;
   if (take > old - keep) take = old - keep;
   take &= ~(size_t)4095;
@@ -103,6 +104,9 @@ void hw_pool_init(size_t want) {
   pool_at = freelist;
   freelist = (block *)((char *)freelist + take);
   freelist->size = old - take;
+  // Said here, never left to the memory: it is zero after a cold start only,
+  // and after a warm restart the last run's bytes would stand as the next block.
+  freelist->next = after;
   heap_free -= take;
   heap_total -= take;
   pool_len = take;

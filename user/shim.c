@@ -244,8 +244,6 @@ long u_read(long h, char *buf) { return sys(7, h, (long)buf, 512, 0, 0, 0); }
    would count past it into whatever the heap holds next */
 long u_write_file(long h, char *buf, long n) { return sys(8, h, (long)buf, n, 0, 0, 0); }
 long u_close(long h) { return sys(9, h, 0, 0, 0, 0, 0); }
-long u_wait(long h, long want) { return sys(40, h, want, 0, 0, 0, 0); }
-long u_pipe_write(long h, char *buf, long n) { return sys(29, h, (long)buf, n, 0, 0, 0); }
 // The pipe calls a program makes for its own ends: create one, attach an end
 // (0 read, 1 write) by its id, read from an end. The answers are handles or ids.
 long u_pipe_create(void) { return sys(26, 0, 0, 0, 0, 0, 0); }
@@ -259,6 +257,31 @@ long u_child_exit(long pid) { return sys(50, pid, 0, 0, 0, 0, 0); }
 long u_write_raw(long h, char *buf, long n) { return sys(8, h, (long)buf, n, 0, 0, 0); }
 // A 64-bit word written into the program's own memory, at an address it owns.
 void u_put64(long a, long v) { *(volatile uint64_t *)(uintptr_t)a = (uint64_t)v; }
+// The SYS_RUN ask of a name and a path: the two strings NUL-terminated in the
+// scratch of their own, and the argv array [name, path] beside them, so the
+// blood side never needs an address of its own memory.
+static char u_ask_name[256];
+static char u_ask_path[256];
+static uint64_t u_ask_argv[2];
+long u_ask_run(const char *name, long nlen, const char *path, long plen) {
+  if (nlen < 0 || nlen > 255) return -1;
+  long k = 0;
+  while (k < nlen) { u_ask_name[k] = name[k]; k++; }
+  u_ask_name[nlen] = 0;
+  u_ask_argv[0] = (uint64_t)(uintptr_t)u_ask_name;
+  long argc = 1;
+  if (plen > 0) {
+    if (plen > 255) plen = 255;
+    k = 0;
+    while (k < plen) { u_ask_path[k] = path[k]; k++; }
+    u_ask_path[plen] = 0;
+    u_ask_argv[1] = (uint64_t)(uintptr_t)u_ask_path;
+    argc = 2;
+  }
+  return sys(46, (long)(uintptr_t)u_ask_name, nlen, (long)(uintptr_t)u_ask_argv, argc, 0, 0);
+}
+long u_wait(long h, long want) { return sys(40, h, want, 0, 0, 0, 0); }
+long u_pipe_write(long h, char *buf, long n) { return sys(29, h, (long)buf, n, 0, 0, 0); }
 long u_net_send(long h, char *buf, long n) { return sys(66, h, (long)buf, n, 0, 0, 0); }
 long u_net_recv(long h, char *buf, long n) { return sys(67, h, (long)buf, n, 0, 0, 0); }
 long u_list(long h, char *buf) { return sys(10, h, (long)buf, 512, 0, 0, 0); }

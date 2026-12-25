@@ -529,6 +529,11 @@ pub struct Sheet {
     has_prev: bool = false,
     /// True when some `::before` or `::after` is given content.
     has_pse: bool = false,
+    /// About what the rules take on the heap, and the most they may take.
+    pub bytes: u64 = 0,
+    pub cap: u64 = 18446744073709551615,
+    /// True when rules were left out for lack of room.
+    pub cut: bool = false,
 }
 
 /// An empty sheet.
@@ -553,6 +558,13 @@ priv fn note_needs(mut sheet: Sheet, s: Sel) {
 /// Adds one rule to the sheet, up to the cap.
 priv fn add_rule(mut sheet: Sheet, move rule: Rule) {
     if sheet.rules.len() >= MAX_RULES { return }
+    // Measured on a sheet of 20,000 short rules: about 750 bytes each, which
+    // is a rule with one selector and two declarations.
+    let cost: u64 = 160
+    for sel in rule.sels { cost += 96 + sel.steps.len() * 192 }
+    cost += rule.decls.len() * 160
+    if sheet.bytes + cost > sheet.cap { sheet.cut = true; return }
+    sheet.bytes += cost
     let r = sheet.rules.len()
     let s = 0u64
     for sel in rule.sels {
@@ -582,9 +594,10 @@ priv fn add_rule(mut sheet: Sheet, move rule: Rule) {
 const NO_LIST: u64 = 0xFFFFFFFFFFFFFFFF
 
 /// Parses `text`, every style sheet of a page in order, for a window `width`
-/// pixels wide.
-pub fn parse(text: str, width: i64) -> Sheet {
+/// pixels wide. The rules stop when they would take more than `cap` bytes.
+pub fn parse(text: str, width: i64, cap: u64 = 18446744073709551615) -> Sheet {
     let sheet = Sheet.new()
+    sheet.cap = cap
     parse_into(mut sheet, strip_comments(text), width, 0)
     sheet
 }
@@ -615,7 +628,7 @@ priv fn block_end(t: str, i: u64) -> u64 {
 priv fn parse_into(mut sheet: Sheet, text: str, width: i64, depth: u64) {
     let n = text.len()
     let i: u64 = 0
-    while i < n && sheet.rules.len() < MAX_RULES {
+    while i < n && sheet.rules.len() < MAX_RULES && !sheet.cut {
         while i < n && (is_ws(text.byte(i)) || text.byte(i) == '}') { i += 1 }
         if i >= n { break }
         let at = text.byte(i) == '@'

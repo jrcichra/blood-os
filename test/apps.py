@@ -161,12 +161,47 @@ def main():
         else:
             print("memory after 50 starts: the frame pool moved, %s -> %s" % (before, after))
             bad += 1
+        # the ask a program makes for another app: the path travels as one
+        # argument, a long one arrives whole, and any other name is refused
+        p200 = " ".join(["ab"] * 67)
+        started_before = len(re.findall(r"started calc, pid", read_log(log)))
+        type_str("run runask calc /a b c")
+        mon.cmd("sendkey ret")
+        time.sleep(1.2)
+        type_str("run runask nosuchthing /x")
+        mon.cmd("sendkey ret")
+        time.sleep(1.0)
+        type_str("run runask calc long")
+        mon.cmd("sendkey ret")
+        time.sleep(1.5)
+        txt = read_log(log)
+        if not re.search(r"started calc, pid \d+, arg /a b c\r\n", txt):
+            print("the ask: a path with spaces did not travel as one argument")
+            bad += 1
+        else:
+            print("the ask: a path with spaces travelled as one argument")
+        if "runask: nosuchthing -> -3" not in txt:
+            print("the ask: a name no program stands on was not refused")
+            bad += 1
+        else:
+            print("the ask: a name no program stands on was refused with ENOENT")
+        started_after = len(re.findall(r"started calc, pid", txt))
+        if started_after != started_before + 2:
+            print("the ask: %d calcs started, want %d" % (started_after, started_before + 2))
+            bad += 1
+        if not re.search(r"started calc, pid \d+, arg %s\r\n" % re.escape(p200), txt):
+            print("the ask: the 200-character path did not arrive whole")
+            bad += 1
+        else:
+            print("the ask: the 200-character path arrived whole")
+
         # the menu starts the programs when the settings say so
         type_str("apps programs")
         time.sleep(0.3)
         type_str("desktop")
         time.sleep(1.2)
-        for name, idx in (("calc", 6), ("mines", 5)):
+        for name, idx in (("calc", 6), ("mines", 5), ("term", 0), ("sysmon", 10)):
+            mark = len(read_log(log))
             mon.cmd("sendkey esc")
             time.sleep(0.3)
             for _ in range(idx):
@@ -180,13 +215,47 @@ def main():
             time.sleep(0.5)
             mon.cmd("screendump build/shots/%s.ppm" % name)
             time.sleep(0.3)
+            seg = read_log(log)[mark:]
             txt = read_log(log)
             if "faulted" in txt:
                 print("%s in the machine: blocked, the heap fault iso owns; "
                       "the window closed and the desktop stayed" % name)
+            elif ("started %s, pid" % name) not in seg:
+                print("%s in the machine: the menu did not start it by name" % name)
+                bad += 1
             else:
                 print("%s in the machine: window up, click sent" % name)
             mon.cmd("mouse_move -200 -150")
+        # every other entry opens its window: as a program of its own, or, for
+        # the browser alone, the one built into the kernel
+        for name, idx in (("Files", 1), ("Editor", 2), ("Browser", 3),
+                          ("Pictures", 7), ("Paint", 8), ("Settings", 9)):
+            mark = len(read_log(log))
+            mon.cmd("sendkey esc")
+            time.sleep(0.3)
+            for _ in range(idx):
+                mon.cmd("sendkey down")
+            mon.cmd("sendkey ret")
+            want = "win Browser" if name == "Browser" else "started %s, pid" % name.lower()
+            end = time.time() + 5
+            while time.time() < end and want not in read_log(log)[mark:]:
+                time.sleep(0.1)
+            time.sleep(0.8)
+            mon.cmd("screendump build/shots/menu-%s.ppm" % name.lower())
+            time.sleep(0.2)
+            seg = read_log(log)[mark:]
+            gone = re.search(r"program \d+ ended: code [1-9]\d*|faulted|not enough memory", seg)
+            if want not in seg:
+                print("menu entry %s: no '%s' on the console: %r" % (name, want, [l for l in seg.split("\r\n") if not l.startswith(("turn:", "sysmon:"))][-6:]))
+                bad += 1
+            elif gone:
+                print("menu entry %s: did not stay: %s" % (name, gone.group(0)))
+                bad += 1
+            else:
+                print("menu entry %s: %s, and it stayed" % (name, want))
+            # room for the next one: what is tested is each entry, not a crowd
+            mon.cmd("sendkey alt-f4")
+            time.sleep(1.0)
 
     finally:
         try:
