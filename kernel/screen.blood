@@ -17,6 +17,10 @@ pub struct Screen {
     fg: Color = .Gray
     /// Copy text to the serial port. Full-screen programs turn this off.
     serial: bool = true
+    /// Stand the characters in the video text memory at 0xB8000. The kernel's
+    /// console does; a program of ring 3 turns this off: that address is not
+    /// its own, and a write to it from its ring faults the program.
+    cells: bool = true
     /// The line under way on the serial side, and the lines waiting: every
     /// writer puts its line here and one drainer per turn takes them to the
     /// port whole, so no tick can split a line between two writers. A line a
@@ -95,6 +99,7 @@ pub fn Screen.cursor(s: Screen) -> () needs { bloodos.hw.Hw } {
 
 priv fn Screen.newline(mut s: Screen) -> () needs { std.Unsafe } {
     s.x = 0
+    if !s.cells { return }
     if s.y + 1 < HEIGHT { s.y += 1; return }
     // Four cells at a time: every touch of this memory leaves the virtual machine,
     // and one cell at a time a line took 20 ms to scroll.
@@ -118,6 +123,7 @@ priv fn Screen.byte(mut s: Screen, b: u8) -> () needs { bloodos.hw.Hw, std.Unsaf
             s.push_line(line, W_SCREEN)
         }
     }
+    if !s.cells { return }
     if b == '\n' { s.newline() }
     else if b == 8 { if s.x > 0 { s.x -= 1; put_at(s.x, s.y, ' ', .Gray, .Black) } }
     else {

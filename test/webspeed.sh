@@ -58,9 +58,14 @@ type_url() {
 wake() {
     # js on, the desktop up, the browser window chosen, the pointer to the bar.
     echo "sleep 1"
-    type_chars "write /settings.txt js=1"
+    type_chars "settings js 1"
     echo "sendkey ret"
     echo "sleep 0.5"
+    # the console's own door: the program stands in /bin on this tree and the
+    # menu would open it, while this spill was measured against the built-in
+    type_chars "apps builtin"
+    echo "sendkey ret"
+    echo "sleep 0.3"
     type_chars "desktop"
     echo "sendkey ret"
     echo "sleep 2"

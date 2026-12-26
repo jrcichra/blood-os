@@ -168,11 +168,28 @@ pub fn can_read(mut t: Table, i: u64, va: u64, len: u64) -> u64 needs { bloodos.
     if !fill_heap(mut t, i, va, len) { return bloodos.abi.ENOMEM }
     if bloodos.pagemap.may_read(t.procs[i].store, va, len) { 0 } else { bloodos.abi.EBADADDR }
 }
-/// May the program at `va` write `len` bytes? The errno as can_read answers it.
+/// May the program at `va` write `len` bytes? The errno as can_read answers
+/// it, except for a page the program may see but not write -- its own text,
+/// which the image stands on read-only: that is EFAULT, the write's own word
+/// for a place it may not write, and the image is never touched.
 pub fn can_write(mut t: Table, i: u64, va: u64, len: u64) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
     if len == 0 { return 0 }
     if !fill_heap(mut t, i, va, len) { return bloodos.abi.ENOMEM }
-    if bloodos.pagemap.may_write(t.procs[i].store, va, len) { 0 } else { bloodos.abi.EBADADDR }
+    if va > 0xFFFF_FFFF_FFFF_FFFF - len { return bloodos.abi.EBADADDR }
+    if va < bloodos.pagemap.PAGE { return bloodos.abi.EBADADDR }
+    let pages = (va + len - 1) / bloodos.pagemap.PAGE - va / bloodos.pagemap.PAGE + 1
+    let k: u64 = 0
+    while k < pages {
+        match bloodos.pagemap.lookup(t.procs[i].store, va + k * bloodos.pagemap.PAGE) {
+            .None => return bloodos.abi.EBADADDR,
+            .Some(e) => {
+                if e & bloodos.pagemap.U == 0 { return bloodos.abi.EBADADDR }
+                if e & bloodos.pagemap.W == 0 { return bloodos.abi.EFAULT }
+            },
+        }
+        k += 1
+    }
+    0
 }
 /// What a fault means for the program that took it. 1: the fault stood on a
 /// heap page with no frame of its own -- the page is filled, the same
@@ -299,10 +316,10 @@ pub fn dbg(s: str) -> () needs { bloodos.hw.Hw } {
     }
 }
 
-pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: [str], heap_limit: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
+pub fn start(mut t: Table, name: str, entry: u64, text: [u8], ro: [u8], data: [u8], argv: [str], heap_limit: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let slot = free_slot(t)?
     let kern = kernel_pds()
-    let lay = bloodos.pagemap.layout(mut t.frames, kern, text.len(), data.len(), heap_limit)?
+    let lay = bloodos.pagemap.layout(mut t.frames, kern, text.len(), ro.len(), data.len(), heap_limit)?
     let p = Proc {
         pid: t.next_pid, slot, store: bloodos.pagemap.tables(lay), frames: Vec.new(),
         table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
@@ -315,9 +332,10 @@ pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: 
     for i in 0..bloodos.pagemap.n_frames(lay) { p.frames.push(bloodos.pagemap.frame_at(lay, i)) }
     for f in p.frames { clear_frame(f) }
     fill_frames(p.frames, 0, text)
-    fill_frames(p.frames, bloodos.pagemap.text_pages(lay), data)
+    fill_frames(p.frames, bloodos.pagemap.text_pages(lay), ro)
+    fill_frames(p.frames, bloodos.pagemap.text_pages(lay) + bloodos.pagemap.ro_pages(lay), data)
     let stack_frames: Vec<u64> = Vec.new()
-    let sk = bloodos.pagemap.text_pages(lay) + bloodos.pagemap.data_pages(lay)
+    let sk = bloodos.pagemap.text_pages(lay) + bloodos.pagemap.ro_pages(lay) + bloodos.pagemap.data_pages(lay)
     for k in 0..bloodos.pagemap.STACK_PAGES { stack_frames.push(bloodos.pagemap.frame_at(lay, sk + k)) }
     stack_image(mut p, argv, stack_frames)
     let pid = p.pid
@@ -325,6 +343,50 @@ pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: 
     let i = t.procs.len() - 1
     if !sync_tables(mut t, i) {
         // no room for the tables: every frame goes back to the pool
+        for f in t.procs[i].frames.clone() { bloodos.frame.free(mut t.frames, f) }
+        t.procs[i].frames = Vec.new()
+        t.procs[i].table_frames = Vec.new()
+        t.procs[i].alive = false
+        return .None
+    }
+    t.procs[i].cr3 = t.procs[i].table_frames[0]
+    write_slot(t.procs[i])
+    .Some(pid)
+}
+
+/// Starts a program whose text and read-only data stand in the kernel image:
+/// those pages are mapped from the image's own physical pages, read-only, and
+/// no frame is taken for them. `text_phys` is the physical page of the first
+/// text page and `text_pages` how many there are; the data, the stack and the
+/// heap take frames as any start does.
+pub fn start_map(mut t: Table, name: str, entry: u64, text_phys: u64, text_pages: u64, ro_phys: u64, ro_pages: u64, data: [u8], argv: [str], heap_limit: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
+    // whole pages only: a page of the image that starts elsewhere would show a neighbour's bytes
+    if text_phys % 4096 != 0 || (ro_pages != 0 && ro_phys % 4096 != 0) { return .None }
+    let slot = free_slot(t)?
+    let kern = kernel_pds()
+    let lay = bloodos.pagemap.layout_map(mut t.frames, kern, text_pages, text_phys, ro_pages, ro_phys, data.len(), heap_limit)?
+    let p = Proc {
+        pid: t.next_pid, slot, store: bloodos.pagemap.tables(lay), frames: Vec.new(),
+        table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
+        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, heap_mapped: 0, alive: true,
+        sleep_until: 0, sleep_reason: 0, was_sleeping: false,
+        hid: 0, fd_in: 0, fd_out: 0, wait_hnd: 0, wait_want: 0, wait_until: 0, name: name.clone(),
+    }
+    t.next_pid += 1
+    let i0: u64 = 0
+    while i0 < bloodos.pagemap.n_frames(lay) { p.frames.push(bloodos.pagemap.frame_at(lay, i0)); i0 += 1 }
+    for f in p.frames.clone() { clear_frame(f) }
+    fill_frames(p.frames, 0, data)
+    let stack_frames: Vec<u64> = Vec.new()
+    // the mapped pages took no frames: the used list starts at the data frames
+    let sk = bloodos.pagemap.data_pages(lay)
+    let k = 0
+    while k < bloodos.pagemap.STACK_PAGES { stack_frames.push(bloodos.pagemap.frame_at(lay, sk + k)); k += 1 }
+    stack_image(mut p, argv, stack_frames)
+    let pid = p.pid
+    t.procs.push(p)
+    let i = t.procs.len() - 1
+    if !sync_tables(mut t, i) {
         for f in t.procs[i].frames.clone() { bloodos.frame.free(mut t.frames, f) }
         t.procs[i].frames = Vec.new()
         t.procs[i].table_frames = Vec.new()
@@ -627,6 +689,28 @@ pub fn schedule(mut sys: bloodos.shell.System, ticks: u64) -> () needs { bloodos
         k += 1
     }
     remove_dead(mut sys.procs)
+}
+
+/// True when some program could use a slice this moment.
+pub fn ready(t: Table) -> bool needs { bloodos.hw.Hw } {
+    let now = bloodos.hw.Hw.ticks()
+    for p in t.procs {
+        if p.alive && !sleeping(p, now) && !waiting_on(p) { return true }
+    }
+    false
+}
+
+/// Rounds of slices for `cycles` of the processor's clock, or until no program
+/// wants one. A slice ends at the first call or page fault, so one round a turn
+/// gave a program two or three calls a second on a desk busy drawing: a program
+/// that starts needs hundreds and never got there.
+pub fn share(mut sys: bloodos.shell.System, cycles: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let t0 = bloodos.hw.Hw.tsc()
+    while ready(sys.procs) {
+        let t = bloodos.hw.Hw.tsc()
+        if t < t0 || t - t0 >= cycles { return }
+        schedule(mut sys, 1)
+    }
 }
 
 /// One program's slice and the reasons that follow it.

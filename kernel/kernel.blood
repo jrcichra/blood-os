@@ -10,10 +10,9 @@ pub fn kmain(magic: u32, info: u64, heap_bytes: u64) -> u32 {
 priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     bloodos.screen.init()
     bloodos.hw.init()
-    // the frame pool: seven sixteenths of the heap for program pages. Ten programs
-    // with a window each stand on it together, and the browser that still runs
-    // in the kernel keeps room for a heavy page.
-    bloodos.hw.Hw.pool_init(heap / 16 * 7)
+    // the frame pool: half of the heap for program pages. All eleven programs
+    // stand on it together in 128 MiB, and the desk keeps the other half.
+    bloodos.hw.Hw.pool_init(heap / 2)
     let pool = if bloodos.hw.Hw.pool_size() < 4096 { 4096 } else { bloodos.hw.Hw.pool_size() }
     let sys = bloodos.shell.System {
         screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
@@ -40,7 +39,9 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     sys.disk.sectors = bloodos.disk.detect()
     let loaded: Option<bloodos.fs.Fs> = if sys.disk.sectors == 0 { Option.None } else { bloodos.disk.load(mut sys.disk) }
     let note: str = match sys.disk.status {
-        .NoDisk => "no disk; files live in memory only",
+        .NoDisk => if bloodos.disk.bus_present() {
+            "a disk sits on a bus this build does not drive; files are memory only"
+        } else { "no disk; files live in memory only" },
         .TooSmall => "disk is too small; files are memory only",
         .Empty => "disk is empty; starting fresh",
         .Ready => "restored files from disk",
@@ -55,6 +56,12 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // the cookies a previous life kept, if the file is whole enough
     sys.online.load_cookies(sys.files)
     sys.screen.color(.LightGreen, "$note\n")
+    // A machine that stands its keys on USB alone, with no i8042 behind them:
+    // the keys this build reads are the PS/2 ones and the serial line, so the
+    // screen and the serial both say what is missing.
+    if !bloodos.keyboard.Keyboard.ps2_present() && bloodos.hw.usb_present() {
+        sys.screen.color(.LightGreen, "USB keys: this build has no USB key driver; the serial line carries keys\n")
+    }
     // the calibration rests on the tick: the note stands on the port first
     sys.screen.ser_drain()
     // the CPU clock against the tick: so a turn can be
@@ -71,6 +78,7 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
         // the programs turn together
         let turn0 = bloodos.hw.Hw.tsc()
         bloodos.proc.schedule(mut sys, 1)
+        if !sys.save_when_quiet() { sys.screen.color(.LightRed, "save failed\n") }
         // The windows of a program that is gone close here too, not only on the
         // desk's pass: a machine at the shell prompt has no desk turning, and a
         // window's frames would stand lost until a desk came up one day.

@@ -114,6 +114,23 @@ extern service Hw {
     /// first byte, `web_prelude_end` the byte after its last.
     fn web_prelude() -> u64 = "hw_web_prelude";
     fn web_prelude_end() -> u64 = "hw_web_prelude_end";
+    /// The network door of a program of its own (kernel/sock.blood `.Sys`):
+    /// the kernel answers them over its table of calls 64 to 69 and its own
+    /// stack. The kernel's own Sock is `.Direct` and never asks, so the C
+    /// side of the kernel answers "not here" (-1) and the program's side
+    /// answers over the calls.
+    fn net_lookup(name: [u8], wait_ms: u64) -> i64 = "hw_net_lookup";
+    fn net_connect(ip: u32, port: u16, wait_ms: u64) -> i64 = "hw_net_connect";
+    fn net_send(id: u64, data: [u8]) -> i64 = "hw_net_send";
+    fn net_recv(id: u64, buf: [u8]) -> i64 = "hw_net_recv";
+    fn net_state(id: u64) -> i64 = "hw_net_state";
+    fn net_close(id: u64) -> i64 = "hw_net_close";
+    /// True once the machine stands an address: a program shares the kernel's
+    /// stack, and with no address behind it a connect fails as failed.
+    fn net_has_address() -> i64 = "hw_net_has_address";
+    /// The wall clock in unix seconds: the kernel reads its CMOS clock here,
+    /// a program of its own asks over SYS_CLOCK (51).
+    fn wall_unix() -> i64 = "hw_wall_unix";
 }
 
 /// Timer interrupts per second. Write waits in terms of it, never as a bare
@@ -179,6 +196,28 @@ pub fn pci_write_fn(slot: u64, func: u64, reg: u64, value: u32) -> () needs { Hw
 pub fn pci_find(id: u32) -> Option<u64> needs { Hw } {
     for slot in 0..32u64 { if pci_read(slot, 0) == id { return .Some(slot) } }
     .None
+}
+
+/// True when a video adapter of any kind sits on the bus.
+pub fn vga_present() -> bool needs { Hw } {
+    for slot in 0..32u64 {
+        for func in 0..2u64 {
+            if pci_read_fn(slot, func, 0) == 0xFFFF_FFFF { continue }
+            if (pci_read_fn(slot, func, 0x08) >> 24) & 0xFF == 0x03 { return true }
+        }
+    }
+    false
+}
+
+/// True when a USB controller sits on the bus.
+pub fn usb_present() -> bool needs { Hw } {
+    for slot in 0..32u64 {
+        for func in 0..2u64 {
+            if pci_read_fn(slot, func, 0) == 0xFFFF_FFFF { continue }
+            if (pci_read_fn(slot, func, 0x08) >> 24) & 0xFF == 0x0C { return true }
+        }
+    }
+    false
 }
 
 /// Sleeps the CPU for at least `ms` milliseconds.

@@ -20,6 +20,7 @@ extern service M {
     fn u_win_title(t: [u8], len: u64) -> u64 = "u_win_title";
     fn u_win_set_title(t: [u8], len: u64) -> u64 = "u_win_set_title";
     fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
+    fn u_blit(to: u64, from: [u32]) -> () = "u_blit";
     fn sys_exit(code: u64) -> u64 = "sys_exit";
     fn sys_time() -> u64 = "sys_time";
     fn u_sleep(ms: u64) -> u64 = "u_sleep";
@@ -55,6 +56,7 @@ extern service M {
     fn u_settings_put(buf: u64, len: u64) -> u64 = "u_settings_put";
     fn u_mon_sample(buf: u64, cap: u64) -> i64 = "u_mon_sample";
     fn u_tone(freq: u64, ms: u64) -> i64 = "u_tone";
+    fn u_play(p: [u8]) -> i64 = "u_play";
     fn u_ev_time() -> u64 = "u_ev_time";
     fn u_ask_run(name: [u8], path: [u8]) -> u64 = "u_ask_run";
 }
@@ -158,7 +160,10 @@ pub fn win_event(wait_ms: u64) -> Option<Ev> needs { M } {
 
 pub fn ev_key(e: Ev) -> bloodos.keyboard.Key {
     if e.kind != bloodos.user.KEY { return bloodos.keyboard.Key.Escape }
-    if e.b != 0 { return bloodos.keyboard.Key.Char(e.b.to_u8()) }
+    if e.b != 0 {
+        if e.b < 128 { return bloodos.keyboard.Key.Char(e.b.to_u8()) }
+        return bloodos.keyboard.Key.Wide(e.b.to_u32())
+    }
     match e.a {
         13 => bloodos.keyboard.Key.Enter,
         8 => bloodos.keyboard.Key.Backspace,
@@ -209,11 +214,7 @@ pub fn put32(base: u64, i: u64, color: u64) -> () needs { M } {
 
 /// A whole buffer in one pass: the frame the shared draw made, into the pages.
 pub fn blit(base: u64, px: Vec<u32>, n: u64) -> () needs { M } {
-    let i: u64 = 0
-    while i < n {
-        put32(base, i, px[i].to_u64())
-        i += 1
-    }
+    M.u_blit(base, px.slice(0, n))
 }
 
 /// The clipboard, as text.
@@ -399,6 +400,10 @@ pub fn list_dir(dir: str) -> Vec<str> needs { M } { list_raw(dir).lines }
 /// A tone through the machine's sound card: 0 for well, an error above the
 /// line for not. The card plays the ring itself, so the machine never waits.
 pub fn tone(freq: u64, ms: u64) -> i64 needs { M } { M.u_tone(freq, ms) }
+
+/// Plays a sound file through the machine's sound card, by its path: the raw
+/// answer, 0 for well or an errno above the line for not.
+pub fn play(path: str) -> i64 needs { M } { M.u_play(path) }
 
 /// Opens for writing: the modes user/cp uses (0 read, 1 write that truncates,
 /// 2 create, 3 append). The raw answer: a handle, or an error above the line.

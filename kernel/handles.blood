@@ -401,6 +401,19 @@ pub fn open(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, path: [u8], mode: Op
     .Ok(hnd)
 }
 
+/// Reads a whole file the caller may read: the name resolved against the
+/// caller's folder and the read grant checked, on the same helpers SYS_OPEN
+/// stands on (resolve, allowed, text_of). A path with no read grant is
+/// .Acces, a path that is not there is .NoEnt, never a halt.
+pub fn read_file(h: Handles, f: bloodos.fs.Fs, pid: u64, path: [u8]) -> Result<str, HErr> {
+    let pi = match proc_idx(h, pid) { .Some(i) => i, .None => return .Err(.NoEnt) }
+    let name = match valid_path(path) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let full = bloodos.fs.resolve(h.procs[pi].cwd, name)
+    if !allowed(h.procs[pi].grants, full, false) { return .Err(.Acces) }
+    if !f.exists(full) { return .Err(.NoEnt) }
+    match text_of(f, full) { .Ok(s) => .Ok(s), .Err(e) => .Err(e) }
+}
+
 /// Closes the handle, whatever its kind: the slot goes dead and its generation
 /// stays where it is, so the handle number is spent for good.
 pub fn close(mut h: Handles, mut n: bloodos.net.Net, now: u64, pid: u64, hnd: u64) -> Result<(), HErr> {

@@ -191,7 +191,15 @@ priv fn s_bytes(s: str) -> Vec<u8> {
 // --- the tests ---
 
 test "the prepared Sys door answers sanely and never traps" {
+    provide { bloodos.hw.Hw, std.Unsafe } {
     let s = Sock.sys()
+    s_prepared_door(mut s)
+    }
+}
+
+/// The prepared door's answers, one place: the calls it stands over need the
+/// Hw service, and the test root cannot hold one, so the asserts stand here.
+priv fn s_prepared_door(mut s: Sock) needs { bloodos.hw.Hw, std.Unsafe } {
     assert s.ready() == false
     assert s.mac_text() == ""
     assert s.ip() == 0
@@ -200,16 +208,22 @@ test "the prepared Sys door answers sanely and never traps" {
     assert s.recv(7).len() == 0
     assert s.lookup_result() == .None
     assert s.pong() == .None
-    let s2 = s
-    s2.lookup("www.example.com", 0)
-    s2.send(3, s_bytes("x").view_of(), 0)
-    s2.close(3, 0)
-    s2.forget(3)
-    assert s2.feed(s_arp_reply(S_PEER_IP, S_PEER_MAC, S_IP, S_MAC).view_of(), 0).len() == 0
+    s.lookup("www.example.com", 0)
+    s.send(3, s_bytes("x").view_of(), 0)
+    s.close(3, 0)
+    s.forget(3)
+    assert s.feed(s_arp_reply(S_PEER_IP, S_PEER_MAC, S_IP, S_MAC).view_of(), 0).len() == 0
 }
 
 test "the door carries a DNS answer end to end" {
+    provide { bloodos.hw.Hw } {
     let s = Sock.stack(S_MAC, 5)
+    s_dns_answer(mut s)
+    }
+}
+
+/// The same conversation, in a place that holds the service the door needs.
+priv fn s_dns_answer(mut s: Sock) needs { bloodos.hw.Hw } {
     s.set_addr(S_IP, S_MASK, S_GW, S_DNS)
     assert s.ready()
     s.lookup("www.example.com", 0)
@@ -233,7 +247,14 @@ test "the door carries a DNS answer end to end" {
 }
 
 test "the door carries a whole TCP conversation" {
+    provide { bloodos.hw.Hw, std.Unsafe } {
     let s = Sock.stack(S_MAC, 7)
+    s_tcp_talk(mut s)
+    }
+}
+
+/// The same conversation, in a place that holds the service the door needs.
+priv fn s_tcp_talk(mut s: Sock) needs { bloodos.hw.Hw, std.Unsafe } {
     s.set_addr(S_IP, S_MASK, S_GW, S_DNS)
     let id = s.connect(S_PEER_IP, 80, 0)
     assert id != 0
@@ -277,4 +298,34 @@ test "the kernel's limits are the ones the door promises" {
     assert SYS_NET_LOOKUP == 64
     assert SYS_NET_CLOSE == 69
     assert SYS_RANDOM == 72
+}
+test "a partial send stands the rest and walks it in order" {
+    // the queue takes what fits; the rest stands and goes out first next time
+    let (taken, rest) = bloodos.sock.send_split(3, s_bytes("ab"), s_bytes("cdef"))
+    assert taken == 3
+    assert rest == s_bytes("def")
+    // with the rest standing, the next write walks after it
+    let (taken2, rest2) = bloodos.sock.send_split(6, rest, s_bytes("gh"))
+    assert taken2 == 5
+    assert rest2.len() == 0
+}
+
+test "the Sys door keeps a send the queue would not take" {
+    provide { bloodos.hw.Hw, std.Unsafe } {
+        let s = Sock.sys()
+        s_sys_keeps(mut s)
+    }
+}
+
+/// The same keeps, in a place that holds the service the door needs: a dead
+/// id takes nothing, so the whole write stands, and a turn's poll walks it
+/// again without trapping.
+priv fn s_sys_keeps(mut s: Sock) needs { bloodos.hw.Hw, std.Unsafe } {
+    s.send(0, s_bytes("tail"), 0)
+    assert s.tail_len() == 4
+    // the next write stands after the tail, in order; the door holds both
+    s.send(0, s_bytes("more"), 1)
+    assert s.tail_len() == 8
+    s.close(0, 2)
+    assert s.tail_len() == 0
 }

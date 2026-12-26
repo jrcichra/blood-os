@@ -267,7 +267,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             let got = match bloodos.settings.Settings.parse_checked(text) { .Some(s) => s, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return } }
             sys.settings = got
             // the settings file lives in the tree: a shutdown must save it
-            sys.dirty = true
+            sys.changed()
             let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
             bloodos.hw.Hw.sys_ret(0)
         },
@@ -319,6 +319,24 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             bloodos.sound.play(mut sys.snd, bloodos.sound.tone(a0, a1))
             bloodos.hw.Hw.sys_ret(0)
         },
+        bloodos.abi.SYS_PLAY => {
+            // (path ptr, len) -> 0 or an errno: a sound file played through the
+            // sound card. The name is read the way the other path calls read one
+            // (checked against the program's pages, a lie answered), then resolved
+            // against the caller's folder with its read grant checked on the same
+            // helper SYS_OPEN stands on, so a path with no grant is EACCES and a
+            // path that is not there is ENOENT; a bad header is EINVAL and no card
+            // ENODEV, never a halt.
+            let path = match text_at(mut sys.procs, i, a0, a1, scratch) {
+                .Ok(p) => p,
+                .Err(code) => { bloodos.hw.Hw.sys_ret(code); return },
+            }
+            let data = match bloodos.handles.read_file(sys.handles, sys.files, pid, path) {
+                .Ok(s) => s,
+                .Err(e) => { bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)); return },
+            }
+            bloodos.hw.Hw.sys_ret(bloodos.desktop.play_sound_data(mut sys, data))
+        },
         bloodos.abi.SYS_CHILD_EXIT => {
             // (pid) -> the end code of a program that ended; EWOULDBLOCK while it
             // runs; ENOENT when there is no such program and no record of it
@@ -332,6 +350,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
                 },
             }
         },
+        bloodos.abi.SYS_HEAP_ROOM => bloodos.hw.Hw.sys_ret(bloodos.proc.heap_room(bloodos.proc.get(sys.procs, i))),
         bloodos.abi.SYS_KILL => {
             // (pid) -> 0 once the program has ended; ENOENT for a pid that is
             // not there; a pid of 0 or the caller's own answers EACCES, never a

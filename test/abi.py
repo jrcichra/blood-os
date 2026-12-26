@@ -30,6 +30,10 @@ for name, num in consts:
 # what the C side speaks: the shim's own sys() lines, and the u_call literals
 # the programs reach for the numbers the shim gives no line of its own
 spoken = set(int(n) for n in re.findall(r"sys\((\d+),", shim))
+# the programs' machine side speaks numbers too: a door a program of its own
+# answers in C is spoken as truly as the shim's line
+for path in glob.glob("user/*/machine.c"):
+    spoken |= set(int(n) for n in re.findall(r"sys\((\d+),", open(path).read()))
 for path in glob.glob("user/**/*.blood", recursive=True):
     spoken |= set(int(n) for n in re.findall(r"u_call\((\d+)", open(path).read()))
 
@@ -45,7 +49,7 @@ for n in range(11, 19):
     ledger[n] = "file and folder ops handsys answers; programs reach them by u_call"
 for n in range(20, 26):
     ledger[n] = "name sockets, the browser's world; no program line yet"
-for n in (64, 70, 71, 72):
+for n in (70, 71, 72):
     ledger[n] = "net helpers the kernel answers; the programs use 65, 68, 69 by u_call"
 
 # the errnos are numbers too, but never called: only the list's calls pair

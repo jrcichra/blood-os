@@ -12,6 +12,20 @@ pub fn size() -> (u64, u64) {
     (b.w, b.h)
 }
 
+/// The program of the image that shows a kind's file, by the app's name; ""
+/// when no program stands for it.
+pub fn app_word(app: str) -> str {
+    if app == "Pictures" { "pictures" } else if app == "Editor" { "editor" }
+    else if app == "Browser" { "browser" } else { "" }
+}
+
+/// The word the program starts with: the browser reads a file as a page of its
+/// own, the address bar's address, so the window opens on the page and not on
+/// a name.
+pub fn app_arg(app: str, p: str) -> str {
+    if app == "Browser" { "file://$p".clone() } else { p.clone() }
+}
+
 pub fn frame(mut h: bloodos.user.Host, fi: bloodos.files_app.Files, win: bloodos.wm.Window) {
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     let b = bloodos.user.body_rect(win)
@@ -359,12 +373,23 @@ fn act_machine(mut fi: bloodos.files_app.Files, mut fs: bloodos.fs.Fs, r: Option
             }
         },
         .Some(.Say(m)) => fi.msg = m.clone(),
-        .Some(.Sound(p)) => fi.msg = "sound needs the machine: $p",
+        .Some(.Sound(p)) => {
+            // the sound rides the machine's sound card through its door, as the
+            // built-in window plays it; the raw answer says whether it did
+            let r = bloodos.mach.play(p.clone())
+            fi.msg = if r == 0 { "playing $p" }
+                else if r == bloodos.abi.EACCES.to_i64() { "no read grant for $p" }
+                else if r == bloodos.abi.ENOENT.to_i64() { "no such file: $p" }
+                else if r == bloodos.abi.ENODEV.to_i64() { "no sound card" }
+                else { "not a playable WAV file: $p" }
+        },
         .Some(.App(app, p)) => {
             // the program that shows this kind of file, by its name in the image
-            let name = if app == "Pictures" { "pictures" } else if app == "Editor" { "editor" } else { "" }
+            let name = app_word(app)
             if name == "" { fi.msg = "type $p into the address bar of the $app"; return }
-            let pid = bloodos.mach.run(name, p.clone())
+            // the browser reads a file as a page of its own: the address bar's
+            // address, so the window opens on the page and not on a name
+            let pid = bloodos.mach.run(name, app_arg(app, p))
             fi.msg = if pid == bloodos.abi.ENOMEM { "not enough memory for $app" }
                 else if pid >= bloodos.mach.ERR { "$app did not start: ${bloodos.realfs.why(pid)}" }
                 else { "opened $p" }

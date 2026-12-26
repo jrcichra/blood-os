@@ -9,33 +9,61 @@ pub enum ElfError {
 }
 
 /// A loaded program: the text bytes, the data bytes (bss zeroed, segments in
-/// vaddr order), and where it enters.
+/// vaddr order), and where it enters. `text_pages` and `toff` say where the
+/// text stands in the file, so a caller holding the image can map its own
+/// pages instead of copying the bytes into frames.
 pub struct Load {
     text: Vec<u8>,
+    ro: Vec<u8>,
     data: Vec<u8>,
     entry: u64,
+    text_pages: u64,
+    ro_pages: u64,
+    toff: u64,
+    roff: u64,
 }
 
 pub fn text_of(l: Load) -> Vec<u8> { l.text.clone() }
+pub fn ro_of(l: Load) -> Vec<u8> { l.ro.clone() }
 pub fn data_of(l: Load) -> Vec<u8> { l.data.clone() }
 pub fn entry_of(l: Load) -> u64 { l.entry }
+/// The pages the text stands on, and the file offset of the text segment:
+/// a page of the image at that offset is a page of the program's text.
+pub fn text_pages_of(l: Load) -> u64 { l.text_pages }
+pub fn ro_pages_of(l: Load) -> u64 { l.ro_pages }
+pub fn text_off_of(l: Load) -> u64 { l.toff }
+/// The read-only pages and where the ro segment stands in the file.
+pub fn ro_off_of(l: Load) -> u64 { l.roff }
 
 /// The whole image is refused when it is not a static 64-bit ELF for this
 /// machine with sane program headers: bounds, overlaps, alignment, the entry
 /// inside text, and a size the program's room can hold.
-pub fn load(bytes: [u8]) -> Load fails { ElfError } {
-    let len = bytes.len()
+pub fn load(bytes: [u8]) -> Load needs { std.Unsafe } fails { ElfError } { load_inner(bytes, 0, bytes.len(), true)? }
+
+/// The same reading without the text bytes: a caller that maps the image's
+/// own pages for the text does not need them copied into a Vec first.
+pub fn load_slim(bytes: [u8]) -> Load needs { std.Unsafe } fails { ElfError } { load_inner(bytes, 0, bytes.len(), false)? }
+
+/// The same reading standing on the machine's own memory: `at` is the blob's
+/// physical address and `len` its length in the image. The header, the program
+/// headers and the read-write segment are read from there; the text and the
+/// rodata are not read at all, because the caller maps them from the image.
+pub fn load_slim_phys(at: u64, len: u64) -> Load needs { std.Unsafe } fails { ElfError } {
+    load_inner([0u8; 1], at, len, false)?
+}
+
+priv fn load_inner(bytes: [u8], src: u64, len: u64, want_text: bool) -> Load needs { std.Unsafe } fails { ElfError } {
     if len < 64 { refuse("too short")? }
-    if bytes[0] != 0x7F || bytes[1] != 0x45 || bytes[2] != 0x4C || bytes[3] != 0x46 { refuse("not ELF")? }
-    if bytes[4] != 2 { refuse("not 64-bit")? }
-    if bytes[5] != 1 { refuse("not little-endian")? }
-    if rd16(bytes, 16) != 2 { refuse("not an executable")? }
-    if rd16(bytes, 18) != 62 { refuse("not for x86-64")? }
-    if rd32(bytes, 20) != 1 { refuse("bad version")? }
-    let entry = rd64(bytes, 24)
-    let phoff = rd64(bytes, 32)
-    let phentsize = rd16(bytes, 54)
-    let phnum = rd16(bytes, 56)
+    if rb(bytes, src, 0) != 0x7F || rb(bytes, src, 1) != 0x45 || rb(bytes, src, 2) != 0x4C || rb(bytes, src, 3) != 0x46 { refuse("not ELF")? }
+    if rb(bytes, src, 4) != 2 { refuse("not 64-bit")? }
+    if rb(bytes, src, 5) != 1 { refuse("not little-endian")? }
+    if rd16(bytes, src, 16) != 2 { refuse("not an executable")? }
+    if rd16(bytes, src, 18) != 62 { refuse("not for x86-64")? }
+    if rd32(bytes, src, 20) != 1 { refuse("bad version")? }
+    let entry = rd64(bytes, src, 24)
+    let phoff = rd64(bytes, src, 32)
+    let phentsize = rd16(bytes, src, 54)
+    let phnum = rd16(bytes, src, 56)
     if phoff < 64 || phoff > len { refuse("program headers outside the file")? }
     if phentsize != 56 { refuse("bad program header size")? }
     if phnum < 1 || phnum > 8 { refuse("program header count")? }
@@ -52,13 +80,13 @@ pub fn load(bytes: [u8]) -> Load fails { ElfError } {
         // a header that is not a loadable segment - the TLS one, say - is not
         // hostile, only none of the machine's business: passed over, with a
         // zero placeholder so the indices stay in step
-        if rd32(bytes, at) != 1 { offsets.push(0); sizes.push(0); vaddrs.push(0); i += 1; continue }
-        let flags = rd32(bytes, at + 4)
-        let off = rd64(bytes, at + 8)
-        let vaddr = rd64(bytes, at + 16)
-        let filesz = rd64(bytes, at + 32)
-        let memsz = rd64(bytes, at + 40)
-        let align = rd64(bytes, at + 48)
+        if rd32(bytes, src, at) != 1 { offsets.push(0); sizes.push(0); vaddrs.push(0); i += 1; continue }
+        let flags = rd32(bytes, src, at + 4)
+        let off = rd64(bytes, src, at + 8)
+        let vaddr = rd64(bytes, src, at + 16)
+        let filesz = rd64(bytes, src, at + 32)
+        let memsz = rd64(bytes, src, at + 40)
+        let align = rd64(bytes, src, at + 48)
         if flags & 0xF == 0 || flags & 0xF != flags { refuse("segment flags")? }
         if flags & 1 != 0 && flags & 2 != 0 { refuse("segment both writable and executable")? }
         if memsz < filesz { refuse("segment memory smaller than its file bytes")? }
@@ -72,7 +100,10 @@ pub fn load(bytes: [u8]) -> Load fails { ElfError } {
             exec = i.to_i64()
         }
         total += (memsz + 4095) / 4096 * 4096
-        if total > 4 << 20 { refuse("program too big")? }
+        // 6 MiB, not the 4 the small programs stand in: the browser program
+        // carries the page side of both rings, and its image is the one the
+        // machine has to hold whole
+        if total > 6 << 20 { refuse("program too big")? }
         // no two segments share a byte of the file
         let j = 0
         while j < offsets.len() {
@@ -94,11 +125,44 @@ pub fn load(bytes: [u8]) -> Load fails { ElfError } {
     // by vaddr and the gaps left as the zeros bss wants
     let order: Vec<u64> = Vec.new()
     for i in 0..phnum { if i != exec.to_u64() && offsets[i] != 0 { order.push(i) } }
-    let tpages = (rd64(bytes, phoff + exec.to_u64() * 56 + 40) + 4095) / 4096
-    // data begins where the last page of text ends: `layout` maps it there
-    let from = bloodos.pagemap.BASE + tpages * 4096
+    let tpages = (rd64(bytes, src, phoff + exec.to_u64() * 56 + 40) + 4095) / 4096
+    // the segments that are not text split in two: read-only (the program's
+    // rodata, which the mapped path stands on the image's own pages, user and
+    // not writable, never executable) and read-write (the data and bss that
+    // need frames of their own). Both land page after page in vaddr order.
+    let order_ro: Vec<u64> = Vec.new()
+    let order_rw: Vec<u64> = Vec.new()
+    for i in sort_by_vaddr(bytes, src, phoff, order.clone()) {
+        let flags = rd32(bytes, src, phoff + i * 56 + 4)
+        if flags & 2 != 0 { order_rw.push(i) } else { order_ro.push(i) }
+    }
+    let ropages: u64 = 0
+    let roff: u64 = 0
+    for i in order_ro.clone() {
+        // the pages are mapped as they stand in the file, one after the other
+        // behind the text: a segment anywhere else would show wrong bytes
+        let mem = (rd64(bytes, src, phoff + i * 56 + 40) + 4095) / 4096
+        if roff == 0 { roff = offsets[i] }
+        if vaddrs[i] != bloodos.pagemap.BASE + (tpages + ropages) * 4096 { refuse("a read-only segment out of place")? }
+        if offsets[i] != roff + ropages * 4096 { refuse("read-only segments apart in the file")? }
+        if mem != (sizes[i] + 4095) / 4096 { refuse("a read-only segment with pages of nothing")? }
+        ropages += mem
+    }
+    // data begins where the read-only pages end: `layout` maps it there
+    let from = bloodos.pagemap.BASE + tpages * 4096 + ropages * 4096
+    let ro: Vec<u8> = Vec.new()
+    if src == 0 {
+        for i in order_ro {
+            let k = 0
+            while k < sizes[i] {
+                ro.push(bytes[offsets[i] + k])
+                k += 1
+            }
+        }
+        while ro.len() < ropages * 4096 { ro.push(0) }
+    }
     let data: Vec<u8> = Vec.new()
-    for i in sort_by_vaddr(bytes, phoff, order) {
+    for i in order_rw {
         let vaddr = vaddrs[i]
         if vaddr % 4096 != 0 { refuse("a segment not at the start of a page")? }
         if vaddr < from + data.len() { refuse("segments overlap in memory")? }
@@ -106,21 +170,23 @@ pub fn load(bytes: [u8]) -> Load fails { ElfError } {
         while data.len() < vaddr - from { data.push(0) }
         let k = 0
         while k < sizes[i] {
-            data.push(bytes[offsets[i] + k])
+            data.push(rb(bytes, src, offsets[i] + k))
             k += 1
         }
-        let end = vaddr - from + (rd64(bytes, phoff + i * 56 + 40) + 4095) / 4096 * 4096
+        let end = vaddr - from + (rd64(bytes, src, phoff + i * 56 + 40) + 4095) / 4096 * 4096
         while data.len() < end { data.push(0) }
     }
     let text: Vec<u8> = Vec.new()
-    while text.len() < tpages * 4096 { text.push(0) }
-    let tfilesz = sizes[exec.to_u64()]
-    let k = 0
-    while k < tfilesz {
-        text[k] = bytes[offsets[exec.to_u64()] + k]
-        k += 1
+    if want_text {
+        while text.len() < tpages * 4096 { text.push(0) }
+        let tfilesz = sizes[exec.to_u64()]
+        let k = 0
+        while k < tfilesz {
+            text[k] = rb(bytes, src, offsets[exec.to_u64()] + k)
+            k += 1
+        }
     }
-    Load { text, data, entry }
+    Load { text, ro, data, entry, text_pages: tpages, ro_pages: ropages, toff: offsets[exec.to_u64()], roff }
 }
 
 priv fn refuse(why: str) fails { ElfError } {
@@ -132,25 +198,32 @@ priv fn ranges_overlap(a: u64, an: u64, b: u64, bn: u64) -> bool {
     a < b + bn && b < a + an
 }
 
-priv fn rd16(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+/// One byte of the program's image: from the Vec when the bytes were copied
+/// in hand, from the machine's own memory when the reader stands on the image
+/// itself, so a four-megabyte program is never copied to be parsed.
+priv fn rb(b: [u8], src: u64, i: u64) -> u8 needs { std.Unsafe } {
+    if src != 0 { std.ffi.MutPtr.from_raw<u8>(src).read_at(i) } else { b[i] }
 }
-priv fn rd32(b: [u8], at: u64) -> u64 {
-    rd16(b, at) | (rd16(b, at + 2) << 16)
+
+priv fn rd16(b: [u8], src: u64, at: u64) -> u64 needs { std.Unsafe } {
+    rb(b, src, at).to_u64() | (rb(b, src, at + 1).to_u64() << 8)
 }
-priv fn rd64(b: [u8], at: u64) -> u64 {
-    rd32(b, at) | (rd32(b, at + 4) << 32)
+priv fn rd32(b: [u8], src: u64, at: u64) -> u64 needs { std.Unsafe } {
+    rd16(b, src, at) | (rd16(b, src, at + 2) << 16)
+}
+priv fn rd64(b: [u8], src: u64, at: u64) -> u64 needs { std.Unsafe } {
+    rd32(b, src, at) | (rd32(b, src, at + 4) << 32)
 }
 
 /// The non-text segments in vaddr order, insertion sort: at most eight of them.
-priv fn sort_by_vaddr(b: [u8], phoff: u64, order: Vec<u64>) -> Vec<u64> {
+priv fn sort_by_vaddr(b: [u8], src: u64, phoff: u64, order: Vec<u64>) -> Vec<u64> needs { std.Unsafe } {
     let out: Vec<u64> = Vec.new()
     for i in order { out.push(i) }
     let a = 1
     while a < out.len() {
         let cur = out[a]
         let bidx = a
-        while bidx > 0 && rd64(b, phoff + out[bidx - 1] * 56 + 16) > rd64(b, phoff + cur * 56 + 16) {
+        while bidx > 0 && rd64(b, src, phoff + out[bidx - 1] * 56 + 16) > rd64(b, src, phoff + cur * 56 + 16) {
             out[bidx] = out[bidx - 1]
             bidx -= 1
         }

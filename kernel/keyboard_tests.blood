@@ -192,3 +192,28 @@ test "every shifted key of the US layout gives the shifted char" {
     // The two tables stand the same length: a shift of one is a misalignment.
     assert PLAIN.len() == SHIFTED.len()
 }
+
+test "serial: a UTF-8 character is collected whole" {
+    let k = Keyboard {}
+    assert k.serial(0xC3) == .None
+    assert k.serial(0xA4) == .Some(.Wide(0xE4))
+    let k2 = Keyboard {}
+    assert k2.serial(0xE2) == .None
+    assert k2.serial(0x82) == .None
+    assert k2.serial(0xAC) == .Some(.Wide(0x20AC))
+    let k3 = Keyboard {}
+    assert k3.serial(0xC3) == .None
+    assert k3.serial(0x61) == .Some(.Char(0x61))
+    let k4 = Keyboard {}
+    assert k4.serial(0xC0) == .None
+    let k5 = Keyboard {}
+    assert k5.serial(0xF0) == .None
+    assert k5.serial(0x9F) == .None
+    assert k5.serial(0x98) == .None
+    assert k5.serial(0x80) == .Some(.Wide(0x1F600))
+    // a character cut short does not take the next one with it
+    let k6 = Keyboard {}
+    assert k6.serial(0xE2) == .None
+    assert k6.serial(0xC3) == .None
+    assert k6.serial(0xA4) == .Some(.Wide(0xE4))
+}

@@ -45,7 +45,7 @@ M=build/shots/web-hostile.mon
     echo "sleep 1"
     # The setting on, through the shell, as in test/webshot.sh.
     i=0
-    wc="write /settings.txt js=1"
+    wc="settings js 1"
     while [ $i -lt ${#wc} ]; do
         c=$(printf '%s' "$wc" | cut -c$((i + 1)))
         case $c in
@@ -61,6 +61,11 @@ M=build/shots/web-hostile.mon
     done
     echo "sendkey ret"
     echo "sleep 0.5"
+    # the console's own door: the program stands in /bin on this tree and the
+    # menu would open it, while these pages were measured against the built-in
+    for k in a p p s spc b u i l t i n; do echo "sendkey $k"; done
+    echo "sendkey ret"
+    echo "sleep 0.3"
     echo "sendkey d"
     for k in e s k t o p; do echo "sendkey $k"; done
     echo "sendkey ret"

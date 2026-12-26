@@ -26,6 +26,8 @@ pub struct Mon {
     /// The network and the disk, as words.
     pub net: str = "",
     pub disk: str = "",
+    /// How many program rows the list is scrolled past.
+    pub scroll: i64 = 0,
 }
 
 /// A fresh monitor, nothing sampled yet.
@@ -40,6 +42,7 @@ pub fn Mon.duplicate(m: Mon) -> Mon {
     o.up = m.up
     o.net = m.net.clone()
     o.disk = m.disk.clone()
+    o.scroll = m.scroll
     let i: u64 = 0
     while i < m.wins.len() {
         let r = m.wins[i]
@@ -120,7 +123,7 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
         return
     }
     for r in m.wins {
-        if y + UI.to_i64() > b.y + b.h { break }
+        if y + UI.to_i64() > b.y + b.h - 50 { break }
         let title = bloodos.type.fit(tf, r.title, UI, b.w - 110)
         let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y + UI.to_i64() - 3, title, UI, 0xDCD6E2u32, b)
         let pt = part_text(r)
@@ -134,20 +137,21 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, b: bloodos.gfx
         let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "Programs", UI, 0x97909Fu32, b)
     }
     y = y + ROW
-    if m.progs.len() == 0 {
-        if y + UI.to_i64() <= b.y + b.h {
-            let _ = bloodos.type.draw(mut c, mut tf, b.x + 8, y + UI.to_i64() - 3, "none running", UI, 0x97909Fu32, b)
-        }
-        return
-    }
-    for r in m.progs {
-        if y + UI.to_i64() > b.y + b.h { break }
+    // The rows end above the power button and scroll: a row past the bottom is
+    // not hidden under the button, the wheel brings it into the strip.
+    let skip = if m.scroll < 0 { 0 } else { m.scroll.to_u64() }
+    let shown = if m.progs.len() > skip { m.progs.len() - skip } else { 0 }
+    let k2: u64 = 0
+    while k2 < shown {
+        if y + UI.to_i64() > b.y + b.h - 50 { break }
+        let r = m.progs[skip + k2]
         let title = bloodos.type.fit(tf, r.title, UI, b.w - 110)
         let _ = bloodos.type.draw(mut c, mut tf, b.x + 16, y + UI.to_i64() - 3, title, UI, 0xDCD6E2u32, b)
         let pt = part_text(r)
         let pw = bloodos.type.width(tf, pt, UI).to_i64()
         let _ = bloodos.type.draw(mut c, mut tf, b.x + b.w - 8 - pw, y + UI.to_i64() - 3, pt, UI, 0x97909Fu32, b)
         y = y + ROW
+        k2 += 1
     }
 }
 
@@ -159,9 +163,10 @@ pub fn prog_row_at(b: bloodos.gfx.Rect, m: Mon, y: i64) -> u64 {
     while k < m.wins.len() { ry = ry + ROW; k += 1 }
     ry = ry + ROW
     if y < ry { return MAX_ROW }
+    let skip = if m.scroll < 0 { 0 } else { m.scroll.to_u64() }
     let idx = ((y - ry) / ROW).to_u64()
-    if idx >= m.progs.len() { return MAX_ROW }
-    idx
+    if skip + idx >= m.progs.len() { return MAX_ROW }
+    skip + idx
 }
 
 /// Nothing under the pointer.

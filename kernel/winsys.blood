@@ -132,8 +132,13 @@ priv fn win_buffer(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64) -> 
 }
 
 /// `win_present(id, x, y, w, h)`.
-priv fn win_present(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64, x: u64, y: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw } {
+priv fn win_present(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64, x: u64, y: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let wid = if id == 0 { win_id_of(sys.wins, pid) } else { id }
+    // A frame of the pixels already shown is no news: the desk stands still.
+    if bloodos.progwin.unchanged(sys.wins, wid, pid, x, y, w, h) {
+        bloodos.hw.Hw.sys_ret(0)
+        return
+    }
     let r = bloodos.progwin.Table.present(mut sys.wins, wid, pid, x, y, w, h)
     match r {
         .Ok(_) => { sys.presented = true; bloodos.hw.Hw.sys_ret(0) },

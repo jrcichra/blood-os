@@ -16,7 +16,7 @@ The close is the window's own button in the title bar; a program that does not
 answer it within the desk's two seconds stands a question, and a question is a
 failure of this test: every program here answers its close.
 """
-import os, socket, subprocess, sys, threading, time
+import atexit, os, socket, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 20
@@ -30,34 +30,49 @@ def task_x(i, n):
     avail = 1024 - 96 - 90 - 8 * n
     bw = max(20, min(140, avail // max(1, n)))
     return 96 + i * (bw + 8) + bw // 2
+def ptag(name): return "%s%d" % (name, os.getpid())
 def place(n): return (100 + (n * 48) % 320, 60 + (n * 30) % 120)
 
 class Machine:
-    def __init__(self, tag):
+    def __init__(self, tag, wav=None, extra=None):
         self.ser = os.path.join(ROOT, "build", "tw-%s.ser" % tag)
         self.mon = os.path.join(ROOT, "build", "tw-%s.mon" % tag)
         for f in (self.ser, self.mon):
             try: os.unlink(f)
             except OSError: pass
-        self.q = subprocess.Popen(["qemu-system-x86_64", "-m", "128", "-kernel", ROOT + "/build/bloodos.elf",
-                                   "-no-reboot", "-display", "none", "-cpu", "max", "-accel", "tcg",
-                                   "-serial", "unix:%s,server,nowait" % self.ser,
-                                   "-monitor", "unix:%s,server,nowait" % self.mon],
+        cmd = ["qemu-system-x86_64", "-m", "128", "-kernel", ROOT + "/build/bloodos.elf",
+               "-no-reboot", "-display", "none", "-cpu", "max", "-accel", "tcg",
+               "-serial", "unix:%s,server,nowait" % self.ser,
+               "-monitor", "unix:%s,server,nowait" % self.mon]
+        if wav:
+            cmd += ["-audiodev", "wav,id=a,path=%s" % wav, "-device", "AC97,audiodev=a"]
+        if extra:
+            cmd += extra
+        self.q = subprocess.Popen(cmd,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.s = self.m = None
-        for _ in range(40):
+        for _ in range(120):
             try:
                 self.s = socket.socket(socket.AF_UNIX); self.s.connect(self.ser)
                 self.m = socket.socket(socket.AF_UNIX); self.m.connect(self.mon)
                 break
             except Exception:
+                for sk in (self.s, self.m):
+                    if sk is not None:
+                        try: sk.close()
+                        except Exception: pass
                 self.s = None; time.sleep(0.25)
+        if self.s is None: raise RuntimeError("the serial socket never came up")
         self.s.settimeout(0.5); self.m.settimeout(0.5)
         self.out = bytearray()
         self.shot_files = []
         self.stop = False
         self.th = threading.Thread(target=self.reader, daemon=True)
         self.th.start()
+        # the machine dies with the test that made it: a step that throws must
+        # not leave a qemu behind, so the kill stands at exit and in a with-block
+        self._dead = False
+        atexit.register(self.kill)
         self.pos = [512, 384]
         # the shell prompt stands in when the machine answers with it, not on
         # a clock: a boot takes a second or two and the clock guessed long
@@ -133,9 +148,43 @@ class Machine:
             except OSError: pass
         self.shot_files = []
     def kill(self):
+        if self._dead: return
+        self._dead = True
         self.stop = True
-        self.q.kill(); self.q.wait()
+        try:
+            self.q.kill(); self.q.wait()
+        except Exception:
+            pass
         self.drop_shots()
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.kill()
+        return False
+    def wait_line(self, text, limit=15.0):
+        """Wait until `text` stands on the serial: a program says when its
+        window has stood, so a test waits for the event and not for a clock
+        that a loaded machine stretches."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if any(text in l for l in self.lines()): return True
+            time.sleep(0.05)
+        return False
+    def wait_picture(self, region, changed_from, limit=15.0, content=None):
+        """Screendump the region until it differs from changed_from and two
+        shots in a row stand equal: the picture has landed and stood still.
+        `content` is a predicate on the crop, so a viewer that stands empty
+        while it decodes is not mistaken for the picture."""
+        end = time.monotonic() + limit
+        prev = None
+        while time.monotonic() < end:
+            scr = crop(ppm(self.shot("/tmp/tw-waitpic-%d.ppm" % id(self))), region[0], region[1], region[2], region[3])
+            if prev is not None and inside_diff(prev, scr) <= 1 and inside_diff(changed_from, scr) > 0 \
+               and (content is None or content(scr)):
+                return True
+            prev = scr
+            time.sleep(0.15)
+        return False
 
 import numpy as np
 
@@ -387,7 +436,7 @@ def refuse_scenario(fails):
             r1 = ppm(m.shot("/tmp/tw-refuse1.ppm"))
             time.sleep(0.6)
             r2 = ppm(m.shot("/tmp/tw-refuse2.ppm"))
-            if band_diff(r1, r2, 150, 735, 700, 30) < 40:
+            if band_diff(r1, r2, 150, 694, 700, 30) < 40:
                 stable = True
                 break
         if not stable:
@@ -406,7 +455,7 @@ def refuse_scenario(fails):
         while time.monotonic() < end:
             time.sleep(0.5)
             r4 = ppm(m.shot("/tmp/tw-refuse4.ppm"))
-            gone = band_diff(r4, r3, 150, 735, 700, 30)
+            gone = band_diff(r4, r3, 150, 694, 700, 30)   # the box above the bar
             if gone >= 200:
                 break
         if gone < 200:

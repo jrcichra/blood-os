@@ -107,8 +107,10 @@ handle of the caller is EBADF, never a handle of another program.
 | 52 | cpu | ptr, len | bytes written: the cpu's name |
 | 53 | mon_sample | ptr, len | bytes: the last monitor sample as text, one line each |
 | 54 | kill | pid | 0 or an errno: ENOENT for a pid that is not there, EACCES for 0 and for the caller itself; the ending stands where the desktop's kill stands, so frames, handles and windows all go back |
+| 58 | heap_room | () | bytes the caller's heap still holds, room against the limit the spawn set: a program asks before it spends, so a second window's heap is its own and never the machine's whole heap |
 | 56 | win_set_title | title ptr, len | 0 or errno: the window's new name; the desk's title bar and the task bar follow it |
 | 55 | tone | freq Hz, ms | 0 or an errno: EINVAL for a number out of bounds (20..20000 Hz, 1..10000 ms), ENODEV for no sound card; the ring plays itself, so the machine never waits |
+| 57 | play | path ptr, len | 0 or an errno: a sound file played through the sound card by the desk's play_file_sound; the path is read the way the other path calls read one, a lie answered, never read |
 
 20 to 25 stand in the list as the name sockets the browser's world answers;
 64 to 72 stand over them and no program line speaks 20 to 25 today.
@@ -155,11 +157,33 @@ the target", and `run cp /welcome.txt /home/grant.txt` goes through and `cat`
 reads it back — the grants of a started program are enough for files and
 editor, and never reach the settings.
 
+## Shared code: what the pool does not hold
+
+A program started from the image does not carry its code in frames. The pages
+of its text segment and of its read-only segment stand on the image's own
+physical pages, mapped into the program's store user, present, not writable
+and - for rodata - not executable; the data, bss, stack and heap are frames
+as before. Two instances of one program stand on the same pages of code and
+read-only data and each has its own data, so a write to code or rodata faults
+in the writer and leaves the image alone: the kernel answers EFAULT (-16) for
+a write into a page it will not let a program write, and a program that
+writes its own text faults where it writes.
+
+Consequences the tests hold to:
+
+- `ps` counts frames, and the shared pages are not frames: a program's frame
+  count is its data, stack and heap only.
+- Ending a program returns its frames to the pool but never the shared pages:
+  they belong to the image, and a second start of the same program maps them
+  again without copying.
+- A program loaded from a disk that is not the image (the `load` door, the
+  file system's own copies) still takes frames for everything, as before.
+
 ## The errors
 
 -1 ENOMEM, -2 EBADADDR, -3 ENOENT, -4 EBADF, -5 ETOOBIG, -6 EACCES,
 -7 EBADNAME, -8 ENOSPC, -9 EWOULDBLOCK, -10 ENOTCONN, -11 EPIPE,
--12 ENOSLOT, -13 EBADTEXT, -14 ENODEV, -15 EINVAL.
+-12 ENOSLOT, -13 EBADTEXT, -14 ENODEV, -15 EINVAL, -16 EFAULT.
 
 `/bin` and `/settings.txt` stay out of reach of any grant: the kernel keeps
 them to itself whatever the shell asks for.

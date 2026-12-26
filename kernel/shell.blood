@@ -58,6 +58,11 @@ pub struct System {
     /// The disk to save to, and whether the tree changed since the last save.
     disk: bloodos.disk.State
     dirty: bool = false
+    /// When a program last changed the tree, when the first change not yet on
+    /// the disk came, and when a save last failed (ticks, 0 for none).
+    changed_at: u64 = 0
+    unsaved_at: u64 = 0
+    save_failed_at: u64 = 0
     /// The programs of their own: the table, the one in the foreground, and
     /// how long a turn of the loop took last time, in cycles.
     procs: bloodos.proc.Table
@@ -405,6 +410,10 @@ pub fn System.step_key(mut sys: System, k: bloodos.keyboard.Key) -> Option<str> 
             if sys.in_line.len() < 70 { sys.in_line = "${sys.in_line}${char(c)}" }
             .None
         },
+        .Wide(cp) => {
+            if sys.in_line.len() < 70 { sys.in_line = "${sys.in_line}${bloodos.utf8.cp_bytes(cp.to_u64())}" }
+            .None
+        },
         .Up => {
             if sys.hist_at > 0 { sys.hist_at -= 1 }
             sys.in_line = sys.history.get_cloned(sys.hist_at) ?? ""
@@ -547,6 +556,43 @@ pub fn System.save_tree(mut sys: System) -> bool needs { bloodos.hw.Hw, std.Unsa
     if !bloodos.disk.usable(sys.disk.status) { sys.dirty = false; return true }
     if bloodos.disk.save(mut sys.disk, sys.files) { sys.dirty = false; true }
     else { sys.screen.color(.LightRed, "save failed\n"); false }
+}
+
+/// How long the tree must stand still before it goes to the disk, the longest a
+/// change waits while a program keeps writing, and the pause after a failure.
+const QUIET_MS: u64 = 200
+const WAIT_MS: u64 = 2000
+const AGAIN_MS: u64 = 5000
+
+/// True when changes that came from programs are due on the disk now.
+pub fn save_due(now: u64, changed: u64, first: u64, failed: u64) -> bool {
+    if first == 0 { return false }
+    if failed != 0 && now < failed + AGAIN_MS { return false }
+    now >= changed + QUIET_MS || now >= first + WAIT_MS
+}
+
+/// Notes a change a program made to the tree.
+pub fn System.changed(mut sys: System) -> () needs { bloodos.hw.Hw } {
+    sys.dirty = true
+    sys.changed_at = bloodos.hw.Hw.ticks()
+    if sys.unsaved_at == 0 { sys.unsaved_at = if sys.changed_at == 0 { 1 } else { sys.changed_at } }
+}
+
+/// Writes what programs saved to the disk, a moment after the last change: the
+/// Editor says "saved", and a power cut must not take it back. False when the
+/// disk refused; it is tried again.
+pub fn System.save_when_quiet(mut sys: System) -> bool needs { bloodos.hw.Hw } {
+    let now = bloodos.hw.Hw.ticks()
+    if !sys.dirty { sys.unsaved_at = 0; return true }
+    if !save_due(now, sys.changed_at, sys.unsaved_at, sys.save_failed_at) { return true }
+    if !bloodos.disk.usable(sys.disk.status) || bloodos.disk.save(mut sys.disk, sys.files) {
+        sys.dirty = false
+        sys.unsaved_at = 0
+        sys.save_failed_at = 0
+        return true
+    }
+    sys.save_failed_at = now
+    false
 }
 
 /// True when a failed shutdown save may be ignored: the user repeated the same
@@ -809,10 +855,11 @@ pub fn System.windemo_batch(mut sys: System, n: u64) -> () needs { bloodos.hw.Hw
     let bad: u64 = 0
     {
     let image = match user_image("windemo") { .Some(b) => b, .None => { sys.screen.color(.LightRed, "windemo: no such program\n"); return } }
-    let load = try { bloodos.elf.load(image)? } catch { e => { sys.screen.color(.LightRed, "windemo: ${elf_why(e)}\n"); return } }
+    let phys = user_phys("windemo")
+    let load = try { bloodos.elf.load_slim(image)? } catch { e => { sys.screen.color(.LightRed, "windemo: ${elf_why(e)}\n"); return } }
     let i: u64 = 0
     while i < n {
-        let pid = match bloodos.proc.start(mut sys.procs, "windemo", bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), ["windemo"], 8 << 20) {
+        let pid = match bloodos.proc.start_map(mut sys.procs, "windemo", bloodos.elf.entry_of(load), phys + bloodos.elf.text_off_of(load), bloodos.elf.text_pages_of(load), phys + bloodos.elf.ro_off_of(load), bloodos.elf.ro_pages_of(load), bloodos.elf.data_of(load), ["windemo"], 8 << 20) {
             .Some(p) => p,
             .None => { sys.screen.color(.LightRed, "windemo: not enough memory at $i\n"); bad += 1; i += 1; continue },
         }
@@ -867,6 +914,42 @@ pub fn System.windemo_batch(mut sys: System, n: u64) -> () needs { bloodos.hw.Hw
 }
 
 /// The image of a user program, as `run` finds it.
+/// Where the machine's table holds `name`: its physical address and its
+/// length, or 0 and 0 when the table holds no such program. The span is what
+/// a start stands on when it maps the code: no copy of the blob is made.
+pub fn user_span(name: str) -> (u64, u64) needs { bloodos.hw.Hw, std.Unsafe } {
+    let k = 0
+    while k < bloodos.hw.Hw.user_count() {
+        let np = bloodos.hw.Hw.user_name(k)
+        let m = std.ffi.MutPtr.from_raw<u8>(np)
+        let same = true
+        let i = 0
+        while i < name.len() {
+            if m.read_at(i) != name.byte(i) { same = false; break }
+            i += 1
+        }
+        if same && m.read_at(name.len()) == 0 { return (bloodos.hw.Hw.user_at(k), bloodos.hw.Hw.user_len(k)) }
+        k += 1
+    }
+    (0, 0)
+}
+
+pub fn user_phys(name: str) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    let k = 0
+    while k < bloodos.hw.Hw.user_count() {
+        let np = bloodos.hw.Hw.user_name(k)
+        let m = std.ffi.MutPtr.from_raw<u8>(np)
+        let same = true
+        let i = 0
+        while i < name.len() {
+            if m.read_at(i) != name.byte(i) { same = false; break }
+            i += 1
+        }
+        if same && m.read_at(name.len()) == 0 { return bloodos.hw.Hw.user_at(k) }
+        k += 1
+    }
+    0
+}
 pub fn user_image(name: str) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
     let at: u64 = 0
     let len: u64 = 0
@@ -1014,14 +1097,21 @@ pub fn System.run_program(mut sys: System, rest: str) -> () needs { bloodos.hw.H
 /// a name no program stands on, EBADTEXT for an image the loader refuses,
 /// ENOSLOT when the table of programs is full, ENOMEM when there is no frame.
 pub fn System.spawn_named(mut sys: System, name: str, args: Vec<str>) -> Result<u64, u64> needs { bloodos.hw.Hw, std.Unsafe } {
-    let bytes = match program_bytes(mut sys, name) {
-        .Ok(b) => b,
-        .Err(_) => { return .Err(bloodos.abi.ENOENT) },
-    }
     // The window table belongs to the machine, not to the desktop: a program
     // started from a program before the desktop has one must still open.
     if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
-    let load = try { bloodos.elf.load(bytes)? } catch { e => { return .Err(bloodos.abi.EBADTEXT) } }
+    let (phys, plen) = user_span(name)
+    let load = if phys != 0 {
+        // the blob stands in the image already: the reader stands on it, and
+        // the four megabytes of the browser are never copied to be parsed
+        try { bloodos.elf.load_slim_phys(phys, plen)? } catch { e => { return .Err(bloodos.abi.EBADTEXT) } }
+    } else {
+        let bytes = match program_bytes(mut sys, name) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(bloodos.abi.ENOENT) },
+        }
+        try { bloodos.elf.load(bytes)? } catch { e => { return .Err(bloodos.abi.EBADTEXT) } }
+    }
     // The frames a start stands for: the image, its stack and its tables by
     // hand, the two buffers of a window of the common size, and a heap reserve
     // for the life of the program until its first picture — a start that
@@ -1035,16 +1125,37 @@ pub fn System.spawn_named(mut sys: System, name: str, args: Vec<str>) -> Result<
     // them the start stands and the program ends by its own code 3, which is
     // the machine living, not swinging
     let free = bloodos.frame.total(sys.procs.frames) - bloodos.frame.in_use(sys.procs.frames)
-    let img = (bloodos.elf.text_of(load).len() + bloodos.elf.data_of(load).len() + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+    let img = if phys != 0 {
+        // the code stands in the machine's image already: only the data costs frames
+        (bloodos.elf.data_of(load).len() + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+    } else {
+        (bloodos.elf.text_of(load).len() + bloodos.elf.data_of(load).len() + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+    }
     let need = img + bloodos.pagemap.STACK_PAGES + 24 + 2 * 150 + 256
     if free < need { return .Err(bloodos.abi.ENOMEM) }
-    let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
-        .Some(p) => p,
-        .None => {
-            // the table of programs full is ENOSLOT; a program that got no
-            // frame for itself is ENOMEM
-            return .Err(if table_full(sys.procs) { bloodos.abi.ENOSLOT } else { bloodos.abi.ENOMEM })
-        },
+    // The browser's pages walk over the heap's floor (PAGE_FLOOR in
+    // kernel/browser.blood): a 16 MiB ceiling leaves the window less room to
+    // stand than one page asks for, so the browser stands a larger ceiling
+    // and the page's own budget still cuts what it must.
+    let cap = if name == "browser" { 48 << 20 } else { sys.procs.heap_limit }
+    let pid = if phys != 0 {
+        match bloodos.proc.start_map(mut sys.procs, name, bloodos.elf.entry_of(load), phys + bloodos.elf.text_off_of(load), bloodos.elf.text_pages_of(load), phys + bloodos.elf.ro_off_of(load), bloodos.elf.ro_pages_of(load), bloodos.elf.data_of(load), args, cap) {
+            .Some(p) => p,
+            .None => {
+                // the table of programs full is ENOSLOT; a program that got no
+                // frame for itself is ENOMEM
+                return .Err(if table_full(sys.procs) { bloodos.abi.ENOSLOT } else { bloodos.abi.ENOMEM })
+            },
+        }
+    } else {
+        match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.ro_of(load), bloodos.elf.data_of(load), args, cap) {
+            .Some(p) => p,
+            .None => {
+                // the table of programs full is ENOSLOT; a program that got no
+                // frame for itself is ENOMEM
+                return .Err(if table_full(sys.procs) { bloodos.abi.ENOSLOT } else { bloodos.abi.ENOMEM })
+            },
+        }
     }
     let hid = match bloodos.handles.spawn(mut sys.handles) { .Ok(h) => h, .Err(_) => 0 }
     let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
@@ -1259,10 +1370,23 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
             .Ok(b) => b,
             .Err(msg) => { sys.screen.color(.LightRed, "run: $msg\n"); ok = false; break },
         }
-        let l = try { bloodos.elf.load(body)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); ok = false; break } }
-        let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(l), bloodos.elf.text_of(l), bloodos.elf.data_of(l), args, sys.procs.heap_limit) {
-            .Some(p) => p,
-            .None => { sys.screen.color(.LightRed, "run: not enough memory\n"); ok = false; break },
+        let phys = user_phys(name)
+        let l = if phys != 0 {
+            try { bloodos.elf.load_slim(body)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); ok = false; break } }
+        } else {
+            try { bloodos.elf.load(body)? } catch { e => { sys.screen.color(.LightRed, "run: ${elf_why(e)}\n"); ok = false; break } }
+        }
+        let cap = if name == "browser" { 48 << 20 } else { sys.procs.heap_limit }
+        let pid = if phys != 0 {
+            match bloodos.proc.start_map(mut sys.procs, name, bloodos.elf.entry_of(l), phys + bloodos.elf.text_off_of(l), bloodos.elf.text_pages_of(l), phys + bloodos.elf.ro_off_of(l), bloodos.elf.ro_pages_of(l), bloodos.elf.data_of(l), args, cap) {
+                .Some(p) => { p },
+                .None => { sys.screen.color(.LightRed, "run: not enough memory\n"); ok = false; break },
+            }
+        } else {
+            match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(l), bloodos.elf.text_of(l), bloodos.elf.ro_of(l), bloodos.elf.data_of(l), args, cap) {
+                .Some(p) => p,
+                .None => { sys.screen.color(.LightRed, "run: not enough memory\n"); ok = false; break },
+            }
         }
         let _ = bloodos.netsys.spawn_pid(mut sys.net, pid)
         let hid = match bloodos.handles.spawn(mut sys.handles) {
@@ -1449,7 +1573,7 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
         let p = bloodos.fs.resolve(sys.cwd, sink_file.clone())
         let r: u64 = try { bloodos.fs.Fs.write(mut sys.files, p, t)?; 0 } catch { _ => 1 }
         if r != 0 { sys.screen.color(.LightRed, "run: cannot write $sink_file\n") }
-        sys.dirty = r == 0
+        if r == 0 { sys.changed() }   // a write that failed changes nothing noted before
     }
 }
 
@@ -1573,6 +1697,39 @@ pub fn explain(e: bloodos.fs.FsError) -> str {
     }
 }
 
+/// `echo TEXT > FILE` writes TEXT to FILE, `echo TEXT >> FILE` appends it.
+/// A path the disk will not take fails, and `System.run` tells the reader.
+pub fn System.echo_cmd(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } fails { bloodos.fs.FsError } {
+    let n = rest.len()
+    if !rest.contains(">") { sys.screen.println(rest); return }
+    let found: u64 = 0
+    let hit: bool = false
+    let app: bool = false
+    let i = 0
+    loop {
+        if i >= n { break }
+        if rest.byte(i) == 62 {
+            found = i
+            hit = true
+            if i + 1 < n && rest.byte(i + 1) == 62 { app = true }
+            break
+        }
+        i += 1
+    }
+    if !hit { sys.screen.println(rest); return }
+    let after = if app { found + 2 } else { found + 1 }
+    let text: str = if found > 0 { rest[0..found].trim().clone() } else { "" }
+    let file: str = if after < n { rest[after..n].trim().clone() } else { "" }
+    if file.len() == 0 { fail .BadName }
+    let path = bloodos.fs.resolve(sys.cwd, file)
+    // only a file that is not there starts empty: one that cannot be read
+    // must not be replaced by the new line alone
+    let old: str = if app && sys.files.exists(path) { sys.files.read(path)? } else { "" }
+    let body: str = if app { "${old}${text}\n" } else { "${text}\n" }
+    sys.files.write(path, body)?
+    sys.dirty = true
+}
+
 priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } fails { bloodos.fs.FsError } {
     let path = bloodos.fs.resolve(sys.cwd, rest)
     match cmd {
@@ -1589,7 +1746,7 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             let _ = bloodos.winsys.reap(mut sys)
         }
         "killall" => sys.kill_all(rest),
-        "echo" => sys.screen.println(rest),
+        "echo" => sys.echo_cmd(rest)?,
         "clear" => sys.screen.clear(),
         "pwd" => { let d = sys.cwd.clone(); sys.screen.println(d) }
         "cd" => { if !sys.files.is_dir(path) { fail .NotDir }; sys.cwd = path }
@@ -1674,7 +1831,13 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         }
         "sync" => {
             match sys.disk.status {
-                .NoDisk => sys.screen.color(.Yellow, "sync: no disk\n")
+                .NoDisk => {
+                    if bloodos.disk.bus_present() {
+                        sys.screen.color(.Yellow, "sync: a disk sits on a bus this build does not drive; files are memory only\n")
+                    } else {
+                        sys.screen.color(.Yellow, "sync: no disk\n")
+                    }
+                }
                 .Foreign => sys.screen.color(.Yellow, "sync: foreign disk; files are memory only\n")
                 .Damaged => sys.screen.color(.Yellow, "sync: disk is damaged; files are memory only\n")
                 .TooSmall => sys.screen.color(.Yellow, "sync: disk is too small; files are memory only\n")

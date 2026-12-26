@@ -32,14 +32,17 @@
 
 // Where things live in low memory. BASEU is BASE, or 0x10000 when the BIOS
 // parked its extended data area over BASE; every structure is reached through
-// BASEU, so both fit below 1 MiB. The E820 buffer and the kernel read buffer
-// sit at 0x5000, below 64 KiB, so DS = 0 reaches them.
+// BASEU, so both fit below 1 MiB. The E820 buffer sits at 0x5000, below
+// 64 KiB, so DS = 0 reaches it; the kernel read buffer has a segment of its own.
 .set BASE,   0x28000
 .set INFO,   BASE                 // multiboot information block (128 bytes)
 .set MMAP,   BASE + 0x1000        // memory map entries, 64 of them
 .set VBEI,   BASE + 0x1800        // scratch for the VBE info block
 .set VBEM,   BASE + 0x1A00        // scratch for a mode info block
-.set BUF,    0x5000               // E820 buffer, then the kernel read buffer
+.set BUF,    0x5000               // E820 buffer
+.set KBUF,   0x40000              // the kernel read buffer, 32 KiB: above every
+                                  // structure of either base, below any BIOS data
+.set KCHUNK, 32768                // bytes one BIOS call reads: 64 disk sectors
 .set GLYPH,  BASE + 0x3000        // copy of the text-mode glyph plane
 // Scratch below the boot sector (0x7B00 holds a disk address packet).
 .set DRV,    0x7B10               // boot drive, from the BIOS in DL
@@ -76,7 +79,7 @@
 .set KATT,   0x7B70               // kernel re-reads so far
 .set TOTB,   0x7B74               // kernel image bytes
 .set CSZ,    0x7B78               // bytes per chunk, halved on each re-read
-.set SO,     0x7B7A               // the chunk's offset inside BUF
+.set SO,     0x7B7A               // the chunk's offset inside KBUF
 .set KCH,    0x7B7C               // times this chunk came back like its neighbour
 .set E8TRY,  0x7B64               // INT 15h E820 retries left for this entry
 .set CS16,   0x7B66               // the CS the loader was entered with
@@ -306,6 +309,13 @@ no_mem:
     call  puts
     jmp   die
 kl_fail:
+    // A drive or a BIOS that will not read a big chunk gets small ones, from
+    // this chunk on; only a small one that fails is a bad disk.
+    cmpw  $2048, CSZ
+    jbe   1f
+    movw  $2048, CSZ
+    jmp   kl_loop
+1:
     movw  $m_disk, %si
     call  puts
     jmp   kl_reset
@@ -602,8 +612,8 @@ e8next:
     movw  %ax, %es
     ret
 // ---- the kernel -------------------------------------------------------------------
-// kernel_load: read KERNEL_SECTORS sectors from KERNEL_LBA in chunks of four
-// through BUF, copy each chunk to 0x100000 + DONE, and add every word up.
+// kernel_load: read KERNEL_SECTORS sectors from KERNEL_LBA in chunks of 64
+// through KBUF, copy each chunk to 0x100000 + DONE, and add every word up.
 // Past the end of the file the image is zero (.bss). The sum must equal
 // KERNEL_SUM, baked in at build time.
 //
@@ -637,12 +647,12 @@ kl_ext:
     movw  CS16, %ax
     movw  %ax, RETSEG
     movl  $0, DONE
-    // The chunk: 2048 bytes, and the same size on every re-read. Halving the
-    // chunk on a re-read was tried: it never healed a bad read, and it made a
-    // recovery take minutes, because each pass then reads half as much again
-    // and the window below pays a fixed price per chunk. The chunk cannot grow
-    // past what the BIOS reads at once either.
-    movw  $2048, CSZ
+    // The chunk: 32 KiB. Every BIOS call and every window below has a fixed
+    // price, and at 2 KiB a chunk the image took over half a minute from a USB
+    // stick. A drive that will not read that much at once gets 2 KiB chunks
+    // from there on (kl_fail); a re-read keeps the size it has, for halving
+    // it never healed a bad read.
+    movw  $KCHUNK, CSZ
     movl  $KERNEL_SECTORS, %eax
     shll  $9, %eax
     movl  %eax, TOTB
@@ -650,11 +660,11 @@ kl_ext:
     xorw  %bx, %bx                   // BX = how often it carried
     // The disk address packet at 0x7B00, in the layout GRUB and SeaBIOS use:
     // size, reserved, sector count, buffer offset, buffer segment, LBA (quad).
-    // The buffer is BUF (0x5000), whose segment is 0x500.
+    // The buffer is KBUF.
     movb  $16, 0x7B00
     movb  $0, 0x7B01
     movw  $0, 0x7B04
-    movw  $0x500, 0x7B06
+    movw  $(KBUF >> 4), 0x7B06
     movl  $0, 0x7B0C                // the LBA is a quad: clear its top half too
 kl_loop:
     movb  $0, KCH                   // a fresh chunk gets its whole suspicion
@@ -745,7 +755,7 @@ kl_pm1:
     movw  $0x10, %ax                 // flat 4 GiB data
     movw  %ax, %ds
     movw  %ax, %es
-    movl  $BUF, %esi
+    movl  $KBUF, %esi
     addl  SO, %esi
     movl  DONE, %edi
     addl  $0x100000, %edi
@@ -759,7 +769,7 @@ kl_pm1:
     // the lag and the chunk is read again, at most eight times, then it stands.
     cmpl  $0x100000, %edi
     jbe   2f                          // the first chunk has no neighbour
-    movl  $BUF, %esi
+    movl  $KBUF, %esi
     addl  SO, %esi
     movl  DONE, %edi
     movzwl CHB, %eax
@@ -786,14 +796,15 @@ kl_rt16:
     movw  %ax, %es
     cld
     sti
-    // Add the chunk's words into the running sum (SI walks BUF + the offset),
+    // Add the chunk's words into the running sum (SI walks KBUF + the offset),
     // counting the zero words on the way: a chunk that came back all zeroes is
     // a read the device answered with nothing. No true chunk of this image is
     // all zeroes but the padding at its end, and that stands after eight tries.
-    movl  $BUF, %esi
-    addl  SO, %esi
+    movw  SO, %si
     movzwl CHW, %ecx
     xorw  %dx, %dx
+    movw  $(KBUF >> 4), %ax          // the buffer's own segment, for this loop only
+    movw  %ax, %ds
 kl_sum1:
     lodsw
     addw  %ax, %bp
@@ -805,6 +816,8 @@ kl_sum2:
     incw  %dx
 kl_sum3:
     loop  kl_sum1
+    xorw  %ax, %ax
+    movw  %ax, %ds
     cmpw  CHW, %dx
     jne   kl_sum4
     incb  KCH

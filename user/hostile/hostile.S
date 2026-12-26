@@ -80,6 +80,7 @@ u_atk:
     cmp $52,%rdi;  je a_ret_zero
     cmp $53,%rdi;  je a_call_loop
     cmp $54,%rdi;  je a_copyfault
+    cmp $55,%rdi;  je a_read_text
     ret                                  // an unknown number is no attack: just go home
 
 // ---- a) the entry flags, set by popfq before a syscall and before a fault ----
@@ -408,6 +409,17 @@ a_ret_zero:
 a_call_loop:                             // a call loop that eats the stack down to the guard
     call a_call_loop
     ret
+
+a_read_text:                            // 55: a read whose buffer is the program's own
+    // text -- the pages the kernel image stands on read-only. The machine must
+    // answer EFAULT and leave the image whole: a second instance then still
+    // runs good code. The answer's low byte is the exit code: -16 stands 240.
+    movabs $0x0000004000000000, %rbx     // the program's own text, first page
+    mov $44, %eax                        // SYS_MEM_INFO: five u64s at the pointer
+    int $0x80
+    mov %eax, %ebx
+    xor %eax, %eax                       // SYS_EXIT: the answer's low byte is the code
+    int $0x80
 
 a_copyfault:                             // 3g: a copy whose source runs into pages the program
     mov $1, %ebx                         // cannot read. The kernel must refuse the whole range

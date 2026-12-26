@@ -2,7 +2,7 @@
 namespace bloodos.keyboard
 
 @derive(Copy, Eq, Show)
-pub enum Key { Char(u8), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Tab, ShiftTab,
+pub enum Key { Char(u8), Wide(u32), Enter, Backspace, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Tab, ShiftTab,
     /// Ctrl chords: select all, copy, find, replace, go to line, paste, cut,
     /// undo and redo.
     CtrlA, CtrlC, CtrlF, CtrlH, CtrlL, CtrlV, CtrlX, CtrlY, CtrlZ,
@@ -22,6 +22,10 @@ pub struct Keyboard {
     quiet: u64 = 0
     /// Keys read while a blocking operation ran, kept for the next line.
     held: Vec<Key> = []
+    /// A UTF-8 sequence being collected from the serial: the bytes so far and
+    /// the length the lead byte asked for.
+    utf: Vec<u8> = []
+    utf_need: u64 = 0
 }
 
 const PLAIN: str = "..1234567890-=..qwertyuiop[]..asdfghjkl;'`.\\zxcvbnm,./.*. "
@@ -81,8 +85,68 @@ pub fn Keyboard.scancode(mut k: Keyboard, code: u8) -> Option<Key> {
     }
 }
 
+/// The length a UTF-8 lead byte asks for, 0 when it is not a usable lead
+/// (overlong C0/C1, F5-F7 and a stray continuation are all 0: dropped).
+pub fn utf8_need(b: u8) -> u64 {
+    if b >= 0xC2 && b <= 0xDF { 2 }
+    else if b >= 0xE0 && b <= 0xEF { 3 }
+    else if b >= 0xF0 && b <= 0xF4 { 4 }
+    else { 0 }
+}
+
+/// Whether the collected bytes are a well-formed UTF-8 sequence: continuations
+/// 10xxxxxx, no overlong, no surrogate, no codepoint past 0x10FFFF.
+pub fn utf8_ok(bs: [u8]) -> bool {
+    if bs.len() < 2 { return false }
+    let lead = bs[0]
+    let i = 1
+    while i < bs.len() {
+        if bs[i] < 0x80 || bs[i] >= 0xC0 { return false }
+        i += 1
+    }
+    if lead == 0xE0 && bs[1] < 0xA0 { return false }
+    if lead == 0xED && bs[1] > 0x9F { return false }
+    if lead == 0xF0 && bs[1] < 0x90 { return false }
+    if lead == 0xF4 && bs[1] > 0x8F { return false }
+    return utf8_cp(bs) <= 0x10FFFF
+}
+
+/// The codepoint of a well-formed UTF-8 sequence of 2-4 bytes.
+pub fn utf8_cp(bs: [u8]) -> u32 {
+    let b0 = bs[0].to_u64()
+    let b1 = bs[1].to_u64()
+    if bs.len() == 2 { return (((b0 & 0x1F) << 6) | (b1 & 0x3F)).to_u32() }
+    let b2 = bs[2].to_u64()
+    if bs.len() == 3 { return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)).to_u32() }
+    let b3 = bs[3].to_u64()
+    return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)).to_u32()
+}
+
 /// Turns one byte from a serial terminal into a key press.
 pub fn Keyboard.serial(mut k: Keyboard, b: u8) -> Option<Key> {
+    // A UTF-8 sequence is collected whole: a cut or wrong sequence is dropped
+    // as a whole, never half; an ASCII byte in the middle ends it and counts
+    // as itself. A lead byte asks for 2-4 bytes, continuations are 10xxxxxx.
+    if k.utf.len() > 0 {
+        if b >= 0x80 && b < 0xC0 {
+            k.utf.push(b)
+            if k.utf.len() == k.utf_need {
+                let ok = utf8_ok(k.utf.view_of())
+                let cp = utf8_cp(k.utf.view_of())
+                k.utf = []; k.utf_need = 0
+                if ok { return .Some(.Wide(cp)) }
+                return .None
+            }
+            return .None
+        }
+        // cut short: what came is dropped, and this byte is looked at afresh
+        k.utf = []; k.utf_need = 0
+    }
+    if b >= 0x80 {
+        let need = utf8_need(b)
+        if need > 0 { k.utf = [b]; k.utf_need = need }
+        return .None
+    }
     if k.escape == 1 && b == '[' { k.escape = 2; return .None }
     if k.escape == 2 {
         k.escape = 0
@@ -164,6 +228,12 @@ pub fn Keyboard.poll(mut k: Keyboard) -> Option<Key> needs { bloodos.hw.Hw } {
         if k.serial(bloodos.hw.Hw.inb(0x3F8)) is .Some(key) { return .Some(key) }
     }
     k.lone_escape()
+}
+
+/// Whether a PS/2 controller answers: 0xFF at the status port is the floating
+/// bus of a machine that stands its keys on USB alone.
+pub fn Keyboard.ps2_present() -> bool needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.inb(0x64) != 0xFF
 }
 
 /// Whether any key waits: the PS/2 ring drained, the held keys empty and the

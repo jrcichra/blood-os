@@ -99,12 +99,19 @@ test "progwin: present clips its rectangle and swaps the buffers" {
     assert t.present(id, 1, 0, 0, 0, 5) is .Err(.BadRect)
     assert t.present(id, 1, 0, 0, 5, 0) is .Err(.BadRect)
     assert t.present(id, 1, 0xFFFF_FFFF_FFFF_FFF0, 0, 5, 5) is .Err(.BadRect)
-    // A rectangle that fits goes through and marks the changed area.
+    // A rectangle that fits goes through and marks the changed area. The
+    // pixels under it are drawn first: a frame of the same pixels as the
+    // one shown is no news and stands no mark.
+    ok(t.paint(id, 1, 3 * 20 + 2, 0x00AA_BBCCu32))
     ok(t.present(id, 1, 2, 3, 4, 4))
     if Table.dirty(t, id) is .Some(r) { assert r.x == 2 && r.y == 3 && r.w == 4 && r.h == 4 } else { assert false }
     // A second present widens the mark to the union.
+    ok(t.paint(id, 1, 8 * 20 + 10, 0x0011_2233u32))
     ok(t.present(id, 1, 10, 8, 5, 2))
     if Table.dirty(t, id) is .Some(r2) { assert r2.x == 2 && r2.y == 3 && r2.w == 13 && r2.h == 7 } else { assert false }
+    // The same pixels again: no news, and the mark that stands is untouched.
+    ok(t.present(id, 1, 10, 8, 5, 2))
+    if Table.dirty(t, id) is .Some(r3) { assert r3.x == 2 && r3.y == 3 && r3.w == 13 && r3.h == 7 } else { assert false }
     // Taking the mark clears it.
     assert Table.take_dirty(mut t, id) is .Some(_)
     assert Table.dirty(t, id) is .None

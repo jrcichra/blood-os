@@ -289,7 +289,7 @@ def main():
             for _ in range(idx):
                 mon.cmd("sendkey down")
             mon.cmd("sendkey ret")
-            want = "win Browser" if name == "Browser" else "started %s, pid" % name.lower()
+            want = "started %s, pid" % name.lower()
             end = time.time() + 5
             while time.time() < end and want not in read_log(log)[mark:]:
                 time.sleep(0.1)

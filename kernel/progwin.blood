@@ -31,7 +31,7 @@ pub const EV_TIMER: u64 = 9
 
 /// The background a program window starts with, and the pixels a resize
 /// uncovers: the desktop's window colour.
-const BG: u32 = 0xFF21_1B26
+pub const BG: u32 = 0xFF21_1B26
 
 /// Why a call was refused. Never a trap: the kernel answers these as negative
 /// errnos (`Error.errno` matches the numbers in the ABI).
@@ -112,6 +112,10 @@ struct Win {
     /// True when the first buffer is the one shown; the program draws into the
     /// other, so the desktop never shows a half-drawn window.
     shown: bool
+    /// True once the program has presented at least once: until then the
+    /// body holds nothing but the background, and the desk paints the
+    /// background instead of copying empty frames into the canvas.
+    presented: bool
     front: Vec<u32>
     back: Vec<u32>
     /// The changed rectangle since the last present, in buffer coordinates;
@@ -307,6 +311,7 @@ pub fn Table.open(mut t: Table, owner: u64, title: str, w: u64, h: u64) -> Resul
         w: w,
         h: h,
         shown: false,
+        presented: false,
         front: front,
         back: back,
         dx: 0,
@@ -342,6 +347,7 @@ pub fn Table.open_frames(mut t: Table, owner: u64, title: str, w: u64, h: u64, m
         w: w,
         h: h,
         shown: false,
+        presented: false,
         front: Vec.new(),
         back: Vec.new(),
         dx: 0,
@@ -402,16 +408,16 @@ pub fn Table.set_frames(mut t: Table, id: u64, w: u64, h: u64, move frames: Vec<
     .Ok(())
 }
 
-/// The pixel at `at` of the shown buffer, from the frames or the Vec.
-priv fn px_at(t: Table, i: u64, at: u64) -> u32 needs { std.Unsafe } {
+/// The pixel at `at` of the buffer `pick` chooses: the shown one or the
+/// other, from the frames or the Vec.
+priv fn px_at(t: Table, i: u64, at: u64, pick: bool) -> u32 needs { std.Unsafe } {
     if t.wins[i].frames.len() == 0 {
-        let px = if t.wins[i].shown { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+        let px = if pick { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
         return if at < px.len() { px[at] } else { BG }
     }
     // Frames need not lie side by side: read the page by page. A page holds
     // 1024 pixels of four bytes.
-    let shown = t.wins[i].shown
-    let base = if shown { 0 } else { t.wins[i].pages_a }
+    let base = if pick { 0 } else { t.wins[i].pages_a }
     let per_page: u64 = bloodos.pagemap.PAGE / 4
     let page = at / per_page
     let off = (at % per_page) * 4
@@ -498,8 +504,40 @@ pub fn Table.present(mut t: Table, id: u64, owner: u64, x: u64, y: u64, w: u64, 
     let win_h = t.wins[i].h
     if w < 1 || h < 1 || x >= win_w || y >= win_h { return .Err(.BadRect) }
     if w > win_w - x || h > win_h - y { return .Err(.BadRect) }
+    // The first present is always news: nothing stood shown before it.
+    if !t.wins[i].presented {
+        mark(mut t, i, x, y, w, h)
+        t.wins[i].shown = !t.wins[i].shown
+        t.wins[i].presented = true
+        return .Ok(())
+    }
+    // A frame identical to the one shown is no news: the desk has nothing
+    // to redraw, and a program that paints the same pixels again must not
+    // make the desk work for them. The shown buffer is the one under the
+    // hand; the other is what the program drew into.
+    if t.wins[i].frames.len() == 0 {
+        // The windows without frames keep their buffers as Vecs, and a look
+        // at them costs no service at all.
+        let pick = t.wins[i].shown
+        let old_px = if pick { t.wins[i].front.view_of() } else { t.wins[i].back.view_of() }
+        let new_px = if pick { t.wins[i].back.view_of() } else { t.wins[i].front.view_of() }
+        let same = true
+        let yy = 0
+        while yy < h {
+            let xx = 0
+            while xx < w {
+                let at = (y + yy) * win_w + x + xx
+                if old_px[at] != new_px[at] { same = false; break }
+                xx += 1
+            }
+            if !same { break }
+            yy += 1
+        }
+        if same { return .Ok(()) }
+    }
     mark(mut t, i, x, y, w, h)
     t.wins[i].shown = !t.wins[i].shown
+    t.wins[i].presented = true
     .Ok(())
 }
 
@@ -726,12 +764,13 @@ pub fn key_code(k: bloodos.keyboard.Key) -> i64 {
         .CtrlZ => 26,
         .AltTab => 0,
         .AltF4 => 0,
+        .Wide(_) => 0,
     }
 }
 
 /// The character a keyboard key carries in an event, 0 when it has none.
 pub fn key_char(k: bloodos.keyboard.Key) -> i64 {
-    match k { .Char(c) => c.to_i64(), _ => 0 }
+    match k { .Char(c) => c.to_i64(), .Wide(cp) => cp.to_i64(), _ => 0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +781,37 @@ pub fn key_char(k: bloodos.keyboard.Key) -> i64 {
 /// into the canvas at the body's top-left, clipped to the body and the canvas.
 /// True when anything was copied. The changed mark is left alone; the desktop
 /// clears it with `Table.take_dirty` after drawing.
+/// True when window `id` would put nothing new on the screen: it has
+/// presented already and the rectangle it offers stands equal to the pixels
+/// shown under it. A frame like that is not a present.
+pub fn unchanged(t: Table, id: u64, owner: u64, x: u64, y: u64, w: u64, h: u64) -> bool needs { std.Unsafe } {
+    let .Some(i) = index_of(t, id) else { return false }
+    if t.wins[i].owner != owner { return false }
+    if !t.wins[i].presented { return false }
+    let win_w = t.wins[i].w
+    if x >= win_w || y >= t.wins[i].h || w < 1 || h < 1 { return false }
+    if w > win_w - x || h > t.wins[i].h - y { return false }
+    let pick = t.wins[i].shown
+    let yy = 0
+    while yy < h {
+        let xx = 0
+        while xx < w {
+            let at = (y + yy) * win_w + x + xx
+            if px_at(t, i, at, pick) != px_at(t, i, at, !pick) { return false }
+            xx += 1
+        }
+        yy += 1
+    }
+    true
+}
+
+/// True once window `id` has presented: before its first present the desk
+/// paints the background into the body instead of copying the empty frames.
+pub fn has_presented(t: Table, id: u64) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    t.wins[i].presented
+}
+
 pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect) -> bool needs { std.Unsafe } {
     let .Some(i) = index_of(t, id) else { return false }
     let win_w = t.wins[i].w
@@ -794,7 +864,7 @@ pub fn blit(mut c: bloodos.gfx.Canvas, t: Table, id: u64, body: bloodos.gfx.Rect
                 let at = row + (x - rx)
                 let base = (dy * c.w.to_i64()).to_u64() + dx.to_u64()
                 if base < c.px.len() {
-                    c.px[base] = px_at(t, i, at)
+                    c.px[base] = px_at(t, i, at, t.wins[i].shown)
                     copied = true
                 }
             }

@@ -98,7 +98,7 @@ priv fn Buffer.push_snap(mut b: Buffer) {
     b.undo_bytes += bytes
     while b.undo.len() > MAX_STEPS || b.undo_bytes > MAX_HIST / 2 {
         if b.undo.len() == 0 { break }
-        let old = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        let old = b.undo.try_remove(0) ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
         b.undo_bytes = sub_at(b.undo_bytes, old.bytes)
     }
 }
@@ -116,7 +116,7 @@ pub fn Buffer.undo(mut b: Buffer) -> bool {
     b.redo_bytes += bytes
     while b.redo.len() > MAX_STEPS || b.redo_bytes > MAX_HIST / 2 {
         if b.redo.len() == 0 { break }
-        let old = b.redo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        let old = b.redo.try_remove(0) ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
         b.redo_bytes = sub_at(b.redo_bytes, old.bytes)
     }
     let snap = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
@@ -140,7 +140,7 @@ pub fn Buffer.redo(mut b: Buffer) -> bool {
     b.undo_bytes += bytes
     while b.undo.len() > MAX_STEPS || b.undo_bytes > MAX_HIST / 2 {
         if b.undo.len() == 0 { break }
-        let old = b.undo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
+        let old = b.undo.try_remove(0) ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
         b.undo_bytes = sub_at(b.undo_bytes, old.bytes)
     }
     let snap = b.redo.pop() ?? Snap { lines: Vec.new<str>(), cx: 0, cy: 0, bytes: 0 }
@@ -423,7 +423,7 @@ priv fn replace_in_line(line: str, query: str, repl: str) -> str {
 /// buffer changed.
 pub fn Buffer.status(b: Buffer) -> str {
     let mark = if b.modified { "  changed" } else { "" }
-    "Ln ${b.cy + 1}, Col ${b.cx + 1}$mark"
+    "Ln ${b.cy + 1}, Col ${letters_before(b.lines[b.cy], b.cx) + 1}$mark"
 }
 
 /// Keeps the cursor visible in the view's rows and columns.
@@ -526,6 +526,18 @@ pub fn Buffer.key_sel(mut b: Buffer, k: bloodos.keyboard.Key, shift: bool) {
             out.push_str(line[b.cx..line.len()].clone())
             b.lines[b.cy] = out.to_str() ?? ""
             b.cx += 1
+            b.modified = true
+        }
+        .Wide(cp) => {
+            if b.has_selection() { b.begin_edit(); b.del_sel() } else { b.push_snap() }
+            let line = b.lines[b.cy]
+            let add = bloodos.utf8.cp_bytes(cp.to_u64())
+            let out = std.bytes.Bytes.new()
+            out.push_str(line[0..b.cx].clone())
+            out.push_str(add)
+            out.push_str(line[b.cx..line.len()].clone())
+            b.lines[b.cy] = out.to_str() ?? ""
+            b.cx += add.len()
             b.modified = true
         }
         .Enter => {
@@ -660,4 +672,15 @@ pub fn edit(mut sys: bloodos.shell.System, name: str, text: str) -> Option<str> 
             k => buf.key(k),
         }
     }
+}
+
+/// How many characters stand before byte `at` of a line.
+priv fn letters_before(line: str, at: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < at && i < line.len() {
+        if line.byte(i) & 0xC0 != 0x80 { n += 1 }
+        i += 1
+    }
+    n
 }

@@ -7,7 +7,8 @@ frames, so several of them together walk the pool down -- something one gulp
 cannot do at -m 128, its heap bounded while the pool is nearer eleven thousand.
 The pool's size is read from the machine's own accounting: the pool is seven
 sixteenths of the boot heap and the heap the kernel still names is the other
-nine sixteenths, so total = heap_total_KiB * 7 / 36 frames, good to one frame.
+half, so the kernel names the other half and total = heap_total_KiB / 4 frames,
+good to one frame.
 
 A program eater cannot land the pool at an exact number of frames: every Blood
 program stands on its own footprint (the runtime slab, the image, the
@@ -53,7 +54,7 @@ def pool(m):
     t = m.text()
     u = re.search(r"pool: (\d+) frames in use", t)
     y = re.search(r"kernel heap: \d+ KiB free, (\d+) KiB total", t)
-    tot = (int(y.group(1)) * 7 // 36) if y else None
+    tot = (int(y.group(1)) // 4) if y else None
     return (int(u.group(1)) if u else None), tot
 
 
@@ -91,6 +92,19 @@ def gulp_pids(m):
     return [int(x) for x in re.findall(r"pid (\d+)\s+gulp\b", m.text())]
 
 
+def live_pids(m):
+    """Every program still standing, the header line apart."""
+    m.out.clear()
+    m.say("ps")
+    time.sleep(0.4)
+    out = []
+    for line in m.text().splitlines():
+        g = re.match(r"pid (\d+)\s+(\S+)", line)
+        if g and g.group(2) != "program":
+            out.append(int(g.group(1)))
+    return out
+
+
 def main():
     t0 = time.monotonic()
     bad = 0
@@ -110,11 +124,18 @@ def main():
         # can leave it (its own footprint is the granularity)
         guard = 0
         held = 2287          # frames one P_GULP gulp holds, measured
-        while guard < 8 and total - (used or 0) > held:
+        floor = 900          # frames below which no window fits: the smallest
+                             # window stands on stack 64 + buffers 300 + table
+                             # 24 + the reserve 256 + its image, near 1000, and
+                             # the pool is half the heap now, so a footprint is
+                             # not dry enough for the window door
+        while guard < 8 and total - (used or 0) > floor:
             guard += 1
             m.out.clear()
             m.say("run gulp 1 %d &" % P_GULP)
             time.sleep(3.0)
+            if "not enough memory" in m.text():
+                break       # the pool is dry: a further gulp only says so
             eaters += 1
             used, _ = pool(m)
         free = total - (used or 0)
@@ -162,8 +183,11 @@ def main():
         if not echo(m, "POOL4"):
             bad += 1
             print("  the machine did not answer after the dry-pool fuzz")
-        # the eaters end: every frame comes back
-        for pid in gulp_pids(m):
+        # the eaters end, and anything else still standing too: every frame
+        # comes back. A window door that opened on a pool that was not dry
+        # enough left its program holding frames and one window handle, and
+        # that is what did not come back, not a leak and not refuse.
+        for pid in live_pids(m):
             m.out.clear()
             m.say("kill %d" % pid)
             time.sleep(0.3)

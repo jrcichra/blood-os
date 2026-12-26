@@ -62,6 +62,9 @@ pub struct Paint {
     /// Set when a save reached the file system; the desktop consumes it to
     /// mark the tree changed.
     saved: bool = false,
+    /// Set when the canvas holds work a save has not taken yet: a stroke
+    /// landed, or a picture was opened over white. The shutdown asks about it.
+    dirty: bool = false,
     /// The free heap the last check saw, 0 for "not measured": snapshots are
     /// taken whatever the cost then.
     room: u64 = 0,
@@ -76,12 +79,20 @@ pub fn Paint.new() -> Paint {
     Paint { px: px, base: base }
 }
 
+/// The Paint of a window that is no Paint window: no canvas at all. The two
+/// canvases are 1.3 MB, and a dozen windows holding them ran the kernel's heap
+/// dry.
+pub fn Paint.none() -> Paint { Paint { px: Vec.new(), base: Vec.new() } }
+
 /// Tells Paint how much heap is free: undo and redo snapshots are skipped,
 /// with a message, when the machine cannot hold them.
 pub fn set_room(mut p: Paint, free: u64) { p.room = free }
 
 /// The window title.
-pub fn title(_p: Paint) -> str { "Paint" }
+pub fn title(p: Paint) -> str { if p.dirty { "Paint*" } else { "Paint" } }
+
+/// True when the canvas holds work a save has not taken yet.
+pub fn unsaved(p: Paint) -> bool { p.dirty }
 
 /// The message on the window, if anything went wrong or stopped recording.
 pub fn msg(p: Paint) -> str { p.msg.clone() }
@@ -268,7 +279,7 @@ pub fn move_to(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
         .Some((cx, cy)) => {
             p.cx = cx
             p.cy = cy
-            if !p.shape { paint_path(mut p, p.lx, p.ly, cx, cy) }
+            if !p.shape { paint_path(mut p, p.lx, p.ly, cx, cy); p.dirty = true }
             true
         }
         // Outside the canvas the stroke waits for the pointer to come back.
@@ -282,6 +293,7 @@ pub fn up(mut p: Paint) -> bool {
     if p.shape {
         let live = shape_pixels(p)
         p.px = live
+        p.dirty = true
     }
     p.drawing = false
     p.shape = false
@@ -307,10 +319,12 @@ priv fn stroke_at(mut p: Paint, cx: u64, cy: u64) {
     } else if p.tool == 4 {
         fill_at(mut p, cx, cy)
         p.drawing = false
+        p.dirty = true
     } else {
         // Brush or eraser: a dot at once.
         let col = if p.tool == 5 { 0xFFFFFFFF } else { p.color }
         paint_dot(mut p, cx, cy, col)
+        p.dirty = true
     }
 }
 
@@ -574,6 +588,7 @@ priv fn open_named(mut p: Paint, fs: bloodos.fs.Fs, name: str) {
         }
     }
     p.msg = "opened $path"
+    p.dirty = false
 }
 
 /// Saves the canvas as a PNG under the typed name.
@@ -584,7 +599,7 @@ priv fn save_named(mut p: Paint, mut fs: bloodos.fs.Fs, name: str) {
     let text = bloodos.fsbin.encode(png.view_of())
     let wr: Result<(), bloodos.fs.FsError> = try { fs.write(path, text)?; .Ok(()) } catch { e => .Err(e) }
     match wr {
-        .Ok(()) => { p.msg = "saved $path"; p.saved = true }
+        .Ok(()) => { p.msg = "saved $path"; p.saved = true; p.dirty = false }
         .Err(e) => p.msg = "save failed: ${bloodos.shell.explain(e)}"
     }
 }

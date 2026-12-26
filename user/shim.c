@@ -164,7 +164,7 @@ int pthread_key_create(unsigned *k, void (*d)(void *)) { static unsigned next; (
 int pthread_setspecific(unsigned k, const void *v) { (void)k; (void)v; return 0; }
 int clock_gettime(int id, long ts[2]) {
   (void)id; uint64_t t = (uint64_t)sys(3, 0, 0, 0, 0, 0, 0);
-  ts[0] = t / 100; ts[1] = t % 100 * 10000000; return 0;
+  ts[0] = t / 1000; ts[1] = t % 1000 * 1000000; return 0;   // a tick is a millisecond
 }
 void nanosleep(void) { (void)0; }
 
@@ -321,6 +321,8 @@ long u_kill(long pid) { return sys(54, pid, 0, 0, 0, 0, 0); }
 long u_mon_sample(char *out, long cap) { return sys(53, (long)out, cap, 0, 0, 0, 0); }
 // A tone through the sound card: the frequency in Hz and the length in ms.
 long u_tone(long freq, long ms) { return sys(55, (long)freq, (long)ms, 0, 0, 0, 0); }
+// A sound file played through the sound card, by its path.
+long u_play(const char *p, long l) { return sys(57, (long)p, l, 0, 0, 0, 0); }
 // The machine's settings: the text as it is, and the text a program saves.
 long u_settings_get(char *out, long cap) { return sys(47, (long)out, cap, 0, 0, 0, 0); }
 long u_settings_put(const char *text, long len) { return sys(48, (long)text, len, 0, 0, 0, 0); }
@@ -346,6 +348,8 @@ long u_ev_c() { int v; __builtin_memcpy(&v, evbuf + 12, 4); return (long)v; }
 long u_ev_time() { long v; __builtin_memcpy(&v, evbuf + 16, 8); return v; }
 long u_win_timer(long ms) { return sys(37, ms, 0, 0, 0, 0, 0); }
 void u_put32(long a, unsigned v) { *(volatile unsigned *)a = v; }
+// A whole frame at once: a call for each pixel was most of what a window cost.
+void u_blit(long to, const unsigned *from, long n) { __builtin_memcpy((void *)to, from, (size_t)n * 4); }
 long u_get8(long a) { return (long)*(volatile unsigned char *)a; }
 long u_get64(long a) { return (long)*(volatile unsigned long *)a; }
 // ---- the library's own calls: the same numbers as kernel/abi.blood ----------

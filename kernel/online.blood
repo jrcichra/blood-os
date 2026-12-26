@@ -347,11 +347,26 @@ pub struct Online {
     /// it: decoding a picture, say.
     worst_pause_us: u64 = 0
     worst_pause_what: str = ""
+    /// The trust roots a machine of its own stands in its store, as PEM text,
+    /// in place of the compiled-in ones; empty stands the compiled-in ones.
+    extra_pem: str = ""
 }
 
 /// An Online with no card yet; `open` looks for one.
 pub fn Online.new() -> Online {
     Online { sock: bloodos.sock.Sock.new() }
+}
+
+/// An Online over the machine's own stack: a program of its own shares the
+/// kernel's sockets, and the door answers over the calls.
+pub fn Online.sys() -> Online {
+    Online { sock: bloodos.sock.Sock.sys() }
+}
+
+/// The trust roots a machine of its own stands in its store, as PEM text, in
+/// place of the compiled-in ones.
+pub fn Online.set_roots(mut o: Online, pem: str) {
+    o.extra_pem = pem.clone()
 }
 
 /// A `Load` with nothing under way.
@@ -372,7 +387,7 @@ pub fn Online.gateway(o: Online) -> u32 { o.sock.gateway() }
 pub fn Online.dns(o: Online) -> u32 { o.sock.dns() }
 
 /// True once the stack has an address.
-pub fn Online.has_address(o: Online) -> bool { o.sock.ready() }
+pub fn Online.has_address(o: Online) -> bool needs { bloodos.hw.Hw } { o.sock.ready() }
 
 /// The card's hardware address as "52:54:00:12:34:56"; "" without a card.
 pub fn Online.mac_text(o: Online) -> str { o.sock.mac_text() }
@@ -1195,7 +1210,7 @@ priv fn Online.pics_step(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe 
             }
             if !o.sock.has_rdrand() { o.pics_fail("this CPU has no RDRAND; https refuses to start without it"); return }
             let .Some(seed) = o.sock.random32() else { o.pics_fail("RDRAND refused; https will not start without it"); return }
-            let roots = roots_parse()
+            let roots = o.roots()
             match roots {
                 .Some(store) => {
                     let ts = std.time.Timestamp { ns: o.sock.now_unix() * 1000000000 }
@@ -1310,7 +1325,7 @@ priv fn Online.pics_pipeline(mut o: Online) -> () needs { bloodos.hw.Hw, std.Uns
         let parsed = bloodos.http.parse_url(url)
         let path = if parsed is .Some(q) { q.3.clone() } else { "/" }
         let ck = bloodos.cookies.header(o.jar, o.pics.host.clone(), path.clone(), o.pics.https, wall_now(o), o.page_host.clone(), false, false)
-        let req = bloodos.http.get_request(o.pics.host.clone(), o.pics.port, path, ck, "", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5")
+        let req = bloodos.http.get_request(o.pics.host.clone(), o.pics.port, path, ck, "", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5", bloodos.hw.Hw.br_dict_end() > bloodos.hw.Hw.br_dict())
         if o.pics.https {
             let held = std.mem.replace<Option<Sealed>>(mut o.pics.session, .None)
             match held {
@@ -1445,12 +1460,21 @@ priv fn roots_parse() -> Option<tls.TrustStore> {
     try { .Some(bloodos.secure.public_roots()?) } catch { _ => .None }
 }
 
+/// The roots this Online verifies against: the machine's own store when it
+/// stands one, the compiled-in ones otherwise.
+priv fn Online.roots(o: Online) -> Option<tls.TrustStore> {
+    if o.extra_pem.len() > 0 {
+        return try { .Some(tls.TrustStore.from_pem(std.bytes.of_str(o.extra_pem).view_of())?) } catch { _ => .None }
+    }
+    roots_parse()
+}
+
 /// Opens the TLS handshake for the connection that is up. The session stays in
 /// the machine between turns.
 priv fn Online.begin_secure(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     if !o.sock.has_rdrand() { o.fail("this CPU has no RDRAND; https refuses to start without it"); return }
     let .Some(seed) = o.sock.random32() else { o.fail("RDRAND refused; https will not start without it"); return }
-    let roots = roots_parse()
+    let roots = o.roots()
     match roots {
         .Some(store) => {
             let now = std.time.Timestamp { ns: o.sock.now_unix() * 1000000000 }
@@ -1559,7 +1583,7 @@ priv fn Online.send_request(mut o: Online) -> () needs { bloodos.hw.Hw, std.Unsa
     let req = if o.load.post.len() > 0 {
         bloodos.http.post_request(o.load.host.clone(), o.load.port, o.load.path.clone(), o.load.post.clone(), ck, rv)
     } else {
-        bloodos.http.get_request(o.load.host.clone(), o.load.port, o.load.path.clone(), ck, rv, "")
+        bloodos.http.get_request(o.load.host.clone(), o.load.port, o.load.path.clone(), ck, rv, "", bloodos.hw.Hw.br_dict_end() > bloodos.hw.Hw.br_dict())
     }
     if !o.load.https {
         // a plain page has no sealed side: whatever came in is wiped

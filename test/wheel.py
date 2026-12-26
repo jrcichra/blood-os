@@ -84,7 +84,7 @@ def terminal(d):
 
 def browser(d):
     d.menu(3)
-    d.click(700, 101); d.m.key("ctrl-a", 0.2); d.typ("about:test"); time.sleep(2.5)
+    d.click(700, 101); d.m.key("ctrl-a", 0.2); d.typ("about:test"); time.sleep(5)
     d.to(560, 330)
     d.case("Browser", (400, 130, 420, 300), 4, -4)
 

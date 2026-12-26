@@ -126,6 +126,13 @@ priv fn drive_slots(mut sys: bloodos.shell.System, t: u64) -> () needs { bloodos
         }
         let st = sys.online.sock.state(l.sid)
         if st is bloodos.net.TcpState.Closed || st is bloodos.net.TcpState.Failed {
+            // the stack is gone, but its receive buffer may still hold bytes the
+            // program has not read: a fast server answers and closes inside one
+            // pump turn, and dropping the socket then drops those bytes whole
+            let late = sys.online.sock.recv(l.sid)
+            if late.len() > 0 {
+                let _ = bloodos.netsys.net_deliver(mut sys.net, l.pid, l.id, late.view_of())
+            }
             sys.online.sock.forget(l.sid)
             bloodos.netsys.net_note(mut sys.net, l.pid, l.id, 4)
             continue

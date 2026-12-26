@@ -23,6 +23,8 @@ pub const NX: u64 = 0x8000_0000_0000_0000
 
 /// Text: present, user, read-only, executable.
 pub const TEXT: u64 = P | U
+/// Read-only and not executable: rodata standing on the image's own pages.
+pub const RO: u64 = P | U | NX
 /// Data and stack: present, user, writable, not executable.
 pub const DATA: u64 = P | U | W | NX
 /// An entry pointing at a table the program owns: every level below CPL 3 must
@@ -166,6 +168,7 @@ pub struct Layout {
     store: Store,
     used: Vec<u64>,
     text_pages: u64,
+    ro_pages: u64,
     data_pages: u64,
     heap_va: u64,
     heap_limit: u64,
@@ -173,28 +176,37 @@ pub struct Layout {
 
 /// Maps a program of `text_len` bytes of text and `data_len` of data, with the
 /// heap allowed to grow to `heap_limit`. `.None` when the pool is spent.
-pub fn layout(mut a: bloodos.frame.Alloc, kern_pds: [u64; 4], text_len: u64, data_len: u64, heap_limit: u64) -> Option<Layout> {
+pub fn layout(mut a: bloodos.frame.Alloc, kern_pds: [u64; 4], text_len: u64, ro_len: u64, data_len: u64, heap_limit: u64) -> Option<Layout> {
     let s = store_new()
     set_kernel(mut s, kern_pds)
     let tp = (text_len + PAGE - 1) / PAGE
+    let rp = (ro_len + PAGE - 1) / PAGE
     let dp = (data_len + PAGE - 1) / PAGE
     let used: Vec<u64> = Vec.new()
     let i = 0
-    while i < tp + dp {
-        let f = bloodos.frame.alloc(mut a) ?? 0
+    while i < tp + rp + dp {
+        let f = match bloodos.frame.alloc(mut a) { .Some(f) => f, .None => { give_back(mut a, used); return .None } }
         used.push(f)
         let va = BASE + i * PAGE
-        if i < tp { map(mut s, va, f, TEXT) } else { map(mut s, va, f, DATA) }
+        if i < tp { map(mut s, va, f, TEXT) }
+        else if i < tp + rp { map(mut s, va, f, RO) }
+        else { map(mut s, va, f, DATA) }
         i += 1
     }
     let k = 0
     while k < STACK_PAGES {
-        let f = bloodos.frame.alloc(mut a)?
+        let f = match bloodos.frame.alloc(mut a) { .Some(f) => f, .None => { give_back(mut a, used); return .None } }
         used.push(f)
         map(mut s, STACK_LO + k * PAGE, f, DATA)
         k += 1
     }
-    .Some(Layout { store: s, used, text_pages: tp, data_pages: dp, heap_va: BASE + (tp + dp) * PAGE, heap_limit })
+    .Some(Layout { store: s, used, text_pages: tp, ro_pages: rp, data_pages: dp, heap_va: BASE + (tp + rp + dp) * PAGE, heap_limit })
+}
+
+/// The frames of a start that ran out half way, back to the pool. A page with
+/// no frame is never mapped: frame 0 is the machine's own.
+priv fn give_back(mut a: bloodos.frame.Alloc, used: Vec<u64>) {
+    for f in used { bloodos.frame.free(mut a, f) }
 }
 
 /// Every frame back, so a program that ends loses nothing.
@@ -202,10 +214,51 @@ pub fn end(mut l: Layout, mut a: bloodos.frame.Alloc) {
     for f in l.used { bloodos.frame.free(mut a, f) }
 }
 
+/// The layout of a program whose text and read-only data stand in the kernel
+/// image already: those pages are mapped from the image's own physical pages,
+/// read-only and executable, and no frame is taken for them -- only the data,
+/// the stack and the tables take frames, and `used` names them. The image's
+/// pages are the machine's: a program that ends gives nothing back that it
+/// never had.
+pub fn layout_map(mut a: bloodos.frame.Alloc, kern_pds: [u64; 4], text_pages: u64, text_phys: u64, ro_pages: u64, ro_phys: u64, data_len: u64, heap_limit: u64) -> Option<Layout> {
+    let s = store_new()
+    set_kernel(mut s, kern_pds)
+    let tp = text_pages
+    let rp = ro_pages
+    let dp = (data_len + PAGE - 1) / PAGE
+    let used: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < tp {
+        map(mut s, BASE + i * PAGE, text_phys + i * PAGE, TEXT)
+        i += 1
+    }
+    let i: u64 = 0
+    while i < rp {
+        map(mut s, BASE + (tp + i) * PAGE, ro_phys + i * PAGE, RO)
+        i += 1
+    }
+    let i: u64 = 0
+    while i < dp {
+        let f = match bloodos.frame.alloc(mut a) { .Some(f) => f, .None => { give_back(mut a, used); return .None } }
+        used.push(f)
+        map(mut s, BASE + (tp + rp + i) * PAGE, f, DATA)
+        i += 1
+    }
+    let k = 0
+    while k < STACK_PAGES {
+        let f = match bloodos.frame.alloc(mut a) { .Some(f) => f, .None => { give_back(mut a, used); return .None } }
+        used.push(f)
+        map(mut s, STACK_LO + k * PAGE, f, DATA)
+        k += 1
+    }
+    .Some(Layout { store: s, used, text_pages: tp, ro_pages: rp, data_pages: dp, heap_va: BASE + (tp + rp + dp) * PAGE, heap_limit })
+}
+
 pub fn tables(l: Layout) -> Store { l.store.clone() }
 pub fn heap_va(l: Layout) -> u64 { l.heap_va }
 pub fn heap_limit(l: Layout) -> u64 { l.heap_limit }
 pub fn text_pages(l: Layout) -> u64 { l.text_pages }
+pub fn ro_pages(l: Layout) -> u64 { l.ro_pages }
 pub fn data_pages(l: Layout) -> u64 { l.data_pages }
 
 /// The store as the tests and the installer see it: how many entries, and the

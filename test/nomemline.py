@@ -2,8 +2,8 @@
 """The person sees a program that ended for want of memory, and only such a one.
 
 `run exitc a b` leaves with code 3, a program's own word for "no memory": the
-task bar must carry the refused start's line for it, and lose it again after.
-`run runask` leaves with code 1, a plain failure: the task bar says nothing.
+box above the task bar must carry the refused start's line for it, and go again.
+`run runask` leaves with code 1, a plain failure: no box comes.
 """
 import os, sys, time
 
@@ -21,8 +21,8 @@ def changed(line, name):
         bars = []
         for shot in shots:
             scr = tw.ppm(m.shot(shot))
-            # the middle of the task bar, without the menu and the clock
-            bars.append(tw.crop(scr, 200, scr[1] - 26, 620, 24).astype(int))
+            # the strip above the task bar, where the box stands
+            bars.append(tw.crop(scr, 200, scr[1] - 74, 620, 30).astype(int))
             time.sleep(3.6)
         return int((abs(bars[0] - bars[1]).sum(axis=2) > 30).sum())
     finally:
@@ -34,7 +34,7 @@ def changed(line, name):
 
 said = changed("run exitc a b &", "nomem")
 quiet = changed("run runask &", "nomemq")
-print("nomemline: no memory changed %d points of the task bar, a plain failure %d" % (said, quiet))
+print("nomemline: no memory changed %d points above the task bar, a plain failure %d" % (said, quiet))
 ok = said >= 300 and quiet < 50
 print("nomemline: %s" % ("passed" if ok else "FAILED"))
 sys.exit(0 if ok else 1)

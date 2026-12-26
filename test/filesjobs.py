@@ -23,13 +23,13 @@ def machine(tag, disk):
     """tenwindows' machine, with a disk of its own."""
     with LOCK:
         tw.subprocess.Popen = lambda a, **k: PLAIN(a + ["-drive", "file=%s,format=raw,if=ide" % disk], **k)
-        try: return tw.Machine("files" + tag)
+        try: return tw.Machine(tw.ptag("files" + tag))
         finally: tw.subprocess.Popen = PLAIN
 
 
 class Files:
     def __init__(self, tag, setup):
-        self.disk, self.tag = "/tmp/filesjobs-%s.img" % tag, tag
+        self.disk, self.tag = "/tmp/filesjobs-%d-%s.img" % (os.getpid(), tag), tag
         with open(self.disk, "wb") as d: d.truncate(16 << 20)
         self.m, self.fails = machine(tag, self.disk), []
         for line in setup: self.m.say(line, 0.4)
@@ -64,8 +64,8 @@ def jobs(f):
 
 
 def judge(f):
-    KEEP["before"] = tw.ppm(f.m.shot("/tmp/filesjobs-before.ppm"))[2]
-    f.m.key("esc", 0.4); [f.m.key("down", 0.12) for _ in range(12)]; KEEP["menu"] = tw.ppm(f.m.shot("/tmp/filesjobs-menu.ppm"))[2]; f.m.key("ret", 0.5)      # Power off stands last
+    KEEP["before"] = tw.ppm(f.m.shot("/tmp/filesjobs-%d-before.ppm" % os.getpid()))[2]
+    f.m.key("esc", 0.4); [f.m.key("down", 0.12) for _ in range(12)]; KEEP["menu"] = tw.ppm(f.m.shot("/tmp/filesjobs-%d-menu.ppm" % os.getpid()))[2]; f.m.key("ret", 0.5)      # Power off stands last
     try: f.m.q.wait(12)
     except subprocess.TimeoutExpired: f.fails.append("the menu did not turn the machine off")
     f.m.kill(); f.m = machine(f.tag, f.disk)
@@ -82,11 +82,13 @@ def judge(f):
 
 def opens(f):
     f.row(0, double=True)
+    f.m.wait_line("started editor", 8)
     red = f.m.lines()
     if not any("started editor" in l for l in red): f.fails.append("the double click started no Editor")
     f.m.key("alt-f4", 1.5)
-    f.row(1, double=True); time.sleep(0.5)          # into demo: anim.gif is its first file
-    f.row(1, double=True); time.sleep(1.0)
+    f.row(1, double=True); time.sleep(0.4)          # into demo: anim.gif is its first file
+    f.row(1, double=True)
+    f.m.wait_line("started pictures", 8)
     if not any("started pictures" in l for l in f.m.lines()): f.fails.append("the double click started no Pictures")
 
 
@@ -98,7 +100,7 @@ def main():
         try: what(f)
         except Exception as e: f.fails.append("%s: %r" % (tag, e))
         finally:
-            f.m.shot("/tmp/filesjobs-%s.ppm" % tag); KEEP[tag] = tw.ppm("/tmp/filesjobs-%s.ppm" % tag)[2]; f.m.kill(); os.unlink(f.disk); fails.extend(f.fails)
+            f.m.shot("/tmp/filesjobs-%d-%s.ppm" % (os.getpid(), tag)); KEEP[tag] = tw.ppm("/tmp/filesjobs-%d-%s.ppm" % (os.getpid(), tag))[2]; f.m.kill(); os.unlink(f.disk); fails.extend(f.fails)
     a = ["write /a.txt hallo", "mkdir /demo/tief"]
     ts = [threading.Thread(target=run, args=x) for x in (("jobs", a, lambda f: (jobs(f), judge(f))), ("open", a, opens))]
     for t in ts: t.start()

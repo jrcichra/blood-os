@@ -90,7 +90,7 @@ priv fn num(r: Result<u64, bloodos.handles.HErr>) -> u64 {
 /// them, the answer already left in the program's rax. The process lives in the
 /// handles world under `hid`, the pid its own tables gave it at spawn.
 pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
-    let i = match bloodos.proc.find(sys.procs, pid) { .Some(i) => i, .None => return false }
+    let i = match bloodos.proc.find(sys.procs, pid) { .Some(i) => i, .None => { return false } }
     let p: bloodos.proc.Proc = bloodos.proc.get(sys.procs, i).to_owned()
     let hid = bloodos.proc.hid_of(p)
     let a0 = bloodos.hw.Hw.sys_arg(0)
@@ -163,7 +163,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         }
         let w = bloodos.handles.write(mut sys.handles, mut sys.files, hid, a0, data)
         // the tree changed by a program's hand: a shutdown must save it
-        if w is .Ok(_) { sys.dirty = true }
+        if w is .Ok(_) { sys.changed() }
         bloodos.hw.Hw.sys_ret(num(w))
         return true
     }
@@ -206,21 +206,21 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
     }
     if num_ == bloodos.abi.SYS_TRUNCATE {
         let r = bloodos.handles.truncate(mut sys.handles, mut sys.files, hid, a0, a1)
-        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.changed(); bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_MKDIR {
         let r = take(mut sys, i, a0, a1)
         let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.mkdir(mut sys.handles, mut sys.files, hid, path)
-        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.changed(); bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_REMOVE {
         let r = take(mut sys, i, a0, a1)
         let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.remove(mut sys.handles, mut sys.files, hid, path)
-        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.changed(); bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_RENAME {
@@ -230,7 +230,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         let r2 = take(mut sys, i, a2, a3v)
         let to = match r2 { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.rename(mut sys.handles, mut sys.files, hid, from, to)
-        match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
+        match r { .Ok(_) => { sys.changed(); bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_STAT {

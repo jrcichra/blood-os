@@ -34,7 +34,17 @@ type_chars() {
 M=build/shots/web-drive.mon
 {
     echo "sleep 1"
-    type_chars "write /settings.txt js=1"
+    # the console's own doors, one word to a line: the settings file takes
+    # one field to a line and the programs' menu would open the browser of
+    # this tree, while these fixed clicks were measured against the built-in
+    type_chars "settings js 1"
+    echo "gap 0.06"
+    echo "sendkey ret"
+    echo "sleep 0.2"
+    type_chars "apps builtin"
+    echo "gap 0.06"
+    echo "sendkey ret"
+    echo "sleep 0.2"
     echo "gap 0.06"
     echo "sendkey ret"
     echo "sleep 0.4"

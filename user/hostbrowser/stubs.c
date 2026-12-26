@@ -16,12 +16,20 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <sys/mman.h>
+
+/* The machine's screen stands at 0xb8000 on the machine; the host has no
+ * VGA, so a stand-in page stands there at load: the page's console lines
+ * ride the screen's serial mirror, and the cells they write are scratch. */
+__attribute__((constructor)) static void map_screen_page(void) {
+    mmap((void *)0xB8000, 4096, PROT_READ | PROT_WRITE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+}
 
 static void no_device(void) {
     fprintf(stderr, "browser(host): a device access reached the stand-in\n");
     abort();
 }
-
 /* ---- the blobs: read from vendor/ once, kept for the run ---- */
 
 static unsigned char *blob_of(const char *path, size_t *len) {
@@ -40,10 +48,12 @@ static unsigned char *blob_of(const char *path, size_t *len) {
 static unsigned char *g_fonts; static size_t g_fonts_n;
 static unsigned char *g_bdict; static size_t g_bdict_n;
 static unsigned char *g_btrans; static size_t g_btrans_n;
+static unsigned char *g_prelude; static size_t g_prelude_n;
 
 static void load_fonts(void) { if (!g_fonts) g_fonts = blob_of("vendor/fonts/bloodos-fonts.bin", &g_fonts_n); }
 static void load_bdict(void) { if (!g_bdict) g_bdict = blob_of("vendor/brotli/brotli-dict.bin", &g_bdict_n); }
 static void load_btrans(void) { if (!g_btrans) g_btrans = blob_of("vendor/brotli/brotli-trans.bin", &g_btrans_n); }
+static void load_prelude(void) { if (!g_prelude) g_prelude = blob_of("kernel/web/prelude.js", &g_prelude_n); }
 
 uint64_t hw_font_blob(void) { load_fonts(); return (uint64_t)(uintptr_t)g_fonts; }
 uint64_t hw_font_blob_end(void) { load_fonts(); return (uint64_t)(uintptr_t)g_fonts + g_fonts_n; }
@@ -51,6 +61,10 @@ uint64_t hw_br_dict(void) { load_bdict(); return (uint64_t)(uintptr_t)g_bdict; }
 uint64_t hw_br_dict_end(void) { load_bdict(); return (uint64_t)(uintptr_t)g_bdict + g_bdict_n; }
 uint64_t hw_br_trans(void) { load_btrans(); return (uint64_t)(uintptr_t)g_btrans; }
 uint64_t hw_br_trans_end(void) { load_btrans(); return (uint64_t)(uintptr_t)g_btrans + g_btrans_n; }
+
+/* the web prelude: the same file the kernel incbins, read once like the fonts */
+uint64_t hw_web_prelude(void) { load_prelude(); return (uint64_t)(uintptr_t)g_prelude; }
+uint64_t hw_web_prelude_end(void) { load_prelude(); return (uint64_t)(uintptr_t)g_prelude + g_prelude_n; }
 
 /* ---- the clock, the heap and the rest ---- */
 
@@ -85,15 +99,36 @@ uint64_t hw_rdrand_out(void) { return 0; }
 uint64_t hw_vector(uint32_t n) { (void)n; return 0; }
 void hw_idt_load(uint64_t t) { (void)t; }
 
-void hw_outb(uint16_t p, uint8_t v) { (void)p; (void)v; no_device(); }
-uint8_t hw_inb(uint16_t p) { (void)p; no_device(); return 0; }
+/* COM1 stands to the host's own output: the page's console lines ride it, and
+ * the line status always reads ready. Every other device access aborts. */
+
+#define COM1 0x3F8
+#define COM1_LSR 0x3FD
+
+void hw_outb(uint16_t p, uint8_t v) { if (p == COM1) { fputc(v, stdout); return; } if (p == 0x3D4 || p == 0x3D5) return; no_device(); }
+uint8_t hw_inb(uint16_t p) { if (p == COM1_LSR) return 0x20; no_device(); return 0; }
 void hw_outw(uint16_t p, uint16_t v) { (void)p; (void)v; no_device(); }
 uint16_t hw_inw(uint16_t p) { (void)p; no_device(); return 0; }
 void hw_outl(uint16_t p, uint32_t v) { (void)p; (void)v; no_device(); }
 uint32_t hw_inl(uint16_t p) { (void)p; no_device(); return 0; }
 void hw_outsl(uint16_t p, const unsigned char *from, uint64_t dwords) { (void)p; (void)from; (void)dwords; no_device(); }
 void hw_insl(uint16_t p, unsigned char *to, uint64_t dwords) { (void)p; (void)to; (void)dwords; no_device(); }
-uint32_t hw_load(uint64_t at) { (void)at; no_device(); return 0; }
+uint32_t hw_load(uint64_t at) {
+  /* the prelude stands readable as memory; every other address is a device.
+   * The prelude's byte tail reads a word that stands past the blob's last
+   * byte: the read gives only the bytes the blob holds */
+  if (g_prelude && at >= (uint64_t)(uintptr_t)g_prelude && at < (uint64_t)(uintptr_t)g_prelude + g_prelude_n) {
+    uint32_t w = 0;
+    unsigned long left = (unsigned long)((uint64_t)(uintptr_t)g_prelude + g_prelude_n - at);
+    if (left > 4) left = 4;
+    const unsigned char *src = (const unsigned char *)(uintptr_t)at;
+    unsigned char *dst = (unsigned char *)&w;
+    for (unsigned long i = 0; i < left; i++) dst[i] = src[i];
+    return w;
+  }
+  no_device();
+  return 0;
+}
 void hw_store(uint64_t at, uint32_t v) { (void)at; (void)v; no_device(); }
 void hw_copy(uint64_t to, const uint32_t *from) { (void)to; (void)from; no_device(); }
 

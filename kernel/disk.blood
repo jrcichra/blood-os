@@ -131,6 +131,23 @@ pub fn detect() -> u64 needs { bloodos.hw.Hw } {
     sectors
 }
 
+/// True when a storage controller sits on the bus while the legacy ports stay
+/// mute: the disk, if any, lives on a bus this build does not drive (a q35
+/// machine hangs the IDE drive off the SATA controller, whose legacy ports are
+/// not decoded). The boot line and sync then say so instead of "no disk".
+pub fn bus_present() -> bool needs { bloodos.hw.Hw } {
+    for slot in 0..32u64 {
+        for func in 0..2u64 {
+            if bloodos.hw.pci_read_fn(slot, func, 0) == 0xFFFF_FFFF { continue }
+            // class 1 is storage; its subclass 1 is IDE, whose ports this build
+            // does read: there, no answer means no disk
+            let kind = bloodos.hw.pci_read_fn(slot, func, 0x08) >> 16
+            if kind >> 8 == 0x01 && kind & 0xFF != 0x01 { return true }
+        }
+    }
+    false
+}
+
 /// Waits for the device to be idle before a command is issued.
 priv fn wait_bsy(start: u64) -> bool needs { bloodos.hw.Hw } {
     loop {
@@ -430,7 +447,35 @@ pub fn flush() -> bool needs { bloodos.hw.Hw } {
     true
 }
 
-/// True when every sector of both slots is zero, i.e. the disk is blank. Reads
+/// Sectors past the two slots where other systems keep what makes a disk
+/// theirs: ZFS (32), btrfs (128 and 131072), swap (8 and 4086), filesystems of
+/// partitions at the usual starts (2048 and on), and the ends, where the backup
+/// of the partition table, RAID and the last ZFS labels stand.
+priv fn far_sectors(limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for v in [0u64, 1u64, 2u64, 8u64, 32u64, 63u64, 65u64, 128u64, 256u64, 512u64, 1024u64, 2048u64, 2050u64, 2176u64, 4086u64, 4096u64, 8192u64, 16384u64, 32768u64, 65536u64, 131072u64] {
+        if v < limit { out.push(v) }
+    }
+    for back in [1u64, 2u64, 3u64, 8u64, 16u64, 24u64, 33u64, 34u64, 128u64, 480u64, 512u64, 992u64, 1024u64] {
+        if limit >= back { out.push(limit - back) }
+    }
+    out
+}
+
+/// True when all the far sectors read as zeros. One byte that is not zero, or a
+/// sector that cannot be read, and the disk is somebody's: which system wrote it
+/// does not matter.
+priv fn far_blank(limit: u64) -> bool needs { bloodos.hw.Hw } {
+    for lba in far_sectors(limit) {
+        let buf: Vec<u8> = Vec.with_capacity(512)
+        if !read_run(lba, 1, limit, mut buf) { return false }
+        for b in buf { if b != 0 { return false } }
+    }
+    true
+}
+
+/// True when every sector of both slots is zero and the far places other
+/// systems write to are zero too, i.e. the disk is blank. Reads
 /// in runs of MAX_RUN sectors, so a big geometry costs a handful of commands,
 /// and stops at the first non-zero byte, so a foreign disk is rejected at once.
 priv fn is_blank(st: State) -> bool needs { bloodos.hw.Hw } {
@@ -447,6 +492,7 @@ priv fn is_blank(st: State) -> bool needs { bloodos.hw.Hw } {
         for i in 0..have { if buf[i] != 0 { return false } }
         lba += n
     }
+    if !far_blank(limit) { return false }
     true
 }
 
@@ -561,8 +607,9 @@ pub fn save(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
 /// header so an old slot can never win a pick again. Bypasses the Empty or
 /// Foreign verdict on purpose.
 pub fn format(mut st: State, f: bloodos.fs.Fs) -> bool needs { bloodos.hw.Hw } {
-    // A foreign disk stays untouched unless the top MiB, where every header
-    // lives, is entirely zero.
+    // The reader typed YES. Still, a disk with anything in its top MiB, where
+    // every partition table and header lives, stays untouched. (A disk is taken
+    // without a question only when `is_blank`, which looks much further.)
     if st.status == .Foreign && !blank_top(st) { return false }
     st.slot_sectors = geometry(st.sectors)
     if st.slot_sectors == 0 { return false }

@@ -130,8 +130,6 @@ uint64_t hw_heap_total(void) { return heap_total; }
 uint64_t hw_heap_peak(void) { return heap_peak; }
 uint64_t hw_heap_live(void) { return heap_live; }
 
-// how many pieces the free list is in, and the cycles 1000 small alloc+free
-// pairs take: a first-fit list of thousands of pieces makes every malloc walk
 uint64_t hw_free_blocks(void) {
   uint64_t n = 0;
   for (block *b = freelist; b; b = b->next) n++;
@@ -274,7 +272,7 @@ int pthread_atfork(void (*a)(void), void (*b)(void), void (*c)(void)) { (void)a;
 int pthread_key_create(unsigned *k, void (*d)(void *)) { static unsigned next; (void)d; *k = next++; return 0; }
 int pthread_setspecific(unsigned k, const void *v) { (void)k; (void)v; return 0; }
 int clock_gettime(int id, long ts[2]) {
-  (void)id; uint64_t t = hw_ticks(); ts[0] = t / 100; ts[1] = t % 100 * 10000000; return 0;
+  (void)id; uint64_t t = hw_ticks(); ts[0] = t / 1000; ts[1] = t % 1000 * 1000000; return 0;   // a tick is a millisecond
 }
 
 // ---- libm bits the engine reaches for --------------------------------------

@@ -23,6 +23,10 @@ pub const MAX_SOCKETS: u64 = 16       // sockets open at once, per program
 pub const MAX_BUFFER: u64 = 262144    // 256 KiB of buffers, per socket
 // and every socket a program opened is closed when the program ends.
 
+/// What one `.Sys` read carries: the kernel's queue gives what fits, and the
+/// next turn asks for the rest.
+pub const RECV_CAP: u64 = 16384
+
 /// The proposal for kernel/abi.blood (numbers may move; iso keeps that file).
 /// One trap-free door, six registers wide: pointers are host addresses, and
 /// every result is an i64 — a value or a negative error, never a trap.
@@ -67,6 +71,14 @@ pub struct Sock {
     started: bool = false
     /// Frames the card refused last time, oldest first (`.Direct` only).
     stalled: Vec<Vec<u8>> = Vec.new()
+    /// The name the DNS is asked about now (`.Sys` only): the kernel stands
+    /// the resolve by the name, so every ask of the same name goes to it.
+    sys_name: str = ""
+    /// The bytes the kernel's queue would not take (`.Sys` only): they stand
+    /// here and go out before the next turn's bytes, in order.
+    tail: Vec<u8> = Vec.new()
+    /// The socket the tail stands on.
+    tail_id: u64 = 0
     nic: bloodos.nic.Nic
     net: bloodos.net.Net
 }
@@ -90,10 +102,10 @@ pub fn Sock.sys() -> Sock { Sock { mode: .Sys, nic: no_card(), net: bloodos.net.
 
 /// Opens the card if the machine has one and rebuilds the stack around its
 /// address; false when there is no usable card. The seed drives random ids.
-/// `.Sys`: prepared — the kernel hands a program its network before it
-/// starts, and with no transport there is nothing to answer with yet.
+/// `.Sys`: the kernel gave the program its network before it started; the
+/// door stands open once the kernel answers that the machine has an address.
 pub fn Sock.open(mut s: Sock, seed: u64) -> bool needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return false }
+    if s.mode is .Sys { return bloodos.hw.Hw.net_has_address() != 0 }
     let card = bloodos.nic.open()
     let mac: [u8; 6] = [0, 0, 0, 0, 0, 0]
     let usable = false
@@ -109,10 +121,10 @@ pub fn Sock.open(mut s: Sock, seed: u64) -> bool needs { bloodos.hw.Hw } {
     true
 }
 
-/// True once the door has an address. `.Sys`: prepared — false until the
-/// transport answers `net_state`.
-pub fn Sock.ready(s: Sock) -> bool {
-    if s.mode is .Sys { return false }
+/// True once the door has an address. `.Sys`: the kernel's answer to the
+/// `net_has_address` door — the program shares the kernel's stack.
+pub fn Sock.ready(s: Sock) -> bool needs { bloodos.hw.Hw } {
+    if s.mode is .Sys { return bloodos.hw.Hw.net_has_address() > 0 }
     s.net.ready()
 }
 
@@ -152,7 +164,14 @@ pub fn Sock.dns(s: Sock) -> u32 { s.net.dns }
 /// `Online.pump` always did. `.Sys`: prepared — the kernel moves the frames;
 /// a program's data arrives through `net_recv`.
 pub fn Sock.poll(mut s: Sock, now: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if s.mode is .Sys { return }
+    if s.mode is .Sys {
+        // the tail that stands walks before anything else of the turn
+        if s.tail.len() > 0 {
+            let empty: Vec<u8> = Vec.new()
+            write_out(mut s, s.tail_id, empty.view_of())
+        }
+        return
+    }
     // frames the card refused last time go out first
     if s.stalled.len() > 0 {
         let waiting = s.stalled.clone()
@@ -204,56 +223,139 @@ pub fn Sock.dhcp(mut s: Sock, now: u64) {
 }
 
 /// Asks the DNS about `name`; the answer comes from `lookup_result`.
-/// `.Sys`: prepared — `net_lookup(name_ptr, name_len, wait_ms)`.
-pub fn Sock.lookup(mut s: Sock, name: str, now: u64) {
-    if s.mode is .Sys { return }
+/// `.Sys`: `net_lookup(name_ptr, name_len, wait_ms)`; the kernel stands the
+/// resolve by the name, so the name stands here and every ask of it goes to
+/// the same resolve.
+pub fn Sock.lookup(mut s: Sock, name: str, now: u64) needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        s.sys_name = name.clone()
+        let nb = std.bytes.of_str(name)
+        let _ = bloodos.hw.Hw.net_lookup(nb.view_of(), 0)
+        return
+    }
     s.net.lookup(name, now)
 }
 
-/// The DNS answer, once there is one. `.Sys`: prepared.
-pub fn Sock.lookup_result(s: Sock) -> Option<Result<u32, str>> {
-    if s.mode is .Sys { return .None }
+/// The DNS answer, once there is one. `.Sys`: the kernel is asked again for
+/// the name stood here: EWOULDBLOCK is "still on its way", an address is the
+/// answer, and any other number is a refusal of its own.
+pub fn Sock.lookup_result(s: Sock) -> Option<Result<u32, str>> needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        if s.sys_name.len() == 0 { return .None }
+        let nb = std.bytes.of_str(s.sys_name)
+        let r = bloodos.hw.Hw.net_lookup(nb.view_of(), 0)
+        if r == -9 { return .None }
+        if r < 0 { return .Some(.Err("the name is not answered")) }
+        return .Some(.Ok(r.to_u32()))
+    }
     s.net.lookup_result()
 }
 
-/// Starts a connection; 0 is "no socket". `.Sys`: prepared —
-/// `net_connect(ip, port, wait_ms)`, with the kernel checking the 16-socket
-/// and 256 KiB limits before it answers.
-pub fn Sock.connect(mut s: Sock, ip: u32, port: u16, now: u64) -> u64 {
-    if s.mode is .Sys { return 0 }
+/// Starts a connection; 0 is "no socket". `.Sys`: `net_connect(ip, port,
+/// wait_ms)`; the kernel answers the socket's id at once while the handshake
+/// is on its way, and a negative answer is no socket.
+pub fn Sock.connect(mut s: Sock, ip: u32, port: u16, now: u64) -> u64 needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        let _ = now
+        let r = bloodos.hw.Hw.net_connect(ip, port, 0)
+        if r > 0 { return r.to_u64() }
+        return 0
+    }
     s.net.connect(ip, port, now)
 }
 
-/// Queues data on a socket. `.Sys`: prepared — `net_send(id, buf, len)`.
-pub fn Sock.send(mut s: Sock, id: u64, data: [u8], now: u64) {
-    if s.mode is .Sys { return }
+/// How much of a write the queue takes and what stands over: the bytes go out
+/// in order, the rest stands and walks after them.
+pub fn send_split(queued: u64, pending: [u8], data: [u8]) -> (u64, Vec<u8>) {
+    let out: Vec<u8> = Vec.new()
+    for b in pending { out.push(b) }
+    for b in data { out.push(b) }
+    let n_all = out.len()
+    let take = std.num.min(queued, n_all)
+    return (take, out.slice(take, n_all))
+}
+
+/// Queues data on a socket. `.Sys`: `net_send(id, buf, len)`; the kernel's
+/// queue takes what fits and the rest stands in the door, in order, for the
+/// next turn to walk.
+pub fn Sock.send(mut s: Sock, id: u64, data: [u8], now: u64) needs { bloodos.hw.Hw, std.Unsafe } {
+    if s.mode is .Sys {
+        write_out(mut s, id, data)
+        return
+    }
     s.net.send(id, data, now)
 }
 
-/// The data that arrived on a socket, oldest first. `.Sys`: prepared —
-/// `net_recv(id, buf, max)`, whose -1 is this empty answer.
-pub fn Sock.recv(mut s: Sock, id: u64) -> Vec<u8> {
-    if s.mode is .Sys { return Vec.new() }
+/// How many bytes of the write the door still holds.
+pub fn Sock.tail_len(s: Sock) -> u64 { s.tail.len() }
+
+/// The write goes out after the tail that stands, in order; what the queue
+/// will not take stands as the tail.
+priv fn write_out(mut s: Sock, id: u64, data: [u8]) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let out: Vec<u8> = Vec.new()
+    for b in s.tail { out.push(b) }
+    for b in data { out.push(b) }
+    if out.len() == 0 { return }
+    s.tail_id = id
+    let n_all = out.len()
+    let at: u64 = 0
+    while at < n_all {
+        let n = bloodos.hw.Hw.net_send(id, out.slice(at, n_all))
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    s.tail = if at < n_all { out.slice(at, n_all) } else { Vec.new() }
+}
+
+/// The data that arrived on a socket, oldest first. `.Sys`: `net_recv(id,
+/// buf, max)`, whose EWOULDBLOCK and empty answers stand as no bytes here.
+pub fn Sock.recv(mut s: Sock, id: u64) -> Vec<u8> needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        let buf: Vec<u8> = Vec.new()
+        let k = 0u64
+        while k < RECV_CAP { buf.push(0); k += 1 }
+        let n = bloodos.hw.Hw.net_recv(id, buf.view_of())
+        if n <= 0 { return Vec.new() }
+        return buf.slice(0, n.to_u64())
+    }
     s.net.recv(id)
 }
 
-/// Where a socket stands. `.Sys`: prepared — `net_state(id)`.
-pub fn Sock.state(s: Sock, id: u64) -> bloodos.net.TcpState {
-    if s.mode is .Sys { return bloodos.net.TcpState.Closed }
+/// Where a socket stands. `.Sys`: `net_state(id)` over the kernel's five
+/// numbers; an id that names no live slot stands as closed.
+pub fn Sock.state(s: Sock, id: u64) -> bloodos.net.TcpState needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        return match bloodos.hw.Hw.net_state(id) {
+            0 => bloodos.net.TcpState.Connecting,
+            1 => bloodos.net.TcpState.Open,
+            2 => bloodos.net.TcpState.PeerClosed,
+            4 => bloodos.net.TcpState.Failed,
+            _ => bloodos.net.TcpState.Closed,
+        }
+    }
     s.net.state(id)
 }
 
-/// Closes a socket; the stack says goodbye. `.Sys`: prepared —
-/// `net_close(id)`; the kernel also closes everything at program end.
-pub fn Sock.close(mut s: Sock, id: u64, now: u64) {
-    if s.mode is .Sys { return }
+/// Closes a socket; the stack says goodbye. `.Sys`: `net_close(id)`; the
+/// kernel also closes everything at program end.
+pub fn Sock.close(mut s: Sock, id: u64, now: u64) needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        if id == s.tail_id { s.tail = Vec.new() }
+        let _ = bloodos.hw.Hw.net_close(id)
+        return
+    }
     s.net.close(id, now)
 }
 
-/// Drops a socket from the book-keeping without a goodbye. `.Sys`:
-/// book-keeping is the program's own; the kernel needs no message.
-pub fn Sock.forget(mut s: Sock, id: u64) {
-    if s.mode is .Sys { return }
+/// Drops a socket from the book-keeping without a goodbye. `.Sys`: the
+/// program is done with the slot, so the kernel's own close stands here and
+/// the bytes go back to the accounts; the kernel needs no message of its own.
+pub fn Sock.forget(mut s: Sock, id: u64) needs { bloodos.hw.Hw } {
+    if s.mode is .Sys {
+        if id == s.tail_id { s.tail = Vec.new() }
+        if id != 0 { let _ = bloodos.hw.Hw.net_close(id) }
+        return
+    }
     s.net.forget(id)
 }
 
@@ -273,48 +375,41 @@ pub fn Sock.pong(s: Sock) -> Option<u64> {
 
 // ---- the clock and the random, through the same door ------------------------
 
-/// The clock in milliseconds, from the timer tick. `.Sys`: prepared —
-/// `time(clock_ptr)`, which the plan already carries.
+/// The clock in milliseconds, from the timer tick. `.Sys`: the same door —
+/// the program's Hw answers the ticks over the call.
 pub fn Sock.now_ms(s: Sock) -> u64 needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return 0 }
     bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
 }
 
-/// The raw time stamp, for measuring. `.Sys`: prepared — `time`.
+/// The raw time stamp, for measuring. `.Sys`: the same door.
 pub fn Sock.tsc(s: Sock) -> u64 needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return 0 }
     bloodos.hw.Hw.tsc()
 }
 
-/// Waits for the next timer tick. `.Sys`: prepared — `yield()`.
+/// Waits for the next timer tick. `.Sys`: the same door.
 pub fn Sock.wait(s: Sock) -> () needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return }
     bloodos.hw.Hw.wait()
 }
 
-/// Sleeps for `ms` milliseconds. `.Sys`: prepared — `yield` in a loop.
+/// Sleeps for `ms` milliseconds. `.Sys`: the same door.
 pub fn Sock.sleep(s: Sock, ms: u64) -> () needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return }
     bloodos.hw.sleep(ms)
 }
 
 /// The wall clock in unix seconds; negative before the clock is set.
-/// `.Sys`: prepared — `time(clock_ptr)`.
+/// `.Sys`: the kernel's wall clock over SYS_CLOCK (51).
 pub fn Sock.now_unix(s: Sock) -> i64 needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return 0 }
+    if s.mode is .Sys { return bloodos.hw.Hw.wall_unix() }
     bloodos.hw.now_unix()
 }
 
-/// True when the CPU produces random words. `.Sys`: prepared — the kernel
-/// answers `random(buf, len)` or refuses it.
+/// True when the CPU produces random words. `.Sys`: the same door — the
+/// program's Hw reads the CPU over its own cpuid.
 pub fn Sock.has_rdrand(s: Sock) -> bool needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return false }
     bloodos.hw.has_rdrand()
 }
 
-/// Random words, or `.None` when the CPU has no RDRAND.
-/// `.Sys`: prepared — `random(buf_ptr, len)`.
+/// Random words, or `.None` when the CPU has no RDRAND. `.Sys`: the same door.
 pub fn Sock.random32(s: Sock) -> Option<[u8; 32]> needs { bloodos.hw.Hw } {
-    if s.mode is .Sys { return .None }
     bloodos.hw.random32()
 }

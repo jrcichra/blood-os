@@ -1,0 +1,141 @@
+// The desk's value fuzz for test/deskfuzz.py: one window on the living desk
+// while it draws, and the doors behind it asked with values of every odd
+// shape -- door 56's title cut mid-glyph, 256 bytes of wide glyphs, nothing
+// but control characters, a title of 257 the door must refuse; a present
+// with rects of every shape; timers 0, 1 and 2^63; the clipboard fed bytes
+// that are not text at all. A refusal is an errno -- a number over 2^63 --
+// never a halt, and the desk keeps drawing behind the window.
+namespace deskfuzz
+
+extern service D {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_raw";
+    fn u_bufaddr() -> u64 = "u_bufaddr";
+    fn u_fill(b: u64, n: u64) -> u64 = "u_fill";
+    fn u_putb(b: u64, off: u64) -> u64 = "u_putb";
+}
+
+const WIN_OPEN: u64 = 32
+const WIN_PRESENT: u64 = 34
+const WIN_TIMER: u64 = 37
+const CLIP_PUT: u64 = 39
+const SET_TITLE: u64 = 56
+
+/// A wide glyph, three bytes, over the buffer from `from` for `n` bytes.
+priv fn glyphs(n: u64, from: u64) -> () needs { D } {
+    let off: u64 = from
+    let left: u64 = n
+    while off + 3 <= 256 && left > 0 {
+        D.u_putb(0xE4, off)
+        D.u_putb(0xB8, off + 1)
+        D.u_putb(0x80, off + 2)
+        off += 3
+        left -= 1
+    }
+    if off < 256 { let _ = D.u_putb(0xE4, off) }
+}
+
+const BAD: u64 = 0x8000_0000_0000_0000
+
+priv fn putnum(mut b: std.bytes.Bytes, x: u64) -> () {
+    if x == 0 { b.push_byte(48); return }
+    let ds: Vec<u64> = Vec.new()
+    let v: u64 = x
+    while v > 0 {
+        ds.push(v % 10)
+        v /= 10
+    }
+    let i: u64 = ds.len()
+    while i > 0 {
+        i -= 1
+        b.push_byte(48 + ds[i].to_u8())
+    }
+}
+
+/// The marker a door's answer stands: the tag and the number, or "ok".
+priv fn rep(tag: str, r: u64) needs { D } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    if r < BAD { b.push_str(" ok") } else { putnum(mut b, r) }
+    b.push_byte(10)
+    let s = b.to_str() ?? ""
+    let _ = D.u_puts(s, s.len())
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { D } {
+    let buf: u64 = D.u_bufaddr()
+    // One window on the desk to draw behind, named dfuzz
+    D.u_putb(100, 0)
+    D.u_putb(102, 1)
+    D.u_putb(117, 2)
+    D.u_putb(122, 3)
+    D.u_putb(122, 4)
+    let wid: u64 = D.u_raw(WIN_OPEN, buf, 5, 320, 240, 0, 0)
+    D.u_puts("DF open\n", 8)
+    let r: u64 = 0
+    while r < 3 {
+        // The titles: a glyph cut after two bytes, 256 bytes of wide glyphs,
+        // nothing but control characters, and 257 bytes the door must refuse
+        D.u_putb(0xE6, 0)
+        D.u_putb(0x97, 1)
+        let t0: u64 = D.u_raw(SET_TITLE, buf, 2, 0, 0, 0, 0)
+        rep("DF t0", t0)
+        glyphs(85, 0)
+        D.u_putb(0xE4, 255)
+        let t1: u64 = D.u_raw(SET_TITLE, buf, 256, 0, 0, 0, 0)
+        rep("DF t1", t1)
+        let k: u64 = 1
+        while k < 17 {
+            D.u_putb(k, k - 1)
+            k += 1
+        }
+        let t2: u64 = D.u_raw(SET_TITLE, buf, 16, 0, 0, 0, 0)
+        rep("DF t2", t2)
+        D.u_fill(120, 257)
+        let t3: u64 = D.u_raw(SET_TITLE, buf, 257, 0, 0, 0, 0)
+        rep("DF t3", t3)
+        // The presents: rects of every shape, and one plain at the end
+        let xs: Vec<u64> = Vec.new()
+        xs.push(0)
+        xs.push(0xFFFF_FFFF_FFFF_FFFF)
+        xs.push(0x7FFF_FFFF_FFFF_FFFF)
+        let p: u64 = 0
+        while p < xs.len() {
+            let x = xs[p]
+            let _q = D.u_raw(WIN_PRESENT, wid, 0, 0, x, 32, 0)
+            let _q2 = D.u_raw(WIN_PRESENT, wid, 0, 0, 0, x, 0)
+            let _q3 = D.u_raw(WIN_PRESENT, wid, 0, 0, 0, 0, 0)
+            p += 1
+        }
+        let _q4 = D.u_raw(WIN_PRESENT, wid, 0, 0, 64, 32, 0)
+        rep("DF p", _q4)
+        // The timers: nothing, one, and the top of the signed range
+        let _m0 = D.u_raw(WIN_TIMER, 0, 0, 0, 0, 0, 0)
+        let _m1 = D.u_raw(WIN_TIMER, 1, 0, 0, 0, 0, 0)
+        let _m2 = D.u_raw(WIN_TIMER, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0)
+        rep("DF m", _m2)
+        // The clipboard: NULs and 0xFF, control characters, and a length past
+        // the clamp
+        D.u_putb(0, 0)
+        D.u_putb(0xFF, 1)
+        D.u_putb(0, 2)
+        D.u_putb(0xFF, 3)
+        let _c0 = D.u_raw(CLIP_PUT, buf, 4, 0, 0, 0, 0)
+        D.u_fill(0x41, 4096)
+        let _c1 = D.u_raw(CLIP_PUT, buf, 5000, 0, 0, 0, 0)
+        let k2: u64 = 1
+        while k2 < 32 {
+            D.u_putb(k2, k2 - 1)
+            k2 += 1
+        }
+        let _c2 = D.u_raw(CLIP_PUT, buf, 31, 0, 0, 0, 0)
+        rep("DF c", _c2)
+        D.u_sleep(300)
+        r += 1
+    }
+    D.u_puts("DF done\n", 8)
+    D.u_sleep(200)
+    0
+}

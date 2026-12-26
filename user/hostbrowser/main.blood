@@ -4,7 +4,7 @@
 /// network, the host's files for the disk, a font read from vendor/, and the
 /// window written out as a PNG instead of shown.
 ///
-///     blood build userbrowser.main --emit exe -o build/browser   (at the root)
+///     blood build hostbrowser.main --emit exe -o build/browser   (at the root)
 ///     ./build/browser file:///test/splitpages/p01.html out.png
 ///     ./build/browser http://127.0.0.1:8931/p01.html out.png
 ///
@@ -14,7 +14,7 @@
 /// first load, and the page side is fetched again after them, as the
 /// desktop would. `--debug` among the arguments prints what the window did:
 /// every fetch with its status, every picture, the layout and the queue.
-namespace userbrowser
+namespace hostbrowser
 
 /// The stand-in's one door of its own: a GET over the host's sockets. The
 /// body goes to buf, the header block to hdr, NUL-terminated; the result is
@@ -111,12 +111,16 @@ priv fn fetch_round(mut b: bloodos.browser.Browser, r: bloodos.gfx.Rect, mut fs:
 /// directories on the way are made, and the host's file stands at the path
 /// the browser resolves to.
 priv fn fill_fs(mut fs: bloodos.fs.Fs, url: str) -> () needs { std.sys.Fs } {
-    let path = url[8..url.len()].clone()
+    let path = url[7..url.len()].clone()
     for stop in ["?", "#"] {
         let at: u64 = try { path.find(stop)? } catch { _ => path.len() }
         if at < path.len() { path = path[0..at].clone() }
     }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    // The address spells an absolute path; the yardsticks also spell repo
+    // paths (file:///build/...) that stand from the working directory. The
+    // working directory's stands first, the absolute path next.
+    let rel = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let text = try { std.sys.Fs.read_text(rel)? } catch { _ => try { std.sys.Fs.read_text(path)? } catch { _ => "" } }
     let resolved = bloodos.fs.resolve("/", path)
     let segs: Vec<str> = Vec.new()
     for seg in resolved.split("/") { if seg.len() > 0 { segs.push(seg.clone()) } }
@@ -136,15 +140,18 @@ priv fn fill_fs(mut fs: bloodos.fs.Fs, url: str) -> () needs { std.sys.Fs } {
 priv fn fetch(url: str, mut fs: bloodos.fs.Fs) -> bloodos.online.Answer needs { std.sys.Fs, HostDoor } fails { std.sys.IoError } {
     if url.starts_with("file:///") {
         fill_fs(mut fs, url)
-        let path = url[8..url.len()].clone()
+        let path = url[7..url.len()].clone()
         // a query or a fragment is not part of a file's name
         for stop in ["?", "#"] {
             let at: u64 = try { path.find(stop)? } catch { _ => path.len() }
             if at < path.len() { path = path[0..at].clone() }
         }
-        // the bytes, not the text: a picture is not valid UTF-8
+        // the bytes, not the text: a picture is not valid UTF-8. The address
+        // spells an absolute path; the yardsticks also spell repo paths from
+        // the working directory. The working directory's stands first.
         let found = false
-        let body = try { let b = std.sys.Fs.read(path)?; found = true; b } catch { _ => Vec.new() }
+        let rel = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+        let body = try { let b = std.sys.Fs.read(rel)?; found = true; b } catch { _ => try { let b = std.sys.Fs.read(path)?; found = true; b } catch { _ => Vec.new() } }
         if !found {
             return bloodos.online.Answer {
                 ok: false,
@@ -327,7 +334,7 @@ priv fn num_of(s: str) -> i64 {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, HostDoor, std.Unsafe } {
+    provide { std.sys.Host, HostDoor, std.Unsafe, bloodos.hw.Hw } {
         let args = std.os.args()
         if args.len() < 2 {
             let _ = try { std.sys.Stdio.write_out("usage: browser URL OUT.png [EVENTS]\n")? } catch { _ => () }
@@ -360,6 +367,11 @@ pub fn main() -> u8 {
         let b = bloodos.browser.Browser.new()
         b.fonts = bloodos.html.Fonts { sans: .Some(sans), mono: .Some(mono) }
         bloodos.browser.set_room(mut b, 32 * 1024 * 1024)
+        // The page's scripts stand on, as the desktop's turns run them: the
+        // ring-3 program runs the same pages with the same wiring, and the
+        // pictures must stand the same on both.
+        b.prelude = bloodos.web.prelude_source()
+        b.scripts_on = true
         // a file:// page is read from the host's disk into the store the
         // browser reads from, at the path it resolves to
         if url.starts_with("file:///") { fill_fs(mut fs, url) }
@@ -387,6 +399,23 @@ pub fn main() -> u8 {
             }
         }
 
+        // The turn loop before the draw, as kernel/browser_app.blood does it
+        // and the ring-3 program runs: the same limits stand the page, and
+        // the change the scripts make stands laid out and drawn in this frame.
+        let t0 = bloodos.hw.Hw.tsc()
+        bloodos.hw.sleep(2)
+        let d = bloodos.hw.Hw.tsc() - t0
+        let rate = if d > 1 { d / 2 } else { 1 }
+        let tms = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+        let scr = bloodos.screen.Screen { serial: true, cells: false }
+        let guard = 0u64
+        while true {
+            let r = bloodos.browser.step_web(mut b, mut scr, tms, rate)
+            guard += 1
+            if guard > 100000 { break }
+            let idle = match r { .Running => false, _ => !b.running && b.qi >= b.queue.len() && b.ready_fired && b.load_fired }
+            if idle { break }
+        }
         if debug {
             let m = std.bytes.Bytes.new()
             m.push_str("LAYOUT title=${b.page.title} items=${b.page.items.len()} fonts_on=${b.fonts.on()} todo=${b.todo.len()} pics=${b.page.images.len()} decoded=${b.decoded} queue=${b.pics.len()}\n")

@@ -560,6 +560,14 @@ pub fn status_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
 }
 
 /// The page area between toolbar and status line.
+/// The place under a point of the window, in the page's own coordinates:
+/// one function for every reader of a point (the click, the hover, the
+/// drawing of a link under the cursor), so the rects and the page agree.
+pub fn page_point(r: bloodos.gfx.Rect, x: i64, y: i64, scroll: i64) -> (i64, i64) {
+    let p = page_rect(r)
+    (x - (p.x + PAGE_PAD), y - p.y + scroll)
+}
+
 pub fn page_rect(r: bloodos.gfx.Rect) -> bloodos.gfx.Rect {
     let b = body_rect(r)
     let h = if b.h > TOOLBAR_H + STATUS_H { b.h - TOOLBAR_H - STATUS_H } else { 0 }
@@ -1285,6 +1293,9 @@ pub fn is_editing(b: Browser) -> bool { b.editing }
 
 /// The address of the page on its way in; "" when nothing is loading.
 pub fn want_url(b: Browser) -> str { b.want.clone() }
+
+/// The page's own title, for the window's name to follow.
+pub fn page_title(b: Browser) -> str { b.page.title.clone() }
 
 /// The host the request in hand comes from, for a SameSite judgment.
 pub fn want_from_of(b: Browser) -> str { b.want_from.clone() }
@@ -3014,7 +3025,11 @@ pub fn step_pics(mut b: Browser, budget: u64) -> bool {
     // freezes the desktop and a small picture does not wait behind a queue.
     let t0 = std.perf.now_ns()
     let moved = false
-    while std.perf.now_ns() - t0 < budget && (b.pcq.len() > 0 || b.pstarted) {
+    // The first bite is always taken: on a coarse clock the budget can be over
+    // before anything began, and the queue would then stand for ever.
+    let first = true
+    while (first || std.perf.now_ns() - t0 < budget) && (b.pcq.len() > 0 || b.pstarted) {
+        first = false
         if !b.pstarted && b.psrc.len() == 0 && b.pcq.len() > 0 {
             let it: (str, str, str, Vec<u8>) = b.pcq[0].clone()
             let src: str = it.0
@@ -3797,25 +3812,24 @@ pub fn click(mut b: Browser, r: bloodos.gfx.Rect, x: i64, y: i64, fs: bloodos.fs
         .Address => { b.editing = true; b.address = b.url.clone(); b.sel = true; b.caret = 0 }
         .Page => {
             b.editing = false
-            let p = page_rect(r)
-            let lx = x - (p.x + PAGE_PAD)
-            let ly = y - p.y + b.scroll
+            let (lx, ly) = page_point(r, x, y, b.scroll)
             // The mouse events on their way, and the default action after
             // them, only when nobody refused it.
-            let tgt = bloodos.html.Page.node_at(b.page, lx, y - p.y, b.scroll)
+            let (hx, hy) = (lx, ly - b.scroll)
+            let tgt = bloodos.html.Page.node_at(b.page, lx, hy, b.scroll)
             if tgt != b.hover {
                 let old = b.hover
                 b.hover = tgt
-                if old > 0 { fire(mut b, "mouseout", old, lx, y - p.y, "", "", 0) }
-                if tgt > 0 { fire(mut b, "mouseover", tgt, lx, y - p.y, "", "", 0) }
+                if old > 0 { fire(mut b, "mouseout", old, hx, hy, "", "", 0) }
+                if tgt > 0 { fire(mut b, "mouseover", tgt, hx, hy, "", "", 0) }
             }
-            fire(mut b, "mousedown", tgt, lx, y - p.y, "", "", 0)
-            fire(mut b, "mouseup", tgt, lx, y - p.y, "", "", 0)
+            fire(mut b, "mousedown", tgt, hx, hy, "", "", 0)
+            fire(mut b, "mouseup", tgt, lx, hy, "", "", 0)
             let clicks = if tgt == b.last_tgt { b.clicks + 1 } else { 1 }
             b.last_tgt = tgt
             b.clicks = clicks
-            let ok = fire(mut b, "click", tgt, lx, y - p.y, "", "", 0)
-            if clicks == 2 { fire(mut b, "dblclick", tgt, lx, y - p.y, "", "", 0) }
+            let ok = fire(mut b, "click", tgt, hx, hy, "", "", 0)
+            if clicks == 2 { fire(mut b, "dblclick", tgt, hx, hy, "", "", 0) }
             if !ok { return }
             // A field of the page takes the cursor, a check box is ticked and a
             // button sends the form.

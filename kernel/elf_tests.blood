@@ -45,7 +45,7 @@ priv fn phdr(mut b: Vec<u8>, ty: u64, flags: u64, off: u64, vaddr: u64, filesz: 
 test "elf: a whole file loads, text and data in the order the layout wants" {
     let b = good_elf()
     let l: Option<bloodos.elf.Load> = .None
-    try { l = .Some(bloodos.elf.load(b)?) } catch { _ => {} }
+    try { l = .Some(provide { std.Unsafe } { bloodos.elf.load(b)? }) } catch { _ => {} }
     if l is .Some(x) {
         assert x.text.len() == 0x1000 && x.data.len() == 0x2000
         assert x.entry == bloodos.pagemap.BASE + 0x100
@@ -85,7 +85,7 @@ test "elf: five thousand damaged files are refused or loaded, never trapped on" 
             b[at] = v.to_u8()
         }
         let ok = false
-        try { let _x = bloodos.elf.load(b)?; ok = true } catch { _ => {} }
+        try { provide { std.Unsafe } { let _x = bloodos.elf.load(b)?; ok = true } } catch { _ => {} }
         if !ok { refused += 1 }
         i += 1
     }

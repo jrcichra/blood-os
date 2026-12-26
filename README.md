@@ -85,9 +85,43 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 - Without a disk the files live in memory only and are gone after a power off.
 - Memory is tight with 128 MiB, the size `make run` gives the machine: all eleven apps fit at once beside
   each other, and the next one is refused with a line in the task bar. Even a small one takes about 4 MiB.
-- The browser window still runs inside the desktop; the other windows are programs of their own, About among them.
+- Every window is a program of its own, with its own memory: the Browser, About and all the others.
+  `apps builtin` brings back the older windows that run inside the desktop.
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
   the machine with a message. A fault in the kernel itself stops the machine and says why.
+
+## Checks
+
+The checks that judge the machine run in QEMU and print ok or FAILED for each line:
+`test/abitab.py` (the syscall table against the two documents), `test/parity1.py` (Files, Pictures and
+Paint, in three lanes), `test/parity2.py` (Terminal and Editor), `test/unsaved.py` (the shutdown asks
+about unsaved work), `test/editoruni.py` (the Editor over aä€😀b) and `test/longday.py MINUTES [SEED]`
+(a seeded long day over all eleven programs). `test/tenwindows.py` is the harness they stand on.
+## Machines
+
+A true table of what stands and what does not, from `python3 test/machines.py`: one boot of the
+kernel, of the iso and of the usb image per row, three machines at a time, the whole matrix in about
+a minute and a half. A row is ok when the desktop stands as a picture, a real key opens the start
+menu over it, and where there is a disk a file written survives a restart; a row refuses with clear
+words when the machine says in plain sentences why it will not stand; a row hangs or stands black
+when nothing answers.
+
+| The machine | What stands | What does not |
+|---|---|---|
+| memory 64 to 5000 MiB | all six | nothing |
+| cpu qemu64, Nehalem, Haswell, max, and max without sse4.2, avx, rdrand, tsc, fsgsbase, smep or nx | all eleven | nothing |
+| machine pc | everything: the disk, the file across a restart | nothing |
+| machine q35 | the desktop, the ps/2 keys, the serial | the IDE disk: q35 hangs it off the SATA controller whose legacy ports are not decoded, so the boot line and sync say a disk sits on a bus this build does not drive |
+| disk ide: blank, two at once, one MiB, three TiB, foreign fat and ext4, read-only | blank, two, three TiB and the foreign disks stand; the foreign ones are hashed before and after and never written; the one MiB says too small; the read-only one lets the write not survive | nothing |
+| disk ahci, virtio, nvme | the desktop, the serial | the disk: this build reads no bus but legacy IDE, and the line says the files are memory only |
+| net none, e1000, e1000e, rtl8139, virtio | all five | nothing |
+| video std | everything | nothing |
+| video cirrus, virtio-vga | the text console and the serial | the picture: the desktop stays in text and says a video adapter sits on the bus this build does not drive |
+| video none | the serial shell | there is no picture to take |
+| keys by usb alone (q35, i8042 off) | the desktop, over the serial line | the usb keys: this build has no usb key driver, and the screen and the serial say so |
+| smp 4, clock in 1999 and in 2040 | both | nothing |
+| the iso and the usb image | both boot | nothing |
+| uefi, ovmf from /usr/share/qemu | nothing: the firmware stands and finds nothing bootable | the image carries no uefi loader, so ovmf goes on to PXE and says so |
 
 ## How it's made
 

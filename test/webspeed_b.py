@@ -80,8 +80,13 @@ def main():
             cmd("sendkey ret", 0.6)
 
         until(rb"> ", 20)
-        s.sendall(b"write /settings.txt js=1\n")     # the pages say by script that they came
-        time.sleep(0.5)
+        # the console's own doors: the settings file takes one field to a
+        # line, and the console's apps line saves the whole settings, js and
+        # all, so both stand on the console here, as web.sh stands them
+        s.sendall(b"settings js 1\n")                # the pages say by script that they came
+        time.sleep(0.4)
+        s.sendall(b"apps builtin\n")
+        time.sleep(0.4)
         s.sendall(b"desktop\n")
         until(rb"turn:", 10)
         menu(3)                                      # the browser window

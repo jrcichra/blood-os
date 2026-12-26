@@ -33,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KVM = (["-accel", "kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK)
        else ["-accel", "tcg", "-cpu", "max"])
 # the attacks user/hostile/hostile.S stands, one number each
-ATTACKS = list(range(1, 55))
+ATTACKS = list(range(1, 56))
 SILENCE = 8.0
 
 
@@ -172,6 +172,19 @@ def one_attack(m, n, base):
     if base is not None and after is not None and after > base + 8:
         fails.append("attack %d left frames behind: base %s, after %s"
                      % (n, base, after))
+    if n == 55:
+        # the read into the program's own text must answer EFAULT, twice, and
+        # the text must still stand whole: a second instance runs good code.
+        # The call the machine answers on the buffer is a sys with no handle of
+        # its own, so the refusal can only be the buffer's own.
+        if not m.wait_for(b"code 4294967280", 10):
+            fails.append("attack 55: the write into the program's own text did not answer EFAULT")
+        m.say("run hostile 55")
+        if not m.wait_for(b"code 4294967280", 10):
+            fails.append("attack 55: the second instance did not answer EFAULT either")
+        m.say("run hello")
+        if not m.wait_for(b"hello from ring 3", 10):
+            fails.append("attack 55: the program's text was written: good code gone")
     # the clock runs on
     up = m.uptime()
     if up is None:

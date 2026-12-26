@@ -126,8 +126,11 @@ pub fn parse_url(url: str) -> Option<(bool, str, u16, str)> {
 }
 
 /// Builds the GET request for `path` on `host:port`: HTTP/1.1, a Host and
-/// User-Agent header, gzip and brotli accepted and a close afterwards.
-pub fn get_request(host: str, port: u16, path: str, cookies: str, revalidate: str, accept: str) -> Vec<u8> {
+/// User-Agent header and a close afterwards. `has_dict` stands whether the
+/// brotli dictionary is here: only then is `br` offered next to gzip, for
+/// gzip needs no dictionary and a side that decodes it always answers,
+/// because a side without the dictionary could not decode what it asked for.
+pub fn get_request(host: str, port: u16, path: str, cookies: str, revalidate: str, accept: str, has_dict: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str("GET ")
     b.push_str(path)
@@ -160,7 +163,8 @@ pub fn get_request(host: str, port: u16, path: str, cookies: str, revalidate: st
     }
     b.push_str("Connection: keep-alive")
     crlf(mut b)
-    b.push_str("Accept-Encoding: gzip, br")
+    b.push_str("Accept-Encoding: gzip")
+    if has_dict { b.push_str(", br") }
     crlf(mut b)
     crlf(mut b)
     b.into_vec()

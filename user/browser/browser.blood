@@ -1,0 +1,641 @@
+/// The browser as a program inside the machine: the same page side the host
+/// program rides - browser.blood over the pure files it was built from - with
+/// the machine answered by the program's own calls: a file:// page read
+/// through the file system, the picture drawn into a canvas and written out
+/// as a PNG through fsbin text, and the fonts carried by the program itself.
+///
+///     run browser file:///demo/x.html /out.png
+///
+/// No window yet, no events, no debug flag: a page in, a picture out - the
+/// same picture the host program makes of the same page.
+namespace browser
+
+extern service U {
+    fn u_puts(s: [u8]) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_arg_str(argv: u64, i: u64, out: [u8]) -> i64 = "u_arg_str";
+    // A [u8] argument is two C arguments (pointer, length): the length comes
+    // from the slice, so a scalar length after it would shift mode (TASK34).
+    fn u_br_open(path: [u8], mode: u64) -> i64 = "u_br_open";
+    fn u_br_read(h: u64, buf: [u8]) -> i64 = "u_br_read";
+    fn u_br_write_file(h: u64, buf: [u8]) -> i64 = "u_br_write_file";
+    fn u_br_close(h: u64) -> i64 = "u_br_close";
+    fn u_font_len(which: u64) -> i64 = "u_font_len";
+    fn u_font_copy(which: u64, out: [u8]) -> i64 = "u_font_copy";
+    fn u_settings_get(out: [u8]) -> i64 = "u_settings_get";
+    // The window calls of the desktop (WIN-ABI 32 to 37): the program draws
+    // into its own mapped buffer and walks the events the desktop posts
+    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
+    fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
+    fn u_win_event(wait_ms: u64) -> u64 = "u_win_event";
+    fn u_ev_kind() -> u64 = "u_ev_kind";
+    fn u_ev_a() -> i64 = "u_ev_a";
+    fn u_ev_b() -> i64 = "u_ev_b";
+    fn u_ev_c() -> i64 = "u_ev_c";
+    fn u_blit(to: u64, from: [u32]) -> () = "u_blit";
+    // the window's own name, called by number 56: the desk's bar and the task
+    // bar follow it, as the built-in window's does
+    fn u_win_set_title(t: [u8], l: u64) -> i64 = "u_win_set_title";
+}
+
+/// The window the picture shows: the size a browser window opens at, as the
+/// host program's is.
+const WIN_W: u64 = 800
+const WIN_H: u64 = 536  // the window stands above the taskbar, its status in sight
+
+/// One read from the file system: the calls carry 4096 bytes at a time.
+const READ_CHUNK: u64 = 4096
+/// One write: the call carries at most 8192, and a chunk never splits a
+/// character, for the file system holds text.
+const WRITE_CHUNK: u64 = 8192
+
+/// The window's name cut to the door's room: at most 256 bytes, and the cut
+/// stands before a character so the last letter stands whole.
+priv fn title_cut(s: str) -> Vec<u8> {
+    let t = std.bytes.of_str(s)
+    let k = if t.len() < 256 { t.len() } else { 256 }
+    let n = k
+    while n > 0 && n < t.len() && (t[n] & 0xC0) == 0x80 { n -= 1 }
+    t.slice(0, n)
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s)
+}
+
+/// A font of the program's own copy: 0 the pixel font, 1 the sans face,
+/// 2 the mono face. The copy rides in the program (tools/mkfontblob.py), so
+/// the machine is never asked for a font.
+priv fn font_blob(which: u64) -> Vec<u8> needs { U } {
+    let n = U.u_font_len(which)
+    if n <= 0 { return Vec.new() }
+    let buf: Vec<u8> = Vec.new()
+    let k = 0u64
+    while k < n.to_u64() { buf.push(0); k += 1 }
+    let _ = U.u_font_copy(which, buf.view_of())
+    buf
+}
+
+/// A file from the machine's file system as the bytes it holds: read a
+/// chunk at a time through the calls. The machine's store holds text, so
+/// these are the file's own bytes; a picture stands in as fsbin text and
+/// the fetch that serves it decodes it back.
+priv fn read_machine(path: str) -> Option<Vec<u8>> needs { U } {
+    let pb = std.bytes.of_str(path)
+    let h = U.u_br_open(pb.view_of(), 0)
+    if h < 0 { return .None }
+    let text: Vec<u8> = Vec.new()
+    let buf: Vec<u8> = Vec.new()
+    let k = 0u64
+    while k < READ_CHUNK { buf.push(0); k += 1 }
+    loop {
+        let n = U.u_br_read(h.to_u64(), buf.view_of())
+        // a negative answer is an error, not the end of the file (TASK34)
+        if n < 0 {
+            let _ = U.u_br_close(h.to_u64())
+            return .None
+        }
+        if n == 0 { break }
+        let i = 0u64
+        while i < n.to_u64() { text.push(buf[i]); i += 1 }
+    }
+    let _ = U.u_br_close(h.to_u64())
+    .Some(text)
+}
+
+/// The path a file:/// address spells, without a query or a fragment.
+priv fn path_of(url: str) -> str {
+    let path = url[7..url.len()].clone()
+    for stop in ["?", "#"] {
+        let at: u64 = try { path.find(stop)? } catch { _ => path.len() }
+        if at < path.len() { path = path[0..at].clone() }
+    }
+    path
+}
+
+/// Puts a file:/// address into the store the browser reads from: the
+/// directories on the way are made, and the machine's file stands at the
+/// path the browser resolves to.
+/// False when the machine could not read the file (TASK34: a missing file must
+/// end the program with an error, not an empty page).
+priv fn fill_store(mut fs: bloodos.fs.Fs, url: str) -> bool needs { U } {
+    let path = path_of(url)
+    match read_machine(path) {
+        .None => { return false },
+        .Some(bytes) => {
+            let resolved = bloodos.fs.resolve("/", path)
+            let segs: Vec<str> = Vec.new()
+            for seg in resolved.split("/") { if seg.len() > 0 { segs.push(seg.clone()) } }
+            let cur = std.bytes.Bytes.new()
+            let i = 0u64
+            while i + 1 < segs.len() {
+                cur.push_str("/")
+                cur.push_str(segs[i])
+                let _ = try { fs.mkdir(cur.to_str() ?? "/")? } catch { _ => () }
+                i += 1
+            }
+            let text: str = std.text.from_utf8_slice(bytes) ?? ""
+            let _ = try { fs.write(resolved, text)? } catch { _ => () }
+            return true
+        }
+    }
+    false
+}
+
+/// The content type a file's name suggests, as the host program's does.
+priv fn ctype_of(path: str) -> str {
+    let i: u64 = try { path.rfind(".")? } catch { _ => path.len() }
+    if i >= path.len() { return "text/html".clone() }
+    let ext = path[i + 1..path.len()].clone()
+    if ext == "html" || ext == "htm" { return "text/html".clone() }
+    if ext == "css" { return "text/css".clone() }
+    if ext == "js" { return "text/javascript".clone() }
+    if ext == "png" { return "image/png".clone() }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg".clone() }
+    if ext == "gif" { return "image/gif".clone() }
+    if ext == "txt" { return "text/plain".clone() }
+    "application/octet-stream".clone()
+}
+
+/// The digits of a port, or -1 when the text is not one.
+priv fn port_of_num(s: str) -> i64 {
+    if s.len() == 0 { return -1 }
+    let v: u64 = 0
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + c.to_u64() - 48
+        if v > 65535 { return -1 }
+        i += 1
+    }
+    if v == 0 { return -1 }
+    v.to_i64()
+}
+
+/// A rolling sum of the bytes, cut at 32 bits: the fingerprint the byte-hash
+/// yardstick compares against the server's file.
+priv fn body_sum(b: [u8]) -> u64 {
+    let s: u64 = 0
+    let i = 0u64
+    while i < b.len() { s = s + b[i].to_u64(); i += 1 }
+    s & 0xFFFFFFFF
+}
+
+/// The key the event's number and character stand for, as the desktop's own
+/// program windows get them: progwin's key_code is lossy, so the arrows stand
+/// in for the page keys that share their number.
+priv fn key_of(code: i64, ch: i64) -> bloodos.keyboard.Key {
+    if ch >= 32 && ch < 127 && code == ch { return bloodos.keyboard.Key.Char(ch.to_u8()) }
+    match code {
+        13 => bloodos.keyboard.Key.Enter,
+        8 => bloodos.keyboard.Key.Backspace,
+        27 => bloodos.keyboard.Key.Escape,
+        33 => bloodos.keyboard.Key.Up,
+        34 => bloodos.keyboard.Key.Down,
+        36 => bloodos.keyboard.Key.Left,
+        35 => bloodos.keyboard.Key.Right,
+        37 => bloodos.keyboard.Key.Home,
+        38 => bloodos.keyboard.Key.PageUp,
+        39 => bloodos.keyboard.Key.PageDown,
+        40 => bloodos.keyboard.Key.End,
+        46 => bloodos.keyboard.Key.Delete,
+        9 => bloodos.keyboard.Key.Tab,
+        15 => bloodos.keyboard.Key.ShiftTab,
+        1 => bloodos.keyboard.Key.CtrlA,
+        3 => bloodos.keyboard.Key.CtrlC,
+        6 => bloodos.keyboard.Key.CtrlF,
+        12 => bloodos.keyboard.Key.CtrlL,
+        22 => bloodos.keyboard.Key.CtrlV,
+        24 => bloodos.keyboard.Key.CtrlX,
+        25 => bloodos.keyboard.Key.CtrlY,
+        26 => bloodos.keyboard.Key.CtrlZ,
+        _ => bloodos.keyboard.Key.Char(32),
+    }
+}
+
+/// Anything at or above this is a negative errno.
+const ERR: u64 = 0xFFFF_FFFF_FFFF_FFF0
+
+/// The view of one window the desktop's turn walks: the table of one window,
+/// the slot that holds it, the machine's stack over the program's door and the
+/// turn's own book-keeping - the view the desktop's turn walks for its own
+/// browser windows, over one. The program rides the same turn the desktop
+/// calls, and never a fetch of its own.
+priv struct View {
+    wm: bloodos.wm.WM,
+    slots: Vec<bloodos.desktop.Slot>,
+    app: bloodos.browser_app.App,
+    online: bloodos.online.Online,
+}
+
+/// The anchor a launch asked for, in place of the compiled-in roots: the
+/// CA stands in the arguments of the program, the way the built-in tests
+/// give their driver its file, and a store file that any program could
+/// write stands for nothing. A launch without the argument keeps the
+/// compiled-in roots.
+priv fn launch_roots(mut o: bloodos.online.Online, ca: str) needs { U } {
+    if ca.len() == 0 { return }
+    match read_machine(ca) {
+        .None => {},
+        .Some(bytes) => {
+            let pem: str = std.text.from_utf8_slice(bytes) ?? ""
+            if pem.len() > 0 { o.set_roots(pem) }
+        },
+    }
+}
+
+/// One window of the machine's own, opened on `url`: the window of the
+/// desktop's table the page draws into, the slot that holds it with its page,
+/// and the machine's stack over the program's door. The prelude stands read
+/// only when the setting asks for scripts: a machine with them off never pays
+/// for it, and the window's first turn fills it in.
+priv fn view_open(url: str, w: u64, h: u64, ca: str, move sans: bloodos.type.Face, move mono: bloodos.type.Face) -> View needs { U, bloodos.hw.Hw } {
+    let wm = bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: w.to_i64(), h: h.to_i64() })
+    let wid = bloodos.wm.WM.open(mut wm, url.clone(), bloodos.gfx.Rect { x: 0, y: 0, w: w.to_i64(), h: h.to_i64() })
+    let o = bloodos.online.Online.sys()
+    let _ = o.open(bloodos.hw.Hw.tsc())
+    launch_roots(mut o, ca)
+    let b = bloodos.browser.Browser.new()
+    b.fonts = bloodos.html.Fonts { sans: .Some(sans), mono: .Some(mono) }
+    // The room a window may spend: the heap this program has, not the
+    // machine's whole heap as the desktop's is
+    bloodos.browser.set_room(mut b, 4 * 1024 * 1024)
+    b.pending = url.clone()
+    let slot = bloodos.desktop.Slot {
+        id: wid,
+        kind: .Browser,
+        term: bloodos.term_app.Term { lines: Vec.new(), cwd: "".clone(), prog: bloodos.basic.Basic.new() },
+        files: bloodos.files_app.Files { entries: Vec.new(), kinds: Vec.new(), msg: "" },
+        editor: bloodos.editor_app.Editor { path: "/", buf: bloodos.edit.Buffer.from_text("") },
+        mines: bloodos.mines.Game.new(bloodos.hw.Hw.tsc()),
+        calc: bloodos.calc.Calc.new(),
+        browser: b,
+        pic_at: 1,
+    }
+    let slots: Vec<bloodos.desktop.Slot> = Vec.new()
+    slots.push(slot)
+    View { wm: wm, slots: slots, app: bloodos.browser_app.App.new(), online: o }
+}
+
+/// One turn of the desktop's turn over the one window: the load machine, the
+/// room and the decode bite, the refit and the moving pictures, in the order
+/// they always ran.
+priv fn View.turn(mut v: View, mut fs: bloodos.fs.Fs, mut scr: bloodos.screen.Screen, now: u64) -> (bool, bool) needs { bloodos.hw.Hw, std.Unsafe } {
+    bloodos.browser_app.turn(mut v.app, mut v.slots, v.wm, mut v.online, mut fs, mut scr, now, DECODE_NS)
+}
+
+/// The page of the one window, drawn as one frame of the desktop would: the
+/// browser stands in the slot, out for the draw and back.
+priv fn View.draw(mut v: View, mut c: bloodos.gfx.Canvas, f: bloodos.gfx.Font, r: bloodos.gfx.Rect) {
+    bloodos.browser.draw(mut c, f, r, mut v.slots[0].browser)
+}
+
+/// The stack of the view, given back: every way the window stands ends with
+/// it, or the machine's sockets stand open behind the program.
+priv fn view_end(move v: View) needs { bloodos.hw.Hw, std.Unsafe } {
+    bloodos.online.online_end(move v.online)
+}
+
+/// The sleep between the turns: the event call, past which the program sleeps
+/// when no event stands, so an idle page costs the machine nothing and the
+/// stack moves under a sleeping one.
+const WAIT_MS: u64 = 20
+
+/// How long the pictures may decode in one turn.
+const DECODE_NS: u64 = 20_000_000
+
+/// The window: the page drawn into a window of the desktop, one turn at a
+/// time, and the events walked between the turns -- clicks on links, buttons
+/// and the scrollbar, keys into the address line and the page's fields, the
+/// wheel as arrows, a resize as a new room -- until the close event ends the
+/// program. The load rides the machine's own stack, one step of it a turn, so
+/// the window lives while a page is on its way in: Close, Stop and the keys
+/// stand walked between the turns, never behind them.
+///
+/// The canvas stands below the desktop's title bar, and the engine leaves the
+/// top of its rect for the built-in window's title: the rect stands moved up
+/// by that title, so the room the engine leaves falls above the canvas and
+/// the toolbar and the page stand at the canvas top, not in a black bar under
+/// the title bar.
+priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsafe } {
+    let scr = bloodos.screen.Screen { serial: false, cells: false }
+    let pix_b = font_blob(0)
+    if pix_b.len() != 4096 { say("browser(machine): the pixel font is missing\n"); return 3 }
+    let font = bloodos.gfx.Font.new(pix_b)
+    let sans_b = font_blob(1)
+    let mono_b = font_blob(2)
+    let sans = match bloodos.type.Face.load(sans_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+    let mono = match bloodos.type.Face.load(mono_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+    let fs = bloodos.fs.Fs.new()
+    if url.starts_with("file:///") && !fill_store(mut fs, url) {
+        say("browser(machine): cannot read ${url}\n")
+        return 6
+    }
+    let W: u64 = WIN_W
+    let H: u64 = WIN_H
+    let v = view_open(url, W, H, ca, move sans, move mono)
+    let tb = std.bytes.of_str("Browser")
+    let vid = U.u_win_open(tb.view_of(), W, H)
+    if vid >= ERR { say("browser(machine): cannot open the window\n"); view_end(move v); return 7 }
+    let c = bloodos.gfx.Canvas.new(W, H)
+    let prev_url: str = url.clone()
+    let prev_title: str = "Browser"
+    let dirty = true
+    let said: u64 = 0
+    let set_at: u64 = 0
+    while true {
+        // The setting every half second, as the turn reads it: the machine's
+        // text into the store the turn's Settings.load reads, and the prelude
+        // read once the setting asks for scripts.
+        let now = bloodos.hw.Hw.ticks()
+        if set_at == 0 || now - set_at > bloodos.hw.HZ / 2 {
+            set_at = now
+            let buf: Vec<u8> = Vec.new()
+            let k = 0u64
+            while k < 4096 { buf.push(0); k += 1 }
+            let n = U.u_settings_get(buf.view_of())
+            if n > 0 {
+                let text: str = std.text.from_utf8_slice(buf.slice(0, n.to_u64())) ?? ""
+                let _ = try { fs.write(bloodos.settings.FILE, text)? } catch { _ => () }
+                if bloodos.settings.Settings.load(fs).javascript && v.slots[0].browser.prelude.len() == 0 {
+                    v.slots[0].browser.prelude = bloodos.web.prelude_source()
+                }
+            }
+        }
+        let (ch, an) = v.turn(mut fs, mut scr, now)
+        // the window's name reads as the built-in window's: "Browser" plus the
+        // page's title, and it follows every page the window walks to
+        let want_title = if bloodos.browser.page_title(v.slots[0].browser).len() > 0 {
+            "Browser: ${bloodos.browser.page_title(v.slots[0].browser)}"
+        } else {
+            "Browser"
+        }
+        if want_title != prev_title {
+            prev_title = want_title.clone()
+            let tbn = title_cut(want_title)
+            let _ = U.u_win_set_title(tbn.view_of(), tbn.len())
+        }
+        // The walk reads the console: every navigation stands here.
+        let cur = bloodos.browser.page_url(v.slots[0].browser)
+        if cur != prev_url {
+            say("nav ${cur}\n")
+            // a file the window walks to stands in the store like the one it
+            // opened on, or the page reads an empty file system
+            if cur.starts_with("file:///") {
+                let _ = fill_store(mut fs, cur.clone())
+            }
+            prev_url = cur
+        }
+        // one frame, only when the turn moved or the page did
+        if ch || an || dirty {
+            let r = bloodos.gfx.Rect { x: 0, y: -(bloodos.wm.TITLE_H + 1), w: W.to_i64(), h: H.to_i64() + bloodos.wm.TITLE_H + 2 }
+            v.draw(mut c, font, r)
+            let base = U.u_win_buffer(vid)
+            if base == 0xFFFF_FFFF_FFFF_FFFD {
+                // The desktop replaced the window table under us (it owns the
+                // table from its start): open again in the table live now.
+                let nid = U.u_win_open(tb.view_of(), W, H)
+                if nid >= ERR { say("browser(machine): cannot open the window\n"); view_end(move v); return 7 }
+                vid = nid
+                continue
+            }
+            if base >= ERR { say("browser(machine): the window is gone\n"); view_end(move v); return 7 }
+            U.u_blit(base, c.px.view_of())
+            let _ = U.u_win_present(vid, 0, 0, W, H)
+            dirty = false
+        }
+        while said < v.slots[0].browser.con.len() {
+            say("browser(machine): [js] ${v.slots[0].browser.con[said]}\n")
+            said += 1
+        }
+        // one event, sleeping past the wait when none stands: the machine
+        // rests with the page instead of being polled
+        let got = U.u_win_event(WAIT_MS)
+        if got == 1 {
+            let kind = U.u_ev_kind()
+            let a = U.u_ev_a()
+            let y = U.u_ev_b()
+            let r = bloodos.gfx.Rect { x: 0, y: -(bloodos.wm.TITLE_H + 1), w: W.to_i64(), h: H.to_i64() + bloodos.wm.TITLE_H + 2 }
+            if kind == 8 { view_end(move v); return 0 }
+            else if kind == 3 {
+                // the desk posts the press over the body of its window, and
+                // the canvas stands at the body: the engine reads the window
+                // it draws, frame and title bar and all
+                let lx = a + 1
+                let ly = y
+                if bloodos.browser.hit(r, lx, ly) is .Page {
+                    let (px, py) = bloodos.browser.page_point(r, lx, ly, v.slots[0].browser.scroll)
+                    let link = bloodos.html.Page.link_at(v.slots[0].browser.page, px, py, v.slots[0].browser.scroll)
+                    if link is .Some(href) {
+                        let want = bloodos.html.join_url(v.slots[0].browser.url.clone(), href.clone())
+                        let _ = fill_store(mut fs, want.clone())
+                    }
+                }
+                bloodos.browser.click(mut v.slots[0].browser, r, lx, ly, fs); dirty = true
+            }
+            else if kind == 4 { bloodos.browser.pointer_up(mut v.slots[0].browser) }
+            else if kind == 2 {
+                bloodos.browser.pointer_move(mut v.slots[0].browser, r, a + 1, y)
+                // the status line under the pointer: the link it stands on,
+                // or back to what the page earned
+                if bloodos.browser.hit(r, a + 1, y) is .Page {
+                    let (px, py) = bloodos.browser.page_point(r, a + 1, y, v.slots[0].browser.scroll)
+                    if bloodos.html.Page.link_at(v.slots[0].browser.page, px, py, v.slots[0].browser.scroll) is .Some(href) {
+                        v.slots[0].browser.status = href
+                    } else {
+                        v.slots[0].browser.status = v.slots[0].browser.page_status.clone()
+                    }
+                }
+                dirty = true
+            }
+            else if kind == 6 {
+                if a > 0 && y > 0 && a.to_u64() <= 4096 && y.to_u64() <= 4096 {
+                    W = a.to_u64()
+                    H = y.to_u64()
+                    c = bloodos.gfx.Canvas.new(W, H)
+                    dirty = true
+                }
+            }
+            else if kind == 5 {
+                bloodos.browser.wheel(mut v.slots[0].browser, r, U.u_ev_c())
+                dirty = true
+            }
+            else if kind == 1 {
+                // the key handler walks the bar at Enter: the file it names
+                // must stand in the store before it reads
+                if v.slots[0].browser.editing && v.slots[0].browser.address.starts_with("file:///") {
+                    let _ = fill_store(mut fs, v.slots[0].browser.address.clone())
+                }
+                bloodos.browser.key(mut v.slots[0].browser, key_of(a, y), r, fs); dirty = true
+            }
+        }
+    }
+    view_end(move v)
+    0
+}
+
+/// One answer over the machine's stack: the load begun and stepped until its
+/// answer stands, a slice of sleep between the steps so the program rests -
+/// the hash yardstick's line and any check that wants a body.
+priv fn fetch(url: str, ca: str) -> bloodos.online.Answer needs { U, bloodos.hw.Hw, std.Unsafe } {
+    let o = bloodos.online.Online.sys()
+    let _ = o.open(bloodos.hw.Hw.tsc())
+    launch_roots(mut o, ca)
+    o.begin_with_force(url.clone(), "", false, true)
+    let guard = 0u64
+    while guard < 200000 {
+        guard += 1
+        o.step()
+        match o.take() {
+            .Some(a) => { bloodos.online.online_end(move o); return a },
+            .None => {},
+        }
+        U.u_sleep(1)
+    }
+    bloodos.online.online_end(move o)
+    bloodos.online.Answer {
+        ok: false, status: 0, ctype: "", body: Vec.new(), url: url.clone(),
+        certified: false, reason: "the load stood too long", blocked: false,
+    }
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 {
+    // as the machine's own root (kmain) does: the services stand provided for
+    // the body, the turn loop's std.Unsafe among them
+    provide { U, bloodos.hw.Hw, std.Unsafe } { umain_body(argc, argv) }
+}
+
+priv fn umain_body(argc: u64, argv: u64) -> u64 needs { U, bloodos.hw.Hw, std.Unsafe } {
+    // opened with nothing: the window of its home, as the menu list opens it
+    if argc < 2 { return window_mode("about:home", "") }
+    let url_buf: Vec<u8> = Vec.new()
+    let k = 0u64
+    while k < 512 { url_buf.push(0); k += 1 }
+    let n = U.u_arg_str(argv, 1, url_buf.view_of())
+    if n <= 0 { say("browser(machine): no URL\n"); return 2 }
+    let out_buf: Vec<u8> = Vec.new()
+    let k = 0u64
+    while k < 256 { out_buf.push(0); k += 1 }
+    let m = if argc >= 3 { U.u_arg_str(argv, 2, out_buf.view_of()) } else { 0 }
+    // the anchor a launch asked for: a file of its own, never a store file
+    let ca_buf: Vec<u8> = Vec.new()
+    let k = 0u64
+    while k < 256 { ca_buf.push(0); k += 1 }
+    let q = if argc >= 4 { U.u_arg_str(argv, 3, ca_buf.view_of()) } else { 0 }
+    let ca: str = if q > 0 { std.text.from_utf8_slice(ca_buf.slice(0, q.to_u64())) ?? "" } else { "" }
+    let url: str = std.text.from_utf8_slice(url_buf.slice(0, n.to_u64())) ?? ""
+    let out: str = if m > 0 { std.text.from_utf8_slice(out_buf.slice(0, m.to_u64())) ?? "" } else { "" }
+    if url.len() == 0 { say("browser(machine): bad arguments\n"); return 2 }
+    // the word `hash` in place of the output fetches over the machine's stack
+    // and prints the body's fingerprint instead of drawing: the byte-hash
+    // yardstick
+    if out == "hash" {
+        let a = fetch(url, ca)
+        if !a.ok { say("browser(machine): the fetch failed: ${a.reason}\n"); return 5 }
+        say("browser(machine): TLS-SUM ${a.body.len()} ${body_sum(a.body.view_of())}\n")
+        return 0
+    }
+    // no picture asked for: the window, as the desktop's browser does
+    if out.len() == 0 || !out.ends_with(".png") { return window_mode(url, ca) }
+    // The pixel font and the faces, from the program's own copy
+    let pix_b = font_blob(0)
+    if pix_b.len() != 4096 { say("browser(machine): the pixel font is missing\n"); return 3 }
+    let font = bloodos.gfx.Font.new(pix_b)
+    let sans_b = font_blob(1)
+    let mono_b = font_blob(2)
+    let sans = match bloodos.type.Face.load(sans_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+    let mono = match bloodos.type.Face.load(mono_b.view_of()) { .Ok(f) => f, .Err(_) => bloodos.type.Face {} }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: WIN_W.to_i64(), h: WIN_H.to_i64() }
+    let c = bloodos.gfx.Canvas.new(WIN_W, WIN_H)
+    let fs = bloodos.fs.Fs.new()
+    if url.starts_with("file:///") && !fill_store(mut fs, url) {
+        say("browser(machine): cannot read ${url}\n")
+        return 6
+    }
+    let scr = bloodos.screen.Screen { serial: false, cells: false }
+    // The setting once before the walk: the machine's text into the store the
+    // turn reads, and the prelude read when it asks for scripts.
+    let sbuf: Vec<u8> = Vec.new()
+    let sk = 0u64
+    while sk < 4096 { sbuf.push(0); sk += 1 }
+    let sn = U.u_settings_get(sbuf.view_of())
+    if sn > 0 {
+        let stext: str = std.text.from_utf8_slice(sbuf.slice(0, sn.to_u64())) ?? ""
+        let _ = try { fs.write(bloodos.settings.FILE, stext)? } catch { _ => () }
+    }
+    // The page over the machine's stack, the turn walked until it stands
+    // quiet: the page, then its pictures, one step of the load a turn.
+    let v = view_open(url, WIN_W, WIN_H, ca, move sans, move mono)
+    if bloodos.settings.Settings.load(fs).javascript && v.slots[0].browser.prelude.len() == 0 {
+        v.slots[0].browser.prelude = bloodos.web.prelude_source()
+    }
+    let guard = 0u64
+    while guard < 200000 {
+        guard += 1
+        let _ = v.turn(mut fs, mut scr, bloodos.hw.Hw.ticks())
+        if v.app.loading == 0 && v.app.pics_slot == 0
+            && bloodos.browser.want_url(v.slots[0].browser).len() == 0
+            && v.slots[0].browser.pending.len() == 0 { break }
+        U.u_sleep(2)
+    }
+    // The turn loop before the draw, as kernel/browser_app.blood does it: the
+    // page's clock stands in milliseconds and the slice's measure stands the
+    // machine's ticks per millisecond. The setting decided above whether the
+    // page's scripts run at all; the headless walk runs them to the end.
+    let tms = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
+    let t0 = bloodos.hw.Hw.tsc()
+    U.u_sleep(2)
+    let d = bloodos.hw.Hw.tsc() - t0
+    let rate = if d > 1 { d / 2 } else { 1 }
+    let guard2 = 0u64
+    while true {
+        let r2 = bloodos.browser.step_web(mut v.slots[0].browser, mut scr, tms, rate)
+        guard2 += 1
+        if guard2 > 100000 { break }
+        let idle = match r2 { .Running => false, _ => !v.slots[0].browser.running && v.slots[0].browser.qi >= v.slots[0].browser.queue.len() && v.slots[0].browser.ready_fired && v.slots[0].browser.load_fired }
+        if idle { break }
+    }
+    // What the page's scripts said stands on the program's own line, "[js] "
+    // before it as the machine's serial stands it, so a check can see it.
+    let ci = 0u64
+    while ci < v.slots[0].browser.con.len() {
+        say("browser(machine): [js] ${v.slots[0].browser.con[ci]}\n")
+        ci += 1
+    }
+    // Draw, as one frame of the desktop would
+    v.draw(mut c, font, r)
+    // The window out as a PNG: encoded, carried through the file system as
+    // fsbin text, written whole through mode 1, a chunk at a time on a
+    // character boundary
+    let png = bloodos.png_out.encode(c.w, c.h, c.px.view_of())
+    let text = bloodos.fsbin.encode(png.view_of())
+    let ob = std.bytes.of_str(out)
+    let h = U.u_br_open(ob.view_of(), 1)
+    if h < 0 { say("browser(machine): cannot write ${out}\n"); view_end(move v); return 4 }
+    let tb = std.bytes.of_str(text)
+    let sent = 0u64
+    let total = tb.len()
+    let bad = false
+    while sent < total {
+        let cut = total - sent
+        if cut > WRITE_CHUNK {
+            cut = WRITE_CHUNK
+            while sent + cut < total && (tb[sent + cut] & 0xC0) == 0x80 { cut -= 1 }
+        }
+        let piece = tb.slice(sent, sent + cut)
+        let w = U.u_br_write_file(h.to_u64(), piece.view_of())
+        if w < 0 { bad = true; break }
+        sent += cut
+    }
+    let _ = U.u_br_close(h.to_u64())
+    if bad { say("browser(machine): cannot write ${out}\n"); view_end(move v); return 4 }
+    // A page the window could not show stands its error line on the picture;
+    // the program says so too, so a check can see it (TASK33).
+    if v.slots[0].browser.status.starts_with("error:") { say("browser(machine): error page: ${v.slots[0].browser.status}\n") }
+    say("browser(machine): ${out} (${url})\n")
+    view_end(move v)
+    0
+}
