@@ -89,6 +89,13 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
   `apps builtin` brings back the older windows that run inside the desktop, the Browser among them,
   so the built-in window and the program can stand the same pages side by side; by default the
   Browser is a program of its own like the rest, and its window is not inside the desktop.
+- The Browser does not draw the pictures of a page opened from the machine's own files, and cuts a very
+  long page (some 300 KB) with a line that says so.
+- `run get`, the download program of its own, waits for ever on a slow server or a file of megabytes.
+  The shell's own `get` waits for slow servers and says when a file is too big.
+- Escape in a program's window also opens the start menu; a second Escape closes it.
+- On a full disk a program's save counts as done while the machine is on; only a line above the task
+  bar tells that the disk did not take it.
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
   the machine with a message. A fault in the kernel itself stops the machine and says why.
 
