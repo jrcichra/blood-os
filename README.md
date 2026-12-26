@@ -86,7 +86,9 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 - Memory is tight with 128 MiB, the size `make run` gives the machine: all eleven apps fit at once beside
   each other, and the next one is refused with a line in the task bar. Even a small one takes about 4 MiB.
 - Every window is a program of its own, with its own memory: the Browser, About and all the others.
-  `apps builtin` brings back the older windows that run inside the desktop.
+  `apps builtin` brings back the older windows that run inside the desktop, the Browser among them,
+  so the built-in window and the program can stand the same pages side by side; by default the
+  Browser is a program of its own like the rest, and its window is not inside the desktop.
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
   the machine with a message. A fault in the kernel itself stops the machine and says why.
 

@@ -304,6 +304,11 @@ priv fn anim_gif() -> Vec<u8> {
     out
 }
 
+/// One hex digit of a nibble, as the byte of the digit's character.
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
 priv fn hex_nibble(c: u8) -> i64 {
     if c >= '0' && c <= '9' { (c.to_u64() - 48).to_i64() }
     else if c >= 'a' && c <= 'f' { (c.to_u64() - 87).to_i64() }
@@ -829,7 +834,9 @@ pub fn System.run(mut sys: System, line: str) -> () needs { bloodos.hw.Hw, std.U
     try { sys.command(cmd, rest)? } catch { e => sys.screen.color(.LightRed, "$cmd: ${explain(e)}\n") }
     // Commands that changed the files save automatically; failures are reported.
     // `sync`, `off` and `reboot` handle saving themselves.
-    if sys.dirty && cmd != "sync" && cmd != "off" && cmd != "reboot" { let _ = sys.save_tree() }
+    if sys.dirty && cmd != "sync" && cmd != "off" && cmd != "reboot" {
+        if !sys.save_tree() { sys.screen.color(.LightRed, "$cmd: the disk would not take the files; files are memory only\n") }
+    }
 }
 
 /// `windemo`: the desktop with the built-in demo; `windemo N`: N programs with
@@ -1749,6 +1756,25 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         "echo" => sys.echo_cmd(rest)?,
         "clear" => sys.screen.clear(),
         "pwd" => { let d = sys.cwd.clone(); sys.screen.println(d) }
+        "hex" => {
+            // the file's bytes as hex lines: the yardstick's read-back of a
+            // picture a program stood in the machine's tree
+            let data: str = try { sys.files.read(path)? } catch { e => { sys.screen.println(bloodos.shell.explain(e)); "" } }
+            let i = 0u64
+            while i < data.len() {
+                let out = std.bytes.Bytes.new()
+                let k = i
+                while k < i + 16 && k < data.len() {
+                    let b = data.byte(k)
+                    out.push_byte(hex_digit(b / 16))
+                    out.push_byte(hex_digit(b % 16))
+                    k += 1
+                }
+                out.push_byte(10)
+                sys.screen.print(out.to_str() ?? "")
+                i += 16
+            }
+        }
         "cd" => { if !sys.files.is_dir(path) { fail .NotDir }; sys.cwd = path }
         "ls" => {
             for e in sys.files.list(path)? {
@@ -1841,7 +1867,10 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
                 .Foreign => sys.screen.color(.Yellow, "sync: foreign disk; files are memory only\n")
                 .Damaged => sys.screen.color(.Yellow, "sync: disk is damaged; files are memory only\n")
                 .TooSmall => sys.screen.color(.Yellow, "sync: disk is too small; files are memory only\n")
-                _ => { if sys.save_tree() { sys.screen.color(.LightGreen, "sync: saved\n") } }
+                _ => {
+                    if sys.save_tree() { sys.screen.color(.LightGreen, "sync: saved\n") }
+                    else { sys.screen.color(.LightRed, "sync: the disk would not take the files; files are memory only\n") }
+                }
             }
         }
         "format" => {

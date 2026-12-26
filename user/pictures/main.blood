@@ -127,11 +127,20 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let pn = bloodos.viewer.name(v)
     let last_title = if pn.len() == 0 { "Pictures" } else { "Pictures: $pn" }
     bloodos.mach.win_set_title(last_title)
+    let ferr: str = ""
     // drawn when something changed: an event, the next frame of a moving
     // picture, a picture that finished loading; else twice a second
     let last: u64 = 0
+    // Events are taken in one go and drawn once: a large moving picture takes
+    // long to draw, and a close waiting behind a drawing for every event made
+    // the desk ask whether to end the program.
+    let burst: u64 = 0
+    let news = false
+    let cost: u64 = 0
+    let step_due = false
     while true {
-        let e = bloodos.mach.win_event(50)
+        ferr = ""
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE {
                 let _ = bloodos.realfs.flush(mut fs)
@@ -181,22 +190,32 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 // the wheel pans the picture: up stands the content above
                 let _ = bloodos.viewer.drag(mut v, 0, ev.c * 48)
             }
-            let _ = bloodos.realfs.flush(mut fs)
+            ferr = bloodos.realfs.flush(mut fs)
+            news = true
+            if burst < 64 { burst += 1; continue }
         }
+        burst = 0
         // an animated picture steps by the clock in the built-in window too,
         // by the same library call: without it the frames stand still
         let moved = bloodos.viewer.tick_anim(mut v, bloodos.mach.ticks(), true)
         let loaded = bloodos.viewer.step(mut v, 131072)
         let tn = bloodos.viewer.name(v)
-        let t = if tn.len() == 0 { "Pictures" } else { "Pictures: $tn" }
+        let t = if ferr.len() > 0 { ferr.clone() } else if tn.len() == 0 { "Pictures" } else { "Pictures: $tn" }
+        if ferr.len() > 0 { bloodos.mach.puts("pictures: $ferr\n") }
         if t != last_title {
             last_title = t.clone()
             bloodos.mach.win_set_title(t)
         }
 
         let now = bloodos.mach.ticks()
-        if e.is_none() && !moved && !loaded && now < last + 500 { continue }
+        if moved { step_due = true }
+        // a moving picture leaves the processor to the others for as long as a
+        // drawing takes; what the reader does is drawn at once
+        let due = step_due && now >= last + cost * 2
+        if !news && !due && !loaded && !first { continue }
         last = now
+        news = false
+        step_due = false
         cv.reset_clip()
         cv.fill(r, bloodos.user.WIN_BG)
         bloodos.viewer.draw(mut cv, mut tf, r, v)
@@ -204,6 +223,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         if base == 0 { return 2 }
         bloodos.mach.blit(base, cv.px, cw * ch)
         bloodos.mach.win_present(id, 0, 0, cw, ch)
+        cost = bloodos.mach.ticks() - now
         if first { first = false; bloodos.mach.puts("pictures: presented\n") }
     }
     0

@@ -33,12 +33,33 @@ FIX = os.path.join("..", "test", "tls-fixtures")     # the fixture PKI at the re
 WWW = os.path.join("..", "test", "httpwww", PAGE)    # the page the http yard uses
 
 
+def fsbin_decode(data):
+    """The file system's carrying of bytes (kernel/fsbin.blood): a byte at or
+    above 128 stands as the two UTF-8 bytes of the code point equal to it."""
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        c = data[i]
+        if c < 128:
+            out.append(c)
+            i += 1
+        elif c >= 0xC0 and i + 1 < len(data) and (data[i + 1] & 0xC0) == 0x80:
+            cp = ((c & 0x1F) << 6) | (data[i + 1] & 0x3F)
+            out.append(cp & 0xFF)
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return bytes(out)
+
+
 def serve(page, SERVE):
     """One TLS listener: the fixture leaf, TLS 1.2, the suites the client speaks."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(os.path.join(FIX, "leaf.crt"), os.path.join(FIX, "leaf.key"))
+    # the client speaks 1.3 first, as every real server does: the yard's server
+    # stands both versions
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -104,13 +125,20 @@ def main():
     subprocess.run(["./build/browser", "file://" + os.path.abspath(os.path.join(OUT, PAGE)), host],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
     page = open(os.path.join(OUT, PAGE), "rb").read()
-    srv = serve(page)
+    srv = serve(page, 0)
     try:
         time.sleep(0.5)
         lines = []
         expect = []
+        # The test root stands in a file of the machine's tree, written by the
+        # console's echo line by line, and the launch stands its path: a test
+        # root whose key is in the repo never stands in the program.
+        ca = open(os.path.join(FIX, "ca.pem"), "r").read().splitlines()
+        lines.append("echo %s > /ca.pem" % ca[0])
+        for ln in ca[1:]:
+            lines.append("echo %s >> /ca.pem" % ln)
         for i in range(1, N + 1):
-            lines.append("run browser https://10.0.2.2:%d/%s /c%d.png" % (PORT, PAGE, i))
+            lines.append("run browser https://10.0.2.2:%d/%s /c%d.png /ca.pem" % (PORT, PAGE, i))
             lines.append("echo mark%d" % i)
             lines.append("hex /c%d.png" % i)
             expect.append("mark%d" % i)
@@ -147,7 +175,7 @@ def main():
             print("run %2d: no picture" % i)
             bad += 1
             continue
-        data = bytes.fromhex(hexonly)
+        data = fsbin_decode(bytes.fromhex(hexonly))
         open(name, "wb").write(data)
         sha = hashlib.sha256(data).hexdigest()[:16]
         cmp = subprocess.run(["sh", "test/pngcmp.sh", host, name], capture_output=True, text=True)

@@ -50,6 +50,38 @@ const READ_CHUNK: u64 = 4096
 /// character, for the file system holds text.
 const WRITE_CHUNK: u64 = 8192
 
+/// Copy, cut and paste in the bar or a field, by the machine's clip: the bar
+/// while it stands edited, the field while it holds the cursor.
+priv fn clip_key(mut b: bloodos.browser.Browser, k: bloodos.keyboard.Key) needs { U, bloodos.mach.M } {
+    let bar = b.editing
+    let at = b.focus
+    if k == .CtrlC {
+        if bar { bloodos.mach.clip_put(b.address.clone()) }
+        else if at >= 0 { bloodos.mach.clip_put(b.vals[at.to_u64()].clone()) }
+        return
+    }
+    if k == .CtrlX {
+        if bar {
+            bloodos.mach.clip_put(b.address.clone())
+            b.address = ""
+            b.caret = 0
+            b.sel = false
+        } else if at >= 0 {
+            let i = at.to_u64()
+            bloodos.mach.clip_put(b.vals[i].clone())
+            b.fcaret = b.clip_paste_field("", true)
+        }
+        return
+    }
+    let t = bloodos.mach.clip_get(4096)
+    if t.len() == 0 { return }
+    if bar {
+        b.clip_paste_bar(t)
+    } else if at >= 0 {
+        b.fcaret = b.clip_paste_field(t, false)
+    }
+}
+
 /// The window's name cut to the door's room: at most 256 bytes, and the cut
 /// stands before a character so the last letter stands whole.
 priv fn title_cut(s: str) -> Vec<u8> {
@@ -187,6 +219,8 @@ priv fn body_sum(b: [u8]) -> u64 {
 /// program windows get them: progwin's key_code is lossy, so the arrows stand
 /// in for the page keys that share their number.
 priv fn key_of(code: i64, ch: i64) -> bloodos.keyboard.Key {
+    // a character above the pixel font's reach stands whole in the event
+    if ch >= 128 { return bloodos.keyboard.Key.Wide(ch.to_u32()) }
     if ch >= 32 && ch < 127 && code == ch { return bloodos.keyboard.Key.Char(ch.to_u8()) }
     match code {
         13 => bloodos.keyboard.Key.Enter,
@@ -234,7 +268,10 @@ priv struct View {
 /// CA stands in the arguments of the program, the way the built-in tests
 /// give their driver its file, and a store file that any program could
 /// write stands for nothing. A launch without the argument keeps the
-/// compiled-in roots.
+/// compiled-in roots. A test root stands in a file of the tree that the
+/// test wrote -- the console's echo stands it there line by line -- never in
+/// the program: a root whose key is in the repo never stands in a program
+/// people use.
 priv fn launch_roots(mut o: bloodos.online.Online, ca: str) needs { U } {
     if ca.len() == 0 { return }
     match read_machine(ca) {
@@ -319,7 +356,7 @@ const DECODE_NS: u64 = 20_000_000
 /// by that title, so the room the engine leaves falls above the canvas and
 /// the toolbar and the page stand at the canvas top, not in a black bar under
 /// the title bar.
-priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsafe } {
+priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.mach.M, bloodos.hw.Hw, std.Unsafe } {
     let scr = bloodos.screen.Screen { serial: false, cells: false }
     let pix_b = font_blob(0)
     if pix_b.len() != 4096 { say("browser(machine): the pixel font is missing\n"); return 3 }
@@ -333,8 +370,10 @@ priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsa
         say("browser(machine): cannot read ${url}\n")
         return 6
     }
-    let W: u64 = WIN_W
-    let H: u64 = WIN_H
+    // the size of the one table, as every named app reads it
+    let bx = bloodos.wm.app_box("browser")
+    let W: u64 = bx.w
+    let H: u64 = bx.h
     let v = view_open(url, W, H, ca, move sans, move mono)
     let tb = std.bytes.of_str("Browser")
     let vid = U.u_win_open(tb.view_of(), W, H)
@@ -365,6 +404,18 @@ priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsa
             }
         }
         let (ch, an) = v.turn(mut fs, mut scr, now)
+        // The slice the desk gives a program is short, and a big body needs a
+        // long drain: while the fetch is still in flight the page's step
+        // stands taken again in the same slice, so the window's turn carries
+        // the bytes and the connection is never starved of an ack.
+        let extra: u64 = 0
+        while extra < 12 {
+            let stg = v.online.stage()
+            if stg is .Idle | .Done | .Failed { break }
+            let (c2, _) = v.turn(mut fs, mut scr, now)
+            extra = extra + 1
+            if c2 { break }
+        }
         // the window's name reads as the built-in window's: "Browser" plus the
         // page's title, and it follows every page the window walks to
         let want_title = if bloodos.browser.page_title(v.slots[0].browser).len() > 0 {
@@ -411,9 +462,12 @@ priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsa
             said += 1
         }
         // one event, sleeping past the wait when none stands: the machine
-        // rests with the page instead of being polled
+        // rests with the page instead of being polled. All the waiting events
+        // stand before one drawing, so a fast hand typing a hundred keys at
+        // once loses none of them.
         let got = U.u_win_event(WAIT_MS)
-        if got == 1 {
+        let again = got
+        while again == 1 {
             let kind = U.u_ev_kind()
             let a = U.u_ev_a()
             let y = U.u_ev_b()
@@ -455,6 +509,8 @@ priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsa
                     W = a.to_u64()
                     H = y.to_u64()
                     c = bloodos.gfx.Canvas.new(W, H)
+                    // the page lays out anew in the new room
+                    bloodos.browser.dom_changed(mut v.slots[0].browser)
                     dirty = true
                 }
             }
@@ -463,13 +519,22 @@ priv fn window_mode(url: str, ca: str) -> u64 needs { U, bloodos.hw.Hw, std.Unsa
                 dirty = true
             }
             else if kind == 1 {
-                // the key handler walks the bar at Enter: the file it names
-                // must stand in the store before it reads
-                if v.slots[0].browser.editing && v.slots[0].browser.address.starts_with("file:///") {
-                    let _ = fill_store(mut fs, v.slots[0].browser.address.clone())
+                let kk = key_of(a, y)
+                if kk == .CtrlC || kk == .CtrlX || kk == .CtrlV {
+                    // copy, cut and paste stand by the machine's clip, and
+                    // only on these three chords
+                    clip_key(mut v.slots[0].browser, kk)
+                } else {
+                    // the key handler walks the bar at Enter: the file it names
+                    // must stand in the store before it reads
+                    if v.slots[0].browser.editing && v.slots[0].browser.address.starts_with("file:///") {
+                        let _ = fill_store(mut fs, v.slots[0].browser.address.clone())
+                    }
+                    bloodos.browser.key(mut v.slots[0].browser, kk, r, fs)
                 }
-                bloodos.browser.key(mut v.slots[0].browser, key_of(a, y), r, fs); dirty = true
+                dirty = true
             }
+            again = U.u_win_event(0)
         }
     }
     view_end(move v)
@@ -505,10 +570,10 @@ priv fn fetch(url: str, ca: str) -> bloodos.online.Answer needs { U, bloodos.hw.
 pub fn umain(argc: u64, argv: u64) -> u64 {
     // as the machine's own root (kmain) does: the services stand provided for
     // the body, the turn loop's std.Unsafe among them
-    provide { U, bloodos.hw.Hw, std.Unsafe } { umain_body(argc, argv) }
+    provide { U, bloodos.mach.M, bloodos.hw.Hw, std.Unsafe } { umain_body(argc, argv) }
 }
 
-priv fn umain_body(argc: u64, argv: u64) -> u64 needs { U, bloodos.hw.Hw, std.Unsafe } {
+priv fn umain_body(argc: u64, argv: u64) -> u64 needs { U, bloodos.mach.M, bloodos.hw.Hw, std.Unsafe } {
     // opened with nothing: the window of its home, as the menu list opens it
     if argc < 2 { return window_mode("about:home", "") }
     let url_buf: Vec<u8> = Vec.new()

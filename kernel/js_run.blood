@@ -4454,6 +4454,13 @@ fn Js.vm_run(mut js: Js, stop: u64) -> RunV fails { JsErr } {
         if js.env_free.len() == 0 && js.envs.len() >= js.env_cap {
             fail .Abort { line: 0, msg: "script stopped: not enough memory".clone() }
         }
+        // The value stack stands under the same measure: a recursion that
+        // never returns pushes a value per frame, and the stack doubles the
+        // same way the scope list does, so the cap stands read before the
+        // push, not after the host's allocator fails.
+        if js.stack.len() >= js.stack_cap {
+            fail .Abort { line: 0, msg: "script stopped: not enough memory".clone() }
+        }
         // The memory limit ends the run at the top of every turn of this loop,
         // the microtask and timer-task turns included: those turns `continue`
         // back here and never reach the checks further down, so a job that

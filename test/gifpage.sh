@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.." || exit 1
 port=${GIFPAGE_PORT:-8981}
 dir=build/gifpage
 rm -rf -- "${dir:?}"
-mkdir -p "${dir:?}"
+mkdir -p "${dir:?}" build/shots
 
 # Twenty moving GIFs, 32 by 32, three frames each a different hue of the
 # picture's own, 100 ms a frame, round and round.

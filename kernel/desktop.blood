@@ -2052,8 +2052,24 @@ priv fn draw(mut sys: bloodos.shell.System, mut c: bloodos.gfx.Canvas, f: bloodo
     c.reset_clip()
     c.gradient(bloodos.gfx.Rect { x: 0, y: 0, w: c.w.to_i64(), h: c.h.to_i64() }, top_col, bot_col)
     let focused = bloodos.wm.WM.focused_id(wm)
-    for win in bloodos.wm.WM.wins_view(wm) {
-        if win.minimized { continue }
+    let view = bloodos.wm.WM.wins_view(wm)
+    let vn = view.len()
+    let vi = 0u64
+    for win in view {
+        if win.minimized { vi += 1; continue }
+        // a window wholly under another one costs nothing to copy: skip it, so
+        // a maximised window does not make the desk carry the ones beneath
+        let covered = false
+        let cj = vi + 1
+        while cj < vn {
+            let o = view[cj]
+            if !o.minimized && o.rect.x <= win.rect.x && o.rect.y <= win.rect.y
+                && o.rect.x + o.rect.w >= win.rect.x + win.rect.w
+                && o.rect.y + o.rect.h >= win.rect.y + win.rect.h { covered = true }
+            cj += 1
+        }
+        vi += 1
+        if covered { continue }
         let t0 = bloodos.hw.Hw.tsc()
         draw_window(mut sys, mut c, f, mut tf, mut tm, win, focused == .Some(win.id), mut slots, mut pw)
         let t1 = bloodos.hw.Hw.tsc()

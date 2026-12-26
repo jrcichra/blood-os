@@ -95,6 +95,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let dirty = true
     let last: u64 = 0
     let last_title: str = "Paint"
+    let ferr: str = ""
     while true {
         let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
@@ -134,21 +135,26 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
                 b = bloodos.paint.body(r)
             }
-            let _ = bloodos.realfs.flush(mut fs)
+            // a save that failed stays told until the next key or press: a
+            // pointer that only passes by does not wipe the reason away
+            if ev.kind == bloodos.user.KEY || ev.kind == bloodos.user.PRESS { ferr = "" }
+            let fe = bloodos.realfs.flush(mut fs)
+            if fe.len() > 0 { ferr = fe }
         }
         if e.is_some() {
             dirty = true
             if burst < 64 { burst += 1; continue }
         }
         burst = 0
-        // nothing happened: the picture stands as it is, drawn anew twice a second
+        // nothing happened and nothing changed: the picture stands as it is
         let now = bloodos.mach.ticks()
-        if !dirty && now < last + 500 { continue }
+        if !dirty && !first { continue }
         dirty = false
         last = now
         // the title wears the unsaved star while the canvas holds work a save
         // did not take, as the Editor's does: the shutdown asks by that star
-        let t = if bloodos.paint.unsaved(p) { "Paint*" } else { "Paint" }
+        let t = if ferr.len() > 0 { ferr.clone() } else if bloodos.paint.unsaved(p) { "Paint*" } else { "Paint" }
+        if ferr.len() > 0 { bloodos.mach.puts("paint: $ferr\n") }
         if t != last_title { bloodos.mach.win_set_title(t); last_title = t }
         cv.reset_clip()
         cv.fill(r, bloodos.user.WIN_BG)

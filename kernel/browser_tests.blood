@@ -3168,3 +3168,104 @@ test "page_point is the one place under a point of the window" {
     assert ax == 0
     assert ay == 0
 }
+
+test "the address and a field take a wide character whole" {
+    let b = bloodos.browser.Browser.new()
+    b.editing = true
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 800, h: 600 }
+    let fs = bloodos.fs.Fs.new()
+    bloodos.browser.key(mut b, bloodos.keyboard.Key.Wide(228), r, fs)
+    assert b.address == "ä"
+    assert b.caret == 2
+}
+
+test "a form field takes a wide character whole" {
+    let b = bloodos.browser.Browser.new()
+    let pd = bloodos.html.parse_page(std.bytes.of_str("<html><body><form><input name=q></form></body></html>"))
+    b.page = bloodos.html.relayout_doc(mut pd, 400, Vec.new(), bloodos.html.Fonts { sans: .None, mono: .None }, 200, Vec.new(), true)
+    assert b.page.fields.len() == 1
+    b.vals = Vec.new()
+    b.vals.push("")
+    b.focus = 0
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 400, h: 200 }
+    let fs = bloodos.fs.Fs.new()
+    bloodos.browser.key(mut b, bloodos.keyboard.Key.Wide(228), r, fs)
+    assert b.vals[0] == "ä"
+}
+
+
+test "the clip stands at the limit and the line's end, and the field fires its input" {
+    // A newline stands nothing in the one-line address and a space in a field.
+    assert bloodos.browser.clip_fit("a\nb", true) == "ab"
+    assert bloodos.browser.clip_fit("a\nb", false) == "a b"
+    // The cut stands on a character's edge: a two-byte letter straddling the
+    // limit stands whole or stands gone, never half.
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 499 { nb.push_str("a"); i += 1 }
+    nb.push_str("é")
+    let long: str = nb.to_str() ?? ""
+    assert bloodos.browser.clip_fit(long, true).len() == 499
+    let nb2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while j < 498 { nb2.push_str("a"); j += 1 }
+    nb2.push_str("é")
+    let long2: str = nb2.to_str() ?? ""
+    assert bloodos.browser.clip_fit(long2, true).len() == 500
+    // The field's limit is the other one.
+    let nb3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 4095 { nb3.push_str("x"); k += 1 }
+    nb3.push_str("é")
+    let long3: str = nb3.to_str() ?? ""
+    assert bloodos.browser.clip_fit(long3, false).len() == 4095
+    // The bar: a selection stands replaced, and the address at its limit.
+    let fs = bloodos.fs.Fs.new()
+    let (b, r) = form_page(form_html("GET", "<input name=a>"), mut fs)
+    b.editing = true
+    b.sel = true
+    b.caret = 3
+    b.address = "http://x"
+    b.clip_paste_bar("q\nr")
+    assert b.address == "qr"
+    assert b.caret == 2
+    b.caret = 0
+    b.sel = false
+    let nb4: std.bytes.Bytes = std.bytes.Bytes.new()
+    let m: u64 = 0
+    while m < 600 { nb4.push_str("y"); m += 1 }
+    b.clip_paste_bar(nb4.to_str() ?? "")
+    assert b.address.len() == 500
+    assert b.caret == 500
+    // The field: the value stands at the limit, and the paste and the cut
+    // stand the field's input as typing does: the same registry state a
+    // typed letter stands.
+    let (b2, r2) = form_page(form_html("GET", "<input name=a>"), mut fs)
+    let fd = b2.page.fields[0].clone()
+    let p = page_rect(r2)
+    click(mut b2, r2, p.x + 4 + fd.x + 10, p.y + fd.y + 8, fs)
+    assert has_focus(b2)
+    assert b2.focus == 0
+    b2.clip_paste_field("q\nw", false)
+    assert b2.vals[0] == "q w"
+    assert b2.fcaret == 3
+    b2.clip_paste_field("", true)
+    assert b2.vals[0] == ""
+    assert b2.fcaret == 0
+    let (b3, r3) = form_page(form_html("GET", "<input name=a>"), mut fs)
+    let fd3 = b3.page.fields[0].clone()
+    let p3 = page_rect(r3)
+    click(mut b3, r3, p3.x + 4 + fd3.x + 10, p3.y + fd3.y + 8, fs)
+    let g3 = bloodos.dom.Doc.gen_of(b3.pd.doc, fd3.node)
+    add_listener(mut b3, "input", fd3.node, g3, 1, false, true, false)
+    b3.clip_paste_field("q w", false)
+    let c_paste = bloodos.events.Reg.active_count(b3.ev)
+    let (b4, r4) = form_page(form_html("GET", "<input name=a>"), mut fs)
+    let fd4 = b4.page.fields[0].clone()
+    let p4 = page_rect(r4)
+    click(mut b4, r4, p4.x + 4 + fd4.x + 10, p4.y + fd4.y + 8, fs)
+    let g4 = bloodos.dom.Doc.gen_of(b4.pd.doc, fd4.node)
+    add_listener(mut b4, "input", fd4.node, g4, 1, false, true, false)
+    key(mut b4, bloodos.keyboard.Key.Char(113), r4, fs)
+    assert bloodos.events.Reg.active_count(b4.ev) == c_paste
+}

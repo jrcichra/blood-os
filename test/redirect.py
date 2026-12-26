@@ -48,12 +48,18 @@ def run():
     try:
         m.say("echo hello > /a.txt", 0.5)
         m.say("echo again >> /a.txt", 0.5)
-        reset(m)
         ok("console: > then >> land in the file", cat(m, "/a.txt") == "hello\nagain")
 
         m.say("echo bad > /nodir/f.txt", 0.5)
         ls = m.lines()
         ok("console: a write the disk refuses is told", any("echo:" in l for l in ls[-3:]))
+
+        # The GUI Terminal runs each word as an argument and does not redirect,
+        # so `>` there is a literal argument; the redirect lives in the console
+        # shell (System.command), proven above. Typing into the Terminal is
+        # exercised by termkeys.py.
+        reset(m)
+        ok("console: the tree survives a reset", cat(m, "/a.txt") == "hello\nagain")
     finally:
         m.kill()
 

@@ -7,14 +7,16 @@ really started) and closed. A minute with 0 serial_opened or 0 closed is
 FAILED. At the end every window is closed and programs and handles must be as
 at the start with frames within 5%, else FAILED. Every path carries the seed so
 two days on one box never read each other's screen."""
-import random, sys, time
+import os, random, sys, time
 
 import tenwindows as tw
 
 PROGS = [("Terminal", (60, 417)), ("Files", (35, 441)), ("Editor", (40, 464)),
          ("Browser", (52, 488)), ("About", (46, 512)), ("Mines", (44, 536)),
          ("Calculator", (62, 560)), ("Pictures", (40, 585)), ("Paint", (40, 609)),
-         ("Settings", (58, 631)), ("System monitor", (50, 655))]
+         ("System monitor", (50, 655))]
+# Settings is left out: a chance click on its mouse speed of 200 % sends every
+# later click beside the menu, and the day says "stuck" where nothing is.
 KEYS = ["a", "b", "1", "spc", "dot", "ret"]
 
 def stats(m):
@@ -83,17 +85,14 @@ def run(minutes, seed):
             home(m)
             m.click(50, 747, 0.25); m.click(xy[0], xy[1], 0.5); time.sleep(0.3)
             opened += 1
-            # nothing is pressed or clicked inside Settings: a chance hit on the
-            # mouse speed of 200 % sends every later click beside the menu
-            quiet = name == "Settings"
             for _ in range(rng.randint(0, 4)):
                 k = rng.choice(KEYS)
-                if not quiet: m.key(k, 0.04)
+                m.key(k, 0.04)
             drag(m, 300, 71, 300 + rng.randint(-80, 80), 71)      # move it
             try:
                 scr = tw.ppm(m.shot(d.shot("res")))
                 cx, cy = tw.close_xy(scr)
-                if not quiet: m.click(cx - 40, cy, 0.2); m.click(cx - 40, cy, 0.2)  # maximise, then restore
+                m.click(cx - 40, cy, 0.2); m.click(cx - 40, cy, 0.2)  # maximise, then restore
             except Exception: pass
             if triple:
                 pending += 1
@@ -118,6 +117,14 @@ def run(minutes, seed):
                 Image.open(m.shot(d.shot("stuck%d" % minute))).convert("RGB").save(d.png("stuck%d" % minute))
             except Exception: pass
             # a machine that stopped answering: let the serial text decide
+            # is the pointer where it was sent, does the menu open?
+            keep = os.path.join(tw.ROOT, "build", "shots"); os.makedirs(keep, exist_ok=True)
+            def pic(n):
+                try: Image.open(m.shot(d.shot("p"))).convert("RGB").save("%s/day%d-%s.png" % (keep, seed, n))
+                except Exception as e: print("picture:", e)
+            pic("stuck"); home(m); m.move(500, 300); time.sleep(1); pic("pointer-500-300")
+            home(m); m.click(50, 747, 1.0); pic("menu")
+            open("%s/day%d.ser" % (keep, seed), "w").write("\n".join(m.lines()))
             for l in m.lines()[-5:]: print("serial: %s" % l, flush=True)
             # a minute with closed=0 was printed FAILED sixty times before: stop
             # at the first such minute and keep its picture

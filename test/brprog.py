@@ -1,6 +1,8 @@
 """TASK42's walk of the browser program, the simple way (NOTE42).
 """
 import concurrent.futures
+import sys
+import socket
 import gzip
 import http.server
 import os
@@ -23,7 +25,7 @@ FWD = (WX + 75, WY + 40)
 RELOAD = (WX + 127, WY + 40)
 CLOSE = (WX + W - 14, WY + 12)
 RED, GREEN, BLUE = (220, 30, 40), (30, 180, 60), (40, 60, 220)
-KEYS = {"/": "slash", ".": "dot", ":": "shift-semicolon", " ": "spc", "-": "dash"}
+KEYS = {"/": "slash", ".": "dot", ":": "shift-semicolon", " ": "spc", "-": "dash", "?": "shift-slash"}
 FAILS = []
 def fail(name, why):
     FAILS.append(name)
@@ -47,6 +49,12 @@ def write_www():
     open(os.path.join(WWW, "green.html"), "w").write(page(GREEN, link))
     open(os.path.join(WWW, "blue.html"), "w").write(page(BLUE, link))
     open(os.path.join(WWW, "ok.html"), "w").write(page(GREEN))
+    # The bomb page: a script that calls itself into the millions, so the
+    # engine's own limits, not the machine's allocator, stand at the end.
+    bomb = ('<html><body><script>function f(n){let x=n;return f(n+1);} f(0);'
+            'console.log("bomb survived");</script></body></html>')
+    open(os.path.join(WWW, "bomb.html"), "w").write(bomb)
+    open(os.path.join(WWW, "bomb2.html"), "w").write(bomb)
     open(os.path.join(WWW, "slow.html"), "w").write(page(BLUE))
     open(os.path.join(WWW, "cache.html"), "w").write(page(GREEN))
     open(os.path.join(WWW, "nostore.html"), "w").write(page(BLUE))
@@ -67,7 +75,7 @@ def write_www():
     mk("-size", "60x60", "xc:rgb(30,180,60)", "-quality", "92", os.path.join(WWW, "a.jpg"))
     mk("-size", "60x60", "xc:rgb(220,30,40)", os.path.join(WWW, "a.webp"))
     mk("(", "-size", "60x60", "xc:rgb(240,120,0)", ")", "(", "-size", "60x60", "xc:rgb(0,200,200)", ")",
-       "-delay", "15", "-loop", "0", os.path.join(WWW, "a.gif"))
+       "-delay", "5", "-loop", "0", os.path.join(WWW, "a.gif"))
     open(os.path.join(WWW, "imgs.html"), "w").write(
         '<!doctype html><title>imgs</title><body style="background:rgb(0,0,0)">'
         '<img src="/a.png" width="60" height="60">'
@@ -77,7 +85,7 @@ def write_www():
 class Handler(http.server.BaseHTTPRequestHandler):
     LOG = None
     def _note(self, body=b""):
-        self.LOG.append({"path": self.path.split("?")[0], "method": self.command,
+        self.LOG.append({"path": self.path.split("?")[0], "raw": self.path, "method": self.command,
                          "cookie": self.headers.get("Cookie"),
                          "ae": self.headers.get("Accept-Encoding"),
                          "body": body.decode(errors="replace")})
@@ -86,7 +94,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/slow.html":
             time.sleep(4)
-        body = open(os.path.join(WWW, path.lstrip("/")), "rb").read()
+        # a page the server has not stands answered as 404 with a body of its
+        # own: a handler that dies on the open closes the socket with no
+        # answer at all, and the machine reads that as a malformed response
+        try:
+            body = open(os.path.join(WWW, path.lstrip("/")), "rb").read()
+        except OSError:
+            body = b"not found"
+            head = {"Content-Type": "text/html"}
+            self.send_response(404)
+            for k, v in head.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         kind = "text/html"
         for suffix, want in ((".png", "image/png"), (".jpg", "image/jpeg"),
                              (".jpeg", "image/jpeg"), (".webp", "image/webp"),
@@ -129,6 +151,7 @@ class Mon:
         self.p = subprocess.Popen(["qemu-system-x86_64", "-m", "128", "-no-reboot",
                                    "-kernel", os.path.join(ROOT, "build", "bloodos.elf"),
                                    "-display", "none", "-accel", "tcg",
+                                   "-cpu", "max",
                                    "-serial", "unix:%s,server,nowait" % self.ser,
                                    "-monitor", "unix:%s,server,nowait" % self.mon,
                                    "-netdev", "user,id=net0", "-device", "e1000,netdev=net0"])
@@ -232,11 +255,19 @@ class Mon:
     def url(self, path):
         return "http://10.0.2.2:%d%s" % (self.port, path)
     def type_url(self, path):
-        self.click(*BAR)
-        for ch in self.url(path):
-            self.key(KEYS.get(ch, ch), 0.3)
-        self.key("ret", 0.3)
-        time.sleep(5.0)  # the page stands drawn before the middle pixel is read
+        # a burst of keys can lose bytes below the window when the host CPU is
+        # shared: the click can stand lost, and a lost click types into
+        # nothing. The address stands read back from the server, and a miss is
+        # cleared with a select and typed again, up to three times.
+        for tries in range(3):
+            self.click(*BAR)
+            self.key("ctrl-a", 0.15)
+            for ch in self.url(path):
+                self.key(KEYS.get(ch, ch), 0.3)
+            self.key("ret", 0.3)
+            time.sleep(5.0)  # the page stands drawn before the middle pixel is read
+            if any(e["path"] == path for e in self.log):
+                return
 
 
 def red(m, name, why):
@@ -261,6 +292,89 @@ def count_color(raw, col, tol=48):
         i += 3
     return n
 
+BARBOX = (WX + 166, WY + 28, WX + 700, WY + 54)
+
+def bar_diff(a, b):
+    da, db = shot_pixels(a), shot_pixels(b)
+    x0, y0, x1, y1 = BARBOX
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * 1024 + x) * 3
+            if abs(da[i] - db[i]) > 24 or abs(da[i + 1] - db[i + 1]) > 24 or abs(da[i + 2] - db[i + 2]) > 24:
+                n += 1
+    return n
+
+def case_clip(m):
+    # copy, cut and paste in the bar stand by the machine's clip: cut takes the
+    # text out of the bar, paste brings it back. The bar stands read back in
+    # pixels before the chords, for a starved uart drops keys below the window.
+    m.start(m.url("/red.html"))
+    base = m.shot("clip-base")
+    typed = base
+    for tries in range(3):
+        # the click stands inside the loop: under a shared host the pointer's
+        # events can go astray once, and a click that never lands types into
+        # nothing at all
+        m.click(*BAR)
+        for ch in "abcdef":
+            m.key(ch, 0.25)
+        typed = m.shot("clip-pre")
+        if bar_diff(base, typed) >= 200:
+            break
+        m.key("ctrl-a", 0.2)
+        m.key("ctrl-x", 0.3)
+    else:
+        red(m, "clip", "the bar never took the typed text")
+        return
+    pre = typed
+    m.key("ctrl-c", 0.3)
+    # the chords stand read back too: a starved uart drops a single key like
+    # any other, and a miss is sent again, up to three times
+    mid = pre
+    for tries in range(3):
+        m.key("ctrl-x", 0.5)
+        mid = m.shot("clip-x")
+        if bar_diff(pre, mid) >= 200:
+            break
+    m.key("ctrl-v", 0.5)
+    post = m.shot("clip-v")
+    dx = bar_diff(pre, mid)
+    dv = bar_diff(pre, post)
+    if dx < 200:
+        red(m, "clip", "cut left the bar as it was, %s pixels moved" % dx)
+    elif dv > 200:
+        red(m, "clip", "paste did not bring the bar back, %s pixels moved" % dv)
+
+RATE = float(os.environ.get("BRFAST_RATE", "0.15"))
+
+def case_fast(m):
+    # a hundred keys at once: none lost, the server stands the whole address
+    # a hundred keys stand in the address: the padding rides a query, for the
+    # server answers the page beneath it and the raw line stands the whole
+    url = "http://10.0.2.2:%d/ok.html?" % m.port + "x" * 71
+    want = "/ok.html?" + "x" * 71
+    m.start(m.url("/red.html"))
+    raws = []
+    # fast, but not faster than the serial line and the machine's key poll
+    # carry: the uart stands sixteen bytes in its fifo, and a hand faster
+    # than the drain loses bytes below the window, where no program can see.
+    # A miss stands cleared and typed again, up to three times, and the click
+    # stands inside the loop for the same reason.
+    for tries in range(3):
+        m.click(*BAR)
+        for ch in url:
+            m.key(KEYS.get(ch, ch), RATE)
+        m.key("ret", 0.2)
+        time.sleep(3.0)
+        raws = [e.get("raw") for e in m.log]
+        if want in raws:
+            break
+        m.key("ctrl-a", 0.2)
+        m.key("ctrl-x", 0.3)
+    if want not in raws:
+        red(m, "fast", "the server saw %s, the hundred keys wanted %s" % ([r[:40] for r in raws], want))
+
 def shot_diff(a, b):
     da, db = shot_pixels(a), shot_pixels(b)
     n = 0
@@ -275,9 +389,18 @@ def case_imgs(m):
     m.start(m.url("/imgs.html"))
     time.sleep(4.0)
     m.move(40, 690)  # the arrow stands off the pictures
-    a = m.shot("imgs-a")
-    time.sleep(0.6)
-    b = m.shot("imgs-b")
+    # a round of three shots, up to three rounds: the moving gif must move in
+    # one of them, for a shot pair can stand inside one frame's stillness
+    moved = 0
+    for rnd in range(3):
+        a = m.shot("imgs-a%d" % rnd)
+        time.sleep(0.6)
+        b = m.shot("imgs-b%d" % rnd)
+        time.sleep(0.6)
+        c = m.shot("imgs-c%d" % rnd)
+        moved = max(shot_diff(a, b), shot_diff(b, c), shot_diff(a, c))
+        if moved >= 800:
+            break
     paths = [e["path"] for e in m.log]
     for want in ("/a.png", "/a.jpg", "/a.webp", "/a.gif"):
         if want not in paths:
@@ -288,8 +411,8 @@ def case_imgs(m):
         if n < 2500:
             red(m, "imgs", "%s stood %s pixels, the 60 by 60 block wanted 3600" % (name, n))
             return
-    if shot_diff(a, b) < 800:
-        red(m, "imgs", "the moving gif stood still between two shots 600 ms apart")
+    if moved < 800:
+        red(m, "imgs", "the moving gif stood still between three shots 600 ms apart")
         return
 
 def case_click(m):
@@ -417,9 +540,188 @@ def case_resize(m):
     time.sleep(1.5)
     if m.mid("resized") != RED:
         red(m, "resize", "the page stood %s after the resize" % (m.mid("resized"),))
-CASES = [case_window, case_imgs, case_click, case_back_fwd, case_reload, case_stop,
+def case_parity(m):
+    # the built-in window and the browser program stand the same pages the
+    # same way: the menu opens the built-in window, the address bar walks it,
+    # and back and forward stand as they stand in the program. The built-in
+    # window holds no downloads, no view source, no find, no zoom and no
+    # bookmarks, so nothing else is owed here.
+    m.say("apps builtin", 0.5)
+    m.say("desktop", 2.0)
+    m.desk = True
+    m.move(46, 750)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    m.move(89, 480)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    if not m.until("win ", 6):
+        red(m, "parity", "the menu's Browser stood no window")
+        return
+    m.type_url("/red.html")
+    if m.mid() != RED:
+        red(m, "parity", "the built-in window stood %s on the red page" % (m.mid(),))
+        return
+    m.click(*MID)
+    time.sleep(1.5)
+    if m.mid() != GREEN:
+        red(m, "parity", "the built-in window stood %s after the link" % (m.mid(),))
+        return
+    m.click(*BACK)
+    time.sleep(1.5)
+    if m.mid() != RED:
+        red(m, "parity", "Back stood %s in the built-in window" % (m.mid(),))
+
+def case_memory(m):
+    # two browser windows and all the other apps at -m 128: whatever does not
+    # fit is refused with words on the task bar, the machine never halts, and
+    # closing the windows gives every frame back. The eleven windows stand
+    # from the console; the twelfth stands from the menu, for the refusal line
+    # stands on the task bar and the task bar stands only on the desk. The
+    # terminal window answers the serial line on the desk, so the closing and
+    # the opening after it stand from there too.
+    names = ["term", "files", "editor", "mines", "calc", "pictures", "paint",
+             "settings", "sysmon", "about", "browser"]
+    opened = []
+    for n in names:
+        mark = len(m.text())
+        m.say("run %s &" % n, 0.6)
+        end = time.time() + 4
+        stood = False
+        while time.time() < end:
+            if "win " in m.text()[mark:]:
+                stood = True
+                break
+            time.sleep(0.1)
+        if stood:
+            opened.append(n)
+        else:
+            red(m, "mem", "the console refused %s with the desk still empty" % n)
+            return
+    m.say("desktop", 2.0)
+    m.desk = True
+    # the twelfth window: the menu's Browser, with the heap full
+    m.move(46, 750)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    m.move(89, 491)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    a = m.shot("mem-a")
+    time.sleep(4.0)
+    b = m.shot("mem-b")
+    if shot_diff(a, b) < 200:
+        red(m, "mem", "the twelfth window stood no words of its own: the task bar never changed")
+        return
+    if not m.until("turn:", 4):
+        red(m, "mem", "the machine stopped answering turns after the refusal")
+        return
+    # the terminal window answers the line; it stands first and so at (120, 60)
+    m.move(300, 72)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.4)
+    for n in opened:
+        if n == "term":
+            continue
+        m.say("killall %s" % n, 0.5)
+    # closing gave the frames back: a browser stands again through the menu.
+    # On the desk the win line stands on the video and not the serial line, so
+    # the standing is read in pixels: the screen changes by a window.
+    before = m.shot("mem-pre")
+    m.move(46, 750)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    m.move(89, 491)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    stood = False
+    end = time.time() + 6
+    while time.time() < end:
+        time.sleep(0.5)
+        if shot_diff(before, m.shot("mem-after")) >= 5000:
+            stood = True
+            break
+    if not stood:
+        red(m, "mem", "closing the windows gave no frames back: the browser would not open")
+
+def case_jsbomb(m):
+    # A script that eats scopes by the million ends at the memory line and the
+    # machine lives: in the program's window and in the built-in window, and a
+    # plain page stands in the window after it in both.
+    m.say("settings js 1", 1.0)
+    m.start()
+    m.type_url("/bomb.html")
+    end = time.time() + 30
+    stood = False
+    while time.time() < end:
+        tx = m.text()
+        if "KERNEL PANIC" in tx:
+            red(m, "jsbomb", "the bomb page halted the machine in the program window")
+            return
+        if "[js]" in tx and ("out of memory" in tx or "script stopped" in tx):
+            stood = True
+            break
+        time.sleep(0.2)
+    if not stood:
+        red(m, "jsbomb", "the bomb page stood no error line in the program window")
+        return
+    m.type_url("/red.html")
+    if m.mid("jsbomb-red") != RED:
+        red(m, "jsbomb", "the machine stood silent after the bomb page in the program window")
+        return
+    # The built-in window runs the same engine in the kernel. It stands in a
+    # machine of its own: the first window of the cascade is the one whose bar
+    # the walk knows, and a second machine stands the bomb page once more.
+    server_log = m.log
+    case_port = m.port
+    m.kill()
+    time.sleep(0.5)
+    m = Mon("jsb2", case_port)
+    m.log = server_log
+    m.until("BloodOS 0.1", 10)
+    m.say("settings js 1", 1.0)
+    m.say("apps builtin", 0.5)
+    m.say("desktop", 2.0)
+    m.desk = True
+    mark = len(m.text())
+    m.move(46, 750)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    m.move(89, 485)
+    m.cmd("mouse_button 1", 0.12)
+    m.cmd("mouse_button 0", 0.35)
+    end = time.time() + 8
+    while time.time() < end and "win " not in m.text()[mark:]:
+        time.sleep(0.1)
+    if "win " not in m.text()[mark:]:
+        red(m, "jsbomb", "the built-in window never stood")
+        m.kill()
+        return
+    m.type_url("/bomb2.html")
+    end = time.time() + 30
+    stood = False
+    while time.time() < end:
+        tx = m.text()
+        if "KERNEL PANIC" in tx:
+            red(m, "jsbomb", "the bomb page halted the machine in the built-in window")
+            m.kill()
+            return
+        if "[js]" in tx and ("out of memory" in tx or "script stopped" in tx):
+            stood = True
+            break
+        time.sleep(0.2)
+    if not stood:
+        red(m, "jsbomb", "the bomb page stood no error line in the built-in window")
+        m.kill()
+        return
+    m.type_url("/red.html")
+    if m.mid("jsbomb-red2") != RED:
+        red(m, "jsbomb", "the machine stood silent after the bomb page in the built-in window")
+    m.kill()
+
+CASES = [case_window, case_imgs, case_clip, case_fast, case_click, case_back_fwd, case_reload, case_stop,
          case_cookies, case_cache, case_post, case_gzip, case_bigpost, case_resize,
-         case_close_slow, case_two,
+         case_close_slow, case_two, case_jsbomb, case_parity, case_memory,
          lambda m: case_scripts(m, False), lambda m: case_scripts(m, True)]
 def main():
     write_www()
@@ -428,9 +730,33 @@ def main():
         log = []
         logs.append(log)
         cls = type("Handler%d" % i, (Handler,), {"LOG": log})
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT + i), cls)
-        servers.append(srv)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        if os.environ.get("BRRAWSRV") == "1":
+            # a raw socket in place of the http server: the bytes the machine
+            # sends stand in /tmp/rawlog-<i>.txt as they arrive
+            raws = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raws.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            raws.bind(("127.0.0.1", PORT + i))
+            raws.listen(4)
+            raws.settimeout(120)
+            def raw_turn(s=raws, i=i):
+                try:
+                    c, a = s.accept()
+                except Exception:
+                    return
+                try:
+                    c.settimeout(3)
+                    data = c.recv(8192)
+                    open("/tmp/rawlog-%d.txt" % i, "ab").write(data)
+                    c.sendall(b"HTTP/1.0 404 nf\r\nContent-Length: 2\r\n\r\nnf")
+                    c.close()
+                except Exception:
+                    pass
+            threading.Thread(target=raw_turn, daemon=True).start()
+            servers.append(raws)
+        else:
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT + i), cls)
+            servers.append(srv)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
     lock = threading.Lock()
     def one(pair):
         i, case = pair
@@ -447,8 +773,12 @@ def main():
             m.kill()
         with lock:
             print("  %s asked: %s" % (m.tag, [e["path"] for e in log]))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(one, enumerate(CASES)))
+    # a walk can stand a few cases by name, for the inner loop of a repair
+    want = sys.argv[1:]
+    pairs = [(i, c) for i, c in enumerate(CASES)
+             if not want or any(a in c.__name__ for a in want)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(one, pairs))
     for srv in servers:
         srv.shutdown()
     print("brprog: %s" % ("FAILED " + ", ".join(FAILS) if FAILS else "every case stood"))

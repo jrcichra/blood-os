@@ -1701,8 +1701,11 @@ pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per
     // at the memory line, never at the host's allocator. The room stands read
     // once a turn, for a turn's own slices move it little beside the floor kept
     // beneath them, and reading it per slice stood churn on every turn for nothing.
-    bloodos.js.Js.set_room(mut b.js, bloodos.mem.room())
     loop {
+        // The room stands read every slice, not once a turn: a slice's own
+        // churn moves the heap between two turns, and a cap read at the turn's
+        // head would stand too wide for what the heap shows by the slice's end.
+        bloodos.js.Js.set_room(mut b.js, bloodos.mem.room())
         let el = if per_ms > 0 { (bloodos.hw.Hw.tsc() - t0) / per_ms } else { 999 }
         // The turn's time stands spent on a script that runs; a queued script
         // that has not stood run yet stands given its slice even past the
@@ -3547,6 +3550,25 @@ priv fn key_default(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect
                     b.caret += 1
                 }
             }
+            .Wide(cp) => {
+                // a character above the pixel font's reach stands whole in the
+                // address, as the shell's line takes it
+                let add = bloodos.utf8.cp_bytes(cp.to_u64())
+                if b.sel {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(add)
+                    b.address = nb.to_str() ?? ""
+                    b.caret = add.len()
+                    b.sel = false
+                } else if b.address.len() + add.len() <= ADDR_MAX {
+                    let nb = std.bytes.Bytes.new()
+                    nb.push_str(b.address[0..b.caret].clone())
+                    nb.push_str(add)
+                    nb.push_str(b.address[b.caret..b.address.len()].clone())
+                    b.address = nb.to_str() ?? ""
+                    b.caret += add.len()
+                }
+            }
             .Backspace => {
                 if b.sel {
                     b.address = ""
@@ -4076,6 +4098,94 @@ priv fn type_in_field(mut b: Browser, c: u8) {
     let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
 }
 
+/// The paste stands at the limit and the line's end: the address is one line
+/// and a newline there stands nothing; a field stands a newline as a space.
+/// The cut stands at the limit on a character's edge, so the last letter
+/// stands whole.
+pub fn clip_fit(t: str, bar: bool) -> str {
+    let src: Vec<u8> = std.bytes.of_str(t)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == 10 {
+            if !bar { out.push(32) }
+        } else {
+            out.push(src[i])
+        }
+        i += 1
+    }
+    let limit: u64 = if bar { ADDR_MAX } else { FIELD_MAX }
+    let n: u64 = if out.len() < limit { out.len() } else { limit }
+    while n > 0 && n < out.len() && (out[n] & 0xC0) == 0x80 { n -= 1 }
+    return std.text.from_utf8_slice(out.slice(0, n)) ?? ""
+}
+
+/// Paste `t` into the address bar: a selection stands replaced, the caret
+/// after the paste, and the address at the limit with the line's end stood
+/// nothing.
+pub fn Browser.clip_paste_bar(mut b: Browser, t: str) -> () {
+    let fit: str = clip_fit(t, true)
+    let was_sel: bool = b.sel
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    if was_sel {
+        nb.push_str(fit)
+    } else {
+        nb.push_str(b.address[0..b.caret].clone())
+        nb.push_str(fit)
+        nb.push_str(b.address[b.caret..b.address.len()].clone())
+    }
+    b.sel = false
+    b.address = clip_fit(nb.to_str() ?? b.address.clone(), true)
+    let at: u64 = if was_sel { fit.len() } else { b.caret + fit.len() }
+    b.caret = if at > b.address.len() { b.address.len() } else { at }
+}
+
+/// Paste `t` in the focused field: the value stands at the field's limit and
+/// the line's end stands a space, and the input stands fired as typing does.
+/// A cut stands the field empty with the caret at its head, and fires the
+/// input as well. Answers the new caret.
+pub fn Browser.clip_paste_field(mut b: Browser, t: str, cut: bool) -> u64 {
+    if !has_focus(b) { return b.fcaret }
+    let i: u64 = b.focus.to_u64()
+    if cut {
+        b.vals[i] = ""
+        b.fcaret = 0
+        note_field(mut b)
+        let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
+        return 0
+    }
+    let fit: str = clip_fit(t, false)
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    nb.push_str(b.vals[i][0..b.fcaret].clone())
+    nb.push_str(fit)
+    nb.push_str(b.vals[i][b.fcaret..b.vals[i].len()].clone())
+    let v: str = clip_fit(nb.to_str() ?? b.vals[i].clone(), false)
+    let at: u64 = b.fcaret + fit.len()
+    b.fcaret = if at > v.len() { v.len() } else { at }
+    b.vals[i] = v
+    note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
+    b.fcaret
+}
+
+/// Types the UTF-8 of one code point into the focused field, whole of its
+/// bytes, as the shell's line and the editor's buffer take it.
+priv fn type_wide_in_field(mut b: Browser, cp: u32) {
+    if !has_focus(b) { return }
+    let i = b.focus.to_u64()
+    let v = b.vals[i].clone()
+    let add = bloodos.utf8.cp_bytes(cp.to_u64())
+    if v.len() + add.len() > FIELD_MAX { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(v[0..b.fcaret].clone())
+    out.push_str(add)
+    out.push_str(v[b.fcaret..v.len()].clone())
+    b.vals[i] = out.to_str() ?? v
+    b.fcaret += add.len()
+    note_field(mut b)
+    let _ = fire(mut b, "input", b.page.fields[i].node, 0, 0, "", "", 0)
+}
+
 /// Drops the character before the caret of the focused field, all of it when it
 /// is a UTF-8 one of several bytes.
 priv fn backspace_field(mut b: Browser) {
@@ -4300,6 +4410,7 @@ priv fn field_key(mut b: Browser, k: bloodos.keyboard.Key, r: bloodos.gfx.Rect, 
     }
     match k {
         .Char(c) => type_in_field(mut b, c),
+        .Wide(cp) => type_wide_in_field(mut b, cp),
         .Backspace => backspace_field(mut b),
         .Delete => delete_field(mut b),
         .Left => move_field(mut b, -1),

@@ -71,6 +71,20 @@ priv fn arg_str(argv: u64, i: u64) -> str needs { U } {
     (b.to_str() ?? "").clone()
 }
 
+/// Where the first `>` or `>>` that stands as a word of its own begins; the
+/// line's length when there is none.
+pub fn redirect_at(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 62 && (i == 0 || line.byte(i - 1) == 32) {
+            let e = if i + 1 < line.len() && line.byte(i + 1) == 62 { i + 2 } else { i + 1 }
+            if e == line.len() || line.byte(e) == 32 { return i }
+        }
+        i += 1
+    }
+    line.len()
+}
+
 /// The words of a typed line, split at spaces, empty ones dropped.
 pub fn split_words(line: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
@@ -116,16 +130,27 @@ pub struct Job {
     pub name: str,
     pub bytes: u64,
     pub eof: bool,
+    /// A `>` or `>>` stands after the words: the child's output goes to this
+    /// file instead of the lines, and appends when rapp.
+    pub redir: bool,
+    pub rapp: bool,
+    pub rpath: str,
+    pub outbuf: std.bytes.Bytes,
 }
 
 pub fn Job.new(mem: u64) -> Job {
-    Job { mem: mem, strs: 0, cur: std.bytes.Bytes.new(), on: false, pid: 0, ro: 0, name: "", bytes: 0, eof: false }
+    Job { mem: mem, strs: 0, cur: std.bytes.Bytes.new(), on: false, pid: 0, ro: 0, name: "", bytes: 0, eof: false, redir: false, rapp: false, rpath: "", outbuf: std.bytes.Bytes.new() }
 }
 
 /// One byte of a command's output: a line ends at a newline or at the window's
 /// columns, a control byte shows as a dot. The folding into lines is the
 /// shared file's push_text, which wraps a long line at the columns.
 pub fn Job.byte_out(mut j: Job, mut t: bloodos.term_app.Term, b: u8) {
+    if j.redir {
+        // a redirected file keeps its bytes as they are: UTF-8, tabs, CR
+        j.outbuf.push_byte(b)
+        return
+    }
     let cols = bloodos.term_app.term_cols(W.to_i64())
     if b == 10 {
         bloodos.term_app.push_text(mut t, (j.cur.to_str() ?? "").clone(), cols)
@@ -237,7 +262,40 @@ priv fn start_words(mut j: Job, mut t: bloodos.term_app.Term, line: Vec<str>) ->
 }
 
 /// The command's end: the line to the console, and the window's last word on it.
-priv fn finish_job(mut j: Job, mut t: bloodos.term_app.Term, code: i64) -> () needs { U } {
+/// Plays what a command changed to the machine; a refusal stands in the window.
+priv fn told_flush(mut fs: bloodos.fs.Fs, mut t: bloodos.term_app.Term, cols: i64) -> () needs { U, bloodos.mach.M } {
+    let err = bloodos.realfs.flush(mut fs)
+    if err == "" { return }
+    say("term: $err\n")
+    bloodos.term_app.push_text(mut t, "term: $err", cols)
+}
+
+/// Writes text to a file, whole: the handle truncates, so a read error or a
+/// kill in between leaves the old or the new, never half of both.
+priv fn redir_write(path: str, data: Vec<u8>) -> str needs { bloodos.mach.M } {
+    if path.len() == 0 { return "no file named after the >" }
+    let tmp = "${path}.saving~"
+    let h = bloodos.mach.open_w(tmp, 1)
+    if h >= bloodos.mach.ERR { return "the file could not be opened" }
+    let w = bloodos.mach.write_all(h, data)
+    let _ = bloodos.mach.close_handle(h)
+    if w >= bloodos.mach.ERR { let _ = bloodos.mach.remove(tmp); return "the file could not be written" }
+    if w != data.len() { let _ = bloodos.mach.remove(tmp); return "only part of the text went" }
+    let r = bloodos.mach.rename(tmp, path)
+    if r >= bloodos.mach.ERR { let _ = bloodos.mach.remove(tmp); return "the file could not be renamed" }
+    ""
+}
+
+priv fn finish_job(mut j: Job, mut t: bloodos.term_app.Term, code: i64) -> () needs { U, bloodos.mach.M } {
+    if j.redir {
+        let why = redir_write(j.rpath, j.outbuf.into_vec())
+        if why.len() > 0 {
+            let said = "term: $why"
+            bloodos.term_app.push_text(mut t, said, bloodos.term_app.term_cols(W.to_i64()))
+        }
+        j.outbuf = std.bytes.Bytes.new()
+        j.redir = false
+    }
     let s = "term: ran ${j.name} code $code bytes ${j.bytes}\n"
     say(s)
     if j.cur.len() > 0 {
@@ -415,14 +473,44 @@ priv fn copy_sel(mut h: bloodos.user.Host, mut t: bloodos.term_app.Term) -> () n
 priv fn enter(mut h: bloodos.user.Host, mut fs: bloodos.fs.Fs, mut t: bloodos.term_app.Term, mut j: Job) -> () needs { U, bloodos.mach.M } {
     let line = t.input.clone()
     let cols = bloodos.term_app.term_cols(W.to_i64())
-        if line == "bye" || line == "BYE" {
-        if bloodos.basic.Basic.is_running(t.prog) {
+    if t.basic {
+        // at the BASIC prompt every line is the program's, as in the window
+        // inside the desk: a `>` there compares and sends nothing to a file
+        let bare = line.trim().clone()
+        if bare == "bye" || bare == "BYE" {
             t.basic = false
             t.prog.stop()
             bloodos.term_app.push_text(mut t, "left BASIC", cols)
+        } else if !bloodos.basic.Basic.is_running(t.prog) {
+            bloodos.term_app.push_text(mut t, "BASIC> $line", cols)
+            let out = t.prog.enter(line)
+            if out.len() > 0 { bloodos.term_app.push_text(mut t, out, cols) }
         }
     } else if !bloodos.basic.Basic.is_running(t.prog) {
-        let (cmd0, rest0) = bloodos.shell.split(line)
+        // a `>` or `>>` after the words sends the answer to a file, not the lines
+        let words = split_words(line)
+        let found = false
+        let rki = 0u64
+        let rapp = false
+        let k = 0u64
+        while k < words.len() {
+            if words[k] == ">>" { found = true; rki = k; rapp = true; k = words.len() }
+            else if words[k] == ">" { found = true; rki = k; k = words.len() }
+            k += 1
+        }
+        let have = found && rki + 1 < words.len()
+        let rpath = if have { words[rki + 1].clone() } else { "".clone() }
+        let rwords: Vec<str> = if have { words.slice(0, rki) } else { words.clone() }
+        // the words as they were typed, the spaces between them too
+        let rline = if have { line[0..redirect_at(line)].trim().clone() } else { line.trim().clone() }
+        let (cmd0, rest0) = if rwords.len() > 0 { bloodos.shell.split(rline) } else { ("".clone(), "".clone()) }
+        let full = if have { bloodos.fs.resolve(t.cwd, rpath) } else { "".clone() }
+        if found && !have {
+            say("term: no file named after the >\n")
+            bloodos.term_app.push_text(mut t, "term: no file named after the >", cols)
+            t.input = ""
+            return
+        }
         if cmd0 == "ps" || cmd0 == "kill" {
             let (_, rest0) = bloodos.shell.split(line)
             let w0 = t.written
@@ -448,18 +536,66 @@ priv fn enter(mut h: bloodos.user.Host, mut fs: bloodos.fs.Fs, mut t: bloodos.te
             help_word(mut t, cols)
             say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
         } else if is_builtin(cmd0) {
-                        // the machine's tree stands in the cache first, as the
-                        // Files program loads it, or a command reads only the
-                        // program's own files
-                        let why = bloodos.realfs.load_for(mut fs, t.cwd, line)
+                        let why = bloodos.realfs.load_for(mut fs, t.cwd, rline)
+                        bloodos.term_app.push_text(mut t, "> $line", cols)
                         let w0 = t.written
-                        bloodos.term_app.term_cmd(mut fs, mut t, line, cols, date_line(), up_line(), mem_line(), cpu_line())
-                        say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
+                        if have { t.sinking = true; t.sink = Vec.new() }
+                        bloodos.term_app.term_cmd(mut fs, mut t, rline, cols, date_line(), up_line(), mem_line(), cpu_line())
+                        let ansb = std.bytes.Bytes.new()
+                        let si = 0u64
+                        while si < t.sink.len() { ansb.push_byte(t.sink[si]); si += 1 }
+                        t.sinking = false
+                        let ans = ansb.to_str() ?? ""
+                        // to a file the file's bytes count, to the window the window's
+                        let gave = if have { ans.len() } else { t.written - w0 }
+                        say("term: ran $cmd0 code 0 bytes $gave\n")
                         if why.len() > 0 { bloodos.term_app.push_text(mut t, why, cols) }
-                        if t.touched { let _ = bloodos.realfs.flush(mut fs) }
+                        if have {
+                            let lerr = bloodos.realfs.load_file(mut fs, full)
+                            let missing = lerr == "no such file or folder"
+                            let bad = rapp && lerr != "" && !missing
+                            if bad {
+                                bloodos.term_app.push_text(mut t, "term: $lerr; nothing written", cols)
+                            } else {
+                                let old = if rapp && !missing {
+                                    let rd: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(full)?) } catch { e => .Err(e) }
+                                    match rd { .Ok(s) => s.clone(), .Err(_) => "".clone() }
+                                } else { "".clone() }
+                                let body = std.bytes.Bytes.new()
+                                if old.len() > 0 { body.push_str(old); if !old.ends_with("\n") { body.push_byte(10) } }
+                                body.push_str(ans)
+                                let wrote = try { fs.write(full, body.to_str() ?? "")?; true } catch { _ => false }
+                                let ferr = if wrote { bloodos.realfs.flush(mut fs) } else { "the file could not be written" }
+                                if ferr != "" {
+                                    say("term: $ferr\n")
+                                    bloodos.term_app.push_text(mut t, "term: $ferr", cols)
+                                }
+                            }
+                        }
+                        if t.touched { t.touched = false; told_flush(mut fs, mut t, cols) }
         } else {
-                        let words = split_words(line)
-            if words.len() > 0 { start_words(mut j, mut t, words) }
+            // while a command runs its own file stays its own: the next line is
+            // told to wait. And a file named once is never the next command's.
+            if !j.on { j.redir = false }
+            if have && !j.on {
+                let _ = bloodos.realfs.load_for(mut fs, t.cwd, rline)
+                let lerr = bloodos.realfs.load_file(mut fs, full)
+                let missing = lerr == "no such file or folder"
+                let bad = rapp && lerr != "" && !missing
+                if bad {
+                    say("term: $lerr; nothing written\n")
+                    bloodos.term_app.push_text(mut t, "term: $lerr; nothing written", cols)
+                    t.input = ""
+                    return
+                }
+                j.redir = true; j.rapp = rapp; j.rpath = full.clone()
+                j.outbuf = std.bytes.Bytes.new()
+                if rapp && !missing {
+                    let rd: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(full)?) } catch { e => .Err(e) }
+                    if rd is .Ok(s) { j.outbuf.push_str(s); if s.len() > 0 && !s.ends_with("\n") { j.outbuf.push_byte(10) } }
+                }
+            }
+            if rwords.len() > 0 { start_words(mut j, mut t, rwords) }
         }
     } else {
         let out = t.prog.enter(line)
@@ -575,6 +711,9 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
     if mem == 0 { return 3 }
     let h = bloodos.user.Host.new()
     let fs = bloodos.user.seed_fs(mut h)
+    // without the journal flush has nothing to play: write, mkdir and rm would
+    // change this program's own copy and never the machine's files
+    fs.journal_on()
     let t = bloodos.term_app.Term { lines: Vec.new(), prog: bloodos.basic.Basic.new() }
     let t = t
     let j = Job.new(mem)
@@ -595,7 +734,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
             bloodos.term_app.term_cmd(mut fs, mut t, join_words(words), bloodos.term_app.term_cols(W.to_i64()), date_line(), up_line(), mem_line(), cpu_line())
             say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
             if why.len() > 0 { bloodos.term_app.push_text(mut t, why, bloodos.term_app.term_cols(W.to_i64())) }
-            if t.touched { let _ = bloodos.realfs.flush(mut fs) }
+            if t.touched { t.touched = false; told_flush(mut fs, mut t, bloodos.term_app.term_cols(W.to_i64())) }
         } else {
             start_job(mut j, mut t, words)
         }

@@ -145,19 +145,22 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, usersysmon.P }
     let m = m
     let own: u64 = 0
     let own = own
+    let burst: u64 = 0
+    // what an event changed stays to be drawn until it is drawn
+    let drew = true
+    let last: u64 = 0
     // While a press stands on the power button the button stands armed; the
     // power goes only when the release stands on it too.
     let power_down = false
     while true {
-        let text = bloodos.mach.mon_sample(4096)
-        let (mm, oo) = mon_of(text)
-        let mm = mm
-        let oo = oo
-        m = mm
-        own = oo
-        let e = bloodos.mach.win_event(1000)
-        let drew = first
-        let drew = drew
+        if burst == 0 {
+            let scroll = m.scroll
+            let (mm, oo) = mon_of(bloodos.mach.mon_sample(4096))
+            m = mm
+            m.scroll = scroll
+            own = oo
+        }
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 1000 })
         if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE { return 0 }
             if ev.kind == bloodos.user.PRESS {
@@ -199,10 +202,18 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, usersysmon.P }
                 r = bloodos.wm.canvas_rect(cw, ch)
                 win = bloodos.wm.Window { id: id, title: "System monitor", rect: r }
                 b = bloodos.user.body_rect(win)
+                drew = true
             }
-            drew = true
         }
-        if drew {
+        // a burst of events is taken in one go, and drawn once at the end, so a
+        // fast typist or a close does not wait for a drawing per key
+        if e is .Some(_) && burst < 64 { burst += 1; continue }
+        burst = 0
+        // the numbers stand anew once a second, whatever else goes on
+        let now = bloodos.mach.ticks()
+        if drew || now >= last + 1000 {
+            drew = false
+            last = now
             cv.reset_clip()
             cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }, bloodos.user.WIN_BG)
             bloodos.sysmon.draw(mut cv, mut tf, b, m)

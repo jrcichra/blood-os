@@ -404,11 +404,29 @@ pub fn draw(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, r: bloodos.gfx
     let vy1 = if vy1 < c.clip.y + c.clip.h { vy1 } else { c.clip.y + c.clip.h }
     let iwi = iw.to_i64()
     let ihh = ih.to_i64()
+    // the rows are copied straight in the canvas below: never past its edge
+    let vx0 = if vx0 > 0 { vx0 } else { 0 }
+    let vy0 = if vy0 > 0 { vy0 } else { 0 }
+    let vx1 = if vx1 < c.w.to_i64() { vx1 } else { c.w.to_i64() }
+    let vy1 = if vy1 < c.h.to_i64() { vy1 } else { c.h.to_i64() }
+    if vx1 <= vx0 || vy1 <= vy0 { return }
+    // which column of the picture stands at each column of the window: worked
+    // out once, not at every pixel
+    let cols: Vec<i64> = Vec.with_capacity((vx1 - vx0).to_u64())
+    for dx in vx0..vx1 { cols.push(((dx - x0) * iwi) / dw) }
+    let stride = c.w.to_i64()
+    let above: i64 = -1
     for dy in vy0..vy1 {
         let sy = ((dy - y0) * ihh) / dh
         if sy < 0 || sy >= ihh { continue }
+        if sy == above {
+            // an enlarged picture repeats its rows: the one above again
+            for dx in vx0..vx1 { c.px[(dy * stride + dx).to_u64()] = c.px[((dy - 1) * stride + dx).to_u64()] }
+            continue
+        }
+        above = sy
         for dx in vx0..vx1 {
-            let sx = ((dx - x0) * iwi) / dw
+            let sx = cols[(dx - vx0).to_u64()]
             if sx < 0 || sx >= iwi { continue }
             let p = v.pic.pixels[((sy * iwi + sx)).to_u64()]
             let a = ((p >> 24) & 0xFF).to_i64()
