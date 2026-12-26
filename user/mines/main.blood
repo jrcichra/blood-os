@@ -10,13 +10,20 @@ pub fn size() -> (u64, u64) {
     (b.w, b.h)
 }
 
+/// The button the desk posts in a press: 3 is the right one. The game reads
+/// 0 as the left and 1 as the right, so the two counts must be told apart
+/// here or a right click opens the field instead of flagging it.
+priv fn press_button(c: i64) -> u64 {
+    if c == 3 { 1 } else { 0 }
+}
+
 fn turn(mut h: bloodos.user.Host, mut g: bloodos.mines.Game) -> bloodos.mines.Game {
     let (cw, ch) = size()
     let e = bloodos.user.step(mut h)
     if e is .Some(ev) {
         let r = bloodos.wm.canvas_rect(cw, ch)
         if ev.kind == bloodos.user.KEY { g.key(bloodos.user.key_of(ev)) }
-        if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, 0) }
+        if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, press_button(ev.c)) }
         if ev.kind == bloodos.user.TIMER { let _ = g.tick() }
         if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
     }
@@ -89,7 +96,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         if e is .Some(ev) {
             let ue = bloodos.user.Event { kind: ev.kind.to_u32(), a: ev.a, b: ev.b, c: ev.c, time: 0 }
             if ev.kind == bloodos.user.KEY { g.key(bloodos.user.key_of(ue)) }
-            if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, 0) }
+            if ev.kind == bloodos.user.PRESS { g.click(r, ev.a, ev.b, press_button(ev.c)) }
             if ev.kind == bloodos.user.TIMER { let _ = g.tick() }
             if ev.kind == 6 {
                 w = if ev.a > 0 { ev.a.to_u64() } else { 1 }

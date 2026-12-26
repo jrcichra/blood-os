@@ -570,10 +570,20 @@ pub fn draw_q_style_a(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x
     draw_q_style_l_a(mut c, mut face, style, x, baseline, text, q, color, alpha, 0)
 }
 
-/// Like `draw_q_style_a`, with `letter` pixels between two glyphs.
+/// Like `draw_q_style_a`, with `letter` pixels between two glyphs. Bold stands
+/// on the face's bold sibling when it has one, and when it does not and
+/// `fake_bold` is set, struck twice one pixel apart: the width stands as the
+/// regular face measures it, so no page moves.
 pub fn draw_q_style_l_a(mut c: bloodos.gfx.Canvas, mut face: Face, style: Style, x: i64, baseline: i64, text: str, q: u64, color: u32, alpha: u64, letter: i64) {
     match style {
-        .Bold => { if !face.bold.is_empty() { draw_q_l_a(mut c, mut face.bold[0], x, baseline, text, q, color, alpha, letter); return } }
+        .Bold => {
+            if !face.bold.is_empty() { draw_q_l_a(mut c, mut face.bold[0], x, baseline, text, q, color, alpha, letter); return }
+            if face.fake_bold {
+                draw_q_l_a(mut c, mut face, x, baseline, text, q, color, alpha, letter)
+                draw_q_l_a(mut c, mut face, x + 1, baseline, text, q, color, alpha, letter)
+                return
+            }
+        }
         .Italic => { if !face.italic.is_empty() { draw_q_l_a(mut c, mut face.italic[0], x, baseline, text, q, color, alpha, letter); return } }
         .Regular => {}
     }

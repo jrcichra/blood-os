@@ -3269,3 +3269,93 @@ test "the clip stands at the limit and the line's end, and the field fires its i
     key(mut b4, bloodos.keyboard.Key.Char(113), r4, fs)
     assert bloodos.events.Reg.active_count(b4.ev) == c_paste
 }
+
+test "browser: a bold run stands bold in the items, h1 to h6, b, strong, th and font-weight" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/fmt2.html", "<html><body><h1>A</h1><h2>B</h2><h3>C</h3><h4>D</h4><h5>E</h5><h6>F</h6><p><b>G</b> <strong>H</strong> <table><tr><th>I</th></tr></table> <span style=font-weight:600>J</span> <span style=font-weight:normal>K</span></p></body></html>")? } catch { _ => {} }
+        let reg = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => assert false }
+        let bold = try { std.sys.Fs.read("vendor/fonts/sans-bold.ttf")? } catch { _ => assert false }
+        let f = match bloodos.type.Face.load(reg.view_of()) { .Ok(x) => x, .Err(_) => assert false }
+        let fb = match bloodos.type.Face.load(bold.view_of()) { .Ok(x) => x, .Err(_) => assert false }
+        let fam = bloodos.type.Face { ..f }
+        fam.bold.push(fb)
+        let r = win()
+        let b = Browser.new()
+        b.fonts.sans = .Some(fam)
+        open(mut b, fs, "file:///fmt2.html", r)
+        let (na, nb) = (0u64, 0u64)
+        for it in b.page.items {
+            if it.text == "K" { nb += 1; assert !it.bold }
+            if it.text == "A" || it.text == "B" || it.text == "C" || it.text == "D" || it.text == "E" || it.text == "F"
+                || it.text == "G" || it.text == "H" || it.text == "I" || it.text == "J" { na += 1; assert it.bold }
+        }
+        assert na == 10 && nb == 1
+    }
+}
+
+test "browser: a bold run draws heavier when the face has no bold sibling" {
+    provide { std.sys.Host } {
+        let reg = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => assert false }
+        let face = match bloodos.type.Face.load(reg.view_of()) { .Ok(f) => f, .Err(_) => assert false }
+        face.fake_bold = true
+        let ca = bloodos.gfx.Canvas.new(80, 40)
+        let cb = bloodos.gfx.Canvas.new(80, 40)
+        let _ = bloodos.type.draw_q_style_l_a(mut ca, mut face, bloodos.type.Style.Bold, 2, 30, "bold", 16 * 64, 0xFFFFFF, 255, 0)
+        let _ = bloodos.type.draw_q_style_l_a(mut cb, mut face, bloodos.type.Style.Regular, 2, 30, "bold", 16 * 64, 0xFFFFFF, 255, 0)
+        assert ink_of(mut ca) > ink_of(mut cb)
+    }
+}
+
+test "browser: a label stands beside its textarea as Chromium aligns them" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/lab.html", "<html><body><form><label for=t>Label</label><textarea id=t rows=3></textarea></form></body></html>")? } catch { _ => {} }
+        let r = win()
+        let b = Browser.new()
+        open(mut b, fs, "file:///lab.html", r)
+        let ly = -1i64
+        let lx = -1i64
+        for it in b.page.items { if it.text == "Label" { ly = it.y; lx = it.x } }
+        let fy = -1i64
+        let fx = -1i64
+        for fd in b.page.fields { if fd.node > 0 { fy = fd.y; fx = fd.x } }
+        // The label's words stand on the line beside the box: their tops sit
+        // below the box's top, as a baseline puts them, and left of it.
+        assert ly > fy && ly < fy + 64 && lx < fx
+    }
+}
+
+priv fn ink_of(mut c: bloodos.gfx.Canvas) -> u64 {
+    let n = 0u64
+    for y in 0..40 {
+        for x in 0..80 {
+            if bloodos.gfx.Canvas.get(c, x.to_i64(), y.to_i64()) != 0 { n += 1 }
+        }
+    }
+    n
+}
+
+test "browser: a page that arrives leaves what is being typed in the bar" {
+    let fs = bloodos.fs.Fs.new()
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }
+    let b = Browser.new()
+    open(mut b, fs, "about:home", r)
+    let a = address_rect(r)
+    // still selected whole: the new address stands in it, selected
+    click(mut b, r, a.x + 10, a.y + 10, fs)
+    finish(mut b, answer_for("https://one.example/", "one"), r)
+    assert b.editing && b.sel
+    assert b.address == "https://one.example/"
+    // half typed: the text and the caret stay, and the page stands all the same
+    key(mut b, .Char('a'), r, fs)
+    key(mut b, .Char('b'), r, fs)
+    finish(mut b, answer_for("https://two.example/", "two"), r)
+    assert b.url == "https://two.example/"
+    assert b.address == "ab"
+    key(mut b, .Char('c'), r, fs)
+    assert b.address == "abc"
+    // Escape gives the address of the page that stands
+    key(mut b, .Escape, r, fs)
+    assert b.address == "https://two.example/"
+}

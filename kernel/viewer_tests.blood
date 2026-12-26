@@ -353,3 +353,27 @@ test "fuzz over a cache of stubs: 2000 rounds leave no not loaded in sight" {
         assert !saw(v.msg, "not loaded")
     }
 }
+
+test "a refresh of the listing keeps the view that stands" {
+    let f = fs_pics()
+    let v = Viewer.new()
+    load(mut v, f, "/demo", "one.png")
+    // the decode runs to the end before the person can zoom
+    let rounds: u64 = 0
+    while v.pic.width == 0 && rounds < 2000 {
+        step(mut v, 65536)
+        rounds += 1
+    }
+    assert v.pic.width > 0
+    let _ = key(mut v, bloodos.keyboard.Key.Char('='), f, body())
+    assert v.z_num > 0 && v.z_den > 0
+    let _ = drag(mut v, 12, -30)
+    assert v.off_x == 12 && v.off_y == -30
+    // the program refreshes the listing on every key: the view must stand
+    load(mut v, f, "/demo", "one.png")
+    assert v.z_num > 0 && v.z_den > 0
+    assert v.off_x == 12 && v.off_y == -30
+    // stepping to another picture still resets the view
+    load(mut v, f, "/demo", "two.png")
+    assert v.off_x == 0 && v.off_y == 0 && v.z_den == 0
+}

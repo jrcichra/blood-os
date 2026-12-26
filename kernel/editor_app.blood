@@ -37,6 +37,9 @@ pub struct Editor {
     pub other: bool = false,
     /// Save anyway was chosen: the compare is skipped for that one save.
     pub forced: bool = false,
+    /// The press the drag selection stands on: (line, column), none when no
+    /// button is held over the text.
+    pub drag: Option<(u64, u64)> = .None,
 }
 
 // ---- the desktop's colours and small UI helpers, the editor's own copies ----
@@ -505,6 +508,63 @@ pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect,
         editor_goto(mut ed)
     }
     (want_close, wrote)
+}
+
+/// Where a pointer at (x, y) in the body stands in the text: the line and
+/// the byte at the column, or none when the pointer is over the gutter, a
+/// button, a bar or away from the rows.
+pub fn editor_pos(ed: Editor, tm: bloodos.type.Face, b: bloodos.gfx.Rect, x: i64, y: i64) -> Option<(u64, u64)> {
+    let bar_up = ed.find.mode != 0 || ed.pending == 3
+    let ty = b.y + if bar_up { 56 } else { 32 }
+    if y < ty { return .None }
+    let (rows, _) = editor_view(b, ed)
+    let dy = y - ty
+    let ii = dy / 16
+    if ii >= rows.to_i64() { return .None }
+    let li = ed.buf.top + ii.to_u64()
+    if li >= ed.buf.lines.len() { return .None }
+    let line = ed.buf.lines[li]
+    let tx = b.x + 8 + gutter_w(ed)
+    if x < tx { return .None }
+    let from = line.floor_char_boundary(ed.buf.left)
+    // the column is the byte the pointer stands in: walk the line's
+    // characters until the pointer is past the one before it
+    let pos = from
+    let wide: i64 = 0
+    while pos < line.len() {
+        let (cp, nb) = bloodos.type.decode(line, pos)
+        let w = bloodos.type.advance_cp(tm, cp, TS).to_i64()
+        if wide + w > x - tx { break }
+        wide += w
+        pos += if nb == 0 { 1 } else { nb }
+    }
+    .Some((li, pos))
+}
+
+/// What a pointer over the text means: a press stands the caret there and
+/// drops the selection and stands as the drag's anchor; a move under the
+/// held button stretches the selection from the anchor to where the pointer
+/// stands; a release ends the drag and keeps what it selected. True when the
+/// pointer was over the text.
+pub fn editor_pointer(mut ed: Editor, tm: bloodos.type.Face, b: bloodos.gfx.Rect, x: i64, y: i64, press: bool, release: bool) -> bool {
+    if release {
+        ed.drag = .None
+        return false
+    }
+    if editor_pos(ed, tm, b, x, y) is .Some((li, ci)) {
+        if press {
+            ed.buf.cy = li
+            ed.buf.cx = ci
+            ed.buf.sel = .None
+            ed.drag = .Some((li, ci))
+        } else if ed.drag is .Some(a) {
+            ed.buf.sel = .Some(bloodos.edit.BSel { a_line: a.0, a_col: a.1, b_line: li, b_col: ci })
+            ed.buf.cy = li
+            ed.buf.cx = ci
+        }
+        return true
+    }
+    false
 }
 
 // ---- the draw ----

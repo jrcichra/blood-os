@@ -607,3 +607,32 @@ test "at the limit the oldest undo step goes, never the newest" {
     // the last step alone is taken back
     assert b.lines[0].len() == n - 1
 }
+
+test "a space types into the buffer like any other letter" {
+    let b = bloodos.edit.Buffer.from_text("ab")
+    b.cy = 0
+    b.cx = 2
+    b.key_sel(.Char(32), false)
+    assert b.lines[0] == "ab "
+    assert b.cx == 3 && b.modified
+}
+
+test "a file of 2000 lines scrolls and keeps every line" {
+    let b = bloodos.edit.Buffer.from_text("")
+    let s = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 2000u64 {
+        s.push_str("line ${i}")
+        if i < 1999u64 { s.push_byte(10) }
+        i += 1
+    }
+    let b2 = bloodos.edit.Buffer.from_text(s.to_str() ?? "")
+    assert b2.lines.len() == 2000
+    let _ = b
+    let c = b2
+    c.cy = 1999
+    c.key_sel(.PageDown, false)
+    assert c.cy < 2000
+    c.key_sel(.PageUp, false)
+    assert c.cy < 2000 && c.lines.len() == 2000
+}

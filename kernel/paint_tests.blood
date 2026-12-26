@@ -130,6 +130,30 @@ test "undo keeps at most the memory limit" {
     assert p.undo.len() <= MAX_UNDO
 }
 
+test "a stroke that leaves the canvas in one jump runs to the edge it left by" {
+    let p = Paint.new()
+    let b = wb()
+    assert click(mut p, b, cv(b).x + 100, cv(b).y + 50)
+    // one jump, far outside to the right: the row is painted to its last pixel
+    assert move_to(mut p, b, cv(b).x + cv(b).w + 300, cv(b).y + 50)
+    assert p.px[50 * CW + 100] != 0xFFFFFFFF
+    assert p.px[50 * CW + 300] != 0xFFFFFFFF
+    assert p.px[50 * CW + CW - 1] != 0xFFFFFFFF
+    // wandering about outside paints nothing more
+    let painted = white(p)
+    assert move_to(mut p, b, cv(b).x + cv(b).w + 300, cv(b).y - 200)
+    assert move_to(mut p, b, cv(b).x - 200, cv(b).y + 90)
+    assert white(p) == painted
+    assert up(mut p)
+    // a rectangle dragged out in one jump reaches the edge as well
+    let q = Paint.new()
+    q.tool = 2
+    assert click(mut q, b, cv(b).x + 20, cv(b).y + 20)
+    assert move_to(mut q, b, cv(b).x + 60, cv(b).y + cv(b).h + 500)
+    assert up(mut q)
+    assert white(q) < CW * CH
+}
+
 test "save writes a PNG the file system holds and the decoders read" {
     let p = Paint.new()
     let f = bloodos.fs.Fs.new()

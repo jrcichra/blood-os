@@ -39,6 +39,14 @@ try:
     a = look()
     ok("the stroke stands", a[298:303, 500].min() < 60)
     ok("let go outside is let go", a[320:530, 160:660].min() > 230, str(a[320:530, 160:660].min()))
+    rows = [340, 370, 400, 430, 460, 490]                 # press, way and release at once
+    for y in rows:
+        m.move(400, y); time.sleep(0.2)
+        m.m.sendall(b"mouse_button 1\nmouse_move 100 0\nmouse_button 0\n"); m.pos[0] += 100; time.sleep(0.25)
+    m.move(760, 650); time.sleep(0.6)
+    a = look()
+    whole = sum(1 for y in rows if a[y - 2:y + 3, 420:481].min(axis=(0, 2)).max() < 60)
+    ok("quick strokes stand to their end", whole == len(rows), "%d of %d" % (whole, len(rows)))
     m.click(140, 71, 0.8)                                 # the Calculator to the front
     k = digits(look())
     ok("a covered window hears no click", k == n, "%d, then %d" % (n, k))

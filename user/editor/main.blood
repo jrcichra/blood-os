@@ -29,6 +29,9 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     let fs = bloodos.user.seed_fs(mut h)
     let fs = fs
     let win = bloodos.wm.Window { id: 1, title: "Editor: /scratch.txt", rect: bloodos.wm.canvas_rect(cw, ch) }
+    // The run loop serves scripted events in the tests: a blank face keeps
+    // it off the font cache, which the pixel-for-pixel test compares.
+    let tm = bloodos.type.Face {}
     let i = 0u64
     while i < script.len() {
         h.events.push(script[i].clone())
@@ -48,7 +51,14 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
             if ev.kind == bloodos.user.PRESS {
                 let (wc, wrote) = bloodos.editor_app.editor_click(mut ed, win, bloodos.user.body_rect(win), ev.a, ev.b, mut fs)
                 if wrote { bloodos.user.sync_fs(mut h, fs) }
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, bloodos.user.body_rect(win), ev.a, ev.b, true, false)
                 if wc { bloodos.user.sys_exit(mut h, 0) }
+            }
+            if ev.kind == bloodos.user.MOVE {
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, bloodos.user.body_rect(win), ev.a, ev.b, false, false)
+            }
+            if ev.kind == bloodos.user.RELEASE {
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, bloodos.user.body_rect(win), ev.a, ev.b, false, true)
             }
             if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
         }
@@ -124,6 +134,12 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             if e.is_none() { break }
             taken += 1
             if e is .Some(ev) {
+            if ev.kind == bloodos.user.MOVE {
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, b, ev.a, ev.b, false, false)
+            }
+            if ev.kind == bloodos.user.RELEASE {
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, b, ev.a, ev.b, false, true)
+            }
             if ev.kind == bloodos.user.CLOSE {
                 ed.loaded = true
                 let _ = bloodos.editor_app.save_editor(mut ed, mut fs)
@@ -167,6 +183,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             }
             if ev.kind == bloodos.user.PRESS {
                 let (wc, _) = bloodos.editor_app.editor_click(mut ed, win, b, ev.a, ev.b, mut fs)
+                let _ = bloodos.editor_app.editor_pointer(mut ed, tm, b, ev.a, ev.b, true, false)
                 if wc {
                     ed.loaded = true
                     let _ = bloodos.editor_app.save_editor(mut ed, mut fs)

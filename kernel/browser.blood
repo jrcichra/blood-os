@@ -1003,13 +1003,21 @@ pub struct Browser {
 /// The room this window may spend: bloodos.mem.room, so windows count together.
 pub fn set_room(mut b: Browser, free: u64) { b.room = free }
 
+/// The address of the page that just arrived, into the bar. A reader who is
+/// typing there keeps the text and the caret; a bar still selected whole takes
+/// the new address and stays selected, so the next key replaces it.
+priv fn bar_takes(mut b: Browser, url: str) {
+    if b.editing && !b.sel { return }
+    b.address = url.clone()
+    b.caret = 0
+    b.sel = b.editing
+}
+
 /// Puts an error page on screen for a visit that could not be carried out:
 /// the visit still enters the history, so Back recovers from it.
 priv fn fail_page(mut b: Browser, url: str, msg: str, r: bloodos.gfx.Rect) {
     b.url = url.clone()
-    b.address = url.clone()
-    b.caret = 0
-    b.sel = false
+    bar_takes(mut b, url)
     b.html = error_page(url, msg)
     b.hist.visit(url)
     new_page(mut b, r)
@@ -1222,9 +1230,7 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
                 return
             }
             b.url = url.clone()
-            b.address = url.clone()
-            b.caret = 0
-            b.sel = false
+            bar_takes(mut b, url)
             b.html = html
             if record { b.hist.visit(url) }
             new_page(mut b, r)
@@ -3430,15 +3436,13 @@ pub fn finish(mut b: Browser, a: bloodos.online.Answer, r: bloodos.gfx.Rect) {
     b.loading = false
     b.want = ""
     b.want_from = ""
-    b.caret = 0
-    b.sel = false
     b.focus = -1
     b.fcaret = 0
     b.ask_post = false
     let record = b.record
     b.record = true
     b.url = a.url.clone()
-    b.address = a.url.clone()
+    bar_takes(mut b, a.url)
     if a.ok {
         b.html = answer_page(a.status, a.ctype, a.body.view_of())
         // a new visit goes into the history; back, forward and reload keep it

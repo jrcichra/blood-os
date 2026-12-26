@@ -48,6 +48,9 @@ pub struct Paint {
     /// A stroke under way: `shape` strokes (line, rect, oval) preview over
     /// `base`; brush and eraser strokes paint as they go.
     drawing: bool = false,
+    /// The pointer of a brush stroke is outside the canvas, past the edge the
+    /// stroke already reached.
+    gone: bool = false,
     shape: bool = false,
     sx: u64 = 0,
     sy: u64 = 0,
@@ -126,6 +129,28 @@ priv fn pixel_at(b: bloodos.gfx.Rect, x: i64, y: i64) -> Option<(u64, u64)> {
     let dy = y - cv.y
     if dx >= cv.w || dy >= cv.h { return .None }
     .Some((dx.to_u64(), dy.to_u64()))
+}
+
+/// The last canvas pixel on the straight way from the pixel (x0, y0) to the
+/// point (x1, y1) outside the canvas `cv`, both counted from its corner.
+priv fn edge_on_way(cv: bloodos.gfx.Rect, x0: u64, y0: u64, x1: i64, y1: i64) -> (u64, u64) {
+    let fx = x0.to_i64()
+    let fy = y0.to_i64()
+    let dx = std.num.clamp(x1, -8192, 8192) - fx
+    let dy = std.num.clamp(y1, -8192, 8192) - fy
+    let steps = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+    let ex = x0
+    let ey = y0
+    let i: i64 = 1
+    while i <= steps {
+        let x = fx + dx * i / steps
+        let y = fy + dy * i / steps
+        if x < 0 || y < 0 || x >= cv.w || y >= cv.h { break }
+        ex = x.to_u64()
+        ey = y.to_u64()
+        i += 1
+    }
+    (ex, ey)
 }
 
 // ---- toolbar geometry -----------------------------------------------------
@@ -279,11 +304,25 @@ pub fn move_to(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
         .Some((cx, cy)) => {
             p.cx = cx
             p.cy = cy
+            p.gone = false
             if !p.shape { paint_path(mut p, p.lx, p.ly, cx, cy); p.dirty = true }
             true
         }
-        // Outside the canvas the stroke waits for the pointer to come back.
-        .None => true
+        // Outside the canvas a brush goes on to the edge it left by and waits
+        // there for the pointer to come back; a shape follows along the edge.
+        .None => {
+            let cv = canvas_at(b)
+            if p.shape {
+                p.cx = std.num.clamp(x - cv.x, 0, std.num.max(cv.w - 1, 0)).to_u64()
+                p.cy = std.num.clamp(y - cv.y, 0, std.num.max(cv.h - 1, 0)).to_u64()
+            } else if !p.gone {
+                let (ex, ey) = edge_on_way(cv, p.lx, p.ly, x - cv.x, y - cv.y)
+                paint_path(mut p, p.lx, p.ly, ex, ey)
+                p.gone = true
+                p.dirty = true
+            }
+            true
+        }
     }
 }
 
@@ -307,6 +346,7 @@ priv fn stroke_at(mut p: Paint, cx: u64, cy: u64) {
     push_undo(mut p)
     p.redo.clear()
     p.drawing = true
+    p.gone = false
     p.sx = cx
     p.sy = cy
     p.cx = cx

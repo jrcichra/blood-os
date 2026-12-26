@@ -81,6 +81,14 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     // folder that holds the file is what gets listed and shown from
     let dir = arg.clone()
     let dir = dir
+    let named = ""
+    let named = named
+    if e0.len() > 0 {
+        let cut2: i64 = -1
+        let j2: u64 = 0
+        while j2 < arg.len() { if arg.byte(j2) == 0x2F { cut2 = j2.to_i64() }; j2 += 1 }
+        named = if cut2 >= 0 { arg[(cut2.to_u64() + 1)..arg.len()].clone() } else { arg.clone() }
+    }
     if e0.len() > 0 {
         let cut: i64 = -1
         let j: u64 = 0
@@ -98,8 +106,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let kids0: Vec<bloodos.fs.Entry> = try { fs.list(dir)? } catch { _ => Vec.new() }
     let max_entries: u64 = 64
     let max_bytes: u64 = 8388608
-    let shown = ""
+    let shown = named.clone()
     let shown = shown
+    // a file named on the command line is loaded first, even when it stands
+    // past the 64-entry cap of the folder walk
+    if named.len() > 0 {
+        let _ = bloodos.realfs.load_file(mut fs, bloodos.files_app.join(dir.clone(), named.clone()))
+    }
     let i: u64 = 0
     let used: u64 = 0
     let loaded_n: u64 = 0
@@ -117,6 +130,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         }
         i += 1
     }
+    if kids0.len() == 0 { bloodos.mach.puts("pictures: $dir holds nothing to show\n") }
     if shown.len() > 0 {
         bloodos.viewer.load(mut v, fs, dir.clone(), shown.clone())
     }
@@ -138,6 +152,12 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let news = false
     let cost: u64 = 0
     let step_due = false
+    let drag_on = false
+    let drag_on = drag_on
+    let dx0: i64 = 0
+    let dx0 = dx0
+    let dy0: i64 = 0
+    let dy0 = dy0
     while true {
         ferr = ""
         let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
@@ -186,6 +206,11 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 }
                 let _ = bloodos.viewer.key(mut v, bloodos.mach.ev_key(ev), fs, r)
             }
+            if ev.kind == bloodos.user.PRESS { drag_on = true; dx0 = ev.a; dy0 = ev.b }
+            if ev.kind == bloodos.user.MOVE {
+                if drag_on { let _ = bloodos.viewer.drag(mut v, ev.a - dx0, ev.b - dy0); dx0 = ev.a; dy0 = ev.b }
+            }
+            if ev.kind == bloodos.user.RELEASE { drag_on = false }
             if ev.kind == 5 {
                 // the wheel pans the picture: up stands the content above
                 let _ = bloodos.viewer.drag(mut v, 0, ev.c * 48)

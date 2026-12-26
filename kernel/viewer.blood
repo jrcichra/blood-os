@@ -108,11 +108,23 @@ pub fn load(mut v: Viewer, fs: bloodos.fs.Fs, dir: str, name: str) {
             if is_picture(d.view_of()) { names.push(e.name.clone()) }
         }
     }
+    // The picture the viewer stands on before this load: the program refreshes
+    // the listing on every key, and a refresh must not wipe the zoom, the pan
+    // or the decoded pixels the person already gave, nor restart a decode.
+    let was: str = ""
+    let was = if v.idx < v.names.len() { v.names[v.idx].clone() } else { was.clone() }
+    let busy = v.job_on || v.jjob_on || v.wjob_on || v.gjob_on || v.pic.width > 0 || v.msg.len() > 0
     v.names = names
-    v.idx = 0
+    let idx: u64 = 0
+    let found = false
     for i in 0..v.names.len() {
-        if v.names[i] == name { v.idx = i }
+        if v.names[i] == name { idx = i; found = true }
     }
+    if found && was == name && busy {
+        v.idx = idx
+        return
+    }
+    v.idx = idx
     show(mut v, fs)
 }
 
