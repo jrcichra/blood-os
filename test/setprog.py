@@ -10,7 +10,7 @@ import os, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KVM = ["-accel", "kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else ["-accel", "tcg", "-cpu", "max"]
-BODY = (105, 110)                     # where the first program window draws its rows
+BODY = (104, 85)                      # where the first program window draws its rows
 CLICKS = (("wallpaper=3", 210, 21), ("clock=12", 129, 93), ("tz=1", 264, 129))
 
 

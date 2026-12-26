@@ -8,8 +8,24 @@ namespace usersysmon
 // the row of this program ends it, which is the one row a program may end
 // without a door of its own.
 
-pub const W: u64 = 440
-pub const H: u64 = 360
+/// The size of the window, from the one table the desk reads too, so no
+/// second list can drift.
+pub fn size() -> (u64, u64) {
+    let b = bloodos.wm.app_box("sysmon")
+    (b.w, b.h)
+}
+
+/// The face of the toolbar button, as the files and paint toolbars draw it.
+const BAR_BTN: u32 = 0x241c28
+
+/// The power button's rect at the bottom of a canvas of `w` by `h`: a button
+/// where a button belongs, on a strip of its own, and looking like one. It
+/// stands at the far side of the resize grip and never within twenty-four
+/// pixels of the grip or of the frame: a press meant for the grip is never a
+/// press on this button.
+pub fn power_rect(w: u64, h: u64) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: 26, y: h.to_i64() - 44, w: 100, h: 18 }
+}
 
 /// Anything at or above this is a negative errno.
 const ERR: u64 = 0xFFFF_FFFF_FFFF_FFF0
@@ -109,22 +125,29 @@ priv fn mon_of(text: str) -> (bloodos.sysmon.Mon, u64) {
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, usersysmon.P } {
-    let id = bloodos.mach.win_open("System monitor", W, H)
+    let (cw, ch) = size()
+    let id = bloodos.mach.win_open("System monitor", cw, ch)
     if id >= ERR { return 1 }
     let _ = bloodos.mach.win_timer(1000)
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
-    let win = bloodos.wm.Window { id: id, title: "System monitor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let r = bloodos.wm.canvas_rect(cw, ch)
+    let r = r
+    let win = bloodos.wm.Window { id: id, title: "System monitor", rect: r }
+    let win = win
     let b = bloodos.user.body_rect(win)
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let b = b
     let first = true
     let first = first
     let m = bloodos.sysmon.Mon.new()
     let m = m
     let own: u64 = 0
     let own = own
+    // While a press stands on the power button the button stands armed; the
+    // power goes only when the release stands on it too.
+    let power_down = false
     while true {
         let text = bloodos.mach.mon_sample(4096)
         let (mm, oo) = mon_of(text)
@@ -138,37 +161,55 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, usersysmon.P }
         if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE { return 0 }
             if ev.kind == bloodos.user.PRESS {
-                // a press on this program's own row ends it; a press at the
-                // corner is the power door
-                if ev.b >= 0 && ev.a >= 0 && ev.b < H.to_i64() - 24 {
+                // The button stands armed while the press stands on it: the
+                // power goes only when the press and the release both stand
+                // on the button, so a drag over it is a drag. The button stands
+                // first: a press on it is never a press on a row behind it.
+                if power_rect(cw, ch).contains(ev.a, ev.b) {
+                    power_down = true
+                } else if ev.b >= 0 && ev.a >= 0 && ev.b < ch.to_i64() - 24 {
+                    // a press on this program's own row ends it
                     let row = bloodos.sysmon.prog_row_at(b, m, ev.b)
                     if row < bloodos.sysmon.MAX_ROW && row < m.progs.len() {
                         if m.progs[row].pid == own && own > 0 { return 0 }
                     }
                 }
-                if ev.a >= W.to_i64() - 120 && ev.b >= H.to_i64() - 24 { P.u_power(1); return 0 }
+            }
+            if ev.kind == bloodos.user.RELEASE {
+                if power_down {
+                    power_down = false
+                    if power_rect(cw, ch).contains(ev.a, ev.b) { P.u_power(1); return 0 }
+                }
+            }
+            if ev.kind == bloodos.user.RESIZE {
+                // the window was made larger or smaller: the rows stand anew
+                // at the new size, as the built-in window lays itself out
+                cw = if ev.a > 0 { ev.a.to_u64() } else { 1 }
+                ch = if ev.b > 0 { ev.b.to_u64() } else { 1 }
+                cv = bloodos.gfx.Canvas.new(cw, ch)
+                r = bloodos.wm.canvas_rect(cw, ch)
+                win = bloodos.wm.Window { id: id, title: "System monitor", rect: r }
+                b = bloodos.user.body_rect(win)
             }
             drew = true
         }
         if drew {
             cv.reset_clip()
-            cv.fill(r, bloodos.user.WIN_BG)
+            cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }, bloodos.user.WIN_BG)
             bloodos.sysmon.draw(mut cv, mut tf, b, m)
-            // the corner that turns the machine off says so, on a strip of its own
-            cv.fill(bloodos.gfx.Rect { x: 0, y: H.to_i64() - 24, w: W.to_i64(), h: 24 }, bloodos.user.WIN_BG)
-            let _ = bloodos.type.draw(mut cv, mut tf, W.to_i64() - 112, H.to_i64() - 8, "Power off", 13, 0xFFAC23u32, r)
+            // the power stands at the bottom as a button like the others
+            let pr = power_rect(cw, ch)
+            cv.round(pr, 4, BAR_BTN)
+            let lab = "Power off"
+            let lw = bloodos.type.width(tf, lab, 13).to_i64()
+            let _ = bloodos.type.draw(mut cv, mut tf, pr.x + (pr.w - lw) / 2, pr.y + 14, lab, 13, bloodos.user.TEXT, r)
             let base = bloodos.mach.win_buffer(id)
             if base == 0 { return 2 }
-            let y = 0i64
-            while y < H.to_i64() {
-                let x = 0i64
-                while x < W.to_i64() {
-                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
-                    x += 1
-                }
-                y += 1
-            }
-            bloodos.mach.win_present(id, 0, 0, W, H)
+            // One bulk copy, not one syscall a pixel: a hundred thousand
+            // syscalls a frame leaves the window standing too long, and the
+            // desk may make it larger in the middle of them.
+            bloodos.mach.blit(base, cv.px, cw * ch)
+            bloodos.mach.win_present(id, 0, 0, cw, ch)
             if first {
                 first = false
                 bloodos.mach.puts("sysmon: presented\n")

@@ -64,6 +64,13 @@ close — so a note saved in the program stands in the machine's tree; the six
 rounds of `savesafe` check it. The only seeding from the program's own files
 is the `run` harness of its tests, which has no machine behind it.
 
+The program also names its own window: the title says the file it stands and
+the unsaved mark, following Open and Save as, and Pictures names the picture
+shown. The name goes over door 56, `win_set_title`, one's own window only:
+a length over 256 is refused, text that is not UTF-8 is refused, a pointer
+that lies is refused, another program's window is refused, and no control
+character stands on the bar. The desk's bar and the task bar follow it.
+
 ## About — program `about`, built-in `about` logic
 
 The program (`user/about/main.blood`) stands the same window the desk's slot

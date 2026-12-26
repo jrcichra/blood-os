@@ -3,23 +3,28 @@ namespace usersettings
 // The Settings window as a program: the settings logic of kernel/settings.blood
 // — the one file the kernel's window rides too — over the library's window,
 // loaded from and saved into the program's files.
-pub const W: u64 = 420
-pub const H: u64 = 300
+/// The size of the window, from the one table the desk reads too, so no
+/// second list can drift.
+pub fn size() -> (u64, u64) {
+    let b = bloodos.wm.app_box("settings")
+    (b.w, b.h)
+}
 
 pub fn frame(mut h: bloodos.user.Host, s: bloodos.settings.Settings, win: bloodos.wm.Window) {
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     let b = bloodos.user.body_rect(win)
     h.back.reset_clip()
-    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    h.back.fill(b, bloodos.user.WIN_BG)
     bloodos.settings.draw(mut h.back, mut tf, b, s)
-    bloodos.user.present_win(mut h, 0, 0, W, H)
+    bloodos.user.present_win(mut h, 0, 0, b.w.to_u64(), b.h.to_u64())
 }
 
 pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
-    let _w = bloodos.user.open_win(mut h, "Settings", W, H)
+    let (cw, ch) = size()
+    let _w = bloodos.user.open_win(mut h, "Settings", cw, ch)
     let s = bloodos.user.settings_load(mut h)
     let s = s
-    let win = bloodos.wm.Window { id: 1, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let win = bloodos.wm.Window { id: 1, title: "Settings", rect: bloodos.wm.canvas_rect(cw, ch) }
     let i = 0u64
     while i < script.len() {
         h.events.push(script[i].clone())
@@ -55,10 +60,11 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.mach.puts("settings: not enough memory to run: ${free} bytes free\n")
         return 3
     }
-    let id = bloodos.mach.win_open("Settings", W, H)
+    let (cw, ch) = size()
+    let id = bloodos.mach.win_open("Settings", cw, ch)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
@@ -67,9 +73,12 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let text = bloodos.mach.settings_get(4096)
     let s = bloodos.settings.Settings.parse_checked(text) ?? bloodos.settings.Settings.default()
     let s = s
-    let win = bloodos.wm.Window { id: id, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let r = bloodos.wm.canvas_rect(cw, ch)
+    let r = r
+    let win = bloodos.wm.Window { id: id, title: "Settings", rect: r }
+    let win = win
     let b = bloodos.user.body_rect(win)
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let b = b
     let first = true
     let first = first
     // Everything that waits is taken before one drawing: a drawing for each key
@@ -88,6 +97,16 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 }
             }
             if ev.kind == bloodos.user.CLOSE { return 0 }
+            if ev.kind == bloodos.user.RESIZE {
+                // the window was made larger or smaller: the rows stand anew
+                // at the new size, as the built-in window lays itself out
+                cw = if ev.a > 0 { ev.a.to_u64() } else { 1 }
+                ch = if ev.b > 0 { ev.b.to_u64() } else { 1 }
+                cv = bloodos.gfx.Canvas.new(cw, ch)
+                r = bloodos.wm.canvas_rect(cw, ch)
+                win = bloodos.wm.Window { id: id, title: "Settings", rect: r }
+                b = bloodos.user.body_rect(win)
+            }
             drew = true
         }
         if drew && e.is_some() && burst < 64 { burst += 1; dirty = true; continue }
@@ -95,20 +114,15 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         if drew || dirty {
             dirty = false
             cv.reset_clip()
-            cv.fill(r, bloodos.user.WIN_BG)
+            cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }, bloodos.user.WIN_BG)
             bloodos.settings.draw(mut cv, mut tf, b, s)
             let base = bloodos.mach.win_buffer(id)
             if base == 0 { return 2 }
-            let y = 0i64
-            while y < H.to_i64() {
-                let x = 0i64
-                while x < W.to_i64() {
-                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
-                    x += 1
-                }
-                y += 1
-            }
-            bloodos.mach.win_present(id, 0, 0, W, H)
+            // One bulk copy, not one syscall a pixel: a hundred thousand
+            // syscalls a frame leaves the window standing too long, and the
+            // desk may make it larger in the middle of them.
+            bloodos.mach.blit(base, cv.px, cw * ch)
+            bloodos.mach.win_present(id, 0, 0, cw, ch)
             if first {
                 first = false
                 bloodos.mach.puts("settings: presented\n")

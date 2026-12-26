@@ -115,6 +115,20 @@ def main():
         if re.search(r"handles: (\d+) live", t) and int(re.search(r"handles: (\d+) live", t).group(1)) > 64:
             bad += 1
             print("  handles did not come back down")
+        # the windemo batch reads the pool after its last end: the windows of
+        # the programs it ended must stand given back before that reading
+        m.out.clear()
+        m.say("windemo 2")
+        if not m.wait_for(b"windemo: after", 25):
+            bad += 1
+            print("  windemo: no after line within 25 s")
+        else:
+            t2 = m.text()
+            b4 = re.search(r"windemo: before \d+ KiB heap free, (\d+) frames in use", t2)
+            af = re.search(r"windemo: after \d+ KiB heap free, (\d+) frames in use", t2)
+            if not b4 or not af or b4.group(1) != af.group(1):
+                bad += 1
+                print("  windemo: the pool moved across the batch (%s -> %s frames)" % (b4.group(1) if b4 else "?", af.group(1) if af else "?"))
     finally:
         m.close()
     total = time.monotonic() - t0

@@ -1,22 +1,40 @@
-// The frame eater for test/nomem.py: build a heap that never stops growing, so
-// the runtime asks the machine for room and every page it writes to lands a
-// frame under it and the pool an inch lower. Neither end halts the machine: the
-// address room filling leaves the program with its own code 3 and the plain
-// "out of memory" line (user/shim.c), and the pool going dry under a touch ends
-// it the same way through the kernel's fault_word. It eats until one of them
-// comes, which is the point: a program with no memory left ends, it does not
-// take the machine with it.
+// The frame eater for test/nomem.py and test/pool43.py: build a heap that
+// never stops growing, so the runtime asks the machine for room and every page
+// it writes to lands a frame under it and the pool an inch lower. Neither end
+// halts the machine: the address room filling leaves the program with its own
+// code 3 and the plain "out of memory" line (user/shim.c), and the pool going
+// dry under a touch ends it the same way through the kernel's fault_word.
+//
+// `run gulp` eats until one of them comes. `run gulp 1 P` instead eats P pages
+// (P*512 words, under the sixteen megabyte room a heap may ask for) and then
+// sleeps a long while holding those frames, so a test can stand the machine's
+// other doors on a pool that is nearly dry.
 namespace gulp
 
 extern service U {
     fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
     fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_arg_num(argc: u64, argv: u64, i: u64, dflt: u64) -> u64 = "u_arg_num";
 }
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
     let keep: Vec<u64> = Vec.new()
     let i: u64 = 0
+    let hold: u64 = U.u_arg_num(argc, argv, 1, 0)
+    if hold == 1 {
+        // eat P pages and hold them: the harness kills us when it is done
+        let p: u64 = U.u_arg_num(argc, argv, 2, 64)
+        let cap: u64 = if p > 3500 { 3500 } else { p }
+        let words: u64 = cap * 512
+        while i < words {
+            keep.push(i)
+            i += 1
+            if i % 65536 == 0 { let _ = U.u_sleep(1) }   // let the desk breathe
+        }
+        let _ = U.u_sleep(120000)
+        return 0
+    }
     while true {
         // one word at a time: the runtime grows the heap and the write touches
         // the page, so a frame lands under it. When the room runs out the next

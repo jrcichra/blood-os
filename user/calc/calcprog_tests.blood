@@ -5,7 +5,8 @@ namespace usercalc
 /// library's window and one over a canvas.
 test "calc program: same clicks and keys as today's window, pixel for pixel" {
     provide { std.sys.Host } {
-    let r = bloodos.calc.canvas_rect(W, H)
+    let (cw, ch) = size()
+    let r = bloodos.wm.canvas_rect(cw, ch)
     let c = bloodos.calc.Calc.new()
     let evs: Vec<bloodos.user.Event> = Vec.new()
     let c = c
@@ -34,19 +35,28 @@ test "calc program: same clicks and keys as today's window, pixel for pixel" {
     let h = bloodos.user.Host.new()
     let h = h
     h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
-    run(mut h, evs)
+    // the turns walk their own calculator: the one above was pressed by hand
+    // already, and the picture must show the presses once, as the window shows
+    let ct = bloodos.calc.Calc.new()
+    let ct = ct
+    let _w = bloodos.user.open_win(mut h, "Calculator", cw, ch)
+    let t = 0u64
+    while t < evs.len() + 2u64 {
+        ct = turn(mut h, mut ct)
+        t += 1
+    }
     let f = bloodos.user.font(bloodos.user.font_bytes(mut h, bloodos.user.FONT_BITMAP))
     let tf = match bloodos.type.Face.load(fb.view_of()) { .Ok(v) => v, .Err(_) => bloodos.type.Face {} }
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
-    cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }, bloodos.user.WIN_BG)
     bloodos.calc.draw(mut cv, f, mut tf, r, c)
     let bad = 0u64
     let bad = bad
     let y = 0i64
-    while y < H.to_i64() {
+    while y < ch.to_i64() {
         let x = 0i64
-        while x < W.to_i64() {
+        while x < cw.to_i64() {
             if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
             x += 1
         }
@@ -59,6 +69,7 @@ test "calc program: same clicks and keys as today's window, pixel for pixel" {
 /// Two thousand random events on the stand-in: keys, presses and timers from
 /// a fixed seed, and the program walks them without a trap and keeps drawing.
 test "calc program: two thousand random events on the stand-in" {
+    let (cw, ch) = size()
     let h = bloodos.user.Host.new()
     let h = h
     let s = 12345u64
@@ -71,14 +82,20 @@ test "calc program: two thousand random events on the stand-in" {
             let code = (2u64 + s % 60u64).to_u8()
             bloodos.user.Event { kind: bloodos.user.KEY, a: code.to_i64(), b: 0, c: 0, time: i }
         } else if k == 1u64 {
-            bloodos.user.Event { kind: bloodos.user.PRESS, a: (s % W).to_i64(), b: (s % H).to_i64(), c: 1, time: i }
+            bloodos.user.Event { kind: bloodos.user.PRESS, a: (s % cw).to_i64(), b: (s % ch).to_i64(), c: 1, time: i }
         } else {
             bloodos.user.Event { kind: bloodos.user.TIMER, a: 0, b: 0, c: 0, time: i }
         }
         evs.push(e)
         i += 1
     }
-    run(mut h, evs)
+    let c = bloodos.calc.Calc.new()
+    let c = c
+    let t = 0u64
+    while t < evs.len() + 2u64 {
+        c = turn(mut h, mut c)
+        t += 1
+    }
     assert !h.exited
     assert h.shown
 }

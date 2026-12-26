@@ -280,6 +280,11 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         // Every packet in the ring counts: a press and a release that arrive
         // between two frames must still be a click.
         let moved = false
+        // A program's power button asks through the menu's own path.
+        if sys.power_req {
+            sys.power_req = false
+            begin_shutdown(mut sys, mut slots, mut going, true)
+        }
         let pre_left = mouse.left
         let pre_right = mouse.right
         while bloodos.mouse.Mouse.poll(mut mouse) {
@@ -734,18 +739,22 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             match bloodos.winsys.win_info(sys, wid) {
                 .Some(inf) => {
                     let n = slots.len()
-                    let ax = (100 + (n * 48) % 320).to_i64()
-                    let ay = (60 + (n * 30) % 120).to_i64()
+                    let pwname = bloodos.winsys.owner_name(mut sys, wid)
+                    // The program's window opens at 100, 60 plus a step for
+                    // each window already open; the built-in windows keep the
+                    // places of the one table.
+                    let box = bloodos.wm.app_box(pwname)
+                    let ax = 100 + (28 * (n.to_i64() % 4))
+                    let ay = 60 + (22 * (n.to_i64() % 4))
                     // A program's window never covers the task bar: what fits
-                    // above it is what the window gets, and the slot remembers
-                    // that size so no resize goes out of its own accord.
+                    // above it is what the window gets. The size is the one the
+                    // program asked for: the table knows only our own apps.
                     let aw = inf.w.to_i64() + 2
                     let want_h = inf.h.to_i64() + bloodos.wm.TITLE_H + 2
                     let room = g.h.to_i64() - bloodos.wm.TASK_H - 2 - ay
                     let ah = if want_h < room { want_h } else { room }
                     let at = bloodos.gfx.Rect { x: ax, y: ay, w: aw, h: ah }
-                    let widm = bloodos.wm.WM.open(mut wm, inf.title.clone(), at)
-                    let pwname = bloodos.winsys.owner_name(mut sys, wid)
+                    let widm = bloodos.wm.WM.open_min(mut wm, inf.title.clone(), at, box.mnw, box.mnh)
                     let slot = Slot {
                         id: widm,
                         kind: .Program,
@@ -794,6 +803,22 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         for s in mut slots {
             if s.kind != .Program { continue }
             let real = s.pw_src == 1
+            // A program's own title — the file the editor holds, the picture
+            // the viewer shows — rides the window, and the desk's window and
+            // the task bar follow it.
+            if real {
+                match bloodos.winsys.win_info(sys, s.pw_id) {
+                    .Some(inf) => {
+                        if bloodos.wm.WM.window(wm, s.id) is .Some(w2) {
+                            if inf.title != w2.title {
+                                bloodos.wm.WM.set_title(mut wm, s.id, inf.title.clone())
+                                event = true
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
             // A present leaves a changed rectangle: a frame is needed.
             if real {
                 match bloodos.progwin.Table.dirty(sys.wins, s.pw_id) {
@@ -1339,49 +1364,27 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
     ser_hb(mut sys, "win $name\n")
     let n = slots.len().to_i64() % 4
     let ep = if path.len() > 0 { path.clone() } else { "/scratch.txt" }
-    let (title, w, h) = match name {
-        "Terminal" => ("Terminal", 620i64, 380i64),
-        "Files" => ("Files", 440i64, 420i64),
-        "Editor" => ("Editor: $ep", 660i64, 440i64),
-        "Pictures" => ("Pictures", 560i64, 440i64),
-        "Paint" => ("Paint", 560i64, 520i64),
-        "Browser" => ("Browser", 720i64, 480i64),
-        "Mines" => ("Mines", 680i64, 440i64),
-        "Calculator" => ("Calculator", 300i64, 410i64),
-        "Settings" => ("Settings", 420i64, 304i64),
-        "System monitor" => ("System monitor", 440i64, 360i64),
-        _ => ("About", 420i64, 260i64),
+    let title = match name {
+        "Terminal" => "Terminal",
+        "Files" => "Files",
+        "Editor" => "Editor: $ep",
+        "Pictures" => "Pictures",
+        "Paint" => "Paint",
+        "Browser" => "Browser",
+        "Mines" => "Mines",
+        "Calculator" => "Calculator",
+        "Settings" => "Settings",
+        "System monitor" => "System monitor",
+        _ => "About",
     }
-    // Each app starts somewhere sensible; opening one more times cascades it.
-    let (bx, by) = match name {
-        "Terminal" => (48i64, 24i64),
-        "Files" => (560i64, 60i64),
-        "Editor" => (180i64, 180i64),
-        "Pictures" => (600i64, 330i64),
-        "Paint" => (6i64, 20i64),
-        "Browser" => (120i64, 60i64),
-        "Mines" => (170i64, 60i64),
-        "Calculator" => (600i64, 120i64),
-        "Settings" => (40i64, 320i64),
-        "System monitor" => (560i64, 240i64),
-        _ => (620i64, 320i64),
-    }
-    let at = bloodos.gfx.Rect { x: bx + 28 * n, y: by + 22 * n, w: w, h: h }
-    // Each program's smallest comfortable window, for resizing later.
-    let (mnw, mnh) = match name {
-        "Terminal" => (320i64, 180i64),
-        "Files" => (300i64, 220i64),
-        "Editor" => (340i64, 220i64),
-        "Pictures" => (280i64, 200i64),
-        "Paint" => (420i64, 300i64),
-        "Browser" => (400i64, 300i64),
-        "Mines" => (420i64, 340i64),
-        "Calculator" => (240i64, 300i64),
-        "Settings" => (360i64, 244i64),
-        "System monitor" => (380i64, 260i64),
-        _ => (300i64, 200i64),
-    }
-    let id = bloodos.wm.WM.open_min(mut wm, title, at, mnw.to_u64(), mnh.to_u64())
+    // The one table of sizes, places and smallest sizes: the program of the
+    // app reads the same box, so its window opens whole where the built-in
+    // one opens, and neither list can drift from the other.
+    let box = bloodos.wm.app_box(prog)
+    let w = box.w.to_i64()
+    let h = box.h.to_i64()
+    let at = bloodos.gfx.Rect { x: box.x + 28 * n, y: box.y + 22 * n, w: w, h: h }
+    let id = bloodos.wm.WM.open_min(mut wm, title, at, box.mnw, box.mnh)
     let slot = Slot {
         id: id,
         kind: match name {

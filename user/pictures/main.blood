@@ -2,20 +2,26 @@ namespace userpics
 
 // The picture viewer as a program: the shared logic and draw over the
 // library's window, and the shared file tree seeded from the program's files.
-pub const W: u64 = 420
-pub const H: u64 = 260
+/// The size of the window, from the one table the desk reads too, so no
+/// second list can drift.
+pub fn size() -> (u64, u64) {
+    let b = bloodos.wm.app_box("pictures")
+    (b.w, b.h)
+}
 
 pub fn frame(mut h: bloodos.user.Host, v: bloodos.viewer.Viewer) {
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let (cw, ch) = size()
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     h.back.reset_clip()
-    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    h.back.fill(r, bloodos.user.WIN_BG)
     bloodos.viewer.draw(mut h.back, mut tf, r, v)
-    bloodos.user.present_win(mut h, 0, 0, W, H)
+    bloodos.user.present_win(mut h, 0, 0, cw, ch)
 }
 
 pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
-    let _w = bloodos.user.open_win(mut h, "Pictures", W, H)
+    let (cw, ch) = size()
+    let _w = bloodos.user.open_win(mut h, "Pictures", cw, ch)
     let v = bloodos.viewer.Viewer.new()
     let v = v
     let fs = bloodos.user.seed_fs(mut h)
@@ -29,7 +35,7 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     while t < script.len() + 2u64 {
         let e = bloodos.user.step(mut h)
         if e is .Some(ev) {
-            let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+            let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
             if ev.kind == bloodos.user.KEY {
                 let _ = bloodos.viewer.key(mut v, bloodos.user.key_of(ev), fs, r)
             }
@@ -51,17 +57,19 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.mach.puts("pictures: not enough memory to run: ${free} bytes free\n")
         return 3
     }
-    let id = bloodos.mach.win_open("Pictures", W, H)
+    let (cw, ch) = size()
+    let id = bloodos.mach.win_open("Pictures", cw, ch)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
     let v = bloodos.viewer.Viewer.new()
     let v = v
     bloodos.viewer.set_room(mut v, bloodos.mach.mem_free())
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
+    let r = r
     // The cache of the machine's tree: the folder of argv (or /demo), the
     // first picture of it shown at once, and before every key the folder
     // listed again — which re-stubs every entry and so unloads the rest —
@@ -112,10 +120,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     if shown.len() > 0 {
         bloodos.viewer.load(mut v, fs, dir.clone(), shown.clone())
     }
-    bloodos.mach.puts("dbg name=${bloodos.viewer.name(v)} msg=${bloodos.viewer.msg(v)} busy=${bloodos.viewer.busy(v)}\n")
     fs.journal_on()
     let first = true
     let first = first
+    // the title names the picture shown, as the built-in window's does
+    let pn = bloodos.viewer.name(v)
+    let last_title = if pn.len() == 0 { "Pictures" } else { "Pictures: $pn" }
+    bloodos.mach.win_set_title(last_title)
     // drawn when something changed: an event, the next frame of a moving
     // picture, a picture that finished loading; else twice a second
     let last: u64 = 0
@@ -125,6 +136,14 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             if ev.kind == bloodos.user.CLOSE {
                 let _ = bloodos.realfs.flush(mut fs)
                 return 0
+            }
+            if ev.kind == bloodos.user.RESIZE {
+                // the window was made larger or smaller: the picture stands
+                // anew at the new size, as the built-in window lays itself out
+                cw = if ev.a > 0 { ev.a.to_u64() } else { 1 }
+                ch = if ev.b > 0 { ev.b.to_u64() } else { 1 }
+                cv = bloodos.gfx.Canvas.new(cw, ch)
+                r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
             }
             if ev.kind == bloodos.user.KEY {
                 let _ = bloodos.realfs.load_dir(mut fs, dir.clone())
@@ -168,6 +187,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         // by the same library call: without it the frames stand still
         let moved = bloodos.viewer.tick_anim(mut v, bloodos.mach.ticks(), true)
         let loaded = bloodos.viewer.step(mut v, 131072)
+        let tn = bloodos.viewer.name(v)
+        let t = if tn.len() == 0 { "Pictures" } else { "Pictures: $tn" }
+        if t != last_title {
+            last_title = t.clone()
+            bloodos.mach.win_set_title(t)
+        }
+
         let now = bloodos.mach.ticks()
         if e.is_none() && !moved && !loaded && now < last + 500 { continue }
         last = now
@@ -176,8 +202,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.viewer.draw(mut cv, mut tf, r, v)
         let base = bloodos.mach.win_buffer(id)
         if base == 0 { return 2 }
-        bloodos.mach.blit(base, cv.px, W * H)
-        bloodos.mach.win_present(id, 0, 0, W, H)
+        bloodos.mach.blit(base, cv.px, cw * ch)
+        bloodos.mach.win_present(id, 0, 0, cw, ch)
         if first { first = false; bloodos.mach.puts("pictures: presented\n") }
     }
     0

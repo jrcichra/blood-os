@@ -24,7 +24,8 @@ another app. The kernel's side of the table lives in `kernel/progwin.blood` and
 | 33 | SYS_WIN_BUFFER | (ptr): the drawn back buffer | 0 or an errno |
 | 34 | SYS_WIN_PRESENT | (x, y, w, h, +a4) | 0 or an errno |
 | 35 | SYS_WIN_EVENT | (out ptr, wait ms) | 0 when an event came, EWOULDBLOCK when none |
-| 36 | SYS_WIN_TITLE | (title ptr, title len) | 0 or an errno |
+| 36 | SYS_WIN_TITLE | (out ptr, out len) | the bytes of the window's title copied out, or EBADADDR |
+| 56 | SYS_WIN_SET_TITLE | (title ptr, title len) | 0 or an errno |
 | 37 | SYS_WIN_TIMER | (ms): the timer between events | 0 or an errno |
 | 38 | SYS_CLIP_GET | (out ptr, out len) | the bytes taken |
 | 39 | SYS_CLIP_PUT | (ptr, len) | 0 or an errno |

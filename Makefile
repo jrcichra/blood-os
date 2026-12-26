@@ -74,10 +74,10 @@ test: all
 # ---- the programs of their own --------------------------------------------------
 # Each is a Blood package with its own start, libc and layout, linked at the
 # program's base; the built ELFs are packed into the kernel as the /bin table.
-USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get lines rundoor badrun sysmon badsysmon pipebad bigout term maptest doors settings paint pictures editor files runask stuck patfill patfind badall filldisk nap about lazyheap edges hostile sumcheck gulp
+USER_PROGS := hello spin crash eat badcall compute exitc perf napper windemo calc soak mines cat upper wc cp ls get lines rundoor badrun sysmon badsysmon pipebad bigout term maptest doors settings paint pictures editor files runask stuck patfill patfind badall filldisk nap about lazyheap edges hostile sumcheck gulp valuefuzz refuse
 # every source of every program is a prerequisite of its ELF: make does not
 # carry staleness from the .a's own prerequisites up through it
-$(foreach p,$(USER_PROGS),$(eval $(B)/user-$(p).elf64: $(wildcard user/$(p)/*.blood) $(wildcard user/$(p)/package.blood)))
+$(foreach p,$(USER_PROGS),$(eval $(B)/user-$(p).elf64: $(wildcard user/$(p)/*.blood) $(wildcard user/$(p)/*.S) $(wildcard user/$(p)/package.blood)))
 
 # The package a directory holds: the manifest names it, the directory is the
 # name `run` uses, and the two need not match (user/calc is usercalc).
@@ -94,7 +94,7 @@ $(B)/user-%.elf64: $(B)/user-%.a user/start.S user/shim.c user/alloc.c user/link
 	clang -c user/start.S -o $(B)/user-$*-start.o
 	clang -c $(CFLAGS) -mcmodel=large user/shim.c -o $(B)/user-$*-shim.o
 	clang -c $(CFLAGS) -mcmodel=large user/alloc.c -o $(B)/user-$*-alloc.o
-	extra=""; if test -f user/$*/hostile.S; then clang -c user/$*/hostile.S -o $(B)/user-$*-hostile.o; extra="$(B)/user-$*-hostile.o"; fi; ld -n -static -T user/linker.ld -o $@ $(B)/user-$*-start.o $(B)/user-$*-shim.o $(B)/user-$*-alloc.o $$extra $(B)/user-$*.a
+	extra=""; for f in user/$*/*.S; do if test -f "$$f"; then clang -c "$$f" -o $(B)/user-$*-asm.o; extra="$(B)/user-$*-asm.o"; fi; done; ld -n -static -T user/linker.ld -o $@ $(B)/user-$*-start.o $(B)/user-$*-shim.o $(B)/user-$*-alloc.o $$extra $(B)/user-$*.a
 
 $(B)/userprogs.c: $(foreach p,$(USER_PROGS),$(B)/user-$(p).elf64)
 	python3 tools/mkuserprog.py $(shell echo $(USER_PROGS) | tr ' ' ,) $(B)/userprogs.c

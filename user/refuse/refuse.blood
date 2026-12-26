@@ -1,0 +1,82 @@
+// The resource hog for test/pool43.py: opens handles, makes pipes and
+// connects sockets until the machine refuses, and says how far each went. A
+// refusal is an errno -- a number over 2^63 coming back from the door -- never
+// a halt. The limits the machine promises live in the kernel: 64 slots a kind
+// for files and pipes (kernel/handles.blood, SLOTS) and 16 sockets a process
+// (kernel/netsys.blood, MAX_SOCKETS). The program ends and the tables come
+// back whole: the harness reads "REFUSE files 64 <errno>", "REFUSE pipes 64
+// <errno>", "REFUSE sockets 16 <errno>" and stands the machine up after.
+namespace refuse
+
+extern service R {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_raw";
+    fn u_bufaddr() -> u64 = "u_bufaddr";
+    fn u_fill(b: u64, n: u64) -> u64 = "u_fill";
+}
+
+const OPEN: u64 = 6              // (path, len, flags): 2 creates, 0 reads
+const PIPE_CREATE: u64 = 26      // () -> pipe id or errno
+const NET_CONNECT: u64 = 65      // (ip u32, port u16) -> socket id or errno
+const TRY: u64 = 90
+const BAD: u64 = 0x8000_0000_0000_0000
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { R } {
+    let buf: u64 = R.u_bufaddr()
+    let _f = R.u_fill(118, 8)    // "vvvvvvvv": a name with no NUL in its bytes
+    // handles: the first opens the file with create, the rest read it; the
+    // file slots number 64, so the 65th must come back an errno
+    let ok_h: u64 = 0
+    let bad_h: u64 = 0
+    let i: u64 = 0
+    while i < TRY {
+        let r = if ok_h == 0 { R.u_raw(OPEN, buf, 8, 2, 0, 0, 0) } else { R.u_raw(OPEN, buf, 8, 0, 0, 0, 0) }
+        if r < BAD { ok_h += 1 } else { bad_h = r; i = TRY }
+        i += 1
+    }
+    // pipes: every create takes a pipe slot, and the slots number 64 a kind
+    let ok_p: u64 = 0
+    let bad_p: u64 = 0
+    let j: u64 = 0
+    while j < TRY {
+        let r = R.u_raw(PIPE_CREATE, 0, 0, 0, 0, 0, 0)
+        if r < BAD { ok_p += 1 } else { bad_p = r; j = TRY }
+        j += 1
+    }
+    // sockets: every connect takes a socket slot, and a process holds 16
+    let ok_s: u64 = 0
+    let bad_s: u64 = 0
+    let k: u64 = 0
+    while k < TRY {
+        let r = R.u_raw(NET_CONNECT, 0x0808_0808, 80, 0, 0, 0, 0)
+        if r < BAD { ok_s += 1 } else { bad_s = r; k = TRY }
+        k += 1
+    }
+    rep("REFUSE files", ok_h, bad_h)
+    rep("REFUSE pipes", ok_p, bad_p)
+    rep("REFUSE sockets", ok_s, bad_s)
+    let _ = R.u_sleep(10)
+    0
+}
+
+priv fn rep(tag: str, ok: u64, bad: u64) needs { R } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    putnum(mut b, ok)
+    putnum(mut b, bad)
+    b.push_byte(10)
+    let s = b.to_str() ?? ""
+    let _ = R.u_puts(s, s.len())
+}
+
+priv fn putnum(mut b: std.bytes.Bytes, x: u64) -> () {
+    b.push_byte(32)
+    if x == 0 { b.push_byte(48); return }
+    let d: Vec<u64> = Vec.new()
+    let y = x
+    while y > 0 { d.push((y % 10) + 48); y /= 10 }
+    let i = d.len()
+    while i > 0 { i -= 1; b.push_byte(d[i].to_u8()) }
+}

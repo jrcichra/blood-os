@@ -90,7 +90,7 @@ handle of the caller is EBADF, never a handle of another program.
 | 33 | win_buffer | id | the buffer's address |
 | 34 | win_present | id, x, y, w, h | 0 or errno |
 | 35 | win_event | id, wait ms | the next event, or none after the wait: the program sleeps, it does not poll |
-| 36 | win_title | id, title ptr, len | 0 or errno |
+| 36 | win_title | (out ptr, out len) | the window's title copied into the program's memory, or EBADADDR |
 | 37 | win_timer | id, ms | 0: the timer fires once |
 | 38 | clip_get | ptr, len | bytes of clipboard text |
 | 39 | clip_put | ptr, len | 0 or errno |
@@ -107,6 +107,7 @@ handle of the caller is EBADF, never a handle of another program.
 | 52 | cpu | ptr, len | bytes written: the cpu's name |
 | 53 | mon_sample | ptr, len | bytes: the last monitor sample as text, one line each |
 | 54 | kill | pid | 0 or an errno: ENOENT for a pid that is not there, EACCES for 0 and for the caller itself; the ending stands where the desktop's kill stands, so frames, handles and windows all go back |
+| 56 | win_set_title | title ptr, len | 0 or errno: the window's new name; the desk's title bar and the task bar follow it |
 | 55 | tone | freq Hz, ms | 0 or an errno: EINVAL for a number out of bounds (20..20000 Hz, 1..10000 ms), ENODEV for no sound card; the ring plays itself, so the machine never waits |
 
 20 to 25 stand in the list as the name sockets the browser's world answers;

@@ -357,6 +357,7 @@ static char wbuf[8192];
 static char cbuf[4096];
 long sys_exit(int c) { exit_code(c); __builtin_unreachable(); }
 long u_win_title(const char *t, long l) { return sys(36, (long)t, l, 0, 0, 0, 0); }
+long u_win_set_title(const char *t, long l) { return sys(56, (long)t, l, 0, 0, 0, 0); }
 long sys_font_map(long i) { return sys(42, i, 0, 0, 0, 0, 0); }
 long sys_time(void) { return sys(3, 0, 0, 0, 0, 0, 0); }
 long sys_clock(void) { return sys(51, 0, 0, 0, 0, 0, 0); }

@@ -20,9 +20,9 @@ KEYS = {" ": "spc", ".": "dot", "/": "slash", ":": "shift-semicolon"}
 # where things are on the 1024x768 desk
 MENU = (50, 747)
 ITEM = {"terminal": (60, 417), "files": (35, 441), "editor": (40, 464)}
-EDITOR = {"saveas": (316, 123), "open": (230, 123), "close": (577, 123),
-          "undo": (408, 123), "redo": (494, 123)}
-FILES = {"new": (157, 123)}
+EDITOR = {"saveas": (316, 98), "open": (230, 98), "close": (577, 98),
+          "undo": (408, 98), "redo": (494, 98)}
+FILES = {"new": (157, 98)}
 
 
 class Desk:
@@ -68,35 +68,35 @@ class Desk:
 
 def editor(d):
     d.open_app("editor")
-    blank = d.look((110, 150, 620, 340))
+    blank = d.look((110, 116, 620, 370))
     status = d.look((105, 506, 420, 22))
     # the repair: a fresh document is quiet, not "cannot open: no such file..."
     d.check("editor fresh is a blank page", d.ink(status) < 900 and d.ink(blank) < 400,
             "status ink %d" % d.ink(status))
-    pre = d.look((110, 150, 620, 60))
+    pre = d.look((110, 116, 620, 60))
     d.typ("the quick brown fox")
     d.m.key("ret", 0.3); d.typ("jumps over the lazy dog")
-    typed = d.look((110, 150, 620, 60))
+    typed = d.look((110, 116, 620, 60))
     d.check("editor shows the words typed", d.diff(pre, typed) > 250, "%d points" % d.diff(pre, typed))
     # undo takes the last line back, redo puts it forward
-    before = d.look((110, 150, 620, 60))
+    before = d.look((110, 116, 620, 60))
     d.click(*EDITOR["undo"]); time.sleep(0.5)
-    undone = d.look((110, 150, 620, 60))
+    undone = d.look((110, 116, 620, 60))
     d.click(*EDITOR["redo"]); time.sleep(0.5)
-    redone = d.look((110, 150, 620, 60))
+    redone = d.look((110, 116, 620, 60))
     d.check("editor undo and redo move the text", d.diff(before, undone) > 300 and d.diff(undone, redone) > 300,
             "undo %d redo %d" % (d.diff(before, undone), d.diff(undone, redone)))
 
 
 def files_and_term(d):
     d.open_app("files")
-    pre_list = d.look((110, 140, 520, 120))
+    pre_list = d.look((110, 114, 420, 120))
     d.click(*FILES["new"]); time.sleep(0.5)
-    prompt = d.look((110, 140, 520, 120))
+    prompt = d.look((110, 114, 420, 120))
     d.check("files offers a name for the new folder", d.diff(pre_list, prompt) > 300, "%d" % d.diff(pre_list, prompt))
     d.typ("desk dir")
     d.m.key("ret", 0.8); time.sleep(0.5)
-    after = d.look((110, 140, 520, 120))
+    after = d.look((110, 114, 420, 120))
     d.check("files makes the folder", d.diff(pre_list, after) > 300, "%d" % d.diff(pre_list, after))
     d.open_app("terminal")
     out = d.look((110, 100, 500, 120))

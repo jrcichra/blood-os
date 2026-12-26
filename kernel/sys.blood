@@ -216,14 +216,16 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             bloodos.hw.Hw.sys_ret(0)
         },
         bloodos.abi.SYS_POWER => {
-            // (off): the power button — the machine ends the way the desktop's
-            // Power off ends it; off false answers 0 and does nothing. Only the
+            // (off): the power button — the desk begins the shutdown the menu's
+            // Power off begins; off false answers 0 and does nothing. Only the
             // system monitor, by the name the shell or the launcher gave it, may
             // ask; every other program is refused with EACCES.
             if bloodos.proc.name_of(sys.procs.procs[i]) != "sysmon" {
                 bloodos.hw.Hw.sys_ret(bloodos.abi.EACCES); return
             }
-            if a0 != 0 { bloodos.hw.poweroff() }
+            // The machine goes through the desk's own path, which asks about
+            // unsaved work first, as the menu's Power off asks.
+            if a0 != 0 { sys.power_req = true }
             bloodos.hw.Hw.sys_ret(0)
         },
         bloodos.abi.SYS_SETTINGS_GET => {
@@ -354,7 +356,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
                 }
             }
         },
-        bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP | bloodos.abi.SYS_TERM_READ => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
+        bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_SET_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP | bloodos.abi.SYS_TERM_READ => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),
         _ => bloodos.hw.Hw.sys_ret(0xFFFF_FFFF_FFFF_FFFF - num),   // an unknown call: -1 - n
     }
 }

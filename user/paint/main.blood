@@ -2,20 +2,26 @@ namespace userpaint
 
 // Paint as a program: the shared logic and draw over the library's window,
 // and the shared file tree seeded from the program's files.
-pub const W: u64 = 560
-pub const H: u64 = 520
+/// The size of the window, from the one table the desk reads too, so no
+/// second list can drift.
+pub fn size() -> (u64, u64) {
+    let b = bloodos.wm.app_box("paint")
+    (b.w, b.h)
+}
 
 pub fn frame(mut h: bloodos.user.Host, p: bloodos.paint.Paint) {
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let (cw, ch) = size()
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     h.back.reset_clip()
-    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    h.back.fill(r, bloodos.user.WIN_BG)
     bloodos.paint.draw(mut h.back, mut tf, bloodos.paint.body(r), p)
-    bloodos.user.present_win(mut h, 0, 0, W, H)
+    bloodos.user.present_win(mut h, 0, 0, cw, ch)
 }
 
 pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
-    let _w = bloodos.user.open_win(mut h, "Paint", W, H)
+    let (cw, ch) = size()
+    let _w = bloodos.user.open_win(mut h, "Paint", cw, ch)
     let p = bloodos.paint.Paint.new()
     let p = p
     let fs = bloodos.user.seed_fs(mut h)
@@ -29,7 +35,7 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
     while t < script.len() + 2u64 {
         let e = bloodos.user.step(mut h)
         if e is .Some(ev) {
-            let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+            let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
             if ev.kind == bloodos.user.KEY {
                 let _ = bloodos.paint.key(mut p, bloodos.user.key_of(ev), mut fs)
             }
@@ -56,18 +62,21 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.mach.puts("paint: not enough memory to run: ${free} bytes free\n")
         return 3
     }
-    let id = bloodos.mach.win_open("Paint", W, H)
+    let (cw, ch) = size()
+    let id = bloodos.mach.win_open("Paint", cw, ch)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
     let p = bloodos.paint.Paint.new()
     let p = p
     bloodos.paint.set_room(mut p, bloodos.mach.mem_free())
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
+    let r = r
     let b = bloodos.paint.body(r)
+    let b = b
     // The cache of the machine's tree. The one path of this window (argv) is
     // loaded before any event, so an open in the window finds it in the
     // cache; the journal is played back after every event, so a save rides to
@@ -115,6 +124,15 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             if ev.kind == bloodos.user.MOVE {
                 let _ = bloodos.paint.move_to(mut p, b, ev.a, ev.b)
             }
+            if ev.kind == bloodos.user.RESIZE {
+                // the window was made larger or smaller: the tools and the
+                // canvas stand anew at the new size, as the built-in one lays out
+                cw = if ev.a > 0 { ev.a.to_u64() } else { 1 }
+                ch = if ev.b > 0 { ev.b.to_u64() } else { 1 }
+                cv = bloodos.gfx.Canvas.new(cw, ch)
+                r = bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }
+                b = bloodos.paint.body(r)
+            }
             let _ = bloodos.realfs.flush(mut fs)
         }
         if e.is_some() {
@@ -132,8 +150,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.paint.draw(mut cv, mut tf, b, p)
         let base = bloodos.mach.win_buffer(id)
         if base == 0 { return 2 }
-        bloodos.mach.blit(base, cv.px, W * H)
-        bloodos.mach.win_present(id, 0, 0, W, H)
+        bloodos.mach.blit(base, cv.px, cw * ch)
+        bloodos.mach.win_present(id, 0, 0, cw, ch)
         if first { first = false; bloodos.mach.puts("paint: presented\n") }
     }
     0

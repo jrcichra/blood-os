@@ -23,6 +23,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, i: u64, num: u64, a0: u64, a1: u6
         bloodos.abi.SYS_WIN_PRESENT => win_present(mut sys, i, pid, a0, a1, a2, a3, a4),
         bloodos.abi.SYS_WIN_EVENT => win_event(mut sys, i, pid, a0, a1),
         bloodos.abi.SYS_WIN_TITLE => win_title(mut sys, i, pid, a0, a1),
+        bloodos.abi.SYS_WIN_SET_TITLE => win_set_title(mut sys, i, pid, a0, a1),
         bloodos.abi.SYS_WIN_TIMER => win_timer(mut sys, i, pid, a0),
         bloodos.abi.SYS_CLIP_GET => clip_get(mut sys, i, a0, a1),
         bloodos.abi.SYS_CLIP_PUT => clip_put(mut sys, i, a0, a1),
@@ -54,7 +55,7 @@ priv fn pages_of(w: u64, h: u64) -> u64 {
 /// `win_open(title_ptr, title_len, w, h)`: a window of its own, the two
 /// buffers cleared and mapped at the fixed place.
 priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let title = match title_of(mut sys, i, ptr, len) { .Some(t) => t, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return } }
+    let title = match title_of(mut sys, i, ptr, len) { .Ok(t) => t, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return } }
     // One window for each program for now: a second ask gets the first.
     if bloodos.progwin.Table.id_of_owner(sys.wins, pid) is .Some(had) {
         bloodos.hw.Hw.sys_ret(had)
@@ -188,6 +189,28 @@ priv fn win_title(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len
     bloodos.hw.Hw.sys_ret(n)
 }
 
+/// `win_set_title(ptr, len)`: 0 or an errno: the window's new name, one's own
+/// window only; the desk's title bar and the task bar follow it.
+priv fn win_set_title(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    let wid = win_id_of(sys.wins, pid)
+    if len == 0 || len > 256 { bloodos.hw.Hw.sys_ret(bloodos.abi.ETOOBIG); return }
+    let text = match title_of(mut sys, i, ptr, len) { .Ok(t) => t, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return } }
+    // The bar stands one line of text: no control character reaches it
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let clean: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < raw.len() {
+        let b = raw[k]
+        if b >= 0x20 && b != 0x7F { clean.push(b) }
+        k += 1
+    }
+    let name = try { std.text.from_utf8_slice(clean)? } catch { _ => text.clone() }
+    match bloodos.progwin.Table.set_title(mut sys.wins, wid, pid, name) {
+        .Ok(_) => bloodos.hw.Hw.sys_ret(0),
+        .Err(_) => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT),
+    }
+}
+
 /// `win_timer(ms)`.
 priv fn win_timer(mut sys: bloodos.shell.System, i: u64, pid: u64, ms: u64) -> () needs { bloodos.hw.Hw } {
     let wid = win_id_of(sys.wins, pid)
@@ -298,10 +321,10 @@ priv fn fill_scratch(bytes: Vec<u8>, n: u64) -> () needs { bloodos.hw.Hw, std.Un
 }
 
 /// A title a program handed over: checked, copied, and none when it lies.
-priv fn title_of(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn title_of(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 256 { len } else { 256 }
-    if n == 0 { return .None }
-    if bloodos.proc.can_read(mut sys.procs, i, ptr, n) != 0 { return .None }
+    if n == 0 { return .Err(bloodos.abi.EBADADDR) }
+    if bloodos.proc.can_read(mut sys.procs, i, ptr, n) != 0 { return .Err(bloodos.abi.EBADADDR) }
     bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.scratch())
     let bytes: Vec<u8> = Vec.new()
@@ -312,7 +335,7 @@ priv fn title_of(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> O
         bytes.push(b)
         k += 1
     }
-    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { _ => .None }
+    try { .Ok(std.text.from_utf8_slice(bytes)?) } catch { _ => .Err(bloodos.abi.EBADTEXT) }
 }
 
 /// A page of nothing, by physical address.
@@ -534,6 +557,9 @@ pub fn stat_wins(sys: bloodos.shell.System) -> u64 { bloodos.progwin.Table.ids(s
 /// their slots and say the name has stopped.
 pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let closed: Vec<u64> = Vec.new()
+    // The gate: a machine with no window at all answers without walking the
+    // table, so the main loop may ask every pass for free.
+    if bloodos.progwin.Table.count(sys.wins) == 0 { return closed }
     for id in ids(mut sys) {
         let gone = match win_info(sys, id) {
             .Some(inf) => match bloodos.proc.find(sys.procs, inf.owner) { .Some(_) => false, .None => true },

@@ -1,0 +1,616 @@
+// The value fuzzer: every door the machine answers, asked with the strange
+// things a program can put in a register. Pointers are the program's own buffer
+// (u_bufaddr) or the known lies (zero, the kernel's image, a non-canonical
+// address); the numbers are the odd ones of the table, turned by the seed on
+// the command line; the bytes are cut characters, NULs, 0xFF and 64 KiB names.
+// Every call says its own mark first -- "VF <tag> <a0> <a1> ... <a5>" -- so the
+// machine that stands still says which call stood it still, down to the values.
+// test/valuefuzz.py runs the seeds and stands the contract after each: echo
+// answers, the clock runs on, the frames come back.
+namespace valuefuzz
+
+extern service V {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_raw";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn u_arg_num(argc: u64, argv: u64, i: u64, dflt: u64) -> u64 = "u_arg_num";
+    fn u_bufaddr() -> u64 = "u_bufaddr";
+    fn u_fill(b: u64, n: u64) -> u64 = "u_fill";
+    fn u_seq(id: u64, n: u64) -> u64 = "u_seq";
+}
+
+// the call numbers, as kernel/abi.blood stands them
+const WRITE: u64 = 1
+const MORE_HEAP: u64 = 2
+const TIME: u64 = 3
+const YIELD: u64 = 4
+const SLEEP: u64 = 5
+const OPEN: u64 = 6
+const READ: u64 = 7
+const WRITE_FILE: u64 = 8
+const CLOSE: u64 = 9
+const LIST: u64 = 10
+const SEEK: u64 = 11
+const SIZE: u64 = 12
+const TRUNCATE: u64 = 13
+const MKDIR: u64 = 14
+const REMOVE: u64 = 15
+const RENAME: u64 = 16
+const STAT: u64 = 17
+const GRANT: u64 = 18
+const WIN_OPEN: u64 = 32
+const WIN_BUFFER: u64 = 33
+const WIN_PRESENT: u64 = 34
+const WIN_EVENT: u64 = 35
+const WIN_TITLE: u64 = 36
+const WIN_TIMER: u64 = 37
+const CLIP_GET: u64 = 38
+const CLIP_PUT: u64 = 39
+const WAIT: u64 = 40
+const SET_FS: u64 = 41
+const FONT_MAP: u64 = 42
+const PROC_LIST: u64 = 43
+const MEM_INFO: u64 = 44
+const POWER: u64 = 45
+const RUN: u64 = 46
+const SETTINGS_GET: u64 = 47
+const SETTINGS_PUT: u64 = 48
+const TERM_READ: u64 = 49
+const CHILD_EXIT: u64 = 50
+const CLOCK: u64 = 51
+const CPU: u64 = 52
+const MON_SAMPLE: u64 = 53
+const KILL: u64 = 54
+const TONE: u64 = 55
+const PIPE_CREATE: u64 = 26
+const PIPE_ATTACH: u64 = 27
+const PIPE_READ: u64 = 28
+const PIPE_WRITE: u64 = 29
+const NET_LOOKUP: u64 = 64
+const NET_CONNECT: u64 = 65
+const NET_SEND: u64 = 66
+const NET_RECV: u64 = 67
+const NET_STATE: u64 = 68
+const NET_CLOSE: u64 = 69
+const NET_TIME: u64 = 70
+const NET_YIELD: u64 = 71
+const NET_RANDOM: u64 = 72
+
+// the lies a pointer can be
+const KERNEL_VA: u64 = 0x0000_0000_0010_0000
+const NONCANON: u64 = 0x0000_8000_0000_0000
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { V } {
+    let seed: u64 = V.u_arg_num(argc, argv, 1, 1)
+    let buf: u64 = V.u_bufaddr()
+    let ws: Vec<u64> = Vec.new()
+    ws.push(0)
+    ws.push(1)
+    ws.push(7)
+    ws.push(8)
+    ws.push(63)
+    ws.push(64)
+    ws.push(255)
+    ws.push(256)
+    ws.push(4095)
+    ws.push(4096)
+    ws.push(65535)
+    ws.push(65536)
+    ws.push(0x7FFF_FFFF)
+    ws.push(0x8000_0000)
+    ws.push(0x8000_0001)
+    ws.push(0xFFFF_FFFF)
+    ws.push(0x0000_0001_0000_0000)
+    ws.push(0x0000_00FF_FFFF_FFFF)
+    ws.push(0x0000_0100_0000_0000)
+    ws.push(0x7FFF_FFFF_FFFF_FFFF)
+    ws.push(0x8000_0000_0000_0000)
+    ws.push(0xFFFF_FFFF_FFFF_FFFE)
+    ws.push(0xFFFF_FFFF_FFFF_FFFF)
+    s1(seed, buf, ws)
+    s2(seed, buf, ws)
+    s3(seed, buf, ws)
+    s4(seed, buf, ws)
+    s5(seed, buf, ws)
+    s6(seed, buf, ws)
+    s7(seed, buf, ws)
+    let _ = V.u_sleep(10)
+    say("VF done")
+    0
+}
+
+/// One mark: "VF <tag> <a0> <a1> <a2> <a3> <a4> <a5>", so the machine that
+/// stands still says which call and with what numbers.
+priv fn call(tag: str, n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { V } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("VF ")
+    b.push_str(tag)
+    putnum(mut b, a0)
+    putnum(mut b, a1)
+    putnum(mut b, a2)
+    putnum(mut b, a3)
+    putnum(mut b, a4)
+    putnum(mut b, a5)
+    b.push_byte(10)
+    let s = b.to_str() ?? ""
+    V.u_raw(n, a0, a1, a2, a3, a4, a5)
+}
+
+priv fn say(tag: str) needs { V } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    b.push_byte(10)
+    let s = b.to_str() ?? ""
+    let _ = V.u_puts(s, s.len())
+}
+
+priv fn putnum(mut b: std.bytes.Bytes, x: u64) -> () {
+    b.push_byte(32)
+    if x == 0 { b.push_byte(48); return }
+    let d: Vec<u64> = Vec.new()
+    let y = x
+    while y > 0 { d.push((y % 10) + 48); y /= 10 }
+    let i = d.len()
+    while i > 0 { i -= 1; b.push_byte(d[i].to_u8()) }
+}
+
+priv fn pick(ws: Vec<u64>, seed: u64, k: u64) -> u64 { ws[(seed * 31 + k * 17) % ws.len()] }
+
+/// Stage 1: the file doors, with names that are no names and pointers that lie.
+priv fn s1(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 1")
+    let k: u64 = 0
+    while k < 9 {
+        let _q = V.u_seq(k % 9, 8)
+        let _r = call("s1-open-cut", OPEN, buf, 8, 0, 0, 0, 0)
+        let _r2 = call("s1-open-cutlen", OPEN, buf, pick(ws, seed, k), 2, 0, 0, 0)
+        let _r3 = call("s1-stat-cut", STAT, buf, 8, 0, 0, 0, 0)
+        let _r4 = call("s1-list-cut", LIST, buf, 8, buf, 256, 0, 0)
+        k += 1
+    }
+    // the lies a pointer can be
+    let _r = call("s1-open-zeroptr", OPEN, 0, 8, 0, 0, 0, 0)
+    let _r = call("s1-open-eight", OPEN, 8, 8, 0, 0, 0, 0)
+    let _r = call("s1-open-kernel", OPEN, KERNEL_VA, 8, 0, 0, 0, 0)
+    let _r = call("s1-open-noncanon", OPEN, NONCANON, 8, 0, 0, 0, 0)
+    let _r = call("s1-open-pageedge", OPEN, buf + 4095, 2, 0, 0, 0, 0)
+    let _r = call("s1-list-zeroptr", LIST, 0, 8, buf, 256, 0, 0)
+    let _r = call("s1-list-kernel", LIST, KERNEL_VA, 8, buf, 256, 0, 0)
+    let _r = call("s1-stat-zeroptr", STAT, 0, 8, 0, 0, 0, 0)
+    let _r = call("s1-stat-kernel", STAT, KERNEL_VA, 8, 0, 0, 0, 0)
+    // lengths of every shape, on a real name that is not there
+    let _q = V.u_seq(7, 8)
+    let lens: Vec<u64> = Vec.new()
+    lens.push(0)
+    lens.push(1)
+    lens.push(255)
+    lens.push(256)
+    lens.push(4096)
+    lens.push(65536)
+    lens.push(0x8000_0000)
+    lens.push(0x8000_0000_0000_0000)
+    lens.push(0xFFFF_FFFF_FFFF_FFFF)
+    let j: u64 = 0
+    while j < lens.len() {
+        let l = lens[j]
+        let _r = call("s1-open-len", OPEN, buf, l, 2, 0, 0, 0)
+        let _r = call("s1-mkdir-len", MKDIR, buf, l, 0, 0, 0, 0)
+        j += 1
+    }
+    // NUL in the middle, and a name of all 0xFF
+    let _f = V.u_fill(0, 64)
+    let _r = call("s1-open-nulmid", OPEN, buf, 64, 0, 0, 0, 0)
+    let _f = V.u_fill(255, 64)
+    let _r = call("s1-open-ff", OPEN, buf, 64, 0, 0, 0, 0)
+    let _r = call("s1-rename-cut", RENAME, buf, 8, buf, 8, 0, 0)
+    let _r = call("s1-rename-zeroptr", RENAME, 0, 8, buf, 8, 0, 0)
+    let _r = call("s1-remove-cut", REMOVE, buf, 8, 0, 0, 0, 0)
+    let _r = call("s1-remove-nonexist", REMOVE, buf, 5, 0, 0, 0, 0)
+    // a grant of a cut prefix
+    let _q = V.u_seq(0, 8)
+    let _r = call("s1-grant-cut", GRANT, buf, 8, 0, 0, 0, 0)
+    let _r = call("s1-grant-huge", GRANT, buf, 0x8000_0000, 1, 0, 0, 0)
+    let _r = call("s1-grant-zeroptr", GRANT, 0, 8, 0, 0, 0, 0)
+}
+
+/// Stage 2: the handle arithmetic, on a real handle and on lying ones.
+priv fn s2(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 2")
+    let _q = V.u_seq(7, 5)
+    let h = call("s2-open-real", OPEN, buf, 5, 2, 0, 0, 0)
+    // seek: every offset and every whence
+    let offs: Vec<u64> = Vec.new()
+    offs.push(0)
+    offs.push(8)
+    offs.push(0x7FFF_FFFF)
+    offs.push(0x8000_0000)
+    offs.push(0x0000_0100_0000_0000)
+    offs.push(0x8000_0000_0000_0000)
+    offs.push(0xFFFF_FFFF_FFFF_FFFF)
+    let i: u64 = 0
+    while i < offs.len() {
+        let o = offs[i]
+        let w: u64 = 0
+        while w < 4 {
+            let _r = call("s2-seek", SEEK, h, o, w, 0, 0, 0)
+            w += 1
+        }
+        let _r = call("s2-seek-badwhence", SEEK, h, o, 3, 0, 0, 0)
+        let _r = call("s2-seek-hugewhence", SEEK, h, o, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0)
+        i += 1
+    }
+    // write cut text at the far positions, read it back: the held-character logic
+    let k: u64 = 0
+    while k < 7 {
+        let _q = V.u_seq(k, 8)
+        let _r = call("s2-write-cut", WRITE_FILE, h, buf, 8, 0, 0, 0)
+        let _r = call("s2-read-back", READ, h, buf, 64, 0, 0, 0)
+        k += 1
+    }
+    // lengths of every shape, both ways
+    let lens: Vec<u64> = Vec.new()
+    lens.push(0)
+    lens.push(1)
+    lens.push(4096)
+    lens.push(4097)
+    lens.push(65536)
+    lens.push(0x8000_0000)
+    lens.push(0x8000_0000_0000_0000)
+    lens.push(0xFFFF_FFFF_FFFF_FFFF)
+    let j: u64 = 0
+    while j < lens.len() {
+        let l = lens[j]
+        let _r = call("s2-read-len", READ, h, buf, l, 0, 0, 0)
+        let _r = call("s2-write-len", WRITE_FILE, h, buf, l, 0, 0, 0)
+        let _r = call("s2-trunc-len", TRUNCATE, h, l, 0, 0, 0, 0)
+        j += 1
+    }
+    let _r = call("s2-size", SIZE, h, 0, 0, 0, 0, 0)
+    let _r = call("s2-close", CLOSE, h, 0, 0, 0, 0, 0)
+    // on a handle that is closed already, and on the lies
+    let hs: Vec<u64> = Vec.new()
+    hs.push(h)
+    hs.push(0)
+    hs.push(1)
+    hs.push(63)
+    hs.push(64)
+    hs.push(0x8000_0000)
+    hs.push(0x8000_0000_0000_0000)
+    hs.push(0xFFFF_FFFF_FFFF_FFFF)
+    let m: u64 = 0
+    while m < hs.len() {
+        let x = hs[m]
+        let v = pick(ws, seed, m)
+        let _r = call("s2-read-weird", READ, x, buf, v, 0, 0, 0)
+        let _r = call("s2-write-weird", WRITE_FILE, x, buf, v, 0, 0, 0)
+        let _r = call("s2-seek-weird", SEEK, x, v, 0, 0, 0, 0)
+        let _r = call("s2-size-weird", SIZE, x, 0, 0, 0, 0, 0)
+        let _r = call("s2-trunc-weird", TRUNCATE, x, v, 0, 0, 0, 0)
+        let _r = call("s2-close-weird", CLOSE, x, 0, 0, 0, 0, 0)
+        m += 1
+    }
+    let _r = call("s2-read-zeroptr", READ, h, 0, 8, 0, 0, 0)
+    let _r = call("s2-read-kernel", READ, h, KERNEL_VA, 8, 0, 0, 0)
+    let _r = call("s2-write-zeroptr", WRITE_FILE, h, 0, 8, 0, 0, 0)
+    let _r = call("s2-write-pageedge", WRITE_FILE, h, buf + 4095, 2, 0, 0, 0)
+}
+
+/// Stage 3: the pipes, and the wait that must not swallow the machine.
+priv fn s3(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 3")
+    let p = call("s3-pcreate", PIPE_CREATE, 0, 0, 0, 0, 0, 0)
+    let h0 = call("s3-attach-read", PIPE_ATTACH, p, 0, 0, 0, 0, 0)
+    let h1 = call("s3-attach-write", PIPE_ATTACH, p, 1, 0, 0, 0, 0)
+    // the lies a pipe id and an end can be
+    let ps: Vec<u64> = Vec.new()
+    ps.push(0)
+    ps.push(1)
+    ps.push(p)
+    ps.push(0x8000_0000)
+    ps.push(0xFFFF_FFFF_FFFF_FFFF)
+    let i: u64 = 0
+    while i < ps.len() {
+        let x = ps[i]
+        let _r = call("s3-attach-weird", PIPE_ATTACH, x, 0, 0, 0, 0, 0)
+        let _r = call("s3-attach-weirdend", PIPE_ATTACH, x, 2, 0, 0, 0, 0)
+        let _r = call("s3-attach-hugeend", PIPE_ATTACH, x, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0)
+        i += 1
+    }
+    // write and read, with lengths of every shape
+    let lens: Vec<u64> = Vec.new()
+    lens.push(1)
+    lens.push(4096)
+    lens.push(65536)
+    lens.push(0x8000_0000)
+    lens.push(0x8000_0000_0000_0000)
+    lens.push(0xFFFF_FFFF_FFFF_FFFF)
+    let j: u64 = 0
+    while j < lens.len() {
+        let l = lens[j]
+        let _r = call("s3-pwrite-len", PIPE_WRITE, h1, buf, l, 0, 0, 0)
+        let _r = call("s3-pread-len", PIPE_READ, h0, buf, l, 0, 0, 0)
+        j += 1
+    }
+    // a flood, bounded: the queue must stand at its end
+    let k: u64 = 0
+    while k < 20 {
+        let _r = call("s3-flood", PIPE_WRITE, h1, buf, 4096, 0, 0, 0)
+        k += 1
+    }
+    // read it all back out, then the wait with data standing (never an empty
+    // pipe: that would sleep the program a minute, and the minute is not ours)
+    let _r = call("s3-pread-drain", PIPE_READ, h0, buf, 65536, 0, 0, 0)
+    let _r = call("s3-write-then-wait", PIPE_WRITE, h1, buf, 8, 0, 0, 0)
+    let _r = call("s3-wait-read", WAIT, h0, 0, 0, 0, 0, 0)
+    let _r = call("s3-pread-after", PIPE_READ, h0, buf, 64, 0, 0, 0)
+    // the wait on a handle the program does not hold: refused at once
+    let _r = call("s3-wait-weird", WAIT, 0x8000_0000, 0, 0, 0, 0, 0)
+    let _r = call("s3-wait-huge", WAIT, 0xFFFF_FFFF_FFFF_FFFF, 1, 0, 0, 0, 0)
+    // the pipe doors on lying handles
+    let _r = call("s3-pread-weird", PIPE_READ, 0, buf, 8, 0, 0, 0)
+    let _r = call("s3-pwrite-weird", PIPE_WRITE, 0, buf, 8, 0, 0, 0)
+    let _r = call("s3-pwrite-zeroptr", PIPE_WRITE, h1, 0, 8, 0, 0, 0)
+    let _r = call("s3-pread-zeroptr", PIPE_READ, h0, 0, 8, 0, 0, 0)
+    let _q = V.u_seq(0, 8)
+    let _r = call("s3-pwrite-cut", PIPE_WRITE, h1, buf, 8, 0, 0, 0)
+    let _r = call("s3-pread-cut", PIPE_READ, h0, buf, 8, 0, 0, 0)
+}
+
+/// Stage 4: the window doors, with sizes and rects of every shape.
+priv fn s4(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 4")
+    let _q = V.u_seq(5, 4)
+    // the title in every odd shape, and the size beside it
+    let k: u64 = 0
+    while k < 9 {
+        let _q = V.u_seq(k % 9, 8)
+        let _r = call("s4-open-title", WIN_OPEN, buf, 8, 64, 32, 0, 0)
+        let _r2 = call("s4-open-titlelen", WIN_OPEN, buf, pick(ws, seed, k), 64, 32, 0, 0)
+        k += 1
+    }
+    let _r = call("s4-open-zerotitle", WIN_OPEN, buf, 0, 64, 32, 0, 0)
+    let _r = call("s4-open-zeroptr", WIN_OPEN, 0, 8, 64, 32, 0, 0)
+    let _r = call("s4-open-kernel", WIN_OPEN, KERNEL_VA, 8, 64, 32, 0, 0)
+    let _r = call("s4-open-noncanon", WIN_OPEN, NONCANON, 8, 64, 32, 0, 0)
+    // the sizes: nothing, one, the desk's own end, past it, and the lies
+    let wh: Vec<(u64, u64)> = Vec.new()
+    wh.push((0, 0))
+    wh.push((1, 1))
+    wh.push((16384, 16384))
+    wh.push((16385, 16385))
+    wh.push((0x8000_0000, 0x8000_0000))
+    wh.push((0x0000_0100_0000_0000, 1))
+    wh.push((0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF))
+    let i: u64 = 0
+    while i < wh.len() {
+        let (w, h) = wh[i]
+        let _r = call("s4-open-size", WIN_OPEN, buf, 4, w, h, 0, 0)
+        i += 1
+    }
+    // present on whatever window stands, with rects of every shape
+    let id = call("s4-buffer", WIN_BUFFER, 0, 0, 0, 0, 0, 0)
+    let xs: Vec<u64> = Vec.new()
+    xs.push(0)
+    xs.push(1)
+    xs.push(0x7FFF_FFFF_FFFF_FFFF)
+    xs.push(0x8000_0000_0000_0000)
+    xs.push(0xFFFF_FFFF_FFFF_FFFF)
+    let j: u64 = 0
+    while j < xs.len() {
+        let x = xs[j]
+        let _r = call("s4-present-x", WIN_PRESENT, id, x, 0, 64, 32, 0)
+        let _r = call("s4-present-y", WIN_PRESENT, id, 0, x, 64, 32, 0)
+        let _r = call("s4-present-w", WIN_PRESENT, id, 0, 0, x, 32, 0)
+        let _r = call("s4-present-h", WIN_PRESENT, id, 0, 0, 64, x, 0)
+        let _r = call("s4-present-zero", WIN_PRESENT, id, x, x, 0, 0, 0)
+        j += 1
+    }
+    let _r = call("s4-present-weirdid", WIN_PRESENT, 0x8000_0000, 0, 0, 64, 32, 0)
+    let _r = call("s4-present-hugeid", WIN_PRESENT, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 64, 32, 0)
+    // the event: small waits only, and the lies a pointer can be
+    let _r = call("s4-event-nowait", WIN_EVENT, buf, 0, 0, 0, 0, 0)
+    let _r = call("s4-event-wait1", WIN_EVENT, buf, 1, 0, 0, 0, 0)
+    let _r = call("s4-event-zeroptr", WIN_EVENT, 0, 0, 0, 0, 0, 0)
+    let _r = call("s4-event-kernel", WIN_EVENT, KERNEL_VA, 0, 0, 0, 0, 0)
+    let _r = call("s4-event-pageedge", WIN_EVENT, buf + 4095, 0, 0, 0, 0, 0)
+    // the timer, clamped or refused
+    let _r = call("s4-timer-0", WIN_TIMER, 0, 0, 0, 0, 0, 0)
+    let _r = call("s4-timer-max", WIN_TIMER, 3600_000, 0, 0, 0, 0, 0)
+    let _r = call("s4-timer-over", WIN_TIMER, 3600_001, 0, 0, 0, 0, 0)
+    let _r = call("s4-timer-huge", WIN_TIMER, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0)
+    let _r = call("s4-timer-all", WIN_TIMER, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0)
+    // the title out, and the buffer of a lying id
+    let _r = call("s4-title-get", WIN_TITLE, buf, 256, 0, 0, 0, 0)
+    let _r = call("s4-title-get-0", WIN_TITLE, buf, 0, 0, 0, 0, 0)
+    let _r = call("s4-title-get-huge", WIN_TITLE, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s4-title-get-zeroptr", WIN_TITLE, 0, 8, 0, 0, 0, 0)
+    let _r = call("s4-title-get-kernel", WIN_TITLE, KERNEL_VA, 8, 0, 0, 0, 0)
+    let _r = call("s4-buffer-weird", WIN_BUFFER, 1, 0, 0, 0, 0, 0)
+    let _r = call("s4-buffer-huge", WIN_BUFFER, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0)
+}
+
+/// Stage 5: the clipboard, the fonts and the Terminal's keys.
+priv fn s5(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 5")
+    let k: u64 = 0
+    while k < 9 {
+        let _q = V.u_seq(k % 9, 8)
+        let _r = call("s5-clipput-cut", CLIP_PUT, buf, 8, 0, 0, 0, 0)
+        k += 1
+    }
+    let lens: Vec<u64> = Vec.new()
+    lens.push(0)
+    lens.push(1)
+    lens.push(4095)
+    lens.push(4096)
+    lens.push(4097)
+    lens.push(65536)
+    lens.push(0x8000_0000)
+    lens.push(0x8000_0000_0000_0000)
+    lens.push(0xFFFF_FFFF_FFFF_FFFF)
+    let j: u64 = 0
+    while j < lens.len() {
+        let l = lens[j]
+        let _r = call("s5-clipput-len", CLIP_PUT, buf, l, 0, 0, 0, 0)
+        let _r = call("s5-clipget-len", CLIP_GET, buf, l, 0, 0, 0, 0)
+        j += 1
+    }
+    let _r = call("s5-clipput-zeroptr", CLIP_PUT, 0, 8, 0, 0, 0, 0)
+    let _r = call("s5-clipput-kernel", CLIP_PUT, KERNEL_VA, 8, 0, 0, 0, 0)
+    let _r = call("s5-clipget-zeroptr", CLIP_GET, 0, 8, 0, 0, 0, 0)
+    let _r = call("s5-clipget-kernel", CLIP_GET, KERNEL_VA, 8, 0, 0, 0, 0)
+    let _r = call("s5-clipget-pageedge", CLIP_GET, buf + 4095, 8, 0, 0, 0, 0)
+    // the fonts: the five that are, and the lies
+    let idx: Vec<u64> = Vec.new()
+    idx.push(0)
+    idx.push(1)
+    idx.push(2)
+    idx.push(3)
+    idx.push(4)
+    idx.push(5)
+    idx.push(6)
+    idx.push(0x8000_0000)
+    idx.push(0x8000_0000_0000_0000)
+    idx.push(0xFFFF_FFFF_FFFF_FFFF)
+    let m: u64 = 0
+    while m < idx.len() {
+        let _r = call("s5-font", FONT_MAP, idx[m], 0, 0, 0, 0, 0)
+        m += 1
+    }
+    // the Terminal's keys, with the lies a pointer can be
+    let _r = call("s5-termread-0", TERM_READ, buf, 0, 0, 0, 0, 0)
+    let _r = call("s5-termread-1", TERM_READ, buf, 1, 0, 0, 0, 0)
+    let _r = call("s5-termread-256", TERM_READ, buf, 256, 0, 0, 0, 0)
+    let _r = call("s5-termread-huge", TERM_READ, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s5-termread-zeroptr", TERM_READ, 0, 8, 0, 0, 0, 0)
+    let _r = call("s5-termread-kernel", TERM_READ, KERNEL_VA, 8, 0, 0, 0, 0)
+    let _r = call("s5-termread-pageedge", TERM_READ, buf + 255, 256, 0, 0, 0, 0)
+}
+
+/// Stage 6: the net doors, with names and numbers that are no names.
+priv fn s6(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 6")
+    let k: u64 = 0
+    while k < 7 {
+        let _q = V.u_seq(k, 8)
+        let _r = call("s6-lookup-cut", NET_LOOKUP, buf, 8, buf, 256, 0, 0)
+        k += 1
+    }
+    let _r = call("s6-lookup-zeroptr", NET_LOOKUP, 0, 8, buf, 256, 0, 0)
+    let _r = call("s6-lookup-kernel", NET_LOOKUP, KERNEL_VA, 8, buf, 256, 0, 0)
+    let _r = call("s6-lookup-hugelen", NET_LOOKUP, buf, 0x8000_0000, buf, 256, 0, 0)
+    let socks: Vec<u64> = Vec.new()
+    socks.push(0)
+    socks.push(1)
+    socks.push(0x8000_0000)
+    socks.push(0xFFFF_FFFF_FFFF_FFFF)
+    let i: u64 = 0
+    while i < socks.len() {
+        let s = socks[i]
+        let _r = call("s6-connect", NET_CONNECT, s, 0x0808_0808, 80, 0, 0, 0)
+        let _r = call("s6-connect-badip", NET_CONNECT, s, 0xFFFF_FFFF, 0, 0, 0, 0)
+        let _r = call("s6-connect-bigport", NET_CONNECT, s, 0, 0x0000_0001_0001_0000, 0, 0, 0)
+        let _r = call("s6-send", NET_SEND, s, buf, 8, 0, 0, 0)
+        let _r = call("s6-recv", NET_RECV, s, buf, 64, 0, 0, 0)
+        let _r = call("s6-state", NET_STATE, s, 0, 0, 0, 0, 0)
+        let _r = call("s6-close", NET_CLOSE, s, 0, 0, 0, 0, 0)
+        i += 1
+    }
+    let _q = V.u_seq(4, 8)
+    let _r = call("s6-send-cut", NET_SEND, 1, buf, 8, 0, 0, 0)
+    let _r = call("s6-send-hugelen", NET_SEND, 1, buf, 0x8000_0000, 0, 0, 0)
+    let _r = call("s6-send-maxsend", NET_SEND, 1, buf, 0x0000_0000_0004_0000, 0, 0, 0)
+    let _r = call("s6-recv-hugelen", NET_RECV, 1, buf, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0)
+    let _r = call("s6-random-0", NET_RANDOM, buf, 1, 0, 0, 0, 0)
+    let _r = call("s6-random-huge", NET_RANDOM, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s6-random-zeroptr", NET_RANDOM, 0, 8, 0, 0, 0, 0)
+    let _r = call("s6-random-kernel", NET_RANDOM, KERNEL_VA, 8, 0, 0, 0, 0)
+    // the kernel's own calls, asked by a program: refused by name
+    let _r = call("s6-nettime", NET_TIME, 3, 0, 0, 0, 0, 0)
+    let _r = call("s6-netyield", NET_YIELD, 4, 0, 0, 0, 0, 0)
+}
+
+/// Stage 7: the rest of the door, and the numbers the desk answers itself.
+priv fn s7(seed: u64, buf: u64, ws: Vec<u64>) needs { V } {
+    say("VF stage 7")
+    let _r = call("s7-sleep-0", SLEEP, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-sleep-1", SLEEP, 1, 0, 0, 0, 0, 0)
+    let _r = call("s7-sleep-10", SLEEP, 10, 0, 0, 0, 0, 0)
+    let _r = call("s7-tone-low", TONE, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-tone-edge", TONE, 20, 1, 0, 0, 0, 0)
+    let _r = call("s7-tone-top", TONE, 20000, 10000, 0, 0, 0, 0)
+    let _r = call("s7-tone-over", TONE, 20001, 1, 0, 0, 0, 0)
+    let _r = call("s7-tone-huge", TONE, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0)
+    let k: u64 = 0
+    while k < 9 {
+        let _q = V.u_seq(k % 9, 8)
+        let _r = call("s7-settingsput-cut", SETTINGS_PUT, buf, 8, 0, 0, 0, 0)
+        k += 1
+    }
+    let _q = V.u_seq(8, 10)
+    let _r = call("s7-settingsput-good", SETTINGS_PUT, buf, 10, 0, 0, 0, 0)
+    let _r = call("s7-settingsput-0", SETTINGS_PUT, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-settingsput-4097", SETTINGS_PUT, buf, 4097, 0, 0, 0, 0)
+    let _r = call("s7-settingsput-huge", SETTINGS_PUT, buf, 0x8000_0000, 0, 0, 0, 0)
+    let _r = call("s7-settingsput-zeroptr", SETTINGS_PUT, 0, 8, 0, 0, 0, 0)
+    let _r = call("s7-settingsget-0", SETTINGS_GET, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-settingsget-1", SETTINGS_GET, buf, 1, 0, 0, 0, 0)
+    let _r = call("s7-settingsget-huge", SETTINGS_GET, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s7-settingsget-zeroptr", SETTINGS_GET, 0, 8, 0, 0, 0, 0)
+    let _r = call("s7-meminfo", MEM_INFO, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-meminfo-0", MEM_INFO, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-meminfo-kernel", MEM_INFO, KERNEL_VA, 0, 0, 0, 0, 0)
+    let _r = call("s7-meminfo-pageedge", MEM_INFO, buf + 4088, 0, 0, 0, 0, 0)
+    let _r = call("s7-cpu-0", CPU, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-cpu-256", CPU, buf, 256, 0, 0, 0, 0)
+    let _r = call("s7-cpu-huge", CPU, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s7-cpu-zeroptr", CPU, 0, 8, 0, 0, 0, 0)
+    let _r = call("s7-mon-0", MON_SAMPLE, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-mon-4096", MON_SAMPLE, buf, 4096, 0, 0, 0, 0)
+    let _r = call("s7-mon-huge", MON_SAMPLE, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s7-mon-zeroptr", MON_SAMPLE, 0, 8, 0, 0, 0, 0)
+    // the power button, from a program that is not the monitor: refused
+    let _r = call("s7-power-off", POWER, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-power-on", POWER, 1, 0, 0, 0, 0, 0)
+    // the ends of other programs: the ones that are not there
+    let _r = call("s7-childexit-0", CHILD_EXIT, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-childexit-huge", CHILD_EXIT, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0)
+    let _r = call("s7-kill-0", KILL, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-kill-huge", KILL, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0)
+    let _r = call("s7-kill-all", KILL, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0)
+    // the run door: a name that is not there, counts and pointers that lie
+    let _q = V.u_fill(0, 64)
+    let _r = call("s7-run-nonexist", RUN, buf, 8, 0, 0, 0, 0)
+    let _r = call("s7-run-argc1", RUN, buf, 8, buf, 1, 0, 0)
+    let _r = call("s7-run-argc0ptr0", RUN, buf, 8, 0, 5, 0, 0)
+    let _r = call("s7-run-kernelargv", RUN, buf, 8, KERNEL_VA, 1, 0, 0)
+    let _r = call("s7-run-argc65", RUN, buf, 8, buf, 65, 0, 0)
+    let _r = call("s7-run-argchuge", RUN, buf, 8, buf, 0x8000_0000_0000_0000, 0, 0)
+    let _r = call("s7-run-len64k", RUN, buf, 65536, 0, 0, 0, 0)
+    let _r = call("s7-run-badin", RUN, buf, 8, 0, 0, 1, 0)
+    let _r = call("s7-run-badout", RUN, buf, 8, 0, 0, 0, 0xFFFF_FFFF_FFFF_FFFF)
+    let _r = call("s7-run-zeroptr", RUN, 0, 8, 0, 0, 0, 0)
+    // the thread pointer: the lies, never the program's own room
+    let _r = call("s7-setfs-0", SET_FS, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-setfs-1", SET_FS, 1, 0, 0, 0, 0, 0)
+    let _r = call("s7-setfs-kernel", SET_FS, KERNEL_VA, 0, 0, 0, 0, 0)
+    let _r = call("s7-setfs-all", SET_FS, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0)
+    // the heap ask, clamped or refused
+    let _r = call("s7-more-0", MORE_HEAP, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-more-1", MORE_HEAP, 1, 0, 0, 0, 0, 0)
+    let _r = call("s7-more-huge", MORE_HEAP, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0)
+    let _r = call("s7-more-all", MORE_HEAP, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0)
+    // the numbers the machine answers itself
+    let _r = call("s7-time", TIME, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-clock", CLOCK, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-yield", YIELD, 0, 0, 0, 0, 0, 0)
+    let _r = call("s7-proclist-0", PROC_LIST, buf, 0, 0, 0, 0, 0)
+    let _r = call("s7-proclist-1", PROC_LIST, buf, 1, 0, 0, 0, 0)
+    let _r = call("s7-proclist-huge", PROC_LIST, buf, 0x8000_0000_0000_0000, 0, 0, 0, 0)
+    let _r = call("s7-proclist-zeroptr", PROC_LIST, 0, 8, 0, 0, 0, 0)
+    let _r = call("s7-write-fd1", WRITE, 1, buf, 8, 0, 0, 0)
+    let _r = call("s7-write-fd2", WRITE, 2, buf, 8, 0, 0, 0)
+    let _r = call("s7-write-hugelen", WRITE, 1, buf, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0)
+    let _r = call("s7-write-zeroptr", WRITE, 1, 0, 8, 0, 0, 0)
+}

@@ -12,7 +12,7 @@ import os, subprocess, sys, threading, time
 import tenwindows as tw
 
 KEYS = {" ": "spc", ".": "dot", "/": "slash"}
-TOOL = {n: 154 + 109 * i for i, n in enumerate(("new", "rename", "copy", "move", "delete"))}
+TOOL = {n: 148 + 83 * i for i, n in enumerate(("new", "rename", "copy", "move", "delete"))}
 
 
 PLAIN = subprocess.Popen
@@ -40,12 +40,12 @@ class Files:
         for c in t: self.m.key(KEYS.get(c, c), 0.08)
 
     def row(self, n, double=False):
-        self.m.click(300, 147 + 18 * n, 0.15)
-        if double: self.m.click(300, 147 + 18 * n, 2.5)
+        self.m.click(300, 122 + 18 * n, 0.15)
+        if double: self.m.click(300, 122 + 18 * n, 2.5)
         else: time.sleep(0.5)
 
     def job(self, name, text, rub=0):
-        self.m.click(TOOL[name], 124, 0.5)
+        self.m.click(TOOL[name], 99, 0.5)
         for _ in range(rub): self.m.key("backspace", 0.05)
         self.typ(text); self.m.key("ret", 1.2)
 

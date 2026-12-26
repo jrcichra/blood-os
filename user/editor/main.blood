@@ -4,26 +4,31 @@ namespace usereditor
 // — the one file the kernel's window rides too — over the library's window,
 // with the file tree seeded from the program's files.
 
-pub const W: u64 = 660
-pub const H: u64 = 440
+/// The size of the window, from the one table the desk reads too, so no
+/// second list can drift.
+pub fn size() -> (u64, u64) {
+    let b = bloodos.wm.app_box("editor")
+    (b.w, b.h)
+}
 
 pub fn frame(mut h: bloodos.user.Host, ed: bloodos.editor_app.Editor, win: bloodos.wm.Window) {
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     let tm = bloodos.user.face_of(mut h, bloodos.user.FONT_MONO)
     let b = bloodos.user.body_rect(win)
     h.back.reset_clip()
-    h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
+    h.back.fill(b, bloodos.user.WIN_BG)
     bloodos.editor_app.draw_editor(mut h.back, mut tf, mut tm, win, b, ed)
-    bloodos.user.present_win(mut h, 0, 0, W, H)
+    bloodos.user.present_win(mut h, 0, 0, b.w.to_u64(), b.h.to_u64())
 }
 
 pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
-    let _w = bloodos.user.open_win(mut h, "Editor", W, H)
-    let ed = bloodos.editor_app.Editor { path: "/untitled", buf: bloodos.edit.Buffer.from_text("") }
+    let (cw, ch) = size()
+    let _w = bloodos.user.open_win(mut h, "Editor", cw, ch)
+    let ed = bloodos.editor_app.Editor { path: "/scratch.txt", buf: bloodos.edit.Buffer.from_text("") }
     let ed = ed
     let fs = bloodos.user.seed_fs(mut h)
     let fs = fs
-    let win = bloodos.wm.Window { id: 1, title: "Editor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let win = bloodos.wm.Window { id: 1, title: "Editor: /scratch.txt", rect: bloodos.wm.canvas_rect(cw, ch) }
     let i = 0u64
     while i < script.len() {
         h.events.push(script[i].clone())
@@ -63,26 +68,32 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         bloodos.mach.puts("editor: not enough memory to run: ${free} bytes free\n")
         return 3
     }
-    let id = bloodos.mach.win_open("Editor", W, H)
+    let (cw, ch) = size()
+    let id = bloodos.mach.win_open("Editor", cw, ch)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
-    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = bloodos.gfx.Canvas.new(cw, ch)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
     let fmb = bloodos.mach.font_bytes(bloodos.user.FONT_MONO)
     let tm = bloodos.user.face(fmb.view_of())
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
-    let win = bloodos.wm.Window { id: id, title: "Editor", rect: r }
-    let b = bloodos.user.body_rect(win)
+    let r = bloodos.wm.canvas_rect(cw, ch)
+    let r = r
     // The cache of the machine's tree. The one path of this window is loaded
     // before any event; the journal is played back after it; on close the
     // buffer is saved first, so the note is kept.
-    let asked = bloodos.mach.arg_str(argv, 1)
-    let path = asked ?? "/untitled"
+    let path = bloodos.mach.arg_str(argv, 1) ?? "/scratch.txt"
+    let win = bloodos.wm.Window { id: id, title: "Editor: $path", rect: r }
+    let win = win
+    let b = bloodos.user.body_rect(win)
+    let b = b
     let fs = bloodos.fs.Fs.new()
     let ed = bloodos.editor_app.Editor { path: path.clone(), buf: bloodos.edit.Buffer.from_text("") }
     let ed = ed
+    // The title names the file the window holds, as the built-in window's does.
+    let last_title = "Editor: ${path}"
+    bloodos.mach.win_set_title("Editor: $path")
     let le = bloodos.realfs.load_file(mut fs, path.clone())
     if le == "" {
         let t = fs.read(path.clone()) ?? ""
@@ -90,9 +101,10 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         ed.witness = t.clone()
         ed.loaded = true
         ed.msg = "opened $path"
-    } else if asked is .Some(_) {
-        // A file was asked for and is not there: say so. A fresh Editor with no
-        // argument is a new blank document, not a failed open.
+    } else if path == "/scratch.txt" {
+        // a scratch file that is not there yet is a new note, not an error
+        ed.msg = ""
+    } else {
         ed.msg = "cannot open: $le"
     }
     fs.journal_on()
@@ -163,6 +175,23 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                     return 0
                 }
             }
+            if ev.kind == bloodos.user.RESIZE {
+                // the window was made larger or smaller: the text stands
+                // anew at the new size, as the built-in window lays itself out
+                cw = if ev.a > 0 { ev.a.to_u64() } else { 1 }
+                ch = if ev.b > 0 { ev.b.to_u64() } else { 1 }
+                cv = bloodos.gfx.Canvas.new(cw, ch)
+                r = bloodos.wm.canvas_rect(cw, ch)
+                win = bloodos.wm.Window { id: id, title: last_title.clone(), rect: r }
+                b = bloodos.user.body_rect(win)
+            }
+            let t = if ed.buf.modified { "Editor: ${ed.path}*" } else { "Editor: ${ed.path}" }
+            if t != last_title {
+                // Open, Save as and the unsaved mark ride the title, as the
+                // built-in window's does
+                last_title = t.clone()
+                bloodos.mach.win_set_title(t)
+            }
             let err = bloodos.realfs.flush(mut fs)
             if err != "" { ed.msg = err }
         }
@@ -174,12 +203,12 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         dirty = false
         last = now
         cv.reset_clip()
-        cv.fill(r, bloodos.user.WIN_BG)
+        cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: cw.to_i64(), h: ch.to_i64() }, bloodos.user.WIN_BG)
         bloodos.editor_app.draw_editor(mut cv, mut tf, mut tm, win, b, ed)
         let base = bloodos.mach.win_buffer(id)
         if base == 0 { return 2 }
-        bloodos.mach.blit(base, cv.px, W * H)
-        bloodos.mach.win_present(id, 0, 0, W, H)
+        bloodos.mach.blit(base, cv.px, cw * ch)
+        bloodos.mach.win_present(id, 0, 0, cw, ch)
         if first { first = false; bloodos.mach.puts("editor: presented\n") }
     }
     0
