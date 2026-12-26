@@ -21,9 +21,10 @@
 cd "$(dirname "$0")/.." || exit 1
 BLOOD=${BLOOD:-$(command -v blood)}
 [ -n "$BLOOD" ] && [ -x "$BLOOD" ] || { echo "tls12_e2e: no blood"; exit 1; }
-command -v openssl >/dev/null || { echo "tls12_e2e: no openssl, skipped"; exit 0; }
-command -v gnutls-serv >/dev/null || { echo "tls12_e2e: no gnutls-serv, skipped"; exit 0; }
-command -v python3 >/dev/null || { echo "tls12_e2e: no python3, skipped"; exit 0; }
+command -v openssl >/dev/null || { echo "SKIPPED: tls12_e2e: no openssl command in the box"; exit 77; }
+command -v python3 >/dev/null || { echo "SKIPPED: tls12_e2e: no python3 in the box"; exit 77; }
+HAVE_GNUTLS=0
+command -v gnutls-serv >/dev/null && HAVE_GNUTLS=1
 
 ROOT=$(pwd)
 PKI=$ROOT/build/tls12-e2e-pki
@@ -193,6 +194,9 @@ refuse_case expired leaf-expired.crt leaf-ec.key ECDHE-ECDSA-AES128-GCM-SHA256 E
 refuse_case rogue rogue-leaf.crt rogue-leaf.key ECDHE-RSA-AES128-GCM-SHA256 UnknownIssuer
 
 # --- 3. gnutls-serv: both certificate kinds -----------------------------------
+if [ "$HAVE_GNUTLS" -eq 0 ]; then
+    note "the gnutls section does not run: no gnutls-serv in the box"
+else
 for row in "leaf-rsa.crt leaf-rsa.key gnutls-rsa" "leaf-ec.crt leaf-ec.key gnutls-ecdsa"; do
     set -- $row
     next_port
@@ -208,6 +212,7 @@ for row in "leaf-rsa.crt leaf-rsa.key gnutls-rsa" "leaf-ec.crt leaf-ec.key gnutl
         fails=$((fails + 1))
     fi
 done
+fi
 
 # --- 4. the tampering relay ----------------------------------------------------
 mitm_case() { # mitm_case NAME MODE EXPECT_FN
@@ -255,6 +260,10 @@ mitm_case "cut connection" cut want_cut
 if [ $fails -gt 0 ]; then
     note "$fails of $n checks failed"
     exit 1
+fi
+if [ "$HAVE_GNUTLS" -eq 0 ]; then
+    note "SKIPPED: no gnutls-serv in the box, the gnutls section did not run"
+    exit 77
 fi
 note "$n checks passed"
 exit 0

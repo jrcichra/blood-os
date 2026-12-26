@@ -44,6 +44,8 @@ def home(m):
 class Day:
     def __init__(self, m, seed):
         self.m = m; self.seed = seed
+        self.slow = []      # answers to the question that stood over 2 s
+        self.left = []      # windows a close did not take
     def shot(self, name):
         return "/tmp/long-%d-%s.ppm" % (self.seed, name)
     def png(self, name):
@@ -56,20 +58,29 @@ def close_one(d):
     """Alt-F4 on the window in front; True when a program ended by it. When the
     unsaved question stands in its place it is answered with Don't save."""
     k = ended_count(d.m)
+    t0 = time.time()
     d.m.key("alt-f4", 0.2)
     end = time.time() + 3
+    c0 = False
     c1 = False
     c2 = False
     while time.time() < end:
-        if ended_count(d.m) > k: return True
+        if ended_count(d.m) > k:
+            lat = time.time() - t0
+            if lat > 2.0: d.slow.append(round(lat, 1))
+            return True
         t = end - time.time()
-        if not c1 and t < 2.5:
+        if not c0 and t < 2.7:
+            tw.discard(d.m, d.shot("ask"))   # the window's own question
+            c0 = True
+        if not c1 and t < 1.8:
             d.m.click(440, 426, 0.2)   # Discard on the two-button question
             c1 = True
-        if not c2 and t < 1.5:
+        if not c2 and t < 1.0:
             d.m.click(512, 426, 0.2)   # Discard on the three-button question
             c2 = True
         d.m.pump(0.1)
+    d.left.append(round(time.time() - t0, 1))
     return ended_count(d.m) > k
 
 def run(minutes, seed):
@@ -145,11 +156,20 @@ def run(minutes, seed):
         s = stats(m)
         if s and s.get("procs", 0) == 0: break
         if not close_one(d):
+            # a window that does not answer alt-f4 may stand behind or be
+            # minimised: bring each task-bar window up in turn and close it
+            for x in (150, 250, 350, 450, 550, 650, 750, 850):
+                d.m.click(x, 750, 0.15)
+                if close_one(d): break
             s = stats(m)
             if s and s.get("procs", 0) == 0: break
     time.sleep(1.0)
     end = stats(m)
     tail = m.lines()[-5:]
+    try:
+        from PIL import Image
+        Image.open(m.shot(d.shot("end"))).convert("RGB").save("/tmp/long-%d-end.png" % seed)
+    except Exception as e: print("pic:", e)
     try: m.kill()
     except Exception: pass
     okend = True
@@ -158,6 +178,8 @@ def run(minutes, seed):
         if end["handles"] != start["handles"]: okend = False
         if end["frames"] != 0: okend = False
     print("END %s start=%s %s" % (end, start, "ok" if okend else "FAILED"))
+    if d.slow or d.left:
+        print("judgement: slow answers %s windows left %s" % (d.slow, d.left))
     if end and start:
         nwin = sum(r[4] for r in rows)
         db = end["blocks"] - start["blocks"]

@@ -7,14 +7,31 @@
 # the browser sends. Usage: sh test/brotnet.sh
 cd "$(dirname "$0")/.." || exit 1
 BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
-command -v brotli >/dev/null || { echo "brotnet: no brotli command, skipped"; exit 0; }
-command -v python3 >/dev/null || { echo "brotnet: no python3, skipped"; exit 0; }
+HAVE_BROTLI=0
+command -v brotli >/dev/null && HAVE_BROTLI=1
+PYBROTLI=0
+python3 -c "import brotli" 2>/dev/null && PYBROTLI=1
+if [ "$HAVE_BROTLI" -eq 0 ] && [ "$PYBROTLI" -eq 0 ]; then
+    echo "SKIPPED: brotnet: no brotli command and no python3 brotli in the box"
+    exit 77
+fi
+br_enc() { # br_enc SRC OUT: the brotli command, or the python3 module
+    if [ "$HAVE_BROTLI" -eq 1 ]; then
+        brotli -c -q 9 "$1" > "$2"
+    else
+        python3 -c "
+import brotli, sys
+open(sys.argv[2], 'wb').write(brotli.compress(open(sys.argv[1], 'rb').read(), quality=9, lgwin=22))
+" "$1" "$2"
+    fi
+}
+command -v python3 >/dev/null || { echo "SKIPPED: brotnet: no python3 in the box"; exit 77; }
 srv=${TMPDIR:-/tmp}/bloodos-brotnet-srv
 rm -rf "${srv:?}"; mkdir -p "$srv"
 printf 'BROTLI-DECODED-OK hello from the compressed page\n' > "$srv/br.src"
 printf 'GZIP-DECODED-OK hello from the gzipped page\n' > "$srv/gz.src"
 printf 'PLAIN-OK hello from the plain page\n' > "$srv/plain.txt"
-brotli -c -q 9 "$srv/br.src" > "$srv/br.body" || exit 1
+br_enc "$srv/br.src" "$srv/br.body" || exit 1
 gzip -c -9 "$srv/gz.src" > "$srv/gz.body" || exit 1
 python3 - "$srv" <<'PY' &
 import http.server, os, sys

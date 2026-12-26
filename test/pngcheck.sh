@@ -6,7 +6,7 @@
 cd "$(dirname "$0")/.." || exit 1
 BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 [ -n "$BLOOD" ] && [ -x "$BLOOD" ] || { echo "pngcheck: no blood"; exit 1; }
-command -v magick >/dev/null || command -v convert >/dev/null || { echo "pngcheck: no ImageMagick, skipped"; exit 0; }
+command -v magick >/dev/null || command -v convert >/dev/null || { echo "SKIPPED: pngcheck: no ImageMagick in the box"; exit 77; }
 M=$(command -v magick || command -v convert)
 D=build/pngcheck
 G=${TMPDIR:-/tmp}/bloodos-pngcheck-gen.blood

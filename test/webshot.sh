@@ -42,7 +42,7 @@ sleep 1
             /) echo "sendkey slash" ;;
             .) echo "sendkey dot" ;;
             =) echo "sendkey equal" ;;
-            *) echo "# skip $c" ;;
+            *) echo "SKIPPED: no key name for '$c' in the typed text" >&2; echo "# skip $c" ;;
         esac
         i=$((i + 1))
     done
@@ -78,7 +78,7 @@ sleep 1
             :) echo "sendkey shift-semicolon" ;;
             /) echo "sendkey slash" ;;
             .) echo "sendkey dot" ;;
-            *) echo "# skip $c" ;;
+            *) echo "SKIPPED: no key name for '$c' in the typed text" >&2; echo "# skip $c" ;;
         esac
         i=$((i + 1))
     done

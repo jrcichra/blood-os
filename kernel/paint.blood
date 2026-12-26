@@ -269,26 +269,8 @@ pub fn click(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
     }
     if hist_rect(b, 0).contains(x, y) { undo_once(mut p); return false }
     if hist_rect(b, 1).contains(x, y) { redo_once(mut p); return false }
-    if file_rect(b, 0).contains(x, y) {
-        // New: a stroke of its own, so undo brings the picture back.
-        push_undo(mut p)
-        clear_canvas(mut p)
-        p.redo.clear()
-        p.msg = "new canvas"
-        return false
-    }
-    if file_rect(b, 1).contains(x, y) {
-        p.pending = 1
-        p.input = ""
-        p.msg = "open: type a name, Enter"
-        return false
-    }
-    if file_rect(b, 2).contains(x, y) {
-        p.pending = 2
-        p.input = ""
-        p.msg = "save: type a name, Enter"
-        return false
-    }
+    let f = file_at(b, x, y)
+    if f != 0 { file_do(mut p, f); return false }
     if p.pending != 0 && input_rect(b).contains(x, y) { return false }
     // The canvas.
     match pixel_at(b, x, y) {
@@ -296,6 +278,34 @@ pub fn click(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
         .None => false
     }
 }
+
+/// The file button under a point: 1 New, 2 Open, 3 Save, 0 none.
+pub fn file_at(b: bloodos.gfx.Rect, x: i64, y: i64) -> u64 {
+    for i in 0..3i64 { if file_rect(b, i).contains(x, y) { return i.to_u64() + 1 } }
+    0
+}
+
+/// Presses file button `f`, as `file_at` names them.
+pub fn file_do(mut p: Paint, f: u64) {
+    if f == 1 {
+        // New: a stroke of its own, so undo brings the picture back.
+        push_undo(mut p)
+        clear_canvas(mut p)
+        p.redo.clear()
+        p.msg = "new canvas"
+        return
+    }
+    p.pending = if f == 2 { 1 } else { 2 }
+    p.input = ""
+    p.msg = if f == 2 { "open: type a name, Enter" } else { "save: type a name, Enter" }
+}
+
+/// True while the name of a save is being typed.
+pub fn naming_save(p: Paint) -> bool { p.pending == 2 }
+
+/// Sets the unsaved mark: on again when the disk refused a save the cache took,
+/// off when the person threw the drawing away.
+pub fn set_unsaved(mut p: Paint, on: bool) { p.dirty = on }
 
 /// The pointer moved while a stroke is under way.
 pub fn move_to(mut p: Paint, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
@@ -637,6 +647,18 @@ priv fn save_named(mut p: Paint, mut fs: bloodos.fs.Fs, name: str) {
     let path = resolve_name(base, fs)
     let png = bloodos.png_out.encode(CW, CH, p.px.view_of())
     let text = bloodos.fsbin.encode(png.view_of())
+    // A save-as name naming a folder that is not there says so in one line,
+    // the way a person reads it, instead of a failed write's cold wording.
+    let cut: i64 = -1
+    let k: u64 = 0
+    while k < path.len() {
+        if path.byte(k) == 47 {
+            cut = k.to_i64()
+        }
+        k += 1
+    }
+    let folder = if cut <= 0 { "/" } else { path[0..cut.to_u64()].clone() }
+    if folder != "/" && !fs.is_dir(folder) { p.msg = "no such folder: $folder"; return }
     let wr: Result<(), bloodos.fs.FsError> = try { fs.write(path, text)?; .Ok(()) } catch { e => .Err(e) }
     match wr {
         .Ok(()) => { p.msg = "saved $path"; p.saved = true; p.dirty = false }

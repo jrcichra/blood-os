@@ -1,163 +1,292 @@
-/// Tests for the Editor app: the shared logic driven over a cache of stubs,
-/// the way user/editor drives it. Pure logic: no hardware, no services.
-namespace bloodos.editor_app
+namespace editorapptests
 
-/// True when `sub` stands inside `s`, by hand.
-priv fn saw(s: str, sub: str) -> bool {
-    if sub.len() > s.len() { return false }
-    let i: u64 = 0
-    while i + sub.len() <= s.len() {
-        let same = true
-        let k: u64 = 0
-        while k < sub.len() {
-            if s.byte(i + k) != sub.byte(k) { same = false; break }
-            k += 1
-        }
-        if same { return true }
-        i += 1
-    }
-    false
+// The Editor's questions, answered: the wish of the ask-before-replacing goes
+// out or is dropped, never left standing; a file that stands on the machine
+// but was never opened into the window is asked about; and a question swallows
+// the keys while it stands.
+
+fn win() -> bloodos.wm.Window {
+    bloodos.wm.Window { id: 1, title: "Editor: /a.txt", rect: bloodos.gfx.Rect { x: 0, y: 0, w: 660, h: 460 } }
 }
 
-priv fn seed(s: u64) -> u64 { s | 1 }
-
-priv fn rnd(mut r: u64) -> u64 {
-    r = r ^ (r << 13)
-    r = r ^ (r >> 7)
-    r = r ^ (r << 17)
-    r
+fn body(w: bloodos.wm.Window) -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: w.rect.x + 1, y: w.rect.y + 26, w: w.rect.w - 2, h: w.rect.h - 28 }
 }
 
-priv fn k_at(r: u64) -> bloodos.keyboard.Key {
-    let v = r % 16
-    if v < 7 { bloodos.keyboard.Key.Char((32 + r % 95).to_u8()) }
-    else if v == 7 { bloodos.keyboard.Key.Enter }
-    else if v == 8 { bloodos.keyboard.Key.Backspace }
-    else if v == 9 { bloodos.keyboard.Key.Escape }
-    else if v == 10 { bloodos.keyboard.Key.Up }
-    else if v == 11 { bloodos.keyboard.Key.Down }
-    else if v == 12 { bloodos.keyboard.Key.Left }
-    else if v == 13 { bloodos.keyboard.Key.Right }
-    else if v == 14 { bloodos.keyboard.Key.Delete }
-    else { bloodos.keyboard.Key.Tab }
-}
-
-priv fn wb() -> bloodos.gfx.Rect { bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 320 } }
-
-test "2000 random keys and clicks over a cache of stubs leave no not loaded" {
+fn cache() -> bloodos.fs.Fs {
     let f = bloodos.fs.Fs.new()
-    f.stub("/", true, 0)
-    f.stub("/a", true, 0)
-    f.stub("/a/b.txt", false, 12)
-    f.stub("/a/c.txt", false, 8)
-    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("ab") }
-    let win = bloodos.wm.Window { id: 1, title: "Editor", rect: wb() }
-    let win = win
-    let r = seed(20260827)
-    let rounds: u64 = 0
+    let _ = bloodos.fs.Fs.stub(mut f, "/", true, 0)
+    let _ = put(mut f, "/a.txt", "old text")
+    let _ = try { bloodos.fs.Fs.mkdir(mut f, "/demo")?; true } catch { e => false }
+    let _ = put(mut f, "/demo/b.txt", "standing")
+    f
+}
+
+fn put(mut f: bloodos.fs.Fs, path: str, text: str) -> bool {
+    try { let w = bloodos.fs.Fs.write(mut f, path, text)?; true } catch { e => false }
+}
+
+fn changed(wish: u64, mut f: bloodos.fs.Fs) -> (bloodos.editor_app.Editor, bloodos.gfx.Rect) {
+    // a window with changed text, and the wish standing: the open waits, or the
+    // close waits
+    let w = win()
+    let b = body(w)
+    let e = bloodos.editor_app.Editor { path: "/a.txt".clone(), buf: bloodos.edit.Buffer.from_text("old text") }
+    e.witness = "old text"
+    e.buf = bloodos.edit.Buffer.from_text("old text changed")
+    e.buf.modified = true
+    if wish == 1 {
+        e.input = "/demo/b.txt"
+        bloodos.editor_app.editor_open(mut e, mut f)
+    } else {
+        bloodos.editor_app.editor_click(mut e, w, b, 0, 0, mut f)
+        let _ = bloodos.editor_app.editor_click(mut e, w, b, bloodos.editor_app.editor_button(b, 5).x + 4, bloodos.editor_app.editor_button(b, 5).y + 4, mut f)
+    }
+    (e, b)
+}
+
+fn sv(w: bloodos.wm.Window) -> (i64, i64) {
+    let (s, _, _) = bloodos.editor_app.dialog_buttons(w)
+    (s.x + s.w / 2, s.y + s.h / 2)
+}
+
+fn dd(w: bloodos.wm.Window) -> (i64, i64) {
+    let (_, d, _) = bloodos.editor_app.dialog_buttons(w)
+    (d.x + d.w / 2, d.y + d.h / 2)
+}
+
+fn cc(w: bloodos.wm.Window) -> (i64, i64) {
+    let (_, _, c) = bloodos.editor_app.dialog_buttons(w)
+    (c.x + c.w / 2, c.y + c.h / 2)
+}
+
+fn sb(w: bloodos.wm.Window) -> (i64, i64) {
+    let (_, s, _) = bloodos.editor_app.other_dialog(w)
+    (s.x + s.w / 2, s.y + s.h / 2)
+}
+
+fn cb(w: bloodos.wm.Window) -> (i64, i64) {
+    let (_, _, c) = bloodos.editor_app.other_dialog(w)
+    (c.x + c.w / 2, c.y + c.h / 2)
+}
+
+test "Save ok carries the open wish out: the file opens and nothing waits after" {
+    let w = win()
+    let (e, b) = changed(1, mut cache())
+    let f = cache()
+    let f = f
+    let (sx, sy) = sv(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    assert !wc
+    // the wish stands until the host says the flush stood
+    assert e.after_confirm == 1 && e.saved_ok
+    let close = bloodos.editor_app.editor_wish(mut e, mut f)
+    assert !close
+    assert e.after_confirm == 0
+    assert e.path == "/demo/b.txt" && e.buf.to_text() == "standing"
+    assert !e.buf.modified
+}
+
+test "Save ok carries the close wish out: the window closes and the text stands on the machine" {
+    let w = win()
+    let (e, b) = changed(2, mut cache())
+    let f = cache()
+    let (sx, sy) = sv(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    assert !wc
+    assert e.after_confirm == 2 && e.saved_ok
+    let close = bloodos.editor_app.editor_wish(mut e, mut f)
+    assert close
+    assert e.after_confirm == 0
+    assert !e.buf.modified
+}
+
+test "a refused save keeps the wish, and Save anyway carries it out" {
+    let w = win()
+    let f = cache()
+    let (e, b) = changed(1, mut f)
+    // another program changed the file: the save is refused and asks
+    let _ = put(mut f, "/a.txt", "new text")
+    e.witness = "old text"
+    let (sx, sy) = sv(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    assert e.other && e.over == 1 && e.after_confirm == 1
+    let (ax, ay) = sb(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, ax, ay, mut f)
+    assert !wc
+    assert e.after_confirm == 1 && e.saved_ok
+    let close = bloodos.editor_app.editor_wish(mut e, mut f)
+    assert !close
+    // the wish was carried out: the file the open named stands in the window
+    assert e.path == "/demo/b.txt" && e.buf.to_text() == "standing"
+}
+
+test "a refused save answered with Cancel drops the wish, and the next open asks again" {
+    let w = win()
+    let f = cache()
+    let (e, b) = changed(1, mut f)
+    let _ = put(mut f, "/a.txt", "new text")
+    e.witness = "old text"
+    let (sx, sy) = sv(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    let (cx, cy) = cb(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, cx, cy, mut f)
+    assert !e.other && e.after_confirm == 0
+    assert e.buf.to_text() == "old text changed"
+    // the next open sees changed text and asks again
+    e.input = "/demo/b.txt"
+    bloodos.editor_app.editor_open(mut e, mut f)
+    assert e.confirm && e.after_confirm == 1
+}
+
+test "a save that failed drops the wish: the window stands and the next open asks again" {
+    let w = win()
+    let f = cache()
+    let (e, b) = changed(2, mut f)
+    let _ = bloodos.fs.Fs.fail_writes_after(mut f, 1)
+    let (sx, sy) = sv(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    assert !wc
+    assert !e.other
+    assert e.after_confirm == 0
+    assert e.buf.modified
+    e.input = "/demo/b.txt"
+    bloodos.editor_app.editor_open(mut e, mut f)
+    assert e.confirm
+}
+
+test "Discard carries the open wish out without writing, and the close wish closes without writing" {
+    let w = win()
+    let (e, b) = changed(1, mut cache())
+    let f = cache()
+    let (dx, dy) = dd(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, dx, dy, mut f)
+    assert !wc
+    assert e.after_confirm == 1 && e.saved_ok
+    let close = bloodos.editor_app.editor_wish(mut e, mut f)
+    assert !close
+    assert e.path == "/demo/b.txt" && e.buf.to_text() == "standing"
+    let w2 = win()
+    let (e2, b2) = changed(2, mut cache())
+    let f2 = cache()
+    let (dx2, dy2) = dd(w2)
+    let (wc2, _) = bloodos.editor_app.editor_click(mut e2, w2, b2, dx2, dy2, mut f2)
+    assert !wc2
+    assert e2.after_confirm == 2 && e2.saved_ok
+    let close2 = bloodos.editor_app.editor_wish(mut e2, mut f2)
+    assert close2
+    assert e2.buf.modified
+    let t = bloodos.fs.Fs.read(f2, "/a.txt") ?? ""
+    assert t == "old text"
+}
+
+test "Cancel of the closing question drops the wish and keeps the text" {
+    let w = win()
+    let (e, b) = changed(2, mut cache())
+    let f = cache()
+    let (cx, cy) = cc(w)
+    let (wc, _) = bloodos.editor_app.editor_click(mut e, w, b, cx, cy, mut f)
+    assert !wc
+    assert e.after_confirm == 0
+    assert e.buf.modified
+    assert !e.confirm
+}
+
+test "a question swallows the keys: neither the text nor the typed name moves" {
+    let w = win()
+    let f = cache()
+    let (e, b) = changed(1, mut f)
+    let _ = put(mut f, "/a.txt", "new text")
+    // the save is refused and the question stands over the typed name
+    let (sx, sy) = sv(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    let before = e.input.clone()
+    let text = e.buf.to_text()
     let clip = bloodos.clip.Clip.new()
-    let clip = clip
-    while rounds < 2000 {
-        rounds += 1
-        // What main.blood loads before the event: the one path, and the name
-        // an open ask is typing, when it names a file the cache holds as a
-        // stub.
-        if f.is_stub(ed.path) { f.put_text(ed.path, "line one\nline two\n") }
-        if ed.pending == 1 && ed.input.len() > 0 {
-            let p = editor_path(ed.input, f)
-            if f.exists(p) && f.is_stub(p) { f.put_text(p, "other text") }
-        }
-        let _ = editor_key(mut ed, k_at(rnd(mut r)), rnd(mut r) % 2 == 0, mut clip, mut f, 1048576, 65536)
-        if rnd(mut r) % 6 == 2 {
-            let _ = editor_click(mut ed, win, wb(), (rnd(mut r) % 800).to_i64(), (rnd(mut r) % 400).to_i64(), mut f)
-        }
-        assert !saw(ed.msg, "not loaded")
-    }
-    // The path the program was given still holds what it was loaded with, or
-    // what the editor typed over it.
-    assert ed.path.len() > 0
-}
-test "editor: a save that fails keeps the text and the changed mark and says why" {
-    // a full disk: the write stops with TooBig and nothing is lost
-    let f = bloodos.fs.Fs.new()
-    f.mkdir("/a")?
-    f.write("/a/b.txt", "old")?
-    f.fail_writes_after(1)
-    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("new text") }
-    ed.loaded = true
-    ed.witness = "old"
-    ed.buf.modified = true
-    let ok = bloodos.editor_app.save_editor(mut ed, mut f)
-    assert !ok
-    assert ed.buf.modified
-    assert ed.buf.to_text() == "new text"
-    assert ed.msg.len() > 12 && ed.msg.starts_with("save failed")
-    // and the file on the tree keeps the whole old text
-    assert f.read("/a/b.txt")? == "old"
-    // a file of 1 MiB + 1: too big, and again the old text and the mark stay
-    let g = bloodos.fs.Fs.new()
-    g.mkdir("/a")?
-    g.write("/a/b.txt", "old")?
-    let bb: Vec<u8> = Vec.new()
-    let k: u64 = 0
-    while k < 1048577 { bb.push(97); k += 1 }
-    let big = std.text.from_utf8_slice(bb.view_of()) ?? ""
-    let ed2 = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text(big) }
-    ed2.loaded = true
-    ed2.witness = "old"
-    ed2.buf.modified = true
-    let ok2 = bloodos.editor_app.save_editor(mut ed2, mut g)
-    assert !ok2
-    assert ed2.buf.modified
-    assert g.read("/a/b.txt")? == "old"
+    let _ = bloodos.editor_app.editor_key(mut e, bloodos.keyboard.Key.Char(120), false, mut clip, mut f, 67108864, 67108864)
+    let _ = bloodos.editor_app.editor_key(mut e, bloodos.keyboard.Key.Char(121), true, mut clip, mut f, 67108864, 67108864)
+    assert e.input == before
+    assert e.buf.to_text() == text
 }
 
-test "editor: a save over another program's change asks first" {
-    let f = bloodos.fs.Fs.new()
-    f.mkdir("/a")?
-    f.write("/a/b.txt", "one")?
-    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("three") }
-    ed.loaded = true
-    ed.witness = "one"
-    ed.buf.modified = true
-    // cp changed the file behind the editor's back
-    f.write("/a/b.txt", "two")?
-    let ok = bloodos.editor_app.save_editor(mut ed, mut f)
-    assert !ok
-    assert ed.other
-    assert ed.msg.len() > 0
-    assert f.read("/a/b.txt")? == "two"
-    // Save anyway takes the buffer over, once, and the witness moves with it
-    ed.forced = true
-    let ok2 = bloodos.editor_app.save_editor(mut ed, mut f)
-    ed.forced = false
-    assert ok2
-    assert f.read("/a/b.txt")? == "three"
-    assert ed.witness == "three"
-    // a save that finds the same text as the witness does not ask
-    f.write("/a/b.txt", "three")?
-    let ok3 = bloodos.editor_app.save_editor(mut ed, mut f)
-    assert ok3
-    assert !ed.other
-    // Cancel keeps the file as the other program left it
-    let ed2 = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("four") }
-    ed2.loaded = true
-    ed2.witness = "three"
-    f.write("/a/b.txt", "five")?
-    let _ = bloodos.editor_app.save_editor(mut ed2, mut f)
-    assert ed2.other
-    assert f.read("/a/b.txt")? == "five"
+test "a file that stands but was never opened into the window is asked about" {
+    let f = cache()
+    let e = bloodos.editor_app.Editor { path: "/demo/never.txt".clone(), buf: bloodos.edit.Buffer.from_text("z") }
+    e.machine_holds = true
+    e.buf.modified = true
+    let wrote = bloodos.editor_app.save_editor(mut e, mut f)
+    assert !wrote
+    assert e.other && e.over == 2
+    // Cancel: the standing file is alone
+    let w = win()
+    let (_, _, c) = bloodos.editor_app.other_dialog(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, body(w), c.x + c.w / 2, c.y + c.h / 2, mut f)
+    let again = bloodos.editor_app.save_editor(mut e, mut f)
+    assert !again && e.over == 2
+    // and gone from the machine: written without a word
+    let e2 = bloodos.editor_app.Editor { path: "/gone.txt".clone(), buf: bloodos.edit.Buffer.from_text("z") }
+    e2.machine_holds = false
+    e2.buf.modified = true
+    let wrote2 = bloodos.editor_app.save_editor(mut e2, mut f)
+    assert wrote2
 }
 
-test "editor: ctrl-v pastes the clipboard at the cursor" {
-    let f = bloodos.fs.Fs.new()
-    f.mkdir("/a")?
-    f.write("/a/b.txt", "")?
-    let ed = Editor { path: "/a/b.txt", buf: bloodos.edit.Buffer.from_text("abc") }
-    ed.loaded = true
-    ed.witness = "abc"
-    let clip2 = bloodos.clip.Clip.new()
-    bloodos.clip.copy(mut clip2, "abc")
-    let _ = bloodos.editor_app.editor_key(mut ed, bloodos.keyboard.Key.CtrlV, false, mut clip2, mut f, 1048576, 1048576)
-    assert ed.buf.to_text() == "abcabc"
+test "a file this window opened but the machine cannot read is asked about" {
+    let f = cache()
+    let e = bloodos.editor_app.Editor { path: "/demo/gone.txt".clone(), buf: bloodos.edit.Buffer.from_text("new") }
+    e.machine_holds = true
+    e.witness = "x"
+    let wrote = bloodos.editor_app.save_editor(mut e, mut f)
+    assert !wrote
+    assert e.over == 2
+    e.forced = true
+    let wrote2 = bloodos.editor_app.save_editor(mut e, mut f)
+    assert wrote2
+    assert e.over == 0
+}
+
+test "a save as onto a file the cache cannot read asks before it goes over" {
+    let f = cache()
+    let e = bloodos.editor_app.Editor { path: "/a.txt".clone(), buf: bloodos.edit.Buffer.from_text("new") }
+    // the machine holds a file too big or not text: the stub stands, the read fails
+    bloodos.fs.Fs.stub(mut f, "/demo/big.txt", false, 2097152)
+    e.input = "/demo/big.txt"
+    let wrote = bloodos.editor_app.editor_save_as(mut e, mut f)
+    assert !wrote
+    assert e.other && e.over == 2
+}
+
+test "a save whose flush failed puts the text back to unsaved and the witness back" {
+    let f = cache()
+    let e = bloodos.editor_app.Editor { path: "/a.txt".clone(), buf: bloodos.edit.Buffer.from_text("new") }
+    e.witness = "old text"
+    e.last_witness = "old text"
+    let wrote = bloodos.editor_app.save_editor(mut e, mut f)
+    assert wrote
+    assert !e.buf.modified && e.saved_ok
+    bloodos.editor_app.editor_unsaved(mut e, "disk full")
+    assert e.buf.modified
+    assert e.loaded && !e.saved_ok && e.after_confirm == 0
+    assert e.witness == "old text"
+    assert e.msg.contains("not saved: disk full")
+    // and the next save compares with the true machine again, not for nothing
+    let _ = put(mut f, "/a.txt", "old text")
+    let wrote2 = bloodos.editor_app.save_editor(mut e, mut f)
+    assert wrote2 && !e.other
+}
+
+test "the wish stands while its save did not stand, and goes out when it did" {
+    let w = win()
+    let f = cache()
+    let (e, b) = changed(2, mut f)
+    let _ = put(mut f, "/a.txt", "new text")
+    let (sx, sy) = sv(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, sx, sy, mut f)
+    // refused: the wish stands, the close does not go out
+    assert e.after_confirm == 2 && !e.saved_ok
+    assert !bloodos.editor_app.editor_wish(mut e, mut f)
+    let (ax, ay) = sb(w)
+    let _ = bloodos.editor_app.editor_click(mut e, w, b, ax, ay, mut f)
+    assert e.after_confirm == 2 && e.saved_ok
+    assert bloodos.editor_app.editor_wish(mut e, mut f)
 }

@@ -3359,3 +3359,46 @@ test "browser: a page that arrives leaves what is being typed in the bar" {
     key(mut b, .Escape, r, fs)
     assert b.address == "https://two.example/"
 }
+
+test "browser: the cut line stands in the page's smooth face" {
+    provide { std.sys.Host } {
+        let fs = bloodos.fs.Fs.new()
+        try { fs.write("/doc.html", "<html><body><p>one</p></body></html>")? } catch { _ => {} }
+        let reg = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => assert false }
+        let f = match bloodos.type.Face.load(reg.view_of()) { .Ok(x) => x, .Err(_) => assert false }
+        let r = win()
+        let b = Browser.new()
+        let fam = bloodos.type.Face { ..f }
+        b.fonts.sans = .Some(fam)
+        open(mut b, fs, "file:///doc.html", r)
+        set_room(mut b, 1024)
+        b.dirty = true
+        relayout(mut b, r)
+        assert b.page.cut
+        let g = bloodos.gfx.Font.new(Vec.new())
+        let ca = bloodos.gfx.Canvas.new(720, 480)
+        draw(mut ca, g, r, mut b)
+        let p = page_rect(r)
+        let ly = p.y + b.page.height - b.scroll
+        let lyy = if ly > p.y + p.h - 16 { p.y + p.h - 16 } else { ly }
+        let band = bloodos.gfx.Rect { x: p.x, y: lyy - 4, w: p.w, h: 22 }
+        let cb = bloodos.gfx.Canvas.new(720, 480)
+        cb.fill(bloodos.gfx.Rect { x: 0, y: 0, w: 720, h: 480 }, PAPER)
+        let _ = ui_text(mut cb, g, b.fonts.clone(), p.x + 4, lyy + 14, "page cut: not enough memory for all of it".clone(), 16, false, INK, band)
+        // The foot stands in the face the bar below draws in: the same words
+        // at the same place stand as the same ink, whatever the font was.
+        let ia = band_ink(mut ca, band)
+        assert ia > 0
+        assert ia == band_ink(mut cb, band)
+    }
+}
+
+priv fn band_ink(mut c: bloodos.gfx.Canvas, rc: bloodos.gfx.Rect) -> u64 {
+    let n = 0u64
+    for y in rc.y..(rc.y + rc.h) {
+        for x in rc.x..(rc.x + rc.w) {
+            if bloodos.gfx.Canvas.get(c, x, y) == INK { n += 1 }
+        }
+    }
+    n
+}

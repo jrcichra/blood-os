@@ -348,6 +348,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                         }
                         .Drag(id) => {
                             bloodos.wm.WM.focus(mut wm, id)
+                            relist(mut slots, mut sys, id)
                             menu_open = false
                             let now = bloodos.hw.Hw.ticks()
                             if last_title.0 == id && now < last_title.1 + bloodos.hw.DOUBLE_CLICK {
@@ -417,7 +418,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 app_drag = .None
                 for s in mut slots {
                     if s.kind == .Paint { bloodos.paint.up(mut s.paint) }
-                    if s.kind == .Terminal { desktop_term_up(mut s.term) }
+                    if s.kind == .Terminal { bloodos.term_app.term_up(mut s.term) }
                 }
                 let _ = bloodos.browser_app.event(.Up, mut slots, wm, mut sys.online, sys.files)
             }
@@ -462,7 +463,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                             } else if s.kind == .Paint {
                                 if bloodos.paint.move_to(mut s.paint, body_rect(win), mouse.x, mouse.y) { moved = true }
                             } else if s.kind == .Terminal {
-                                if desktop_term_move(mut s.term, body_rect(win), mouse.x, mouse.y, tm) { moved = true }
+                                if bloodos.term_app.term_move(mut s.term, body_rect(win), mouse.x, mouse.y, tm) { moved = true }
                             }
                         }
                     }
@@ -903,7 +904,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
             }
         }
         }
-        if close_asks(mut sys, mut slots, mut going) { event = true }
+        if close_asks(mut sys, mut slots, wm, pw, mut going) { event = true }
         if clock.len() == 0 || t >= clock_at + bloodos.hw.HZ || bloodos.proc.count(sys.procs) != sys.mon_pn {
             sys.mon_pn = bloodos.proc.count(sys.procs)
             let next = clock_str(sys.settings)
@@ -1105,7 +1106,7 @@ pub fn sample_now(wm: bloodos.wm.WM, sys: bloodos.shell.System, mut acc: Vec<(u6
         }
     }
     // The programs of their own: the pid, the name and the memory on the row,
-    // the runs of the last second as the share; a click on a row ends it.
+    // the runs of the last second as the share; a click on a row ends the program that owns it.
     m.progs = Vec.new()
     let pn = bloodos.proc.count(sys.procs)
     let pi: u64 = 0
@@ -1257,7 +1258,8 @@ priv fn shut_choose(wm: bloodos.wm.WM, mut sys: bloodos.shell.System, mut slots:
 /// Discard lets the machine go and the work goes with it; Cancel calls the
 /// shutdown off so the program can still be saved by hand.
 priv fn answer_dirty(wm: bloodos.wm.WM, mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going, btn: u64) -> () needs { bloodos.hw.Hw } {
-    if btn == 2 { going.active = false; going.ask = .None; return }
+    // Discard is the first of its two buttons; all else calls the shutdown off
+    if btn != 0 { going.active = false; going.ask = .None; return }
     let id = match going.ask { .Dirty(id) => id, _ => 0 }
     going.answered.push(id)
     match next_ask(wm, slots, going.answered) {
@@ -1282,14 +1284,23 @@ priv fn answer_editor(wm: bloodos.wm.WM, mut sys: bloodos.shell.System, mut slot
     if btn == 2 { going.active = false; going.ask = .None; return }
     let id = match going.ask { .Editor(id) => id, _ => 0 }
     if btn == 0 {
+        let kept = false
         for s in mut slots {
             if s.id == id && s.kind == .Editor {
                 if bloodos.editor_app.save_editor(mut s.editor, mut sys.files) {
-                    if !touch_and_save(mut sys) { s.editor.msg = "save failed: could not write the disk" }
+                    if !touch_and_save(mut sys) {
+                        // the text is back to unsaved and the window stands
+                        // with the reason, never leaving the save lost
+                        bloodos.editor_app.editor_unsaved(mut s.editor, "could not write the disk")
+                        kept = true
+                    }
+                } else {
+                    kept = true
                 }
                 break
             }
         }
+        if kept { going.ask = .None; return }
     }
     // A Discard leaves the buffer's unsaved mark alone until the machine
     // really goes; the window is only remembered as answered.
@@ -1335,12 +1346,12 @@ priv fn shut_question(slots: Vec<Slot>, ask: Ask) -> str {
         .Dirty(id) => {
             for s in slots {
                 if s.id == id {
-                    if s.kind == .Paint { return "The Paint window holds work a save did not take. It will be lost when the machine goes." }
+                    if s.kind == .Paint { return "Paint holds unsaved work. Discard it?" }
                     let t = s.pw_name
-                    return "${t} holds work a save did not take. It will be lost when the machine goes."
+                    return "${t} holds unsaved work. Discard it?"
                 }
             }
-            "A window holds work a save did not take. It will be lost when the machine goes."
+            "A window holds unsaved work. Discard it?"
         }
         .SaveFailed => "Could not save. Turn off anyway?"
         .End(id) => {
@@ -1508,7 +1519,7 @@ priv fn open_app(mut wm: bloodos.wm.WM, mut slots: Vec<Slot>, mut sys: bloodos.s
             let (text, loaded, msg) = try { (sys.files.read(ep)?, true, "") } catch {
                 e => if e == .NotFound { ("", true, "") } else { ("", false, "cannot open: ${bloodos.shell.explain(e)}") }
             }
-            bloodos.editor_app.Editor { path: ep, buf: bloodos.edit.Buffer.from_text(text), msg: msg, loaded: loaded }
+            bloodos.editor_app.Editor { path: ep, buf: bloodos.edit.Buffer.from_text(text), msg: msg, loaded: loaded, witness: text.clone() }
         },
         about: about_lines(sys),
         mines: if name == "Mines" { bloodos.mines.Game.new(bloodos.hw.Hw.tsc()) } else { bloodos.mines.Game.none() },
@@ -1865,25 +1876,6 @@ priv fn wheel_turn(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, wm: bloo
 // positions, (line, column), and Ctrl-C copies it; without one Ctrl-C still
 // stops a running program.
 
-/// The pointer moved while a selection drag is under way: the selection's far
-/// end follows it. True when the selection changed.
-pub fn desktop_term_move(mut t: bloodos.term_app.Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> bool {
-    if t.sel is .None { return false }
-    let (l, c) = bloodos.term_app.term_pos(t.clone(), body, x, y, tm)
-    let s = t.sel.clone().unwrap_or(bloodos.term_app.TSel {})
-    if s.b_line == l && s.b_col == c { return false }
-    t.sel = .Some(bloodos.term_app.TSel { a_line: s.a_line, a_col: s.a_col, b_line: l, b_col: c })
-    true
-}
-
-/// The pointer came up over the terminal: a click that never moved clears the
-/// selection; a drag keeps it for the clipboard.
-pub fn desktop_term_up(mut t: bloodos.term_app.Term) -> () {
-    if t.sel is .Some(s) {
-        if s.a_line == s.b_line && s.a_col == s.b_col { t.sel = .None }
-    }
-}
-
 /// Lists a Files window's directory again, when it gains focus.
 priv fn relist(mut slots: Vec<Slot>, mut sys: bloodos.shell.System, id: u64) {
     for s in mut slots {
@@ -1908,6 +1900,10 @@ priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
             let posted = if s.pw_src == 1 { bloodos.winsys.post_close_wins(mut sys, s.pw_id) } else { pw.post_close(s.pw_id) }
             let now = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
             if sys.settings.trace { sys.screen.println("close: click id $id pw ${s.pw_id} post $posted t $now") }
+            // a second press on the X starts the wait anew, and asks once
+            let others: Vec<(u64, u64)> = Vec.new()
+            for (wid, at) in going.close_at { if wid != s.pw_id { others.push((wid, at)) } }
+            going.close_at = others
             going.close_at.push((s.pw_id, now))
             return
         }
@@ -1915,6 +1911,7 @@ priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
     for s in mut slots {
         if s.id == id && s.kind == .Editor && s.editor.buf.modified && !s.editor.confirm {
             s.editor.confirm = true
+            s.editor.after_confirm = 2
             return
         }
     }
@@ -1925,7 +1922,7 @@ priv fn ask_close(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
 /// event is asked whether to be ended; a window gone ends its entry and any
 /// question about it. True when the question stood up or fell, so the turn
 /// redraws on the news.
-priv fn close_asks(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut going: Going) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn close_asks(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, wm: bloodos.wm.WM, pw: bloodos.progwin.Table, mut going: Going) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
     let now = bloodos.hw.Hw.ticks() * 1000 / bloodos.hw.HZ
     let keep: Vec<(u64, u64)> = Vec.new()
     let due: u64 = 0
@@ -1933,6 +1930,21 @@ priv fn close_asks(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut goin
         let gone = true
         for s in slots { if s.kind == .Program && s.pw_id == wid { gone = false } }
         if gone { continue }
+        // A window that wears the unsaved star, took its close and goes on taking
+        // events has a question of its own up: no second one over it, and this
+        // close is settled. The next press on the X starts anew. A program
+        // that ignores its close is asked about as ever.
+        let real = false
+        let star = false
+        for s in slots {
+            if s.kind == .Program && s.pw_id == wid {
+                if s.pw_src == 1 { real = true }
+                let title = win_title(wm, s.id)
+                star = title.len() > 0 && title.byte(title.len() - 1) == 42
+            }
+        }
+        let alive = star && if real { bloodos.winsys.took_close_wins(sys, wid, at) } else { bloodos.progwin.Table.took_close(pw, wid, at) }
+        if alive { continue }
         // one question at a time: the next one due waits for its turn
         if now - at >= 2000 && due == 0 && going.ask is .None { due = wid; continue }
         keep.push((wid, at))
@@ -1968,20 +1980,16 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
         if s.id != id { continue }
         if s.kind == .Editor {
             let (wc, wrote) = bloodos.editor_app.editor_click(mut s.editor, win, body_rect(win), x, y, mut sys.files)
-            if wrote && !touch_and_save(mut sys) { s.editor.msg = "save failed: could not write the disk" }
-            want_close = wc
+            if wrote && !touch_and_save(mut sys) { bloodos.editor_app.editor_unsaved(mut s.editor, "could not write the disk") }
+            // the close a question waited for, now that the save has answered
+            want_close = bloodos.editor_app.editor_wish(mut s.editor, mut sys.files) || wc
             refresh_title(mut wm, s.clone())
             break
         }
         if s.kind == .Terminal {
             // A press over the output starts a selection drag, which the loop
             // below follows with the pointer.
-            let b = body_rect(win)
-            if bloodos.term_app.term_in_output(b, y) {
-                let (l, c0) = bloodos.term_app.term_pos(s.term, b, x, y, tm)
-                s.term.sel = .Some(bloodos.term_app.TSel { a_line: l, a_col: c0, b_line: l, b_col: c0 })
-                holds = true
-            }
+            if bloodos.term_app.term_press(mut s.term, body_rect(win), x, y, tm) { holds = true }
             break
         }
         if s.kind == .Files {
@@ -2009,6 +2017,15 @@ priv fn click_app(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: b
                 sys.snd.vol = n.volume
                 bloodos.sound.set_volume(mut sys.snd)
                 if bloodos.settings.Settings.save(mut sys.files, n) { let _ = touch_and_save(mut sys) }
+            }
+            break
+        }
+        if s.kind == .Program && s.pw_name == "sysmon" {
+            // The monitor is a program window, so its slot is a .Program slot and
+            // the rows under the pointer come from the last sample the door has.
+            let idx = bloodos.sysmon.prog_row_at(body_rect(win), sys.mon_last, y)
+            if idx != bloodos.sysmon.MAX_ROW && idx < sys.mon_last.progs.len() {
+                bloodos.winsys.end_process(mut sys, sys.mon_last.progs[idx].pid)
             }
             break
         }

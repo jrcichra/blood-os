@@ -29,7 +29,7 @@ type_chars() {
             .) echo "sendkey dot" ;;
             :) echo "sendkey shift-semicolon" ;;
             =) echo "sendkey equal" ;;
-            *) echo "# skip $c" ;;
+            *) echo "SKIPPED: no key name for '$c' in the typed text" >&2; echo "# skip $c" ;;
         esac
         i=$((i + 1))
     done

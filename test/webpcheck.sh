@@ -8,7 +8,7 @@
 cd "$(dirname "$0")/.." || exit 1
 BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 [ -n "$BLOOD" ] && [ -x "$BLOOD" ] || { echo "webpcheck: no blood"; exit 1; }
-command -v magick >/dev/null || { echo "webpcheck: no ImageMagick, skipped"; exit 0; }
+command -v magick >/dev/null || { echo "SKIPPED: webpcheck: no ImageMagick in the box"; exit 77; }
 M=$(command -v magick)
 D=build/webpcheck
 rm -rf -- "${D:?}"

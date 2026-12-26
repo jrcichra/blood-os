@@ -10,10 +10,16 @@
 cd "$(dirname "$0")/.." || exit 1
 BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 [ -n "$BLOOD" ] && [ -x "$BLOOD" ] || { echo "brotlicheck: no blood"; exit 1; }
-command -v brotli >/dev/null || { echo "brotlicheck: no brotli command, skipped"; exit 0; }
 D=build/brotlicheck
 rm -rf -- "${D:?}"
 mkdir -p "$D"
+HAVE_BROTLI=0
+command -v brotli >/dev/null && HAVE_BROTLI=1
+PYBROTLI=0
+python3 -c "import brotli" 2>/dev/null && PYBROTLI=1
+if [ "$HAVE_BROTLI" -eq 0 ] && [ "$PYBROTLI" -eq 0 ]; then
+    echo "brotlicheck: no brotli command and no python3 brotli; the stored samples and the broken streams still stand"
+fi
 
 # A paragraph of English, an HTML page, and a UTF-8 line with umlauts and Chinese.
 read -r -d '' ENG <<'TXT'
@@ -44,6 +50,29 @@ awk 'BEGIN{
 }' > "$ENG1M"
 head -c 1048576 "$ENG1M" > "$ENG1M.t" && mv "$ENG1M.t" "$ENG1M"
 
+if [ "$HAVE_BROTLI" -eq 0 ]; then
+    # No brotli command: the stored samples in test/brsamples stand for the
+    # corpus (text, UTF-8, empty, binary, one over 64 KiB that uses the
+    # dictionary and distances, and a one-symbol stream), and the broken
+    # streams answer an error and never fault.
+    i=100
+    for s in text utf8 empty bin big one; do
+        base64 -d "test/brsamples/src-$s" > "$D/src-$i" || { echo "brotlicheck: sample $s missing"; exit 1; }
+        base64 -d "test/brsamples/br-$s.br" > "$D/br-$i.br" || { echo "brotlicheck: sample $s missing"; exit 1; }
+        i=$((i+1))
+    done
+    for b in cut window dist len; do
+        base64 -d "test/brsamples/bad/bad-$b.br" > "$D/bad-$b.br" || { echo "brotlicheck: broken stream $b missing"; exit 1; }
+    done
+    if [ "$PYBROTLI" -eq 1 ]; then
+        cp "$ENG1M" "$D/speed.src"
+        python3 -c "
+import brotli, sys
+data = open(sys.argv[1], 'rb').read()
+open(sys.argv[2], 'wb').write(brotli.compress(data, quality=9, lgwin=22))
+" "$D/speed.src" "$D/speed.br" || { echo "brotlicheck: python brotli failed on speed"; exit 1; }
+    fi
+else
 i=0
 while [ "$i" -lt 100 ]; do
     kind=$((i % 8))
@@ -68,6 +97,9 @@ done
 cp "$ENG1M" "$D/speed.src"
 brotli -c -q 9 -w 22 "$D/speed.src" > "$D/speed.br" || { echo "brotlicheck: brotli failed on speed"; exit 1; }
 
-echo "brotlicheck: made 100 streams, decoding with the kernel"
+fi
+
+echo "brotlicheck: made the streams, decoding with the kernel"
 BLOOD_CPU=generic timeout 300 "$BLOOD" test -k "brotlicheck corpus" --fail-fast || { echo "brotlicheck: decoders disagree"; exit 1; }
+BLOOD_CPU=generic timeout 300 "$BLOOD" test -k "broken streams" --fail-fast || { echo "brotlicheck: a broken stream did not answer an error"; exit 1; }
 echo "brotlicheck: ok"

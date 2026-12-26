@@ -51,6 +51,16 @@ pub struct Files {
     pub last_seen: bool = false,
     /// Set when a job changed the tree; the desktop saves it afterwards.
     pub touched: bool = false,
+    /// The name the toolbar job was made for: the list can change under the
+    /// window, and the job stands on the name, not on the row number.
+    pub target: str = "",
+    /// The name of the row the last press stood on, for the double click.
+    pub last_name: str = "",
+    /// The caret of the name box, and the selection around it: from == to is
+    /// no selection and the caret stands at it.
+    pub icare: u64 = 0,
+    pub isel_from: u64 = 0,
+    pub isel_to: u64 = 0,
 }
 
 
@@ -248,6 +258,93 @@ pub fn remove_tree(mut fs: bloodos.fs.Fs, path: str) fails { bloodos.fs.FsError 
     }
 }
 
+/// The byte offset of the start of the letter that stands at or before `i`.
+priv fn floor_letter(s: str, i: u64) -> u64 {
+    let k = i
+    while k > 0 && (s.byte(k) & 0xC0) == 0x80 {
+        k -= 1
+    }
+    k
+}
+
+/// The byte offset after the letter that starts at or before `i`, or the end.
+priv fn ceil_letter(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let k = if i < n { i } else { n }
+    while k < n && (s.byte(k) & 0xC0) == 0x80 {
+        k += 1
+    }
+    k
+}
+
+/// The byte offset of the first dot in a name, or its length.
+priv fn name_dot(name: str) -> u64 {
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == 46 { return i }
+        i += 1
+    }
+    n
+}
+
+/// The row the name stands on, the up row counted, or past the last one.
+priv fn row_of_name(fi: Files, name: str) -> u64 {
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    let i: u64 = 0
+    while i < fi.entries.len() {
+        match fi.entries.get_cloned(i) {
+            .Some(e) => { if e.name == name { return i + up } },
+            _ => {}
+        }
+        i += 1
+    }
+    up + fi.entries.len()
+}
+
+/// Takes the folder anew, the way the idle window does: the selection, the
+/// scroll and every box that waits stand on names, not on rows, so a file that
+/// appears or goes in between does not move the job onto another file. True
+/// when the list changed and the window must draw; false when nothing did.
+pub fn files_refresh(mut fi: Files, fs: bloodos.fs.Fs, fit: u64) -> bool {
+    let (entries, kinds, _msg) = read_dir(fs, fi.dir.clone())
+    let same = entries.len() == fi.entries.len()
+    let i: u64 = 0
+    while same && i < entries.len() {
+        let eq = match (entries.get_cloned(i), fi.entries.get_cloned(i)) {
+            (.Some(x), .Some(y)) => x.name == y.name && x.size == y.size,
+            _ => false
+        }
+        if !eq {
+            same = false
+        }
+        i += 1
+    }
+    if same { return false }
+    let was = selected_name(fi)
+    let target = fi.target.clone()
+    fi.entries = entries
+    fi.kinds = kinds
+    let up = if fi.dir != "/" { 1 } else { 0 }
+    if was.len() != 0 {
+        let at = row_of_name(fi, was.clone())
+        if at < up + fi.entries.len() { fi.sel = at } else { fi.sel = up }
+    }
+    // a New (mode 1) names what is not there yet, so no name can go under it
+    if fi.mode > 1 && row_of_name(fi, target.clone()) >= up + fi.entries.len() {
+        // The name the job was made for is gone: the box closes and says so.
+        fi.mode = 0
+        fi.input = ""
+        fi.isel_from = 0
+        fi.isel_to = 0
+        fi.icare = 0
+        fi.msg = "the name is gone: $target"
+    }
+    files_scroll(mut fi, fit)
+    return true
+}
+
 /// The selected row's name, or "" when the selection is ".." or nothing.
 pub fn selected_name(fi: Files) -> str {
     let up = if fi.dir != "/" { 1 } else { 0 }
@@ -278,7 +375,9 @@ pub fn run_job(mut fi: Files, mut fs: bloodos.fs.Fs) -> Option<FileOpen> {
     if mode == 2 {
         // Rename the selection.
         if fi.sel < up { fi.msg = "choose a row to rename"; return .None }
-        match fi.entries.get_cloned(fi.sel - up) {
+        let src_row = row_of_name(fi, fi.target.clone())
+        if src_row >= up + fi.entries.len() { fi.msg = "the name is gone: ${fi.target}"; return .None }
+        match fi.entries.get_cloned(src_row - up) {
             .None => {}
             .Some(e) => {
                 let old = join(fi.dir.clone(), e.name.clone())
@@ -294,7 +393,9 @@ pub fn run_job(mut fi: Files, mut fs: bloodos.fs.Fs) -> Option<FileOpen> {
     }
     // Copy or move: the typed name is a directory, a name here or a path.
     if fi.sel < up { fi.msg = "choose a row to ${if mode == 3 { "copy" } else { "move" }}"; return .None }
-    let entry = match fi.entries.get_cloned(fi.sel - up) { .Some(e) => e, .None => return .None }
+    let src_row = row_of_name(fi, fi.target.clone())
+    if src_row >= up + fi.entries.len() { fi.msg = "the name is gone: ${fi.target}"; return .None }
+    let entry = match fi.entries.get_cloned(src_row - up) { .Some(e) => e, .None => return .None }
     let src = join(fi.dir.clone(), entry.name.clone())
     let target = bloodos.fs.resolve(fi.dir.clone(), typed)
     if !fs.is_dir(target) { fi.msg = "$typed is not a directory"; return .None }
@@ -320,7 +421,9 @@ pub fn del_yes(mut fi: Files, mut fs: bloodos.fs.Fs) {
     fi.mode = 0
     let up = if fi.dir != "/" { 1 } else { 0 }
     if fi.sel < up { fi.msg = "nothing to delete"; return }
-    match fi.entries.get_cloned(fi.sel - up) {
+    let src_row = row_of_name(fi, fi.target.clone())
+    if src_row >= up + fi.entries.len() { fi.msg = "the name is gone: ${fi.target}"; return }
+    match fi.entries.get_cloned(src_row - up) {
         .None => {}
         .Some(e) => {
             let p = join(fi.dir.clone(), e.name.clone())
@@ -375,8 +478,58 @@ pub fn files_key(mut fi: Files, mut fs: bloodos.fs.Fs, k: bloodos.keyboard.Key) 
         }
     } else if fi.mode != 0 {
         match k {
-            .Char(c) => { if fi.input.len() < 60 { fi.input = "${fi.input}${bloodos.utf8.byte_str(c)}" }; .None }
-            .Backspace => { fi.input = bloodos.utf8.cut_last(fi.input); .None }
+            .Char(c) => {
+                // What is selected stands in for the typed name and the caret
+                // stands where the typing goes: the prefill edits, it appends.
+                // The caret and the selection are byte offsets at letter
+                // boundaries, so a wide letter never stands in half.
+                if fi.input.len() < 60 {
+                    let one = bloodos.utf8.byte_str(c)
+                    if fi.isel_from != fi.isel_to {
+                        let from = fi.isel_from
+                        fi.input = "${fi.input[0..from]}${one}${fi.input[fi.isel_to..]}"
+                        fi.isel_from = from
+                        fi.isel_to = from
+                        fi.icare = from + one.len()
+                    } else {
+                        let at = fi.icare
+                        fi.input = "${fi.input[0..at]}${one}${fi.input[at..]}"
+                        fi.icare = at + one.len()
+                    }
+                }
+                .None
+            }
+            .Backspace => {
+                if fi.isel_from != fi.isel_to {
+                    fi.input = "${fi.input[0..fi.isel_from]}${fi.input[fi.isel_to..]}"
+                    fi.isel_to = fi.isel_from
+                    fi.icare = fi.isel_from
+                } else if fi.icare > 0 {
+                    let at = floor_letter(fi.input, fi.icare - 1)
+                    fi.input = "${fi.input[0..at]}${fi.input[fi.icare..]}"
+                    fi.icare = at
+                }
+                .None
+            }
+            .Left => {
+                if fi.isel_from != fi.isel_to {
+                    fi.icare = fi.isel_from
+                    fi.isel_to = fi.isel_from
+                } else if fi.icare > 0 {
+                    fi.icare = floor_letter(fi.input, fi.icare - 1)
+                }
+                .None
+            }
+            .Right => {
+                let n = fi.input.len()
+                if fi.isel_from != fi.isel_to {
+                    fi.icare = fi.isel_to
+                    fi.isel_to = fi.isel_from
+                } else if fi.icare < n {
+                    fi.icare = ceil_letter(fi.input, fi.icare + 1)
+                }
+                .None
+            }
             .Escape => { fi.mode = 0; fi.input = ""; .None }
             .Enter => run_job(mut fi, mut fs),
             _ => .None
@@ -410,7 +563,12 @@ pub fn files_click(mut fi: Files, mut fs: bloodos.fs.Fs, b: bloodos.gfx.Rect, x:
         let t = files_toolbar(b)
         let cell = bloodos.gfx.Rect { x: t.x + 4 + i.to_i64() * ((t.w - 16) / 5), y: t.y + 2, w: (t.w - 16) / 5, h: t.h - 4 }
         if cell.contains(x, y) {
-            fi.input = if i == 1 { selected_name(fi) } else { "" }
+            fi.target = selected_name(fi)
+            let pre = selected_name(fi)
+            fi.input = if i == 1 { pre.clone() } else { "" }
+            fi.isel_from = 0
+            fi.isel_to = if i == 1 { name_dot(pre) } else { 0 }
+            fi.icare = fi.isel_to
             if i == 4 {
                 // Delete asks first, and says how many files a folder holds.
                 let up = if fi.dir != "/" { 1 } else { 0 }
@@ -450,17 +608,29 @@ pub fn files_click(mut fi: Files, mut fs: bloodos.fs.Fs, b: bloodos.gfx.Rect, x:
     let up = if fi.dir != "/" { 1 } else { 0 }
     let n = up + fi.entries.len().to_i64()
     if row >= n { return .None }
-    // The double click: the same row again, soon after the last press.
+    // The double click: the same row again, soon after the last press. The
+    // list can change between the two presses, so the second press stands on
+    // the name the first press stood on, not on the row number it now wears.
     if fi.last_seen && row == fi.last_row.to_i64() && now < fi.last_tick + bloodos.hw.DOUBLE_CLICK {
         fi.last_seen = false
         fi.last_row = 0
+        let want = fi.last_name.clone()
+        fi.last_name = ""
+        let at = row_of_name(fi, want.clone())
+        if want.len() != 0 && at < up.to_u64() + fi.entries.len() {
+            fi.last_name = want
+            return open_row_at(fi, fs, at)
+        }
         return open_row_at(fi, fs, row.to_u64())
     }
     fi.last_row = row.to_u64()
     fi.last_tick = now
     fi.last_seen = true
     fi.sel = row.to_u64()
+    // the up row has no name, and no place among the entries
+    fi.last_name = ""
     if row < up { return .Some(.Up) }
+    if fi.entries.get_cloned(row.to_u64() - up.to_u64()) is .Some(e) { fi.last_name = e.name.clone() }
     .None
 }
 
@@ -543,8 +713,18 @@ pub fn draw_files(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, body: bl
         let ir = files_input(body, fi)
         c.round(ir, 3, BAR)
         c.frame(ir, ACCENT)
-        let shown = if fi.input.len() == 0 { file_prompt(fi.mode) } else { "${file_prompt(fi.mode)}${fi.input}" }
-        let _ = ui_text(mut c, mut tf, ir.x + 6, ui_base(ir.y, ir.h), shown, TEXT)
+        let pre = file_prompt(fi.mode)
+        let pw = bloodos.type.width(tf, pre, UI).to_i64()
+        if fi.isel_from != fi.isel_to && fi.isel_to > fi.isel_from {
+            let sx = ir.x + 6 + pw + bloodos.type.width(tf, fi.input[0..fi.isel_from].clone(), UI).to_i64()
+            let sw = bloodos.type.width(tf, fi.input[fi.isel_from..fi.isel_to].clone(), UI).to_i64()
+            c.round(bloodos.gfx.Rect { x: sx, y: ir.y + 3, w: sw, h: ir.h - 6 }, 2, ACCENT_DARK)
+        } else {
+            let cx = ir.x + 6 + pw + bloodos.type.width(tf, fi.input[0..fi.icare].clone(), UI).to_i64()
+            c.round(bloodos.gfx.Rect { x: cx, y: ir.y + 3, w: 1, h: ir.h - 6 }, 0, TEXT)
+        }
+        let _ = ui_text(mut c, mut tf, ir.x + 6, ui_base(ir.y, ir.h), pre, TEXT)
+        let _ = ui_text(mut c, mut tf, ir.x + 6 + pw, ui_base(ir.y, ir.h), fi.input.clone(), TEXT)
     }
     // The rows: name, size and kind in their columns.
     let row: i64 = 18

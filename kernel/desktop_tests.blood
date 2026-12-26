@@ -133,7 +133,9 @@ test "rename copies and removes" {
     assert fi.input == "a.txt"
     for c in "2".chars() { bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(c.to_u8())) }
     assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
-    assert !f.is_dir("/a.txt") && (try { f.read("/a.txt2")?; true } catch { _ => false })
+    // The prefill stands selected up to the dot, so typing replaces it:
+    // "2" in place of "a" makes "2.txt", the extension kept.
+    assert !f.is_dir("/a.txt") && (try { f.read("/2.txt")?; true } catch { _ => false })
     assert fi.msg.starts_with("renamed")
 }
 
@@ -401,9 +403,11 @@ test "backspace drops a whole wide letter, not half of it" {
     let fi = fi_at(f, "/")
     fi.mode = 2
     fi.input = "xä"
+    fi.icare = fi.input.len()   // the caret stands at the end, as a person's does
     assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
     assert fi.input == "x"
     fi.input = "a€𝈀"
+    fi.icare = fi.input.len()   // the caret stands at the end, as a person's does
     assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Backspace).is_none()
     assert fi.input == "a€"
 }
@@ -506,9 +510,9 @@ test "fuzz: terminal selection and editor geometry at every size" {
             let (l, c) = bloodos.term_app.term_pos(t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
             t2.sel = .Some(bloodos.term_app.TSel { a_line: l, a_col: c, b_line: l, b_col: c })
             for _ in 0..(rnd(mut r) % 5) {
-                desktop_term_move(mut t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
+                bloodos.term_app.term_move(mut t2, b, (rnd(mut r) % 10000).to_i64() - 5000, (rnd(mut r) % 10000).to_i64() - 5000, tf)
             }
-            desktop_term_up(mut t2)
+            bloodos.term_app.term_up(mut t2)
             // Shift keys, select all, cut and copy.
             for _ in 0..(rnd(mut r) % 6) {
                 let v = rnd(mut r) % 6

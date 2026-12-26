@@ -295,6 +295,20 @@ def red_band(scr):
             return (y, runs[0][0], runs[0][1])
     return None
 
+def discard(m, name):
+    """Answers Discard to the question an Editor or Paint window has up about
+    its own unsaved work. Paint's takes the keys, from Cancel one to the left;
+    the Editor's takes the mouse: Discard stands 120 right of its Save, the one
+    red button 112 wide."""
+    m.key("left", 0.1); m.key("ret", 0.4)
+    rm = _red_mask(ppm(m.shot(name))[2])
+    for y in range(90, 700):
+        for x0, x1 in _runs(rm[y], 100):
+            if x1 - x0 <= 125 and rm[y + 1:y + 5, x0 + 4:x1 - 4].all():
+                m.click((x0 + x1) // 2 + 120, y + 12, 0.2)
+                return True
+    return False
+
 def close_xy(scr):
     """Where the close button stands: the focused window's red title bar, read
     off the screen, so the button is found wherever the desk put the window."""

@@ -3,7 +3,7 @@
 # from the network, and looks for the colours of both on the screen: the sheet
 # makes the page green, the picture is a blue block. Usage: sh test/sheet.sh
 cd "$(dirname "$0")/.." || exit 1
-command -v magick >/dev/null || { echo "sheet: no ImageMagick, skipped"; exit 0; }
+command -v magick >/dev/null || { echo "SKIPPED: sheet: no ImageMagick in the box"; exit 77; }
 srv=$(mktemp -d) || exit 1
 magick -size 60x60 xc:'#0000ff' "$srv/blue.png" || exit 1
 echo 'body{background:#00ff00}' > "$srv/page.css"

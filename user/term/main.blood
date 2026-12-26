@@ -745,6 +745,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
     let last: u64 = 0
     // Drawn when something changed, and twice a second for the cursor.
     let dirty = true
+    let held = false
     while true {
         if j.on {
             dirty = true
@@ -767,6 +768,20 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
                 if ev.kind == bloodos.user.CLOSE { let _ = U.sys_exit(0); return 0 }
                 if ev.kind == bloodos.user.KEY || ev.kind == 5 { dirty = true }
                 if ev.kind == bloodos.user.KEY || ev.kind == 5 { key(mut h, mut fs, mut t, mut j, ev) }
+                // The pointer redraws only when it moved the selection: a mouse
+                // crossing the window must not redraw it every move. The move
+                // only stretches the drag while the button stands down.
+                if ev.kind == bloodos.user.PRESS {
+                    held = true
+                    if bloodos.term_app.term_press(mut t, b, ev.a, ev.b, tm) { dirty = true }
+                }
+                if ev.kind == bloodos.user.MOVE {
+                    if held && bloodos.term_app.term_move(mut t, b, ev.a, ev.b, tm) { dirty = true }
+                }
+                if ev.kind == bloodos.user.RELEASE {
+                    held = false
+                    if bloodos.term_app.term_up(mut t) { dirty = true }
+                }
             }
         }
         // A sliced BASIC run takes one slice per pass, so an endless program

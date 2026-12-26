@@ -141,7 +141,10 @@ pub fn term_cmd(mut fs: bloodos.fs.Fs, mut t: Term, line: str, cols: i64, date: 
         "uptime" => push_text(mut t, up, cols),
         "mem" => push_text(mut t, mem_line, cols),
         "cpu" => push_text(mut t, cpu, cols),
-        "clear" => t.lines.clear(),
+        "clear" => {
+            t.lines.clear()
+            t.sel = .None
+        },
         _ => push_text(mut t, "unknown command: $cmd", cols),
     }
 }
@@ -231,12 +234,19 @@ pub fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.typ
     let row: i64 = 16
     let iy = body.y + body.h - row - 2
     let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
-    let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
-    let rel = y - body.y - 4 - start * row
-    let li = if rel < 0 { 0 } else if rel.to_u64() >= t.lines.len() { t.lines.len() - 1 } else { (rel / row).to_u64() }
+    let top = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    let sc = if t.scroll > top { top } else { if t.scroll < 0 { 0 } else { t.scroll } }
+    let start = top - sc
+    let stop = t.lines.len().to_i64() - sc
+    // draw_term puts line i at body.y + 4 + (i - start) * row, so the line
+    // under y is start + (y - body.y - 4) / row, clamped to the rows shown.
+    let off = y - body.y - 4
+    let li0 = if off < 0 { start } else { start + off / row }
+    // A window too low for a single row shows none: the first line stands for it.
+    let li = if stop < 1 { 0 } else if li0 >= stop { stop - 1 } else { li0 }
     // The column under the pointer: the characters before it, however wide.
     let dx = x - body.x - 8
-    let line = t.lines[li]
+    let line = t.lines[li.to_u64()]
     let col = 0u64
     if dx > 0 {
         let acc = 0i64
@@ -250,7 +260,7 @@ pub fn term_pos(t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.typ
         }
         col = i
     }
-    (li, col)
+    (li.to_u64(), col)
 }
 
 
@@ -261,6 +271,34 @@ pub fn term_in_output(body: bloodos.gfx.Rect, y: i64) -> bool {
     y >= body.y && y < iy
 }
 
+/// A press over the output starts a selection drag at that spot; true when the
+/// press stood over the output and began one.
+pub fn term_press(mut t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> bool {
+    if !term_in_output(body, y) { return false }
+    let (l, c) = term_pos(t.clone(), body, x, y, tm)
+    t.sel = .Some(TSel { a_line: l, a_col: c, b_line: l, b_col: c })
+    true
+}
+
+/// The pointer moved while a selection drag is under way: the selection's far
+/// end follows it. True when the selection changed.
+pub fn term_move(mut t: Term, body: bloodos.gfx.Rect, x: i64, y: i64, tm: bloodos.type.Face) -> bool {
+    if t.sel is .None { return false }
+    let (l, c) = term_pos(t.clone(), body, x, y, tm)
+    let s = t.sel.clone().unwrap_or(TSel {})
+    if s.b_line == l && s.b_col == c { return false }
+    t.sel = .Some(TSel { a_line: s.a_line, a_col: s.a_col, b_line: l, b_col: c })
+    true
+}
+
+/// The pointer came up: a click that never moved clears the selection; a drag
+/// keeps it for the clipboard.
+pub fn term_up(mut t: Term) -> bool {
+    if t.sel is .Some(s) {
+        if s.a_line == s.b_line && s.a_col == s.b_col { t.sel = .None; return true }
+    }
+    false
+}
 
 /// Takes the terminal's selection out of the output: the text between the two
 /// positions goes, and the lines around it join.
@@ -300,7 +338,13 @@ pub fn push_text(mut t: Term, text: str, cols: i64) {
             at = stop
         }
     }
-    if t.lines.len() > 400 { t.lines = t.lines.slice(t.lines.len() - 400, t.lines.len()) }
+    if t.lines.len() > 400 {
+        let gone = t.lines.len().to_i64() - 400
+        t.lines = t.lines.slice(t.lines.len() - 400, t.lines.len())
+        // Lines that fell off take their rows with them: a selection standing
+        // over them must not point at the lines that replaced them.
+        if gone > 0 { t.sel = .None }
+    }
 }
 
 

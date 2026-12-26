@@ -79,3 +79,69 @@ test "the scroll stands back through the held lines and a new line stands it at 
     bloodos.term_app.push_text(mut t, "four", 80)
     assert t.scroll == 0
 }
+
+test "term_pos names the line draw_term puts under the pointer" {
+    provide { std.sys.Host } {
+    let tf = match bloodos.type.Face.load(try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }.view_of()) { .Ok(f) => f, .Err(_) => { assert false; return } }
+    let sizes: [[i64; 2]; 3] = [[620, 380], [420, 260], [300, 200]]
+    let counts: [u64; 5] = [0, 1, 21, 60, 400]
+    let scrolls: [i64; 3] = [0, 5, 999999]
+    let row: i64 = 16
+    for s in sizes {
+        let b = bloodos.gfx.Rect { x: 1, y: 25, w: s[0] - 2, h: s[1] - 26 }
+        let iy = b.y + b.h - row - 2
+        let avail = if iy - b.y - 4 > row { (iy - b.y - 4) / row } else { 0 }
+        for n in counts {
+            let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+            let k: u64 = 0
+            while k < n { t.lines.push("l${k}"); k += 1 }
+            let top = if n.to_i64() > avail { n.to_i64() - avail } else { 0 }
+            for scv in scrolls {
+                let sc = if scv > top { top } else { scv }
+                let start = top - sc
+                let stop = n.to_i64() - sc
+                t.scroll = sc
+                let i = start
+                while i < stop {
+                    let y = b.y + 4 + (i - start) * row + row / 2
+                    let (l, _) = term_pos(t.clone(), b, b.x + 16, y, tf)
+                    if l.to_i64() != i { assert false; return }
+                    i += 1
+                }
+            }
+        }
+    }
+    }
+}
+
+test "lines that fall off the cap take the standing selection with them" {
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    let k: u64 = 0
+    while k < 398 { bloodos.term_app.push_text(mut t, "l${k}", 80); k += 1 }
+    assert t.lines.len() == 398
+    bloodos.term_app.term_select_all(mut t)
+    assert term_has_sel(t)
+    bloodos.term_app.push_text(mut t, "last", 80)
+    bloodos.term_app.push_text(mut t, "over", 80)
+    assert t.lines.len() == 400
+    assert term_has_sel(t)
+    bloodos.term_app.push_text(mut t, "more", 80)
+    assert t.lines.len() == 400
+    assert !term_has_sel(t)
+}
+
+test "a window too low for one row still names a line, scrolled back or not" {
+    let tf = bloodos.type.Face {}
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    for w in ["a", "b", "c"] { t.lines.push(w.clone()) }
+    for h in 0i64..60 {
+        let b = bloodos.gfx.Rect { x: 0, y: 0, w: 100, h: h }
+        for sc in 0i64..5 {
+            t.scroll = sc
+            for y in -20i64..80 {
+                let (l, _) = term_pos(t.clone(), b, 0, y, tf)
+                assert l < 3
+            }
+        }
+    }
+}

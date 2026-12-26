@@ -40,6 +40,22 @@ pub struct Editor {
     /// The press the drag selection stands on: (line, column), none when no
     /// button is held over the text.
     pub drag: Option<(u64, u64)> = .None,
+    /// What the ask about a save stands for: 0 none, 1 another program changed
+    /// the file, 2 a save as names a file that stands already.
+    pub over: u64 = 0,
+    /// What follows the ask-before-closing: 0 nothing, 1 the open that is
+    /// waiting, 2 the close that is waiting. A wish either carried out or
+    /// dropped: never left standing for the next question to trip over.
+    pub after_confirm: u64 = 0,
+    /// The witness as it stood BEFORE the last save, so a save whose flush
+    /// failed puts it back and the next save does not ask for nothing.
+    pub last_witness: str = "",
+    /// True when the save the standing wish waits for is done or deliberately
+    /// dropped (Discard): the host carries the wish out after the flush.
+    pub saved_ok: bool = false,
+    /// True when the machine holds the window's path: a file that stands but
+    /// could not be read into this window (too big, not text, a folder).
+    pub machine_holds: bool = false,
 }
 
 // ---- the desktop's colours and small UI helpers, the editor's own copies ----
@@ -240,15 +256,32 @@ pub fn editor_open(mut ed: Editor, mut fs: bloodos.fs.Fs) {
     let name = ed.input.trim().clone()
     ed.pending = 0
     ed.input = ""
-    if name.len() == 0 { ed.msg = "nothing typed"; return }
-    let path = editor_path(name, fs)
+    if name.len() == 0 { ed.msg = "nothing typed"; ed.after_confirm = 0; return }
+    // changed text in the window is asked about before it is replaced, as the
+    // close asks: the name stands in the bar for the answer to use
+    if ed.buf.modified && ed.after_confirm != 1 {
+        ed.input = name.clone()
+        ed.after_confirm = 1
+        ed.confirm = true
+        ed.msg = "unsaved text: the file replaces it"
+        return
+    }
+    ed.input = ""
+    editor_open_now(mut ed, mut fs, editor_path(name.clone(), fs))
+}
+
+/// The open itself: the file replaces the buffer and the witness stands with
+/// it, so a save afterwards compares with what was opened.
+priv fn editor_open_now(mut ed: Editor, mut fs: bloodos.fs.Fs, path: str) {
     let r: Result<str, str> = try { .Ok(fs.read(path)?) } catch { e => .Err(bloodos.shell.explain(e)) }
+    ed.after_confirm = 0
     match r {
         .Err(e) => ed.msg = "cannot open: $e",
         .Ok(text) => {
             if bloodos.edit.too_big(text) { ed.msg = "too big: ${bloodos.edit.MAX_TEXT} bytes at most"; return }
             ed.path = path.clone()
             ed.buf = bloodos.edit.Buffer.from_text(text)
+            ed.witness = text.clone()
             ed.loaded = true
             ed.msg = "opened $path"
         }
@@ -271,15 +304,28 @@ pub fn save_editor(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
         let cur: Result<str, bloodos.fs.FsError> = try { .Ok(fs.read(path)?) } catch { e => .Err(e) }
         if cur is .Ok(c) && c != ed.witness {
             ed.other = true
+            ed.over = 1
             ed.msg = "changed by another program: Save anyway or Cancel"
+            return false
+        }
+        if cur is .Err(_) && ed.machine_holds {
+            // the file stands on the machine and was never opened into this
+            // window: it is asked about as a save as asks, never written over
+            ed.input = ""
+            ed.other = true
+            ed.over = 2
+            ed.msg = "${path} stands: Save over it or Cancel"
             return false
         }
     }
     try {
         fs.write(path, text)?
         ed.buf.modified = false
+        ed.last_witness = ed.witness.clone()
         ed.witness = text.clone()
+        ed.saved_ok = true
         ed.other = false
+        ed.over = 0
         ed.msg = "saved $path"
     } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
     true
@@ -290,15 +336,31 @@ pub fn save_editor(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
 pub fn editor_save_as(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
     let name = ed.input.trim().clone()
     ed.pending = 0
-    ed.input = ""
     if name.len() == 0 { ed.msg = "nothing typed"; return false }
     let path = editor_path(name, fs)
+    if path == ed.path.clone() { ed.input = ""; return save_editor(mut ed, mut fs) }
+    // a name that stands already is asked about, as a changed file is: the
+    // text goes over it only when the answer says so
+    // load_dir has just filled the stubs, so a file the machine holds but the
+    // cache cannot read (too big, not text) stands here too
+    let standing = fs.exists(path)
+    if standing && !ed.forced {
+        ed.input = name.clone()
+        ed.other = true
+        ed.over = 2
+        ed.msg = "${path} stands: Save over it or Cancel"
+        return false
+    }
+    ed.input = ""
     let text = ed.buf.to_text()
     try {
         fs.write(path, text)?
         ed.path = path.clone()
         ed.buf.modified = false
+        ed.last_witness = ed.witness.clone()
         ed.witness = text.clone()
+        ed.saved_ok = true
+        ed.over = 0
         ed.msg = "saved $path"
     } catch { e => { ed.msg = "save failed: ${bloodos.shell.explain(e)}"; return false } }
     true
@@ -323,10 +385,10 @@ pub fn editor_key(mut ed: Editor, k: bloodos.keyboard.Key, shift: bool, mut clip
     let wrote = wrote
     if ed.other {
         // the ask about another program's change: Escape cancels it
-        if k == .Escape { ed.other = false; ed.msg = "not saved: another program changed the file" }
+        if k == .Escape { ed.other = false; ed.over = 0; ed.after_confirm = 0; ed.input = ""; ed.msg = "not saved: another program changed the file" }
     } else if ed.confirm {
         // The ask-before-closing dialog: Escape cancels it.
-        if k == .Escape { ed.confirm = false }
+        if k == .Escape { ed.confirm = false; ed.after_confirm = 0; ed.input = "" }
     } else if ed.ask_replace {
         // The ask-before-replacing dialog: Enter goes ahead, Escape cancels.
         match k {
@@ -405,10 +467,53 @@ pub fn editor_key(mut ed: Editor, k: bloodos.keyboard.Key, shift: bool, mut clip
 
 // ---- the clicks ----
 
+/// Carries out the wish a standing question waits for, once the host has
+/// flushed and the flush answered. True when the wish was the close. A wish
+/// whose save did not stand (refused, failed) stands on until the answer says.
+pub fn editor_wish(mut ed: Editor, mut fs: bloodos.fs.Fs) -> bool {
+    if ed.after_confirm == 0 {
+        ed.saved_ok = false
+        return false
+    }
+    if !ed.saved_ok {
+        return false
+    }
+    let act = ed.after_confirm
+    ed.after_confirm = 0
+    ed.saved_ok = false
+    if act == 1 {
+        // the open proceeds on its own question's word: after_confirm 1 is
+        // that word, and it is dropped once the file stands in the window
+        ed.after_confirm = 1
+        editor_open(mut ed, mut fs)
+        ed.after_confirm = 0
+        return false
+    }
+    return true
+}
+
+/// A save whose flush did not answer: the text is back to unsaved, the witness
+/// back to what it was before the save, the reason in the status line, and the
+/// window stands. The next save compares with the true machine again.
+pub fn editor_unsaved(mut ed: Editor, err: str) {
+    ed.buf.modified = true
+    ed.loaded = true
+    ed.after_confirm = 0
+    ed.saved_ok = false
+    ed.other = false
+    ed.over = 0
+    ed.input = ""
+    ed.witness = ed.last_witness.clone()
+    ed.msg = "not saved: $err"
+}
+
 /// What a click inside an editor window means for the Editor. True when the
 /// tree was written (the desktop saves it), false when the window asks to
 /// close; the desktop refreshes the title after.
 pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect, x: i64, y: i64, mut fs: bloodos.fs.Fs) -> (bool, bool) {
+    // only what this press saves or discards may carry a wish out: the mark of
+    // an earlier save says nothing about the text typed since
+    ed.saved_ok = false
     let want_close = false
     let want_close = want_close
     let wrote = false
@@ -417,25 +522,44 @@ pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect,
         let (_, sb, cb) = other_dialog(win)
         if sb.contains(x, y) {
             ed.other = false
+            let over = ed.over
+            ed.over = 0
             ed.forced = true
-            wrote = save_editor(mut ed, mut fs)
+            wrote = if over == 2 && ed.input.len() > 0 { editor_save_as(mut ed, mut fs) } else { save_editor(mut ed, mut fs) }
             ed.forced = false
+            // the wish stands until the host says the flush stood; a save that
+            // failed or was refused drops it
+            if !wrote {
+                ed.after_confirm = 0
+            }
         } else if cb.contains(x, y) {
             ed.other = false
-            ed.msg = "not saved: another program changed the file"
+            ed.over = 0
+            ed.input = ""
+            ed.after_confirm = 0
+            ed.msg = if ed.msg.contains("stands") { "not saved: the file stands" } else { "not saved: another program changed the file" }
         }
         return (want_close, wrote)
     }
     if ed.confirm {
         let (sv, dd, cc) = dialog_buttons(win)
         if sv.contains(x, y) {
+            // the save goes first: when it stands or fails the window stands
+            // with the reason instead of closing over the text
             wrote = save_editor(mut ed, mut fs)
             ed.confirm = false
-            want_close = true
+            if !wrote && !ed.other {
+                // the save failed and no question stands: the wish is dropped
+                ed.after_confirm = 0
+            }
         } else if dd.contains(x, y) {
-            want_close = true
+            // Discard drops the save on purpose: the wish may go out, and the
+            // host carries it out once the flush has answered
+            ed.confirm = false
+            ed.saved_ok = true
         } else if cc.contains(x, y) {
             ed.confirm = false
+            ed.after_confirm = 0
         }
         return (want_close, wrote)
     }
@@ -464,7 +588,7 @@ pub fn editor_click(mut ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect,
     } else if editor_button(b, 4).contains(x, y) {
         let _ = ed.buf.redo()
     } else if editor_button(b, 5).contains(x, y) {
-        if ed.buf.modified { ed.confirm = true } else { want_close = true }
+        if ed.buf.modified { ed.confirm = true; ed.after_confirm = 2 } else { ed.after_confirm = 2; ed.saved_ok = true }
     } else if ed.find.mode == 1 {
         // The find bar: Next and Close.
         if editor_bar_button(b, 0, 2).contains(x, y) {
@@ -539,6 +663,21 @@ pub fn editor_pos(ed: Editor, tm: bloodos.type.Face, b: bloodos.gfx.Rect, x: i64
         pos += if nb == 0 { 1 } else { nb }
     }
     .Some((li, pos))
+}
+
+/// True when a press at (x, y) can save: a button that saves, or an answer to
+/// a question whose Save writes. The program fetches the machine's file before
+/// such a press alone; a press that only stands the caret fetches nothing.
+pub fn editor_saves_at(ed: Editor, win: bloodos.wm.Window, b: bloodos.gfx.Rect, x: i64, y: i64) -> bool {
+    if ed.other {
+        let (_, sb, cb) = other_dialog(win)
+        return sb.contains(x, y) || cb.contains(x, y)
+    }
+    if ed.confirm {
+        let (sv, _, _) = dialog_buttons(win)
+        return sv.contains(x, y)
+    }
+    editor_button(b, 0).contains(x, y) || editor_button(b, 5).contains(x, y)
 }
 
 /// What a pointer over the text means: a press stands the caret there and

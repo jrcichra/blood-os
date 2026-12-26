@@ -332,6 +332,9 @@ def main():
           get(w, h, px, bx + 30, by + 12) == ACCENT,
           "the Save button, not the window's ground")
     b.mcmd("sendkey alt-f4", 0.7)
+    # the text is not saved, so the Editor asks: Discard lets the window go
+    b.click(wx + 338, wy + 279)
+    time.sleep(0.7)
 
     # Pictures: the title names the picture shown.
     b.nav(7)

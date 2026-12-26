@@ -356,3 +356,33 @@ test "brotli fuzz: random bytes do not trap" {
         }
     }
 }
+
+test "brotli: the broken streams answer an error and never trap" {
+    provide { std.sys.Host } {
+        let (dict, trans) = load_dict()
+        let d = dict.view_of()
+        let t = trans.view_of()
+        let dir = "build/brotlicheck"
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+        let report = std.bytes.Bytes.new()
+        let bad: u64 = 0
+        let seen: u64 = 0
+        for e in entries {
+            let name = e.name.clone()
+            if !name.starts_with("bad-") { continue }
+            if !name.ends_with(".br") { continue }
+            let br = try { std.sys.Fs.read("$dir/$name")? } catch { _ => Vec.new() }
+            seen += 1
+            match bloodos.brotli.decode_stats(br.view_of(), 4194304, d, t) {
+                .Ok(_) => {
+                    bad += 1
+                    report.push_str("$name: decoded when it must not\n")
+                },
+                .Err(m) => { report.push_str("$name: answered ${m}\n") },
+            }
+        }
+        report.push_str("brotli broken seen=$seen bad=$bad\n")
+        let _ = try { std.sys.Fs.write("build/brotlicheck_results.txt", std.bytes.Bytes.into_vec(report))? } catch { _ => () }
+        assert bad == 0
+    }
+}

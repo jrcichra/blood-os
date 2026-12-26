@@ -150,3 +150,177 @@ test "the bad-name message promises only what good_name refuses" {
     let _ = run_job(mut fi, mut cache())
     assert fi.msg != bloodos.files_app.BAD_NAME
 }
+
+/// A folder of two letters, the way the walk saw it: b.txt and c.txt.
+priv fn two_letters() -> bloodos.fs.Fs {
+    let f = bloodos.fs.Fs.new()
+    f.stub("/", true, 0)
+    f.put_text("/b.txt", "bee\n")
+    f.put_text("/c.txt", "cee\n")
+    f
+}
+
+/// The body of a Files window, as the desktop lays it out.
+priv fn fb54() -> bloodos.gfx.Rect {
+    bloodos.gfx.Rect { x: 1, y: 25, w: 438, h: 396 }
+}
+
+priv fn fi54(f: bloodos.fs.Fs) -> bloodos.files_app.Files {
+    let (entries, kinds, _) = bloodos.files_app.read_dir(f, "/")
+    let fi = bloodos.files_app.Files { dir: "/" }
+    fi.entries = entries
+    fi.kinds = kinds
+    fi
+}
+
+priv fn cell54(b: bloodos.gfx.Rect, i: i64) -> bloodos.gfx.Rect {
+    let t = bloodos.files_app.files_toolbar(b)
+    bloodos.gfx.Rect { x: t.x + 4 + i * ((t.w - 16) / 5), y: t.y + 2, w: (t.w - 16) / 5, h: t.h - 4 }
+}
+
+test "the delete question stands on the name it was made for" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    assert bloodos.files_app.selected_name(fi) == "b.txt"
+    let del = cell54(b, 4)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, del.x + 4, del.y + 4, 0).is_none()
+    assert fi.mode == 5
+    // A file appears before it, and the list is taken anew: the question must
+    // still stand on b.txt, not on the row number b.txt used to wear.
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.mode == 5
+    assert bloodos.files_app.selected_name(fi) == "b.txt"
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Char(121)).is_none()
+    assert !f.exists("/b.txt")
+    assert f.exists("/a.txt") && f.exists("/c.txt")
+}
+
+test "the rename box stands on the name it was made for" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    let ren = cell54(b, 1)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, ren.x + 4, ren.y + 4, 0).is_none()
+    assert fi.mode == 2
+    assert fi.input == "b.txt"
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.mode == 2
+    fi.input = "z.txt"
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    assert !f.exists("/b.txt") && f.exists("/z.txt")
+    assert f.exists("/a.txt")
+}
+
+test "the move box stands on the name it was made for" {
+    let f = two_letters()
+    f.stub("/sub", true, 0)
+    let b = fb54()
+    let fi = fi54(f)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    let mov = cell54(b, 3)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, mov.x + 4, mov.y + 4, 0).is_none()
+    assert fi.mode == 4
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.mode == 4
+    fi.input = "/sub"
+    assert bloodos.files_app.files_key(mut fi, mut f, bloodos.keyboard.Key.Enter).is_none()
+    assert !f.exists("/b.txt") && f.exists("/sub/b.txt")
+    assert f.exists("/a.txt") && f.exists("/c.txt")
+}
+
+test "the double click opens the name the first press stood on" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    let op = bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 1)
+    match op {
+        .Some(bloodos.files_app.FileOpen.App(name, path)) => assert name == "Editor" && path == "/b.txt",
+        _ => assert false
+    }
+}
+
+test "a box whose name went away closes and says so" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0).is_none()
+    let del = cell54(b, 4)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, del.x + 4, del.y + 4, 0).is_none()
+    assert fi.mode == 5
+    let gone: bool = try { f.remove("/b.txt")?; true } catch { _ => false }
+    assert gone
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.mode == 0
+    assert fi.msg.starts_with("the name is gone")
+    assert f.exists("/c.txt")
+}
+
+test "the idle refresh leaves the message alone and does not draw when nothing changed" {
+    let f = two_letters()
+    let fi = fi54(f)
+    fi.msg = "a message of its own"
+    assert !bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.msg == "a message of its own"
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.msg == "a message of its own"
+    assert !bloodos.files_app.files_refresh(mut fi, f, 20)
+}
+
+test "a press on the up row of a folder is taken" {
+    let f = two_letters()
+    let _ = try { f.mkdir("/d")? } catch { _ => () }
+    f.put_text("/d/x.txt", "x\n")
+    let b = fb54()
+    let fi = fi54(f)
+    bloodos.files_app.cd(mut fi, mut f, "/d")
+    let ry = bloodos.files_app.files_row_y(b, fi)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, 100, ry + 9, 0) is .Some(_)
+    // and a file that appears then keeps the list and the window
+    f.put_text("/d/a.txt", "a\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.entries.len() == 2
+}
+
+test "a new name being typed outlives a file that appears" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let neu = cell54(b, 0)
+    assert bloodos.files_app.files_click(mut fi, mut f, b, neu.x + 4, neu.y + 4, 0).is_none()
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Char('q'))
+    let sel = fi.target.clone()
+    if sel.len() > 0 { let _ = try { f.remove("/$sel")? } catch { _ => () } }
+    f.put_text("/a.txt", "ay\n")
+    assert bloodos.files_app.files_refresh(mut fi, f, 20)
+    assert fi.mode == 1
+    assert fi.input == "q"
+}
+
+test "Backspace at the start of a name takes nothing" {
+    let f = two_letters()
+    let b = fb54()
+    let fi = fi54(f)
+    let neu = cell54(b, 0)
+    let _ = bloodos.files_app.files_click(mut fi, mut f, b, neu.x + 4, neu.y + 4, 0)
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Char('q'))
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Char('r'))
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Left)
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Left)
+    let _ = bloodos.files_app.files_key(mut fi, mut f, .Backspace)
+    assert fi.input == "qr"
+}
