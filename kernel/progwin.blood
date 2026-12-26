@@ -205,6 +205,19 @@ priv fn push_ev(mut t: Table, i: u64, move ev: Event) -> bool {
             }
         }
     }
+    if ev.kind == EV_WHEEL {
+        // Wheel notches merge by sum: the notches a program has not read yet
+        // stand as one event with their sum, so the wheel never floods the
+        // queue and the scrolls still add up.
+        for j in 0..n {
+            if t.wins[i].events[j].kind == EV_WHEEL {
+                let c = t.wins[i].events[j].c + ev.c
+                t.wins[i].events[j].c = if c > 1000000 { 1000000 } else if c < -1000000 { -1000000 } else { c }
+                t.wins[i].events[j].time = ev.time
+                return true
+            }
+        }
+    }
     if ev.kind == EV_TIMER {
         // Timers merge too: the newest tick replaces the queued one, so a
         // program that redraws slower than its own timer never floods its

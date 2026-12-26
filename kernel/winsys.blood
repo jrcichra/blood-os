@@ -47,7 +47,7 @@ priv fn pages_of(w: u64, h: u64) -> u64 {
 /// `win_open(title_ptr, title_len, w, h)`: a window of its own, the two
 /// buffers cleared and mapped at the fixed place.
 priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len: u64, w: u64, h: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let title = match title_of(sys, i, ptr, len) { .Some(t) => t, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return } }
+    let title = match title_of(mut sys, i, ptr, len) { .Some(t) => t, .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return } }
     // One window for each program for now: a second ask gets the first.
     if bloodos.progwin.Table.id_of_owner(sys.wins, pid) is .Some(had) {
         bloodos.hw.Hw.sys_ret(had)
@@ -143,8 +143,9 @@ priv fn win_event(mut sys: bloodos.shell.System, i: u64, pid: u64, out: u64, wai
         .Ok(.Some(ev)) => {
             if ev.kind == 8 && sys.settings.trace { let nowt = (bloodos.hw.Hw.ticks() * 1000) / bloodos.hw.HZ; sys.screen.println("close: fetch pid $pid wid $wid t $nowt") }
             let bytes = bloodos.progwin.Event.pack(ev)
-            if !bloodos.proc.may_write(sys.procs, i, out, EV_BYTES) {
-                bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+            let e = bloodos.proc.can_write(mut sys.procs, i, out, EV_BYTES)
+            if e != 0 {
+                bloodos.hw.Hw.sys_ret(e)
                 return
             }
             fill_scratch(bytes, EV_BYTES)
@@ -170,8 +171,9 @@ priv fn win_title(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len
     let text = match bloodos.progwin.Table.title(sys.wins, wid, pid) { .Ok(t) => t.clone(), .Err(_) => "" }
     let bytes = std.bytes.of_str(text)
     let n = if bytes.len() < len { bytes.len() } else { len }
-    if n > 0 && !bloodos.proc.may_write(sys.procs, i, ptr, n) {
-        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+    let e = if n > 0 { bloodos.proc.can_write(mut sys.procs, i, ptr, n) } else { 0 }
+    if e != 0 {
+        bloodos.hw.Hw.sys_ret(e)
         return
     }
     fill_scratch(bytes, n)
@@ -195,8 +197,9 @@ priv fn clip_get(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> (
     let text = sys.wins_clip.clone()
     let bytes = std.bytes.of_str(text)
     let n = if bytes.len() < len { bytes.len() } else { len }
-    if n > 0 && !bloodos.proc.may_write(sys.procs, i, ptr, n) {
-        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+    let e = if n > 0 { bloodos.proc.can_write(mut sys.procs, i, ptr, n) } else { 0 }
+    if e != 0 {
+        bloodos.hw.Hw.sys_ret(e)
         return
     }
     fill_scratch(bytes, n)
@@ -207,8 +210,9 @@ priv fn clip_get(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> (
 priv fn clip_put(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 4096 { len } else { 4096 }
     if n == 0 { bloodos.hw.Hw.sys_ret(0); return }
-    if !bloodos.proc.may_read(sys.procs, i, ptr, n) {
-        bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
+    let e = bloodos.proc.can_read(mut sys.procs, i, ptr, n)
+    if e != 0 {
+        bloodos.hw.Hw.sys_ret(e)
         return
     }
     bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
@@ -285,10 +289,10 @@ priv fn fill_scratch(bytes: Vec<u8>, n: u64) -> () needs { bloodos.hw.Hw, std.Un
 }
 
 /// A title a program handed over: checked, copied, and none when it lies.
-priv fn title_of(sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn title_of(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 256 { len } else { 256 }
     if n == 0 { return .None }
-    if !bloodos.proc.may_read(sys.procs, i, ptr, n) { return .None }
+    if bloodos.proc.can_read(mut sys.procs, i, ptr, n) != 0 { return .None }
     bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.scratch())
     let bytes: Vec<u8> = Vec.new()
@@ -402,7 +406,8 @@ priv fn term_read(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len
     }
     let got = std.num.min(n, mine)
     if got == 0 { bloodos.hw.Hw.sys_ret(0); return }
-    if !bloodos.proc.may_write(sys.procs, i, ptr, got) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+    let e = bloodos.proc.can_write(mut sys.procs, i, ptr, got)
+    if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
     // the first `got` keys of this program, into the scratch in order
     let out: u64 = 0
     let k2: u64 = 0
@@ -504,6 +509,9 @@ pub fn post_key_wins(mut sys: bloodos.shell.System, id: u64, key: i64, ch: i64, 
 }
 pub fn post_move_wins(mut sys: bloodos.shell.System, id: u64, x: i64, y: i64) -> bool {
     bloodos.progwin.Table.post_move(mut sys.wins, id, x, y)
+}
+pub fn post_wheel_wins(mut sys: bloodos.shell.System, id: u64, clicks: i64) -> bool {
+    bloodos.progwin.Table.post_wheel(mut sys.wins, id, clicks)
 }
 pub fn post_button_wins(mut sys: bloodos.shell.System, id: u64, down: bool, x: i64, y: i64, button: i64) -> bool {
     bloodos.progwin.Table.post_button(mut sys.wins, id, down, x, y, button)

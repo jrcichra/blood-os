@@ -111,7 +111,8 @@ pub fn may_read(s: Store, va: u64, len: u64) -> bool {
     if len == 0 { return true }
     if va > 0xFFFF_FFFF_FFFF_FFFF - len { return false }
     if va < PAGE || len > 0xFFFF_FFFF_FFFF_FFFF - PAGE { return false }
-    let pages = (len + PAGE - 1) / PAGE
+    // counted from the page `va` stands in: a short range can lie over an edge
+    let pages = (va + len - 1) / PAGE - va / PAGE + 1
     for i in 0..pages {
         match lookup(s, va + i * PAGE) {
             .None => return false,
@@ -126,7 +127,8 @@ pub fn may_write(s: Store, va: u64, len: u64) -> bool {
     if len == 0 { return true }
     if va > 0xFFFF_FFFF_FFFF_FFFF - len { return false }
     if va < PAGE || len > 0xFFFF_FFFF_FFFF_FFFF - PAGE { return false }
-    let pages = (len + PAGE - 1) / PAGE
+    // counted from the page `va` stands in: a short range can lie over an edge
+    let pages = (va + len - 1) / PAGE - va / PAGE + 1
     for i in 0..pages {
         match lookup(s, va + i * PAGE) {
             .None => return false,
@@ -210,6 +212,25 @@ pub fn data_pages(l: Layout) -> u64 { l.data_pages }
 /// entry at an index.
 pub fn len(s: Store) -> u64 { s.t.len() }
 pub fn at(s: Store, i: u64) -> u64 { s.t[i] }
+
+/// The table and the slot within it of the leaf entry for `va`, or `.None`
+/// when a level is missing or the walk meets the kernel's own table. The same
+/// walk as `lookup`: it names where the leaf stands so a caller that has just
+/// mapped one page can write that single entry into the table's frame instead
+/// of rebuilding every table. The slot is the index within the table; the flat
+/// index of the entry is `table * 512 + slot`.
+pub fn leaf_at(s: Store, va: u64) -> Option<(u64, u64)> {
+    let table = 0
+    for level in 0..3u64 {
+        let slot = table * 512 + index_of(va, level)
+        if s.t[slot] & P == 0 { return .None }
+        let e = s.t[slot]
+        if e & U == 0 { return .None }
+        table = e >> 12
+    }
+    let leaf: (u64, u64) = (table, index_of(va, 3))
+    .Some(leaf)
+}
 
 /// The frames of a layout: how many, and the `i`th, in the order text, data
 /// and stack were mapped in.

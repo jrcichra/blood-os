@@ -169,7 +169,36 @@ exc_common:                            // vector, error code, rip are on the sta
     cld
     call kfault
     jmp 3f
-2:  mov 40(%rsp), %rax
+2:  // The whole machine state of the program stands in its slot: a fault the
+    // kernel can repair -- a heap page with no frame yet -- goes on with the
+    // same instruction, and any other fault ends the program as before.
+    push %rdi
+    mov cur_slot(%rip), %rdi
+    mov %rax, O_GP + 0(%rdi)
+    mov %rcx, O_GP + 8(%rdi)
+    mov %rdx, O_GP + 16(%rdi)
+    mov %rbx, O_GP + 24(%rdi)
+    mov %rsi, O_GP + 32(%rdi)
+    mov 0(%rsp), %rax                  // the rdi this fault came with
+    mov %rax, O_GP + 40(%rdi)
+    mov %rbp, O_GP + 48(%rdi)
+    mov %r8,  O_GP + 56(%rdi)
+    mov %r9,  O_GP + 64(%rdi)
+    mov %r10, O_GP + 72(%rdi)
+    mov %r11, O_GP + 80(%rdi)
+    mov %r12, O_GP + 88(%rdi)
+    mov %r13, O_GP + 96(%rdi)
+    mov %r14, O_GP + 104(%rdi)
+    mov %r15, O_GP + 112(%rdi)
+    mov 24(%rsp), %rax
+    mov %rax, O_RIP(%rdi)              // the faulting instruction runs again
+    mov 40(%rsp), %rax
+    mov %rax, O_FLAG(%rdi)
+    mov 48(%rsp), %rax
+    mov %rax, O_RSP(%rdi)
+    fxsave O_FX(%rdi)
+    pop %rdi
+    mov 40(%rsp), %rax
     mov %rax, fault_rsp(%rip)          // the stack the fault came on
     mov 48(%rsp), %rax
     mov %rax, fault_ss(%rip)           // and its segment

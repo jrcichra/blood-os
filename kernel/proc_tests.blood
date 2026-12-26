@@ -4,3 +4,45 @@ namespace bloodos.proc
 // window by its owner. The reason-only block and wake are gone from the tree:
 // waking every sleeper of one reason for a single key cost too much, and the
 // named wakes above are what the windows, the pipes and the sockets use.
+
+// The heap takes a frame at the first touch: the units below stand on the
+// range logic alone -- what MORE_HEAP raises, what is in the room, and what
+// span a call fills -- with no machine over them.
+
+test "heap: grow raises the end and maps nothing; the limit bounds the addresses" {
+    let t = bloodos.proc.table_new(0x10_0000, 4096 * 64)
+    let i = bloodos.proc.idle_proc(mut t)
+    t.procs[i].heap_va = 0x40_0000_0000
+    t.procs[i].heap_limit = 8 << 20
+    let end = bloodos.proc.grow(mut t, i, 2) ?? 0
+    assert end == 0x40_0000_0000 + 2 * 4096
+    let p = bloodos.proc.get(t, i)
+    assert bloodos.proc.heap_used(p) == 2 * 4096
+    // the room is addresses: nothing stands on frames until the first touch
+    assert bloodos.proc.heap_bytes(p) == 0
+    assert bloodos.proc.heap_room(p) == (8 << 20) - 2 * 4096
+    // past the limit: nothing rises and the room stands as it was
+    assert bloodos.proc.grow(mut t, i, (8 << 20) / 4096) == .None
+    assert bloodos.proc.heap_used(bloodos.proc.get(t, i)) == 2 * 4096
+    assert i >= 0
+}
+
+test "heap: in_heap draws the room exactly, and heap_span is the overlap" {
+    let t = bloodos.proc.table_new(0x10_0000, 4096 * 4)
+    let i = bloodos.proc.idle_proc(mut t)
+    t.procs[i].heap_va = 0x4000_0000
+    t.procs[i].heap_used = 3 * 4096
+    let p = bloodos.proc.get(t, i)
+    assert !bloodos.proc.in_heap(p, 0x4000_0000 - 1)
+    assert bloodos.proc.in_heap(p, 0x4000_0000)
+    assert bloodos.proc.in_heap(p, 0x4000_0000 + 3 * 4096 - 1)
+    assert !bloodos.proc.in_heap(p, 0x4000_0000 + 3 * 4096)
+    let sp = bloodos.proc.heap_span(p, 0x4000_0000 + 4096, 8192)
+    assert sp.0 == 0x4000_0000 + 4096 && sp.1 == 0x4000_0000 + 3 * 4096
+    // outside the room, empty; a range that would wrap, empty; no length, empty
+    assert bloodos.proc.heap_span(p, 0x5000_0000, 4096).0 == 0
+    assert bloodos.proc.heap_span(p, 0, 4096).0 == 0
+    assert bloodos.proc.heap_span(p, 0xFFFF_FFFF_FFFF_F000, 8192).0 == 0
+    assert bloodos.proc.heap_span(p, 0x4000_0000 + 4096, 0).0 == 0
+    assert i >= 0
+}

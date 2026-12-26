@@ -828,7 +828,16 @@ pub fn System.windemo_batch(mut sys: System, n: u64) -> () needs { bloodos.hw.Hw
                     } else {
                         match bloodos.proc.run_slice(p, 1) {
                             .Exit => done = true,
-                            .Fault => { bad += 1; done = true },
+                            .Fault => {
+                                // the schedule's word as it stands: a filled heap
+                                // page lets windemo go on drawing; any other fault
+                                // is a bad window
+                                let (v, c, rip, addr) = bloodos.proc.fault_what()
+                                if bloodos.proc.fault_word(mut sys.procs, j, pid, v, c, addr) != 1 {
+                                    bad += 1
+                                    done = true
+                                }
+                            },
                             .Syscall => bloodos.sys.dispatch(mut sys, pid),
                             .Tick => {},
                         }
@@ -1012,10 +1021,16 @@ pub fn System.spawn_named(mut sys: System, name: str, args: Vec<str>) -> Result<
     // for the life of the program until its first picture — a start that
     // cannot stand them is refused here, before it is accepted and dies a
     // moment later and gives its frames back, which is how the machine swung
-    // and the menu's refusal never came
+    // and the menu's refusal never came. The reserve is what was measured:
+    // a small program stands on 160 to 231 pages by its first picture
+    // (pictures 160, settings 177, calc 197, sysmon 208, files 231), so 256
+    // pages cover them with room. Heavy programs that load their pictures
+    // stand on more (editor 419, paint 821): when the pool runs dry under
+    // them the start stands and the program ends by its own code 3, which is
+    // the machine living, not swinging
     let free = bloodos.frame.total(sys.procs.frames) - bloodos.frame.in_use(sys.procs.frames)
     let img = (bloodos.elf.text_of(load).len() + bloodos.elf.data_of(load).len() + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
-    let need = img + bloodos.pagemap.STACK_PAGES + 24 + 2 * 150 + 96
+    let need = img + bloodos.pagemap.STACK_PAGES + 24 + 2 * 150 + 256
     if free < need { return .Err(bloodos.abi.ENOMEM) }
     let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
         .Some(p) => p,
@@ -1121,10 +1136,19 @@ pub fn System.run_fg(mut sys: System, pid: u64) -> () needs { bloodos.hw.Hw, std
                     },
                     .Fault => {
                         let (v, c, rip, addr) = bloodos.proc.fault_what()
+                        // the schedule's word as it stands: a heap page with no
+                        // frame is filled and the same instruction runs again;
+                        // the program goes on in the foreground
+                        let w = bloodos.proc.fault_word(mut sys.procs, i, pid, v, c, addr)
+                        if w == 1 { continue }
                         sys.reap(i)
                         bloodos.proc.remove_dead(mut sys.procs)
-                        sys.screen.color(.LightRed,
-                            "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)},\n")
+                        if w == 2 {
+                            sys.screen.println("program $pid ended: code 3 t ${bloodos.hw.Hw.ticks()}")
+                        } else {
+                            sys.screen.color(.LightRed,
+                                "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)},\n")
+                        }
                         break
                     },
                     .Syscall => bloodos.sys.dispatch(mut sys, pid),
@@ -1356,10 +1380,19 @@ pub fn System.run_pipeline(mut sys: System, rest: str) -> () needs { bloodos.hw.
                             },
                             .Fault => {
                                 let (v, c, rip, addr) = bloodos.proc.fault_what()
-                                sys.reap(i)
-                                bloodos.proc.remove_dead(mut sys.procs)
-                                sys.screen.color(.LightRed, "program ${pids[q]} faulted: vector $v at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
-                                pids[q] = 0
+                                // the schedule's word as it stands: a filled heap
+                                // page lets the stage go on; any other fault ends it
+                                let w = bloodos.proc.fault_word(mut sys.procs, i, pids[q], v, c, addr)
+                                if w != 1 {
+                                    sys.reap(i)
+                                    bloodos.proc.remove_dead(mut sys.procs)
+                                    if w == 2 {
+                                        sys.screen.println("program ${pids[q]} ended: code 3 t ${bloodos.hw.Hw.ticks()}")
+                                    } else {
+                                        sys.screen.color(.LightRed, "program ${pids[q]} faulted: vector $v at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+                                    }
+                                    pids[q] = 0
+                                }
                             },
                             .Syscall => bloodos.sys.dispatch(mut sys, pids[q]),
                             .Tick => {},
@@ -1426,7 +1459,7 @@ pub fn System.ps(mut sys: System) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     while i < bloodos.proc.count(sys.procs) {
         let p = bloodos.proc.get(sys.procs, i)
         let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
-        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap  ${p.frames.len()} frames")
+        sys.screen.println("pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_mapped / 1024} KiB heap  ${p.frames.len()} frames")
         i += 1
     }
     // the list goes out now: the measurements below take a fifth of a second

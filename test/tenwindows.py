@@ -78,9 +78,15 @@ class Machine:
     def say(self, l, t=1.0):
         self.s.sendall(l.encode() + b"\n"); self.pump(t)
     def move(self, x, y):
-        self.m.sendall(("mouse_move %d %d\n" % (x - self.pos[0], y - self.pos[1])).encode())
-        self.pos[0], self.pos[1] = x, y
-        time.sleep(0.1)
+        # QEMU holds sixteen bytes of mouse: a long jump in one event stops
+        # short of its place until the next one, so the way is walked in steps
+        while self.pos != [x, y]:
+            dx = max(-100, min(100, x - self.pos[0]))
+            dy = max(-100, min(100, y - self.pos[1]))
+            self.m.sendall(("mouse_move %d %d\n" % (dx, dy)).encode())
+            self.pos[0] += dx; self.pos[1] += dy
+            time.sleep(0.025)
+        time.sleep(0.08)
     def key(self, k, t=0.25):
         self.m.sendall(("sendkey %s\n" % k).encode())
         self.pump(t)
@@ -385,12 +391,23 @@ def refuse_scenario(fails):
             return
         time.sleep(1.0)
         r3 = ppm(m.shot("/tmp/tw-refuse3.ppm"))
-        time.sleep(3.4)
-        r4 = ppm(m.shot("/tmp/tw-refuse4.ppm"))
-        gone = band_diff(r3, r4, 150, 735, 700, 30)
+        # The banner stands on the bar three seconds from the last refusal, and
+        # the scattered code-3 deaths of the loaded pool stand it afresh, so a
+        # wait off the clock shoots at a bar that may yet stand the word. Every
+        # refusal here is this one program, so the banner is the same word the
+        # whole while it stands and the bar moves only when it goes: wait on the
+        # bar, to ten seconds, for it to move off the refusal, and say what stood.
+        gone = 0
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            time.sleep(0.5)
+            r4 = ppm(m.shot("/tmp/tw-refuse4.ppm"))
+            gone = band_diff(r4, r3, 150, 735, 700, 30)
+            if gone >= 200:
+                break
         if gone < 200:
-            fails.append("refuse: the refused start stands silent on the desk: %d pixels changed when the refusal should have stood off" % gone)
-        print("REFUSE: console refusals %d, task bar moved %d pixels off" % (len([l for l in m.lines() if "not enough memory" in l]) - said0 + 1, gone))
+            fails.append("refuse: the refusal banner never stood off the task bar in ten seconds: only %d pixels changed" % gone)
+        print("REFUSE: console refusals %d, task bar moved %d pixels off the banner%s" % (len([l for l in m.lines() if "not enough memory" in l]) - said0 + 1, gone, "" if gone >= 200 else " -- the banner never went"))
     finally:
         m.kill()
 

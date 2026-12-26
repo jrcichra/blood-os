@@ -4,6 +4,13 @@
 /// stays one loop and no Blood code ever runs in an interrupt.
 namespace bloodos.proc
 
+/// How many pages one heap fault carries above the page it stood on while the
+/// pool has room in hand, and how many frames it keeps before a fault takes
+/// only that page. A program that walks its heap page by page faults far less;
+/// near the end of the pool it stops pre-taking frames it may not need.
+const FILL_AROUND: u64 = 16
+const POOL_RESERVE: u64 = 256
+
 /// Why a slice ended.
 pub enum Why {
     Syscall,
@@ -25,7 +32,12 @@ pub struct Proc {
     rsp: u64,
     heap_va: u64,
     heap_limit: u64,
+    /// The room reserved in addresses: what MORE_HEAP has raised the end to.
+    /// A page of it takes a frame at the first touch, not at the ask.
     heap_used: u64,
+    /// The bytes of the heap that stand on frames of their own -- what the
+    /// person sees in ps and the monitor, frames in use and not addresses.
+    heap_mapped: u64,
     alive: bool,
     sleep_until: u64,
     /// What a program waits for: 0 is a timer, and the numbers below are the
@@ -56,14 +68,137 @@ pub fn heap_used(p: Proc) -> u64 { p.heap_used }
 pub fn alive(p: Proc) -> bool { p.alive }
 pub fn count(t: Table) -> u64 { t.procs.len() }
 
-// The helpers the system calls use, reading a program's table in place: a
-// page table is tens of kilobytes and must not be copied per call.
-pub fn may_read(t: Table, i: u64, va: u64, len: u64) -> bool {
-    bloodos.pagemap.may_read(t.procs[i].store, va, len)
+/// The heap the program stands on: the bytes that have frames of their own.
+pub fn heap_bytes(p: Proc) -> u64 { p.heap_mapped }
+/// True when `va` stands in the heap room: the addresses MORE_HEAP reserved,
+/// mapped or not. The fault repair and the units stand on it.
+pub fn in_heap(p: Proc, va: u64) -> bool {
+    va >= p.heap_va && va < p.heap_va + p.heap_used
 }
-pub fn may_write(t: Table, i: u64, va: u64, len: u64) -> bool {
-    bloodos.pagemap.may_write(t.procs[i].store, va, len)
+/// The overlap of `va..va+len` with the heap room as (start, end): empty when
+/// the range lies outside it or wraps. Only the span is ever filled.
+pub fn heap_span(p: Proc, va: u64, len: u64) -> (u64, u64) {
+    if len == 0 { return (0, 0) }
+    if va > 0xFFFF_FFFF_FFFF_FFFF - len { return (0, 0) }
+    let s = if va < p.heap_va { p.heap_va } else { va }
+    let e = va + len
+    let e2 = if e < p.heap_va + p.heap_used { e } else { p.heap_va + p.heap_used }
+    if s >= e2 { return (0, 0) }
+    (s, e2)
 }
+/// The one place the heap takes its frames: every page of `va..va+len` that
+/// lies in the heap room and has no frame gets one -- taken, zeroed and
+/// mapped -- and the tables are synced once at the end. True when every page
+/// of the span stands; false when the pool has no frame or the tables no
+/// room, and whatever this call took comes back down again.
+pub fn fill_heap(mut t: Table, i: u64, va: u64, len: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let (s, e) = heap_span(bloodos.proc.get(t, i), va, len)
+    if s >= e { return true }
+    let taken: Vec<u64> = Vec.new()
+    let addrs: Vec<u64> = Vec.new()
+    let pg = s & ~(bloodos.pagemap.PAGE - 1)   // from the page's start, or the last page is stepped over
+    while pg < e {
+        if bloodos.pagemap.lookup(t.procs[i].store, pg) is .None {
+            match bloodos.frame.alloc(mut t.frames) {
+                .Some(f) => { taken.push(f); addrs.push(pg) },
+                // nothing is mapped yet: the frames taken come back at once
+                .None => {
+                    for f in taken { bloodos.frame.free(mut t.frames, f) }
+                    return false
+                },
+            }
+        }
+        pg += bloodos.pagemap.PAGE
+    }
+    if taken.len() == 0 { return true }
+    let tables0 = bloodos.pagemap.len(t.procs[i].store)
+    let k = 0
+    while k < taken.len() {
+        clear_frame(taken[k])
+        bloodos.pagemap.map(mut t.procs[i].store, addrs[k], taken[k], bloodos.pagemap.DATA)
+        t.procs[i].frames.push(taken[k])
+        k += 1
+    }
+    t.procs[i].heap_mapped += taken.len() * bloodos.pagemap.PAGE
+    // A page over a table the store already had changed only its own leaf: that
+    // one entry is written into the table's frame and the machine goes on. The
+    // store grows when a page needs a table it did not have -- once every 2 MiB
+    // of heap -- and then, and only then, is the whole tree copied. A leaf that
+    // finds no table frame of its own, or no leaf at all, falls back to the
+    // copy; a leaf going from not present to present needs no flush on this
+    // machine.
+    let full = bloodos.pagemap.len(t.procs[i].store) != tables0
+    if !full {
+        let k = 0
+        while k < addrs.len() && !full {
+            match bloodos.pagemap.leaf_at(t.procs[i].store, addrs[k]) {
+                .Some(pair) => {
+                    let (table, slot) = pair
+                    if table < t.procs[i].table_frames.len() {
+                        std.ffi.MutPtr.from_raw<u64>(t.procs[i].table_frames[table])
+                            .write_at(slot, bloodos.pagemap.at(t.procs[i].store, table * 512 + slot))
+                    } else { full = true }
+                },
+                .None => { full = true },
+            }
+            k += 1
+        }
+    }
+    if !full { return true }
+    if !sync_tables(mut t, i) {
+        // the tables found no room: the mappings come back down again
+        let k = 0
+        while k < addrs.len() {
+            bloodos.pagemap.unmap(mut t.procs[i].store, addrs[k])
+            bloodos.frame.free(mut t.frames, taken[k])
+            t.procs[i].frames = t.procs[i].frames.slice(0, t.procs[i].frames.len() - 1)
+            k += 1
+        }
+        t.procs[i].heap_mapped -= taken.len() * bloodos.pagemap.PAGE
+        return false
+    }
+    true
+}
+/// May the program at `va` read `len` bytes? 0 when it may; EBADADDR when the
+/// address is not its own; ENOMEM when a heap page of the range has no frame
+/// and the pool has none to give. The heap's pages are filled here -- the one
+/// place they are filled -- before any copy can touch them.
+pub fn can_read(mut t: Table, i: u64, va: u64, len: u64) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    if len == 0 { return 0 }
+    if !fill_heap(mut t, i, va, len) { return bloodos.abi.ENOMEM }
+    if bloodos.pagemap.may_read(t.procs[i].store, va, len) { 0 } else { bloodos.abi.EBADADDR }
+}
+/// May the program at `va` write `len` bytes? The errno as can_read answers it.
+pub fn can_write(mut t: Table, i: u64, va: u64, len: u64) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    if len == 0 { return 0 }
+    if !fill_heap(mut t, i, va, len) { return bloodos.abi.ENOMEM }
+    if bloodos.pagemap.may_write(t.procs[i].store, va, len) { 0 } else { bloodos.abi.EBADADDR }
+}
+/// What a fault means for the program that took it. 1: the fault stood on a
+/// heap page with no frame of its own -- the page is filled, the same
+/// instruction runs again, and the program goes on. 2: the heap wanted a
+/// frame and none was left -- the program ends with its own code 3, the task
+/// bar stands the known line and the machine lives. 0: any other fault, from
+/// any ring -- the program ends on the vector as it always did. The exit of 0
+/// and 2 is recorded here; the caller reaps and prints its own line. The three
+/// run doors -- the schedule, the foreground and the pipeline -- ask this one.
+pub fn fault_word(mut t: Table, i: u64, pid: u64, v: u64, c: u64, addr: u64) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+    if v == 14 && (c & 1) == 0 && in_heap(get(t, i), addr) {
+        // one fault carries the pages above it while the pool has room in hand,
+        // and near the end of the pool takes the one page it stood on
+        let free = bloodos.frame.total(t.frames) - bloodos.frame.in_use(t.frames)
+        let around = if free > POOL_RESERVE { FILL_AROUND } else { 1 }
+        if fill_heap(mut t, i, addr & 0xFFFF_FFFF_FFFF_F000, around * bloodos.pagemap.PAGE) { return 1 }
+        record_exit(mut t, pid, 3)
+        return 2
+    }
+    record_exit(mut t, pid, 256 + v)
+    0
+}
+
+// The helpers the system calls use, reading a program's table in place:
+// a page table is tens of kilobytes and must not be copied per call.
+// (The checks that fill the heap's pages are can_read and can_write above.)
 pub fn hid_of(p: Proc) -> u64 { p.hid }
 pub fn fd_in_of(p: Proc) -> u64 { p.fd_in }
 pub fn fd_out_of(p: Proc) -> u64 { p.fd_out }
@@ -171,7 +306,7 @@ pub fn start(mut t: Table, name: str, entry: u64, text: [u8], data: [u8], argv: 
     let p = Proc {
         pid: t.next_pid, slot, store: bloodos.pagemap.tables(lay), frames: Vec.new(),
         table_frames: Vec.new(), cr3: 0, entry, rsp: 0,
-        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, alive: true,
+        heap_va: bloodos.pagemap.heap_va(lay), heap_limit, heap_used: 0, heap_mapped: 0, alive: true,
         sleep_until: 0, sleep_reason: 0, was_sleeping: false,
         hid: 0, fd_in: 0, fd_out: 0, wait_hnd: 0, wait_want: 0, wait_until: 0, name: name.clone(),
     }
@@ -233,9 +368,9 @@ priv fn fill_frames(frames: Vec<u64>, first: u64, bytes: [u8]) -> () needs { std
 /// (one above would fault the kernel when it is loaded).
 pub fn set_fs(p: Proc, at: u64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
     if at >= 0x7FFF_FFFF_F000 { return false }
-    // the thread pointer must land in pages the program owns and can write:
+    // the thread pointer must land in a word the program owns and can write:
     // a number from nowhere would fault the program's next TLS access
-    if !bloodos.pagemap.may_write(p.store, at, 4096) { return false }
+    if !bloodos.pagemap.may_write(p.store, at, 8) { return false }
     std.ffi.MutPtr.from_raw<u64>(bloodos.hw.Hw.proc_slots() + p.slot * 4096).write_at(728 / 8, at)
     true
 }
@@ -372,45 +507,14 @@ pub fn fault_what() -> (u64, u64, u64, u64) needs { bloodos.hw.Hw } {
      bloodos.hw.Hw.fault_rip(), bloodos.hw.Hw.fault_addr())
 }
 
-/// Grows the program's heap by `pages` pages, or `.None` past its limit.
-pub fn grow(mut sys: bloodos.shell.System, i: u64, pages: u64) -> Option<u64> needs { bloodos.hw.Hw, std.Unsafe } {
+/// Raises the program's heap end by `pages` pages and maps nothing: the room
+/// is addresses, and a page of it takes a frame at the first touch (fill_heap).
+/// `.None` past the limit, which still bounds the addresses.
+pub fn grow(mut t: Table, i: u64, pages: u64) -> Option<u64> {
     let want = pages * bloodos.pagemap.PAGE
-    if want > sys.procs.procs[i].heap_limit - sys.procs.procs[i].heap_used { return .None }
-    // every frame first, so a failure gives back exactly what it took and
-    // leaves the program's memory as it was
-    let taken: Vec<u64> = Vec.new()
-    let k = 0
-    while k < pages {
-        match bloodos.frame.alloc(mut sys.procs.frames) {
-            .Some(f) => { taken.push(f); k += 1 },
-            .None => {
-                for f in taken { bloodos.frame.free(mut sys.procs.frames, f) }
-                return .None
-            },
-        }
-    }
-    let base = sys.procs.procs[i].heap_used
-    let k = 0
-    while k < pages {
-        clear_frame(taken[k])
-        sys.procs.procs[i].frames.push(taken[k])
-        bloodos.pagemap.map(mut sys.procs.procs[i].store, sys.procs.procs[i].heap_va + base + k * bloodos.pagemap.PAGE, taken[k], bloodos.pagemap.DATA)
-        k += 1
-    }
-    sys.procs.procs[i].heap_used += pages * bloodos.pagemap.PAGE
-    if !sync_tables(mut sys.procs, i) {
-        // the tables found no room: the mapping comes back down again
-        let k = 0
-        while k < pages {
-            bloodos.pagemap.unmap(mut sys.procs.procs[i].store, sys.procs.procs[i].heap_va + base + k * bloodos.pagemap.PAGE)
-            k += 1
-        }
-        sys.procs.procs[i].frames = sys.procs.procs[i].frames.slice(0, sys.procs.procs[i].frames.len() - pages)
-        for f in taken { bloodos.frame.free(mut sys.procs.frames, f) }
-        sys.procs.procs[i].heap_used = base
-        return .None
-    }
-    .Some(sys.procs.procs[i].heap_va + sys.procs.procs[i].heap_used)
+    if want > t.procs[i].heap_limit - t.procs[i].heap_used { return .None }
+    t.procs[i].heap_used += want
+    .Some(t.procs[i].heap_va + t.procs[i].heap_used)
 }
 
 /// Ends the program: every frame back to the pool.
@@ -448,7 +552,7 @@ pub fn idle_proc(mut t: Table) -> u64 {
     let p = Proc {
         pid: t.next_pid, slot: 0, store: bloodos.pagemap.store_new(), frames: Vec.new(),
         table_frames: Vec.new(), cr3: 0, entry: 0, rsp: 0,
-        heap_va: 0, heap_limit: 0, heap_used: 0, alive: true,
+        heap_va: 0, heap_limit: 0, heap_used: 0, heap_mapped: 0, alive: true,
         sleep_until: 0, sleep_reason: 0, was_sleeping: false, hid: 0, fd_in: 0, fd_out: 0, wait_hnd: 0, wait_want: 0, wait_until: 0, name: "idle",
     }
     t.next_pid += 1
@@ -538,10 +642,20 @@ priv fn run_one(mut sys: bloodos.shell.System, i: u64, pid: u64, ticks: u64) -> 
         },
         .Fault => {
             let (v, c, rip, addr) = fault_what()
-            bloodos.proc.record_exit(mut sys.procs, pid, 256 + v)
+            // A heap page with no frame of its own: the heap takes a frame at
+            // the first touch -- fill it and the same instruction runs again.
+            // Any other fault ends the program.
+            let w = fault_word(mut sys.procs, i, pid, v, c, addr)
+            if w == 1 { return }
             sys.reap(i)
-            sys.screen.color(.LightRed,
-                "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+            if w == 2 {
+                // No frame left: the program ends with its own word for "no
+                // memory" and the task bar stands the known line; the machine lives.
+                sys.screen.println("program $pid ended: code 3 t ${bloodos.hw.Hw.ticks()}")
+            } else {
+                sys.screen.color(.LightRed,
+                    "program $pid faulted: vector $v code $c at ${bloodos.hex(rip)}, address ${bloodos.hex(addr)}\n")
+            }
         },
         .Syscall => bloodos.sys.dispatch(mut sys, pid),
         .Tick => {},

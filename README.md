@@ -47,7 +47,7 @@ small Docker image and draws the screen in your terminal.
 `help` lists the shell's words: `run NAME`, `run NAME &`, `ps` and `kill` start, list and end
 programs; `mv`, `rm` and `write` move, remove and save files; `desktop` opens the desk with its windows -
 Terminal, Files, Editor, Browser, About, Mines, Calculator, Pictures, Paint, Settings and the System
-monitor - and every window moves by its title bar and closes by its own close button. **JavaScript stands off
+monitor - and every window moves by its title bar and closes by its own close button; the mouse wheel scrolls the one under the pointer. **JavaScript stands off
 by default.** The Settings window or `settings js 1` turns it on; with it off no script is
 fetched, parsed or run. With it on, pages run: the DOM, events, timers, `console` and `fetch` work.
 jQuery works only in the named subset: `$()` over the document, ready, each, on (click and input),
@@ -83,7 +83,7 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 - The TLS stack (`vendor/tls`, pre-alpha, with a TLS 1.2 client of our own beside it) is not audited:
   do not trust it with secrets. JavaScript, when turned on, works only in the subset above.
 - Without a disk the files live in memory only and are gone after a power off.
-- Memory is tight with 128 MiB, the size `make run` gives the machine: about eight programs fit beside
+- Memory is tight with 128 MiB, the size `make run` gives the machine: all eleven apps fit at once beside
   each other, and the next one is refused with a line in the task bar. Even a small one takes about 4 MiB.
 - The browser window still runs inside the desktop; the other windows are programs of their own, About among them.
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts

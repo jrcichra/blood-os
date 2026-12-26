@@ -1,0 +1,120 @@
+namespace lazyheap
+
+// The heap's own word about the heap: eight megabytes asked for in one go,
+// three pages touched, and every answer the machine owes checked where it
+// can be seen. The pages that were never touched are handed to the calls
+// that read and write program memory -- they must work, not answer EBADADDR
+// -- and one byte past the heap's end must end the program on vector 14.
+
+extern service L {
+    fn u_more(pages: u64) -> u64 = "u_more";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+    fn write(fd: u64, p: u64, n: u64) -> i64 = "write";
+    fn sys_put8(a: u64, v: u64) -> u64 = "sys_put8";
+    fn u_get64(a: u64) -> u64 = "u_get64";
+    fn u_mem_info(out: u64) -> u64 = "u_mem_info";
+    fn u_pipe_create() -> u64 = "u_pipe_create";
+    fn u_pipe_attach(id: u64, end: u64) -> u64 = "u_pipe_attach";
+    fn u_pipe_read(h: u64, buf: u64, n: u64) -> u64 = "u_pipe_read";
+    fn u_pipe_write(h: u64, buf: u64, n: u64) -> u64 = "u_pipe_write";
+    fn u_win_open_raw(t: u64, tlen: u64, w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_title_raw(t: u64, l: u64) -> u64 = "u_win_title";
+    fn sys_clip_get(out: u64, cap: u64) -> u64 = "sys_clip_get";
+    fn sys_clip_put(p: u64, n: u64) -> u64 = "sys_clip_put";
+}
+
+priv fn say(s: str) -> () needs { L } {
+    let _ = L.u_puts(s, s.len())
+}
+
+/// Bytes of a short text, one call a byte, at a raw address.
+priv fn put_str(at: u64, s: str) -> () needs { L } {
+    let k: u64 = 0
+    while k < s.len() {
+        let _ = L.sys_put8(at + k, s.byte(k).to_u64())
+        k += 1
+    }
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { L } {
+    // Eight megabytes in one ask. The room is addresses: the frames come at
+    // the first touch, so three pages of it stand on three frames.
+    let end = L.u_more(2048)
+    if end == 0 { say("lazy: the machine refused the heap\n"); return 1 }
+    let base = end - 8 * 1024 * 1024
+    let word: u64 = 0x0102_0304_0506_0708
+    // three pages touched, one word each: a store to a page with no frame is
+    // the fault the kernel repairs, and the same instruction goes on
+    let k: u64 = 0
+    while k < 3 {
+        let at = base + k * 4096
+        let w: u64 = 0
+        while w < 8 {
+            let _ = L.sys_put8(at + w, (word >> (w * 8)) & 0xFF)
+            w += 1
+        }
+        k += 1
+    }
+    // an untouched page, read whole, must be zeros -- the frame the fault
+    // takes is a page of nothing
+    let far = base + 4 * 1024 * 1024
+    let zeros = true
+    let q: u64 = 0
+    while q < 8 {
+        if L.u_get64(far + q * 8) != 0 { zeros = false }
+        q += 1
+    }
+    if zeros { say("lazy: zeros ok\n") } else { say("lazy: zeros BAD\n") }
+    // a read of an untouched heap address: the write syscall reads it
+    let rsrc = base + 3 * 1024 * 1024
+    let r = L.write(1, rsrc, 4)
+    if r == 4 { say("lazy: read ok\n") } else { say("lazy: read BAD $r\n") }
+    // a write to an untouched heap address: the machine's numbers out
+    let wdst = base + 2 * 1024 * 1024
+    let w = L.u_mem_info(wdst).to_i64()
+    if w == 0 { say("lazy: write ok\n") } else { say("lazy: write BAD $w\n") }
+    // four bytes over the edge of two untouched pages: both must take a frame
+    let edge = base + 3 * 1024 * 1024 + 512 * 1024 - 2
+    let r = L.write(1, edge, 4)
+    if r == 4 { say("lazy: edge ok\n") } else { say("lazy: edge BAD $r\n") }
+    // a pipe round trip with both ends untouched: the bytes in are read from
+    // a heap page that stood on no frame, the bytes out are written to one
+    let id = L.u_pipe_create()
+    if id.to_i64() < 0 { say("lazy: pipe BAD create $id\n"); return 1 }
+    let ri = L.u_pipe_attach(id, 0)
+    let wi = L.u_pipe_attach(id, 1)
+    if ri.to_i64() < 0 || wi.to_i64() < 0 { say("lazy: pipe BAD attach\n"); return 1 }
+    let psrc = base + 5 * 1024 * 1024
+    let pdst = base + 6 * 1024 * 1024
+    let put_n = L.u_pipe_write(wi, psrc, 5).to_i64()
+    let got_n = L.u_pipe_read(ri, pdst, 5).to_i64()
+    if put_n == 5 && got_n == 5 { say("lazy: pipe ok\n") } else { say("lazy: pipe BAD $put_n $got_n\n") }
+    // a window title into an untouched page, and the clipboard both ways
+    let tpage = base + 16 * 4096
+    put_str(tpage, "Lazy heap")
+    let wid = L.u_win_open_raw(tpage, 9, 240, 120).to_i64()
+    if wid < 1 { say("lazy: window refused $wid\n"); return 1 }
+    let tdst = base + 1024 * 1024
+    let tn = L.u_win_title_raw(tdst, 64).to_i64()
+    if tn == 9 { say("lazy: title ok\n") } else { say("lazy: title BAD $tn\n") }
+    let csrc = base + 17 * 4096
+    put_str(csrc, "clip")
+    let _ = L.sys_clip_put(csrc, 4)
+    let cdst = base + 7 * 1024 * 1024
+    let cn = L.sys_clip_get(cdst, 64).to_i64()
+    if cn == 4 { say("lazy: clip ok\n") } else { say("lazy: clip BAD $cn\n") }
+    // a range that begins on the last page and hangs over the heap's end: the
+    // call says no, and the machine is not the one that falls
+    let r = L.write(1, end - 2, 4)
+    let w = L.u_mem_info(end - 20).to_i64()
+    if r < 0 && w < 0 { say("lazy: over ok\n") } else { say("lazy: over BAD $r $w\n") }
+    say("lazy: ready\n")
+    // the ps of the shell has its turn now: the program stands a moment
+    let _ = L.u_sleep(6000)
+    // one byte past the heap's end is no heap: the program ends on vector 14
+    let _ = L.sys_put8(end, 1)
+    say("lazy: the end did not fault\n")
+    0
+}

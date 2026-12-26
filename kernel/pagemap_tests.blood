@@ -77,3 +77,80 @@ test "pagemap: a pointer is checked for range, overflow and user pages" {
         bloodos.pagemap.end(mut l, mut a)
     } else { assert false }
 }
+
+/// The machine's page tables as a software stand-in: every table is 512
+/// entries in one flat row, and a middle entry names the frame of the table
+/// below it the way `sync_tables` would name it. This walks the store exactly
+/// as `copy_table` does -- convert a middle entry, copy the table below, leave
+/// a leaf as it stands -- so a test can compare tables without a machine.
+priv fn model_copy(s: bloodos.pagemap.Store, mut phys: Vec<u64>, tb: u64, depth: u64) {
+    let k: u64 = 0
+    while k < 512 {
+        let e = bloodos.pagemap.at(s, tb * 512 + k)
+        let out = e
+        if depth < 3 && (e & bloodos.pagemap.P) != 0 {
+            let child = e >> 12
+            if child < bloodos.pagemap.len(s) / 512 {
+                out = (0x3000_0000 + child * 0x1000) | (e & 0xFFF)
+                model_copy(s, mut phys, child, depth + 1)
+            }
+        }
+        phys[tb * 512 + k] = out
+        k += 1
+    }
+}
+
+test "heap: 500 fills in any order leave the tables a full copy would leave" {
+    let pool = bloodos.frame.new(0x5000_0000, 4096 * 2048)
+    if bloodos.pagemap.layout(mut pool, [0, 0, 0, 0], 4096, 4096, 4 << 20) is .Some(lay) {
+        let heap_va = bloodos.pagemap.heap_va(lay)
+        let s = bloodos.pagemap.tables(lay)
+        // the tables of text, data and stack, copied whole as the start does
+        let phys: Vec<u64> = Vec.new()
+        let p: u64 = 0
+        while p < 32 * 512 { phys.push(0); p += 1 }
+        model_copy(s, mut phys, 0, 0)
+        // 500 pages of heap in a scattered order: a page that needs a table the
+        // store did not have grows the store and the whole tree is copied, and
+        // every other page changes only its leaf, which is written on its own
+        let f: u64 = 0
+        while f < 500 {
+            let off = (f * 337) % 1024
+            let va = heap_va + off * bloodos.pagemap.PAGE
+            let before = bloodos.pagemap.len(s)
+            let frame = bloodos.frame.alloc(mut pool) ?? 0
+            bloodos.pagemap.map(mut s, va, frame, bloodos.pagemap.DATA)
+            if bloodos.pagemap.len(s) != before {
+                model_copy(s, mut phys, 0, 0)
+            } else if bloodos.pagemap.leaf_at(s, va) is .Some(pair) {
+                let (table, slot) = pair
+                phys[table * 512 + slot] = bloodos.pagemap.at(s, table * 512 + slot)
+            }
+            f += 1
+        }
+        // the same store copied whole at the end: the two must agree byte for byte
+        let full: Vec<u64> = Vec.new()
+        let q: u64 = 0
+        while q < 32 * 512 { full.push(0); q += 1 }
+        model_copy(s, mut full, 0, 0)
+        let nf = bloodos.pagemap.len(s) / 512
+        let k = 0
+        while k < nf * 512 {
+            assert phys[k] == full[k]
+            k += 1
+        }
+        // the scattered fills really did make tables of their own, or this proves nothing
+        assert nf > 1
+    } else { assert false }
+}
+
+test "pagemap: a range over the edge of the last page is refused, and one over two pages stands" {
+    let s = bloodos.pagemap.store_new()
+    let at = 0x40_0000_0000u64
+    bloodos.pagemap.map(mut s, at, 0x1000, bloodos.pagemap.DATA)
+    bloodos.pagemap.map(mut s, at + 4096, 0x2000, bloodos.pagemap.DATA)
+    assert bloodos.pagemap.may_read(s, at + 4094, 4) && bloodos.pagemap.may_write(s, at + 4094, 4)
+    assert bloodos.pagemap.may_read(s, at + 8190, 2) && bloodos.pagemap.may_write(s, at, 8192)
+    assert !bloodos.pagemap.may_read(s, at + 8190, 3) && !bloodos.pagemap.may_write(s, at + 8190, 3)
+    assert !bloodos.pagemap.may_read(s, at + 1, 8192) && !bloodos.pagemap.may_write(s, at + 1, 8192)
+}

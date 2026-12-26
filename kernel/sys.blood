@@ -46,7 +46,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
     match num {
         bloodos.abi.SYS_WRITE => {
             let n = if a2 < 4096 { a2 } else { 4096 }
-            if !bloodos.proc.may_read(sys.procs, i, a1, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_read(mut sys.procs, i, a1, n)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             bloodos.hw.Hw.copyin(scratch, a1, n)
             let m = std.ffi.MutPtr.from_raw<u8>(scratch)
             let k = 0
@@ -62,7 +63,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
         },
         bloodos.abi.SYS_MORE_HEAP => {
             let pages = if a0 < 4096 { a0 } else { 4096 }
-            match bloodos.proc.grow(mut sys, i, pages) {
+            match bloodos.proc.grow(mut sys.procs, i, pages) {
                 .Some(end) => bloodos.hw.Hw.sys_ret(end),
                 .None => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM),
             }
@@ -74,7 +75,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // terminal stand it; a len too small is never an error
             if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
             let n = if a1 < 256 { a1 } else { 256 }
-            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_write(mut sys.procs, i, a0, n)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             let text = bloodos.shell.cpu_name()
             let bytes: Vec<u8> = Vec.new()
             let k: u64 = 0
@@ -97,7 +99,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
         },
         bloodos.abi.SYS_RUN => {
             // (path ptr, len, argv ptr, argc) -> pid or errno
-            let name = match text_at(sys.procs, i, a0, a1, scratch) {
+            let name = match text_at(mut sys.procs, i, a0, a1, scratch) {
                 .Ok(n) => n,
                 .Err(code) => { bloodos.hw.Hw.sys_ret(code); return },
             }
@@ -109,10 +111,11 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             let k: u64 = 0
             while k < argc {
                 let slot = a2 + k * 8
-                if !bloodos.proc.may_read(sys.procs, i, slot, 8) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+                let e = bloodos.proc.can_read(mut sys.procs, i, slot, 8)
+                if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
                 bloodos.hw.Hw.copyin(scratch, slot, 8)
                 let sm = std.ffi.MutPtr.from_raw<u64>(scratch)
-                let s = match str_at(sys.procs, i, sm.read_at(0), scratch) {
+                let s = match str_at(mut sys.procs, i, sm.read_at(0), scratch) {
                     .Ok(t) => t,
                     .Err(code) => { bloodos.hw.Hw.sys_ret(code); return },
                 }
@@ -172,13 +175,14 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // bytes written is the answer, the rest dropped
             if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
             let n = if a1 < 4096 { a1 } else { 4096 }
-            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_write(mut sys.procs, i, a0, n)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             let lines: Vec<u8> = Vec.new()
             let k: u64 = 0
             while k < bloodos.proc.count(sys.procs) {
                 let p = bloodos.proc.get(sys.procs, k)
                 let state = if bloodos.proc.sleeping(p, bloodos.hw.Hw.ticks()) { "sleeping" } else { "running" }
-                let line = "pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_used / 1024} KiB heap  ${p.frames.len()} frames\n"
+                let line = "pid ${bloodos.proc.pid_of(p)}  ${bloodos.proc.name_of(p)}  $state  ${p.heap_mapped / 1024} KiB heap  ${p.frames.len()} frames\n"
                 let j: u64 = 0
                 while j < line.len() { lines.push(line.byte(j)); j += 1 }
                 k += 1
@@ -192,7 +196,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // (ptr) -> 0: five u64s at ptr — heap free, heap total, heap peak,
             // heap live, and frames in use; the machine always has the numbers
             if a0 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
-            if !bloodos.proc.may_write(sys.procs, i, a0, 40) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_write(mut sys.procs, i, a0, 40)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             let free = bloodos.hw.Hw.heap_free()
             let total = bloodos.hw.Hw.heap_total()
             let peak = bloodos.hw.Hw.heap_peak()
@@ -227,7 +232,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // lines that fit are written and the count is the answer, as ps is
             if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
             let n = if a1 < 4096 { a1 } else { 4096 }
-            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_write(mut sys.procs, i, a0, n)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             let text = bloodos.settings.Settings.to_text(sys.settings)
             let bytes: Vec<u8> = Vec.new()
             let k: u64 = 0
@@ -244,7 +250,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // values, 4 KiB at most; the kernel keeps its own copy and saves
             // the file itself, which stays closed to programs
             if a0 == 0 || a1 == 0 || a1 > 4096 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADTEXT); return }
-            if !bloodos.proc.may_read(sys.procs, i, a0, a1) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_read(mut sys.procs, i, a0, a1)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             bloodos.hw.Hw.copyin(scratch, a0, a1)
             let m = std.ffi.MutPtr.from_raw<u8>(scratch)
             let bytes: Vec<u8> = Vec.new()
@@ -269,7 +276,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             // program can draw the rows with the built-in window's own renderer
             if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
             let n = if a1 < 4096 { a1 } else { 4096 }
-            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let e = bloodos.proc.can_write(mut sys.procs, i, a0, n)
+            if e != 0 { bloodos.hw.Hw.sys_ret(e); return }
             // the desk's last sample stands, when its own turn has it fresh;
             // a machine with no desk over it samples here and now
             let pn = bloodos.proc.count(sys.procs)
@@ -372,10 +380,10 @@ priv fn index_of(sys: bloodos.proc.Table, pid: u64) -> Option<u64> {
 }
 
 /// A path a program handed over: checked, copied, and empty when it lies.
-priv fn path_of(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn path_of(mut t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 256 { len } else { 256 }
     if n == 0 { return .None }
-    if !bloodos.proc.may_read(t, i, ptr, n) { return .None }
+    if bloodos.proc.can_read(mut t, i, ptr, n) != 0 { return .None }
     bloodos.hw.Hw.copyin(scratch, ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(scratch)
     let out: Vec<u8> = Vec.new()
@@ -392,10 +400,11 @@ priv fn path_of(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64)
 /// A text a program handed over, by its length: the errno of every lie — an
 /// empty one is a name the kernel cannot use, a pointer that is not the
 /// program's is answered, and text that is not UTF-8 never becomes a name.
-priv fn text_at(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn text_at(mut t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 256 { len } else { 256 }
     if n == 0 { return .Err(bloodos.abi.EBADNAME) }
-    if !bloodos.proc.may_read(t, i, ptr, n) { return .Err(bloodos.abi.EBADADDR) }
+    let e = bloodos.proc.can_read(mut t, i, ptr, n)
+    if e != 0 { return .Err(e) }
     bloodos.hw.Hw.copyin(scratch, ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(scratch)
     let out: Vec<u8> = Vec.new()
@@ -413,12 +422,13 @@ priv fn text_at(t: bloodos.proc.Table, i: u64, ptr: u64, len: u64, scratch: u64)
 /// so a string that ends at a page's edge is still read and a pointer that
 /// lies is answered. The addition cannot overflow: a pointer past the
 /// program's own room is refused before it is added to.
-priv fn str_at(t: bloodos.proc.Table, i: u64, ptr: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn str_at(mut t: bloodos.proc.Table, i: u64, ptr: u64, scratch: u64) -> Result<str, u64> needs { bloodos.hw.Hw, std.Unsafe } {
     if ptr == 0 || ptr >= 0x0001_0000_0000_0000 { return .Err(bloodos.abi.EBADADDR) }
     let out: Vec<u8> = Vec.new()
     let k: u64 = 0
     while k < 256 {
-        if !bloodos.proc.may_read(t, i, ptr + k, 1) { return .Err(bloodos.abi.EBADADDR) }
+        let e = bloodos.proc.can_read(mut t, i, ptr + k, 1)
+        if e != 0 { return .Err(e) }
         bloodos.hw.Hw.copyin(scratch, ptr + k, 1)
         let m = std.ffi.MutPtr.from_raw<u8>(scratch)
         let b = m.read_at(0)

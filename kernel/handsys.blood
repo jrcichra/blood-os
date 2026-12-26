@@ -6,26 +6,30 @@ namespace bloodos.handsys
 /// The most one call moves; a program asks again for more.
 pub const MOST: u64 = 65536
 
-/// `len` bytes at `ptr` in the program, or `.None` when they are not its own.
-priv fn take(p: bloodos.proc.Proc, ptr: u64, len: u64) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsafe } {
+/// `len` bytes at `ptr` in the program, or the errno: the heap's pages are
+/// filled before the copy, so a live pointer is never answered for want of one.
+priv fn take(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Result<Vec<u8>, u64> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < MOST { len } else { MOST }
-    if !bloodos.pagemap.may_read(bloodos.proc.store_of(p), ptr, n) { return .None }
+    let e = bloodos.proc.can_read(mut sys.procs, i, ptr, n)
+    if e != 0 { return .Err(e) }
     let scratch = bloodos.hw.Hw.scratch()
     bloodos.hw.Hw.copyin(scratch, ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(scratch)
     let out: Vec<u8> = Vec.new()
-    for i in 0..n { out.push(m.read_at(i)) }
-    .Some(out)
+    for q in 0..n { out.push(m.read_at(q)) }
+    .Ok(out)
 }
 
 /// `bytes` to `ptr` in the program; how many, or an errno. The caller has asked
 /// for no more than the program has room for.
-priv fn give(p: bloodos.proc.Proc, ptr: u64, bytes: Vec<u8>) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
+priv fn give(mut sys: bloodos.shell.System, i: u64, ptr: u64, bytes: Vec<u8>) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
     let n = bytes.len()
-    if n > MOST || !bloodos.pagemap.may_write(bloodos.proc.store_of(p), ptr, n) { return bloodos.abi.EBADADDR }
+    if n > MOST { return bloodos.abi.EBADADDR }
+    let e = bloodos.proc.can_write(mut sys.procs, i, ptr, n)
+    if e != 0 { return e }
     let scratch = bloodos.hw.Hw.scratch()
     let m = std.ffi.MutPtr.from_raw<u8>(scratch)
-    for i in 0..n { m.write_at(i, bytes[i]) }
+    for q in 0..n { m.write_at(q, bytes[q]) }
     bloodos.hw.Hw.copyout(ptr, scratch, n)
     n
 }
@@ -111,16 +115,15 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
             2 => bloodos.handles.OpenMode.Create,
             _ => bloodos.handles.OpenMode.Append,
         }
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let path = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         bloodos.hw.Hw.sys_ret(num(bloodos.handles.open(mut sys.handles, mut sys.files, hid, path, mode)))
         return true
     }
     if num_ == bloodos.abi.SYS_READ && a0 != 0 {
         let want = if a2 < MOST { a2 } else { MOST }
         match bloodos.handles.read(mut sys.handles, mut sys.files, hid, a0, want) {
-            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(mut sys, i, a1, bytes)),
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
         return true
@@ -135,15 +138,14 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
             return true
         }
         match bloodos.handles.pipe_read(mut sys.handles, hid, in_hnd, want) {
-            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a1, bytes)),
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(mut sys, i, a1, bytes)),
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
         return true
     }
     if num_ == bloodos.abi.SYS_WRITE_FILE {
-        let r = take(p, a1, a2)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let data = r ?? Vec.new()
+        let r = take(mut sys, i, a1, a2)
+        let data = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         if a0 == 1 || a0 == 2 {
             // fd 1 and 2: the whole handle the shell attached as the standard output
             let out_hnd = bloodos.proc.fd_out_of(p)
@@ -187,7 +189,7 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
                 let cut = if all.len() < want { all.len() } else { want }
                 let piece: Vec<u8> = Vec.new()
                 for i in 0..cut { piece.push(all.byte(i)) }
-                bloodos.hw.Hw.sys_ret(give(p, a1, piece))
+                bloodos.hw.Hw.sys_ret(give(mut sys, i, a1, piece))
             },
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
@@ -208,37 +210,32 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         return true
     }
     if num_ == bloodos.abi.SYS_MKDIR {
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let path = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.mkdir(mut sys.handles, mut sys.files, hid, path)
         match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_REMOVE {
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let path = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.remove(mut sys.handles, mut sys.files, hid, path)
         match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_RENAME {
         let a3v = bloodos.hw.Hw.sys_arg(3)
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let from = r ?? Vec.new()
-        let r = take(p, a2, a3v)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let to = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let from = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
+        let r2 = take(mut sys, i, a2, a3v)
+        let to = match r2 { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.rename(mut sys.handles, mut sys.files, hid, from, to)
         match r { .Ok(_) => { sys.dirty = true; bloodos.hw.Hw.sys_ret(0) }, .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
     }
     if num_ == bloodos.abi.SYS_STAT {
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let path = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let path = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         match bloodos.handles.stat(mut sys.handles, mut sys.files, hid, path) {
             .Ok(s) => {
                 let packed = if s.dir { s.size | 0x8000_0000_0000_0000 } else { s.size }
@@ -249,9 +246,8 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         return true
     }
     if num_ == bloodos.abi.SYS_GRANT {
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let prefix = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let prefix = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.grant(mut sys.handles, hid, prefix, a2 != 0)
         match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true
@@ -262,23 +258,23 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         let args: [u64; 6] = [a0, a1, a2, a3, a4, a5]
         let src: Vec<u8> = Vec.new()
         if num_ == bloodos.abi.NET_LOOKUP {
-            match take(p, a0, a1) {
-                .Some(b) => { for x in b { src.push(x) } },
-                .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true },
+            match take(mut sys, i, a0, a1) {
+                .Ok(b) => { for x in b { src.push(x) } },
+                .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true },
             }
         }
         if num_ == bloodos.abi.NET_SEND {
-            match take(p, a1, a2) {
-                .Some(b) => { for x in b { src.push(x) } },
-                .None => { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true },
+            match take(mut sys, i, a1, a2) {
+                .Ok(b) => { for x in b { src.push(x) } },
+                .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true },
             }
         }
         let (code, out) = bloodos.netsys.net_call_b(mut sys.net, pid, num_, args, src.view_of())
         let wrote: u64 = 0
         if out.len() > 0 {
             let ptr = if num_ == bloodos.abi.NET_RANDOM { a0 } else { a1 }
-            let w = give(p, ptr, out.clone())
-            if w.to_i64() < 0 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
+            let w = give(mut sys, i, ptr, out.clone())
+            if w.to_i64() < 0 { bloodos.hw.Hw.sys_ret(w); return true }
             wrote = w
         }
         if num_ == bloodos.abi.NET_RECV && wrote > 0 {
@@ -302,16 +298,15 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
             .Ok(bytes) => {
                 // room now: a writer waiting for it is woken
                 if bytes.len() > 0 { match rid { .Some(id) => wake_writers(mut sys, id), .None => {} } }
-                bloodos.hw.Hw.sys_ret(give(p, a1, bytes))
+                bloodos.hw.Hw.sys_ret(give(mut sys, i, a1, bytes))
             },
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
         return true
     }
     if num_ == bloodos.abi.SYS_PIPE_WRITE {
-        let r = take(p, a1, a2)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let data = r ?? Vec.new()
+        let r = take(mut sys, i, a1, a2)
+        let data = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.pipe_write(mut sys.handles, hid, a0, data)
         if r is .Ok(_) { match bloodos.handles.pipe_of(sys.handles, hid, a0) { .Some(id) => wake_readers(mut sys, id), .None => {} } }
         bloodos.hw.Hw.sys_ret(num(r))
@@ -320,15 +315,14 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
     if num_ == bloodos.abi.SYS_CLIP_GET {
         let want = if a1 < MOST { a1 } else { MOST }
         match bloodos.handles.clip_get(sys.handles, want) {
-            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(p, a0, bytes)),
+            .Ok(bytes) => bloodos.hw.Hw.sys_ret(give(mut sys, i, a0, bytes)),
             .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)),
         }
         return true
     }
     if num_ == bloodos.abi.SYS_CLIP_PUT {
-        let r = take(p, a0, a1)
-        if r is .None { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return true }
-        let text = r ?? Vec.new()
+        let r = take(mut sys, i, a0, a1)
+        let text = match r { .Ok(b) => b, .Err(e) => { bloodos.hw.Hw.sys_ret(e); return true } }
         let r = bloodos.handles.clip_put(mut sys.handles, text)
         match r { .Ok(_) => bloodos.hw.Hw.sys_ret(0), .Err(e) => bloodos.hw.Hw.sys_ret(bloodos.handles.code(e)) }
         return true

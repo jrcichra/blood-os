@@ -12,25 +12,70 @@ pub struct Mouse {
     pub speed: u64 = 100
     left: bool = false
     right: bool = false
+    /// True when the mouse stands four-byte packets: the fourth holds the
+    /// wheel. init() asks the mouse for it and the desktop carries the answer.
+    pub four: bool = false
+    /// The wheel notches since the desk last took them, positive up.
+    pub wheel: i64 = 0
     packet: Vec<u8> = []
 }
 
-/// Adds one byte of a 3-byte packet. True when it completed one.
+/// What one packet decoded to.
+pub struct Dec {
+    pub dx: i64
+    pub dy: i64
+    /// The wheel notches of the fourth byte of a four-byte packet, signed,
+    /// positive up; zero for a plain mouse.
+    pub dz: i64
+    pub left: bool
+    pub right: bool
+    /// True when the packet stood whole and its distances are good.
+    pub ok: bool
+}
+
+/// The zero packet, for the bytes that are not one.
+priv fn junk() -> Dec { Dec { dx: 0, dy: 0, dz: 0, left: false, right: false, ok: false } }
+
+/// Decodes the bytes of one packet: `p` stands three bytes for a plain mouse
+/// and four for one with the wheel, the fourth of which stands signed. The
+/// first byte holds the buttons and the sign bits of the distances; bit 3 of
+/// it always stands in a packet, and bits 6 and 7 standing there make the
+/// distances junk. A packet too short for its kind is not one either. Nothing
+/// here can trap.
+pub fn decode(p: Vec<u8>, n: u64) -> Dec {
+    if p.len() < n || n < 3 { return junk() }
+    let flags = p[0]
+    if flags & 8 == 0 { return junk() }
+    if flags & 0xC0 != 0 { return junk() } // overflowed: the distances are junk
+    let dx = p[1].to_i64() - (if flags & 0x10 != 0 { 256 } else { 0 })
+    let dy = p[2].to_i64() - (if flags & 0x20 != 0 { 256 } else { 0 })
+    let dz = if n == 4 {
+        let z = p[3]
+        // the mouse counts a turn towards the hand up: here up is positive
+        if z & 0x80 != 0 { 256 - z.to_i64() } else { -z.to_i64() }
+    } else { 0 }
+    Dec { dx: dx, dy: dy, dz: dz, left: flags & 1 != 0, right: flags & 2 != 0, ok: true }
+}
+
+/// Adds one byte of a packet, three bytes plain and four with the wheel. True
+/// when it completed one good packet.
 pub fn Mouse.byte(mut m: Mouse, b: u8) -> bool {
     // Bit 3 is always set in the first byte, which is how to get back in step.
     if m.packet.len() == 0 && b & 8 == 0 { return false }
     m.packet.push(b)
-    if m.packet.len() < 3 { return false }
-    let flags = m.packet[0]
-    let dx = m.packet[1].to_i64() - (if flags & 0x10 != 0 { 256 } else { 0 })
-    let dy = m.packet[2].to_i64() - (if flags & 0x20 != 0 { 256 } else { 0 })
+    let n = if m.four { 4 } else { 3 }
+    if m.packet.len() < n { return false }
+    let d = decode(m.packet.clone(), n)
     m.packet.clear()
-    if flags & 0xC0 != 0 { return false } // overflowed: the distances are junk
+    if !d.ok { return false }
     let sp = if m.speed == 0 { 100i64 } else { m.speed.to_i64() }
-    m.x = std.num.clamp(m.x + dx * sp / 100, 0, m.max_x)
-    m.y = std.num.clamp(m.y - dy * sp / 100, 0, m.max_y)
-    m.left = flags & 1 != 0
-    m.right = flags & 2 != 0
+    m.x = std.num.clamp(m.x + d.dx * sp / 100, 0, m.max_x)
+    m.y = std.num.clamp(m.y - d.dy * sp / 100, 0, m.max_y)
+    m.left = d.left
+    m.right = d.right
+    // The wheel piles up until the desk takes it; the sum stands bounded so
+    // no arithmetic here can ever trap.
+    m.wheel = std.num.clamp(m.wheel + d.dz, -1000000, 1000000)
     true
 }
 
@@ -48,8 +93,69 @@ priv fn ready() -> () needs { bloodos.hw.Hw } {
     for _ in 0..100000u64 { if bloodos.hw.Hw.inb(0x64) & 2 == 0 { return } }
 }
 
+/// One byte out of the controller's own buffer, by the deadline; -1 when none
+/// came in time. The mouse's interrupt stands masked while this runs, so the
+/// byte is read from the buffer itself and not from the ring.
+priv fn take(deadline: u64) -> i32 needs { bloodos.hw.Hw } {
+    while bloodos.hw.Hw.ticks() < deadline {
+        if bloodos.hw.Hw.inb(0x64) & 1 != 0 { return bloodos.hw.Hw.inb(0x60).to_i32() }
+    }
+    -1
+}
+
+/// One byte to the mouse: the controller must have taken the last one first,
+/// or a real one loses it. By the deadline, never a hang.
+priv fn to_mouse(b: u8, deadline: u64) -> () needs { bloodos.hw.Hw } {
+    while bloodos.hw.Hw.inb(0x64) & 2 != 0 && bloodos.hw.Hw.ticks() < deadline {}
+    bloodos.hw.Hw.outb(0x64, 0xD4)
+    while bloodos.hw.Hw.inb(0x64) & 2 != 0 && bloodos.hw.Hw.ticks() < deadline {}
+    bloodos.hw.Hw.outb(0x60, b)
+}
+
+/// One command with its data byte to the mouse: the command, its answer, the
+/// data, its answer. QEMU's controller spends the aux flag on the command
+/// byte, so the flag is armed again before the data; a real controller takes
+/// the second 0xD4 as the same order it already had. -1 when the mouse stood
+/// silent past the deadline.
+priv fn ask(cmd: u8, data: u8, deadline: u64) -> i32 needs { bloodos.hw.Hw } {
+    to_mouse(cmd, deadline)
+    if take(deadline) < 0 { return -1 }
+    to_mouse(data, deadline)
+    take(deadline)
+}
+
+/// Asks the mouse for its wheel: the sample rate stands 200, then 100, then
+/// 80, each its own command, and the id is read after. Id 3 stands a mouse
+/// of four-byte packets with the wheel in the fourth; id 0 stands no wheel
+/// and everything stays as it was. The rate then stands back at 200, what it
+/// was at the reset. True when the mouse stands four bytes. A mouse that does
+/// not answer costs at most the deadline and never a hang: the whole ask
+/// stands inside it, some 45 milliseconds of the start.
+priv fn wheel_on(deadline: u64) -> bool needs { bloodos.hw.Hw } {
+    let msk = bloodos.hw.Hw.inb(0xA1)
+    bloodos.hw.Hw.outb(0xA1, msk | 0x10) // the mouse's interrupt stands quiet
+    for (cmd, data) in [(0xF3u8, 0xC8u8), (0xF3, 0x64), (0xF3, 0x50)] {
+        if ask(cmd, data, deadline) < 0 { return unmask(msk) }
+    }
+    to_mouse(0xF2, deadline)
+    let ack = take(deadline)
+    let id = if ack >= 0 { take(deadline) } else { -1 }
+    // The rate stands back at 200, what it was at the reset.
+    if ask(0xF3, 0xC8, deadline) < 0 {} // the mouse stood silent; nothing to restore
+    bloodos.hw.Hw.outb(0xA1, msk)
+    while bloodos.hw.Hw.mouse() >= 0 {} // whatever the ring caught stands cleared
+    id == 3
+}
+
+priv fn unmask(msk: u8) -> bool needs { bloodos.hw.Hw } {
+    bloodos.hw.Hw.outb(0xA1, msk)
+    while bloodos.hw.Hw.mouse() >= 0 {}
+    false
+}
+
 /// Turns the mouse on. The keyboard controller sits between it and the CPU.
-pub fn init() -> () needs { bloodos.hw.Hw } {
+/// True when the mouse stands four-byte packets, the wheel in the fourth.
+pub fn init() -> bool needs { bloodos.hw.Hw } {
     ready()
     bloodos.hw.Hw.outb(0x64, 0xA8)
     ready()
@@ -64,4 +170,5 @@ pub fn init() -> () needs { bloodos.hw.Hw } {
         bloodos.hw.sleep(20)
         while bloodos.hw.Hw.mouse() >= 0 {} // its acknowledgements
     }
+    wheel_on(bloodos.hw.Hw.ticks() + 45)
 }

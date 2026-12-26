@@ -141,7 +141,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         return
     }
     let at = g.at
-    bloodos.mouse.init()
+    let four = bloodos.mouse.init()
     // The settings come from the file system; a damaged file means defaults.
     sys.settings = bloodos.settings.Settings.load(sys.files)
     let (top_col, bot_col) = bloodos.settings.wallpaper_at(sys.settings.wallpaper)
@@ -161,6 +161,7 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
         max_x: (g.w - 1).to_i64(),
         max_y: (g.h - 1).to_i64(),
         speed: bloodos.settings.SPEEDS[if sys.settings.mouse > 2 { 2 } else { sys.settings.mouse }],
+        four: four,
     }
     // The ticks each window's drawing took since the last sample, for the
     // system monitor's share of time per second.
@@ -467,6 +468,13 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                     }
                 }
             }
+        }
+        // The wheel of this turn goes to the window under the pointer: its
+        // app scrolls there. The notches of the turn stand as one sum.
+        let dz = mouse.wheel
+        if dz != 0 && !menu_open && !asking(going.ask) {
+            mouse.wheel = 0
+            if wheel_turn(mut sys, mut slots, wm, mut pw, mut clip, mouse.x, mouse.y, dz) { moved = true }
         }
         // A hover over a browser window stands its place for the frame's one
         // mousemove, fired when the window draws.
@@ -1044,7 +1052,7 @@ pub fn sample_now(wm: bloodos.wm.WM, sys: bloodos.shell.System, mut acc: Vec<(u6
             ri += 1
         }
         let part = if r > 1000 { 1000 } else { r }
-        let title = "${bloodos.proc.name_of(p)} ${pid} ${bloodos.proc.heap_used(p) / 1024} KiB"
+        let title = "${bloodos.proc.name_of(p)} ${pid} ${bloodos.proc.heap_bytes(p) / 1024} KiB"
         m.progs.push(bloodos.sysmon.Row { title: title, part: part, pid: pid })
         pi += 1
     }
@@ -1693,6 +1701,60 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
         }
     }
     .None
+}
+
+/// The wheel's notches go to the window under the pointer: its app scrolls
+/// there. The Terminal walks its held lines, Files the rows, the Editor the
+/// text under its cursor, the Browser three lines of its page a notch, and
+/// Pictures pans the picture; a program window takes the sum as one wheel
+/// event. True when a window under the pointer took the wheel.
+priv fn wheel_turn(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, wm: bloodos.wm.WM, mut pw: bloodos.progwin.Table, mut clip: bloodos.clip.Clip, x: i64, y: i64, dz: i64) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let at = bloodos.wm.WM.at(wm, x, y)
+    if at is .None { return false }
+    let id = at.unwrap_or(0)
+    // The browser's wheel goes whole through its app, which finds its window.
+    let _ = bloodos.browser_app.event(.Wheel(id, dz), mut slots, wm, mut sys.online, sys.files)
+    for s in mut slots {
+        if s.id != id { continue }
+        match s.kind {
+            .Terminal => bloodos.term_app.term_scroll(mut s.term, dz * 3),
+            .Files => {
+                // The wheel walks the rows as Up and Down do, and keeps the
+                // selection in sight as the keys do.
+                if s.files.mode == 0 {
+                    let up = if s.files.dir != "/" { 1 } else { 0 }
+                    let n = up + s.files.entries.len()
+                    let sel = s.files.sel.to_i64()
+                    let ns = if dz > 0 { sel - dz } else { sel + (-dz) }
+                    let hi = if n == 0 { 0i64 } else { n.to_i64() - 1 }
+                    s.files.sel = if ns < 0 { 0u64 } else if ns > hi { hi.to_u64() } else { ns.to_u64() }
+                }
+                if bloodos.wm.WM.window(wm, id) is .Some(fwin) {
+                    bloodos.files_app.files_scroll(mut s.files, bloodos.files_app.files_fit_win(body_rect(fwin), s.files))
+                }
+            }
+            .Editor => {
+                // The cursor walks the text a line a notch, and the view
+                // follows it as it follows the keys.
+                let count = if dz > 0 { dz } else { -dz }
+                let step = if dz > 0 { bloodos.keyboard.Key.Up } else { bloodos.keyboard.Key.Down }
+                let i: i64 = 0
+                while i < count {
+                    let _ = bloodos.editor_app.editor_key(mut s.editor, step, false, mut clip, mut sys.files, bloodos.hw.Hw.heap_free(), bloodos.hw.Hw.heap_max())
+                    i += 1
+                }
+            }
+            .Pictures => {
+                // The wheel pans the picture: up stands the content above.
+                let _ = bloodos.viewer.drag(mut s.viewer, 0, dz * 48)
+            }
+            .Program => {
+                if s.pw_src == 1 { let _ = bloodos.winsys.post_wheel_wins(mut sys, s.pw_id, dz) } else { let _ = pw.post_wheel(s.pw_id, dz) }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 // ---- terminal selection ----------------------------------------------------

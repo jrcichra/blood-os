@@ -16,3 +16,82 @@ test "packets move the pointer, clamp it and carry the buttons" {
     assert !m.byte(1) // overflow packet ignored
     assert m.x == 0
 }
+
+test "decode reads three-byte and four-byte packets" {
+    // A plain packet: right and down, no wheel.
+    let d = decode([0x09u8, 0x0A, 0x14], 3)
+    assert d.ok && d.dx == 10 && d.dy == 20 && d.dz == 0 && d.left && !d.right
+    // The sign bits stand in the first byte.
+    let d = decode([0x18u8, 0xFA, 0x05], 3)
+    assert d.ok && d.dx == -6 && d.dy == 5
+    // A four-byte packet carries the wheel in the fourth, signed.
+    let d = decode([0x08u8, 0x00, 0x00, 0x03], 4)
+    assert d.ok && d.dx == 0 && d.dy == 0 && d.dz == -3
+    let d = decode([0x08u8, 0x00, 0x00, 0xFD], 4)
+    assert d.ok && d.dz == 3
+    // 0xFF in the wheel stands one notch up.
+    let d = decode([0x08u8, 0x00, 0x00, 0xFF], 4)
+    assert d.ok && d.dz == 1
+    // 0xFF in a distance with its sign bit stands -1.
+    let d = decode([0x38u8, 0xFF, 0xFF], 3)
+    assert d.ok && d.dx == -1 && d.dy == -1
+    // A four-byte packet read as three stands no wheel.
+    let d = decode([0x08u8, 0x01, 0x02, 0x03], 3)
+    assert d.ok && d.dz == 0
+    // The bytes that are not a packet: no bit 3, overflow bits, too short.
+    assert !decode([0x00u8, 0x01, 0x02], 3).ok
+    assert !decode([0xC8u8, 0x01, 0x02], 3).ok
+    assert !decode([0xFFu8, 0x01, 0x02], 3).ok
+    assert !decode([0x08u8, 0x01], 3).ok
+    assert !decode([0x08u8], 4).ok
+}
+
+test "four-byte packets move, turn the wheel and get back in step" {
+    let m = Mouse { x: 50, y: 50, max_x: 100, max_y: 100, four: true }
+    // One packet: right 5, wheel down 2.
+    assert !m.byte(0x08)
+    assert !m.byte(0x05)
+    assert !m.byte(0x00)
+    assert m.byte(0x02)
+    assert m.x == 55 && m.y == 50 && m.wheel == -2
+    // The next packet turns the wheel up 3.
+    assert !m.byte(0x08)
+    assert !m.byte(0x00)
+    assert !m.byte(0x00)
+    assert m.byte(0xFD)
+    assert m.wheel == 1 && m.x == 55
+    // A byte lost between packets: the next packet's first byte, which
+    // stands bit 3, gets the mouse back in step.
+    assert !m.byte(0x00)
+    assert !m.byte(0x08)
+    assert !m.byte(0x00)
+    assert !m.byte(0x00)
+    assert m.byte(0x01)
+    assert m.wheel == 0
+    // A packet of overflow bits stands junk: nothing moves, nothing turns.
+    assert !m.byte(0xC8)
+    assert !m.byte(0x7F)
+    assert !m.byte(0x00)
+    assert !m.byte(0x02)
+    assert m.wheel == 0 && m.x == 55
+    // And the mouse still works after the junk.
+    assert !m.byte(0x08)
+    assert !m.byte(0x0A)
+    assert !m.byte(0x00)
+    assert m.byte(0x00)
+    assert m.x == 65 && m.wheel == 0
+}
+
+test "three-byte packets get back in step too" {
+    let m = Mouse { x: 10, y: 10, max_x: 100, max_y: 100 }
+    assert !m.byte(0x08)
+    assert !m.byte(0x05)
+    assert m.byte(0x00)
+    assert m.x == 15
+    // A lost byte between packets stands skipped by the next first byte.
+    assert !m.byte(0x00)
+    assert !m.byte(0x08)
+    assert !m.byte(0x02)
+    assert m.byte(0x00)
+    assert m.x == 17 && m.wheel == 0 // a plain mouse stands no wheel
+}
