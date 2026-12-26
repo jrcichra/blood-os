@@ -87,6 +87,9 @@ def main():
         pump(0.2)
 
     pump(2.5)
+    # the built-in Terminal: its `run` writes to the console this check reads
+    ser.sendall(b"apps builtin\n")
+    pump(0.4)
     ser.sendall(b"desktop\n")
     pump(1.0)
     key("esc", 0.4)

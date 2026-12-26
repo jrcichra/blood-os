@@ -22,6 +22,11 @@ pub struct System {
     cwd: str = "/"
     /// Earlier command lines, oldest first.
     history: Vec<str> = []
+    /// The last monitor sample, for a program to read through the door.
+    mon_last: bloodos.sysmon.Mon = bloodos.sysmon.Mon.new(),
+    /// The program count the last sample stands over: a start or an end
+    /// samples at once, so a monitor opened now never reads a stale sample.
+    mon_pn: u64 = 0,
     /// The programs a Terminal window started: (pid, the window's id), and
     /// the console ones — started without `&`, whose keys come from the window
     /// and whose Ctrl-C ends them. The words they wrote wait in `term_out`
@@ -71,6 +76,18 @@ pub struct System {
     /// The desktop's settings, loaded from the file system when the desktop
     /// starts; a damaged file means defaults.
     settings: bloodos.settings.Settings = bloodos.settings.Settings.default()
+    /// True while the desk stands with a window: when the last window closes
+    /// the turn mirrors the mem line to the serial, as the other reports do.
+    had_windows: bool = false
+    /// Set when a start was refused for want of memory: the desktop stands
+    /// the reason on the taskbar, where the reader looks, for a few seconds.
+    refused: str = ""
+    refused_at: u64 = 0
+    /// The errno of the last start, so the desktop can speak of it too.
+    last_start_err: u64 = 0
+    /// Set when a program stands a frame up: the desk's turn stands drawn over
+    /// it rather than waiting for a mouse or a key to happen by.
+    presented: bool = false
     /// Set when off/reboot could not save; `force_cmd` names the command that
     /// failed. Repeating that same command goes ahead; any other command
     /// clears both.
@@ -87,9 +104,48 @@ pub struct System {
     windemo: bool = false
 }
 
+/// What stands at `p`: 0 nothing, 1 a file, 2 a folder.
+priv fn stands(f: bloodos.fs.Fs, p: str) -> u64 fails { bloodos.fs.FsError } {
+    let _ = f.list(p)?
+    2
+}
+
+/// True when a file, not a folder, stands at `p`.
+priv fn file_there(f: bloodos.fs.Fs, p: str) -> bool fails { bloodos.fs.FsError } {
+    let nm = base_of(p)
+    let par = above_of(p)
+    for e in f.list(par)? {
+        if e.name == nm && !e.dir { return true }
+    }
+    false
+}
+
+/// The name below the last slash, and the folder above it.
+priv fn base_of(p: str) -> str {
+    let cut = last_slash(p)
+    if cut < 0 { p } else { p[(cut.to_u64() + 1)..p.len()].clone() }
+}
+
+priv fn above_of(p: str) -> str {
+    let cut = last_slash(p)
+    if cut <= 0 { "/" } else { p[0..cut.to_u64()].clone() }
+}
+
+priv fn last_slash(p: str) -> i64 {
+    let cut: i64 = -1
+    let cut = cut
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 0x2F { cut = i.to_i64() }
+        i += 1
+    }
+    cut
+}
+
 const HELP: str = """
   ls [DIR]  cd DIR  pwd  mkdir DIR       look around
   cat FILE  write FILE TEXT  rm PATH     files (saved to disk when there is one)
+  mv [-f] SRC DST                   move files and folders, -f replaces
   edit FILE                              full-screen editor
   basic [FILE]                           BASIC, or run a program from a file
   snake                                  you know this one
@@ -210,8 +266,33 @@ pub fn demo_files() -> bloodos.fs.Fs {
         // A small landscape drawn by code, for the Pictures window to open.
         let pic = demo_picture()
         f.write("/demo/view.png", bloodos.fsbin.encode(bloodos.png_out.encode(160, 120, pic.view_of()).view_of()))?
+        // A two-frame animation, so the Pictures window has something to step:
+        // without one the viewer never stands an animation to tick.
+        f.write("/demo/anim.gif", bloodos.fsbin.encode(anim_gif().view_of()))?
     } catch { _ => {} }
     f
+}
+
+/// The bytes of the two-frame demo animation, read out of their text: an
+/// 8x8 GIF89a, a red frame and a blue frame, five ticks apart.
+priv fn anim_gif() -> Vec<u8> {
+    let text = "47494638396108000800810000c81e28283cc800000000000021f90400050000002c00000000080008000002240408102040800001020408102040800001020408102040800001020408102040800001020021f90400050000002c00000000080008000002244c983061c2840913264c983061c2840913264c983061c2840913264c983061c284091326003b"
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let hi = hex_nibble(text.byte(i))
+        let lo = hex_nibble(text.byte(i + 1))
+        if hi < 0 || lo < 0 { return Vec.new() }
+        out.push((hi.to_u64() * 16 + lo.to_u64()).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn hex_nibble(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c.to_u64() - 48).to_i64() }
+    else if c >= 'a' && c <= 'f' { (c.to_u64() - 87).to_i64() }
+    else { -1 }
 }
 
 /// Mixes two 0xRRGGBB colours at the fraction num/den.
@@ -789,6 +870,28 @@ pub fn user_image(name: str) -> Option<Vec<u8>> needs { bloodos.hw.Hw, std.Unsaf
     .Some(bytes)
 }
 
+/// Whether the machine carries a user program called `name`. The same scan
+/// user_image runs, stopping at the name without copying the image: open_app
+/// asks this before it starts the program, and copying the whole image only
+/// to answer yes or no is a cost paid on every launch (the image is loaded
+/// again to run it).
+pub fn user_exists(name: str) -> bool needs { bloodos.hw.Hw, std.Unsafe } {
+    let k = 0
+    while k < bloodos.hw.Hw.user_count() {
+        let np = bloodos.hw.Hw.user_name(k)
+        let m = std.ffi.MutPtr.from_raw<u8>(np)
+        let same = true
+        let i = 0
+        while i < name.len() {
+            if m.read_at(i) != name.byte(i) { same = false; break }
+            i += 1
+        }
+        if same && m.read_at(name.len()) == 0 { return true }
+        k += 1
+    }
+    false
+}
+
 /// The words of a `run` line: the name, the arguments with the name as
 /// argv[0], and whether `&` asked for the background.
 priv fn run_words(rest: str) -> (str, Vec<str>, bool) {
@@ -823,9 +926,10 @@ pub fn System.start_program(mut sys: System, rest: str, bg: bool) -> u64 needs {
 /// another: this is its console face, the line the shell and the desk speak.
 pub fn System.start_named(mut sys: System, name: str, args: Vec<str>, bg: bool) -> u64 needs { bloodos.hw.Hw, std.Unsafe } {
     if name.len() == 0 { sys.screen.println("run: which program?"); return 0 }
+    sys.last_start_err = 0
     let pid = match System.spawn_named(mut sys, name, args.clone()) {
         .Ok(p) => p,
-        .Err(e) => { sys.screen.color(.LightRed, "run: ${start_why(e)}\n"); return 0 },
+        .Err(e) => { sys.last_start_err = e; sys.screen.color(.LightRed, "run: ${start_why(e)}\n"); return 0 },
     }
     sys.last_pid = pid
     if bg {
@@ -896,6 +1000,16 @@ pub fn System.spawn_named(mut sys: System, name: str, args: Vec<str>) -> Result<
     // started from a program before the desktop has one must still open.
     if sys.wins.max_w == 0 { sys.wins = bloodos.progwin.Table.new(1024, 768) }
     let load = try { bloodos.elf.load(bytes)? } catch { e => { return .Err(bloodos.abi.EBADTEXT) } }
+    // The frames a start stands for: the image, its stack and its tables by
+    // hand, the two buffers of a window of the common size, and a heap reserve
+    // for the life of the program until its first picture — a start that
+    // cannot stand them is refused here, before it is accepted and dies a
+    // moment later and gives its frames back, which is how the machine swung
+    // and the menu's refusal never came
+    let free = bloodos.frame.total(sys.procs.frames) - bloodos.frame.in_use(sys.procs.frames)
+    let img = (bloodos.elf.text_of(load).len() + bloodos.elf.data_of(load).len() + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
+    let need = img + bloodos.pagemap.STACK_PAGES + 24 + 2 * 150 + 96
+    if free < need { return .Err(bloodos.abi.ENOMEM) }
     let pid = match bloodos.proc.start(mut sys.procs, name, bloodos.elf.entry_of(load), bloodos.elf.text_of(load), bloodos.elf.data_of(load), args, sys.procs.heap_limit) {
         .Some(p) => p,
         .None => {
@@ -1347,21 +1461,33 @@ pub fn System.kill_all(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, 
     sys.screen.println("killed $killed programs")
 }
 
+/// The pid a person typed: digits and nothing else, ten at most, so the sum
+/// cannot overflow (an overflow halts the machine). Anything else is no pid.
+pub fn pid_in(rest: str) -> Option<u64> {
+    let t = rest.trim()
+    if t.len() == 0 || t.len() > 10 { return .None }
+    let pid: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 { return .None }
+        pid = pid * 10 + b.to_u64() - 48
+        i += 1
+    }
+    .Some(pid)
+}
+
 /// `kill PID`: the program leaves, its frames with it.
 pub fn System.kill_program(mut sys: System, rest: str) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    let pid: u64 = 0
-    let i = 0
-    while i < rest.len() {
-        let b = rest.byte(i)
-        if b >= 48 && b <= 57 { pid = pid * 10 + b.to_u64() - 48 }
-        i += 1
+    let pid = match pid_in(rest) {
+        .Some(p) => p,
+        .None => { sys.screen.println("kill: no such program"); return },
     }
     match bloodos.proc.find(sys.procs, pid) {
         .None => sys.screen.println("kill: no such program"),
         .Some(i) => {
             sys.reap(i)
             bloodos.proc.remove_dead(mut sys.procs)
-            let _ = bloodos.winsys.reap(mut sys)
             sys.screen.println("killed $pid")
         },
     }
@@ -1410,7 +1536,12 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         "corrupt" => sys.corrupt_files(rest),
         "runbad" => sys.run_bad(rest),
         "ps" => sys.ps(),
-        "kill" => sys.kill_program(rest),
+        "kill" => {
+            sys.kill_program(rest)
+            // at the console nobody else closes the windows; in the desktop
+            // its own reap does, and takes them off the screen as well
+            let _ = bloodos.winsys.reap(mut sys)
+        }
         "killall" => sys.kill_all(rest),
         "echo" => sys.screen.println(rest),
         "clear" => sys.screen.clear(),
@@ -1424,6 +1555,36 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
         }
         "mkdir" => { sys.files.mkdir(path)?; sys.dirty = true }
         "rm" => { sys.files.remove(path)?; sys.dirty = true }
+        "mv" => {
+            let body = rest.clone()
+            let body = body
+            let force = false
+            let force = force
+            if body.starts_with("-f ") {
+                body = body[3..].clone()
+                force = true
+            }
+            let (from0, to0) = split(body)
+            if from0.len() == 0 || to0.len() == 0 {
+                sys.screen.color(.LightRed, "usage: mv [-f] SRC DST\n")
+            } else {
+                let from = bloodos.fs.resolve(sys.cwd, from0)
+                let to = bloodos.fs.resolve(sys.cwd, to0)
+                let to = to
+                // a destination that is a folder takes the source under its name
+                if try { stands(sys.files, to)? } catch { _ => 0u64 } == 2 {
+                    to = bloodos.files_app.join(to, base_of(from))
+                }
+                let here = try { if file_there(sys.files, to)? { 1u64 } else { 0u64 } } catch { _ => 0u64 }
+                // an existing destination is refused unless -f says otherwise
+                if here != 0 && !force {
+                    sys.screen.color(.LightRed, "mv: $to is here; mv -f replaces it\n")
+                } else {
+                    sys.files.rename(from, to)?
+                    sys.dirty = true
+                }
+            }
+        }
         "cat" => { let t = sys.files.read(path)?; sys.screen.print(t); if !t.ends_with("\n") { sys.screen.print("\n") } }
         "write" => {
             let (name, text) = split(rest)
@@ -1596,6 +1757,31 @@ priv fn System.command(mut sys: System, cmd: str, rest: str) -> () needs { blood
             sys.screen.println("apps: $w")
         },
         "settings" => {
+            let t = rest.trim()
+            if t.starts_with("trace") {
+                // the trace of the windows: a test's trace, off unless chosen
+                let v = t[5..t.len()].trim()
+                if v == "0" {
+                    sys.settings.trace = false
+                    let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
+                    sys.screen.println("settings: trace off")
+                } else if v == "1" {
+                    sys.settings.trace = true
+                    let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
+                    sys.screen.println("settings: trace on")
+                } else {
+                    sys.screen.println("settings: trace 0 or 1")
+                }
+                return
+            }
+            if t == "js 0" || t == "js 1" {
+                // the browser's scripts, as the Settings window switches them
+                sys.settings.javascript = t == "js 1"
+                sys.dirty = true
+                let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
+                sys.screen.println("settings: $t")
+                return
+            }
             // the machine's settings as they are, the way the settings file
             // holds them: what a program saved through 47 and 48 reads back here
             let s = sys.settings

@@ -31,6 +31,9 @@ pub struct Term {
     pub touched: bool = false,
     /// A sound a BASIC file asked for: frequency and milliseconds.
     pub tone: Option<(u64, u64)> = .None,
+    /// Bytes of text the window has stood, whole: a command's answer is the
+    /// difference across the call, the same count the run door gives a job.
+    pub written: u64 = 0,
 }
 
 
@@ -254,6 +257,7 @@ pub fn term_cut_output(mut t: Term) {
 
 /// Pushes text as wrapped lines into the terminal, capped at 400 lines.
 pub fn push_text(mut t: Term, text: str, cols: i64) {
+    t.written += text.len()
     let src = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
     for line in src.lines() {
         if line.len() == 0 { t.lines.push(""); continue }
@@ -268,6 +272,26 @@ pub fn push_text(mut t: Term, text: str, cols: i64) {
     if t.lines.len() > 400 { t.lines = t.lines.slice(t.lines.len() - 400, t.lines.len()) }
 }
 
+
+/// Steps the history one step: up walks back toward the oldest command, down
+/// walks forward toward the fresh; the desk's Up and Down arms and the
+/// program's keys ride this one, so neither stands its own walk.
+pub fn term_hist_step(mut t: Term, up: bool) -> () {
+    // nothing in the history stands: the typed line stays as it is
+    if t.hist.len() == 0 { return }
+    if up {
+        if t.hist_at < t.hist.len().to_i64() { t.hist_at += 1 }
+        if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
+    } else {
+        if t.hist_at > 0 { t.hist_at -= 1 }
+        if t.hist_at > 0 { t.input = t.hist[(t.hist.len().to_i64() - t.hist_at).to_u64()].clone() } else { t.input = "" }
+    }
+}
+
+/// Stands the selection out to the clipboard, as Ctrl-C and Ctrl-X make of it.
+pub fn term_copy(t: Term, mut clip: bloodos.clip.Clip) -> () {
+    if term_has_sel(t) { bloodos.clip.copy(mut clip, term_sel_text(t)) }
+}
 
 /// The terminal: output rows above, prompt and input below. A selection is
 /// drawn as a band behind the text it covers.

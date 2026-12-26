@@ -1,25 +1,40 @@
 namespace usersysmon
 
-/// The count and the lines of a listing: what the serial line names and what
-/// the window draws, from the door's answer alone — and the answers that lie:
-/// empty, no last newline, text of more than one byte a character.
-test "sysmon program: the count and the lines of a listing" {
-    let listing = "pid 1  shell  running  12 KiB heap\npid 2  spin  running  0 KiB heap\npid 3  get  sleeping  4 KiB heap\n"
-    assert count_programs(listing) == 3
-    let lines = listing_lines(listing)
-    assert lines.len() == 3
-    assert lines[0] == "pid 1  shell  running  12 KiB heap"
-    assert lines[2] == "pid 3  get  sleeping  4 KiB heap"
-    // an empty listing names no programs
-    assert count_programs("") == 0
-    assert listing_lines("").len() == 0
-    // a listing with no last newline: the last line still counts and shows
-    let one = "pid 9  spin  running  0 KiB heap"
-    assert count_programs(one) == 1
-    assert listing_lines(one).len() == 1
+/// The parse of the monitor door's text into a Mon: the rows, the shares and
+/// the caller's pid — and the answers that lie: empty, no last newline, text
+/// of more than one byte a character.
+test "sysmon program: the door's text stands the rows and the shares" {
+    let text = "mem 61536 61536\nup 3661\nnet no card\ndisk no disk\nwin 12 Paint\nprog 2 340 spin 2 12 KiB\nprog 3 0 get 4 4 KiB\nself 1\n"
+    let (m, own) = mon_of(text)
+    assert m.mem_free == 61536
+    assert m.mem_total == 61536
+    assert m.up == 3661
+    assert m.net == "no card"
+    assert m.disk == "no disk"
+    assert m.wins.len() == 1
+    assert m.wins[0].title == "Paint"
+    assert m.wins[0].part == 12
+    assert m.progs.len() == 2
+    assert m.progs[0].pid == 2
+    assert m.progs[0].part == 340
+    assert m.progs[0].title == "spin 2 12 KiB"
+    assert m.progs[1].pid == 3
+    assert m.progs[1].title == "get 4 4 KiB"
+    assert own == 1
+    // an empty text stands no rows and no pid
+    let (e, eown) = mon_of("")
+    assert e.wins.len() == 0
+    assert e.progs.len() == 0
+    assert eown == 0
+    // a text with no last newline: the last line still stands
+    let (o, oown) = mon_of("mem 1024 2048\nself 7")
+    assert o.mem_free == 1024
+    assert o.mem_total == 2048
+    assert oown == 7
     // text of more than one byte a character: the split is at the newlines,
     // which no multi-byte character contains
-    let wide = "pid 1  café  running  0 KiB heap\npid 2  spin  running  0 KiB heap\n"
-    assert count_programs(wide) == 2
-    assert listing_lines(wide)[0].starts_with("pid 1  caf")
+    let (w, _) = mon_of("win 5 café\nprog 4 0 spin 1 0 KiB\n")
+    assert w.wins.len() == 1
+    assert w.wins[0].title == "café"
+    assert w.progs.len() == 1
 }

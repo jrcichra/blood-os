@@ -135,6 +135,8 @@ def main():
         print("termwin: no prompt", flush=True)
         q.kill()
         return 1
+    # the built-in Terminal's console is what this check stands on: say so
+    say("apps builtin", 0.4)
     say("desktop", 0.8)
     key("esc", 0.3)
     key("ret", 0.4)                       # the first menu entry: Terminal

@@ -672,3 +672,17 @@ test "progwin: a clock that stood still blames no program, and an answer redraws
     assert !Table.not_responding(t, id)
     assert Table.dirty(t, id) is .Some(_)
 }
+
+test "two resizes before the program asks again lose no frame" {
+    let t = Table.new(1024, 768)
+    let id = match Table.open_frames(mut t, 7, "Twice", 10, 10, [1, 2], 1) { .Ok(i) => i, .Err(_) => 0 }
+    assert id != 0
+    let _ = Table.set_frames(mut t, id, 20, 20, [3, 4], 1)
+    let _ = Table.set_frames(mut t, id, 10, 10, [5, 6], 1)
+    let old = Table.take_old(mut t, id)
+    assert old.len() == 4
+    let sum: u64 = 0
+    for f in old { sum += f }
+    assert sum == 10
+    assert Table.take_old(mut t, id).len() == 0
+}

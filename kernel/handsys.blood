@@ -337,6 +337,12 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64, num_: u64) -> bool need
         // the wait list takes it; the scheduler gives no slice until ready or over time
         // fd 0 and 1 and 2 stand for the ends the shell attached
         let w = if a0 == 0 { bloodos.proc.fd_in_of(p) } else if a0 == 1 || a0 == 2 { bloodos.proc.fd_out_of(p) } else { a0 }
+        // a handle the caller does not hold can never wake: answer the errno
+        // at once instead of putting the program to sleep for a minute
+        if w != 0 && w != 1 && w != 2 && !bloodos.handles.holds(sys.handles, hid, w) {
+            bloodos.hw.Hw.sys_ret(bloodos.abi.EBADF)
+            return true
+        }
         // ready already: the wake came before this wait (the reader read nothing,
         // the writer wrote and left, then the wait arrived); nothing to wait for
         if bloodos.handles.ready_now(sys.handles, hid, w, a1) { bloodos.hw.Hw.sys_ret(0); return true }

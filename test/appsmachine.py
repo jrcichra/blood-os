@@ -7,7 +7,8 @@ presented, killed and answered, and the machine is then put on the desktop for
 a base shot with no window on it. Then, one machine per app, the desktop is
 started with the app's window already open and the shot is compared with the
 base: the inside of the window has more than one colour and is not the desktop
-behind it.
+behind it. Pictures is launched with a file path on purpose: the viewer must
+find the picture's folder and show it, not list the file as a folder.
 """
 import os, re, socket, subprocess, sys, time
 
@@ -165,7 +166,9 @@ m.kill()
 # one machine per app: the desktop with the window open, against the base
 for app in APPS:
     m = Mon()
-    m.send("run %s &" % app, 0.8)
+    # a file path, not a folder: the viewer shows the picture the path names
+    arg = " /demo/view.png" if app == "pictures" else ""
+    m.send("run %s%s &" % (app, arg), 0.8)
     m.send("desktop", 0.5)
     time.sleep(2.5)
     shot = "/tmp/appsm-%s.ppm" % app

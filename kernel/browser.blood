@@ -743,6 +743,10 @@ pub struct QItem {
 pub struct Browser {
     hist: History,
     url: str = "",
+    /// The address the window's first page waits for: opened on the first
+    /// turn, not in the turn that opened the window, so the window's chrome
+    /// stands drawn before the page's work.
+    pending: str = "",
     address: str = "",
     editing: bool = false,
     html: str = "",
@@ -912,6 +916,9 @@ pub struct Browser {
     /// The heap's free bytes when this page began: the budget counts what the
     /// page has taken from the heap since, measured and not guessed.
     heap0: u64 = 0,
+    /// The room at the page's start, stored once when heap0 is taken: the page's
+    /// budget follows the machine, a third of the room it began with.
+    room0: u64 = 0,
     /// The page's standing times, measured in ticks at the machine: the HTML
     /// parse, the scripts' compile and their run. One [speed] line stands
     /// printed when the page's scripts stand done.
@@ -1056,6 +1063,7 @@ pub fn Browser.new() -> Browser {
     }
 }
 
+
 /// Lays the page out for the window's width, with the sizes of the pictures
 /// that have arrived, and keeps the scroll in range.
 /// The line that stands when the room ended and the page was cut: never a trap,
@@ -1115,9 +1123,15 @@ priv fn relayout(mut b: Browser, r: bloodos.gfx.Rect) {
 priv fn copy_geo(mut b: Browser) {
     let g: Vec<(u64, i64, i64, i64, i64)> = Vec.new()
     for e in b.page.geo { g.push((e.node, e.x, e.y, e.w, e.h)) }
+    // Walked backwards, the first place a node stands is the last one written,
+    // so the index points a lookup at the same entry the old walk found first.
+    let at = std.Map.new()
+    let i = b.page.geo.len()
+    while i > 0 { i -= 1; at.insert(b.page.geo[i].node, i) }
     b.js.page.geo = g
     b.js.page.cstyle = b.page.cstyle.clone()
     b.js.page.ctexts = b.page.ctexts.clone()
+    b.js.page.node_at = at
 }
 
 /// Marks the page changed: the next redraw lays the document out once.
@@ -1221,6 +1235,8 @@ priv fn load_at(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect
 /// screen stays until the new one is there.
 priv fn navigate(mut b: Browser, fs: bloodos.fs.Fs, url: str, r: bloodos.gfx.Rect) {
     remember_scroll(mut b)
+    // Wherever the reader goes, the first page is waited for no more.
+    b.pending = ""
     // A page the reader asked for is not the answer to a form.
     b.post = ""
     b.ask_post = false
@@ -1637,7 +1653,10 @@ pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per
     // half and its new half at once, as the heap shows it. Over it the page's
     // scripts stand ended with an error line, the page stands kept and the
     // desktop stands living.
-    if b.heap0 == 0 { b.heap0 = bloodos.hw.Hw.heap_free() }
+    if b.heap0 == 0 {
+        b.heap0 = bloodos.hw.Hw.heap_free()
+        b.room0 = bloodos.mem.room()
+    }
     let drop = b.heap0.to_i64() - bloodos.hw.Hw.heap_free().to_i64()
     let spent = if drop > 0 { drop.to_u64() } else { 0 }
     // The floor under every page: the machine's heap stands kept room for
@@ -1652,7 +1671,10 @@ pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per
     // the rest: a table's doubling asks the host for one block, and a heap with
     // room in many small pieces cannot give it. A layout's tables grow the same
     // way, and a turn's layouts stand under this room.
-    if (spent > PAGE_BUDGET || b.slices >= PAGE_SLICES || free_now < PAGE_FLOOR || !bloodos.mem.may(PAGE_ROOM)) && !b.budget_hit {
+    let page_budget = if b.room0 / 3 > PAGE_BUDGET { b.room0 / 3 } else { PAGE_BUDGET }
+    // The slice count stands as the last guard beside the room: a script that
+    // never ends must not run for ever, whatever the heap still shows.
+    if (spent > page_budget || b.slices >= PAGE_SLICES || free_now < PAGE_FLOOR || !bloodos.mem.may(PAGE_ROOM)) && !b.budget_hit {
         page_full(mut b)
     }
     let t0 = bloodos.hw.Hw.tsc()
@@ -1663,6 +1685,12 @@ pub fn step_web(mut b: Browser, mut scr: bloodos.screen.Screen, now_ms: u64, per
     // left over the floor, a short slice stands run so that one slice cannot
     // spend the headroom between two turns' checks and fail an allocation.
     let quantum = if free_now.to_i64() - PAGE_FLOOR.to_i64() < 8 * 1024 * 1024 { 2000 } else { 20000 }
+    // The engine asks the room before the turn's slices run: the scope list is
+    // capped by it, so a script that would double the envs past the room ends
+    // at the memory line, never at the host's allocator. The room stands read
+    // once a turn, for a turn's own slices move it little beside the floor kept
+    // beneath them, and reading it per slice stood churn on every turn for nothing.
+    bloodos.js.Js.set_room(mut b.js, bloodos.mem.room())
     loop {
         let el = if per_ms > 0 { (bloodos.hw.Hw.tsc() - t0) / per_ms } else { 999 }
         // The turn's time stands spent on a script that runs; a queued script

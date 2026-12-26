@@ -317,7 +317,21 @@ void shim_start(uint32_t magic, uint32_t *info) {
   __asm__ volatile("wrmsr" :: "c"(0xC0000100), "a"((uint32_t)tp), "d"((uint32_t)(tp >> 32)));
   uintptr_t heap = (tp + 4096 + 4095) & ~4095UL;
   if (top < heap + (4 << 20)) die("not enough memory (give QEMU at least 32M)");
+#ifdef MEM_FILL_A5
+  // The debug start: every free byte stands at 0xA5 before the heap is set
+  // up, so a read of memory nobody set shows up as the pattern instead of
+  // passing by luck. session, quick, warmstart and progwin must pass with
+  // it on; a plain build leaves it out.
+  for (char *p = (char *)heap; p < (char *)top; p++) *p = (char)0xA5;
+#endif
   freelist = (block *)heap;
+  // The warm-start counter stands in two bytes of low RAM at 0x2000 and
+  // 0x2001, far from the BIOS scratch and the loader's own tables, that the
+  // warm-reset probe shows the BIOS leaves alone. The kernel is up, so the
+  // count is done: clear it and its check byte, and the next start begins
+  // counting from nothing.
+  *(volatile uint8_t *)0x2000 = 0;
+  *(volatile uint8_t *)0x2001 = 0;
   freelist->size = heap_total = heap_free = (top - heap) & ~15UL;
   freelist->next = 0;
   kmain(magic, (uint64_t)(uintptr_t)info, heap_total);

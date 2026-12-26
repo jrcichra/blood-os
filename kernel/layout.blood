@@ -279,6 +279,7 @@ priv struct Ctx {
     /// The styles of the boxes and nodes, equal neighbours stored once.
     comps: Vec<bloodos.css.Computed> = [bloodos.css.Computed.base()],
     advc: std.Map<u64, Vec<u64>> = std.Map.new(),
+    fcache: std.Map<u64, Font> = std.Map.new(),
     menu_boxes: Vec<str> = Vec.new(),
     bstack: Vec<BStep> = Vec.new(),
     bancs: Vec<bloodos.css.ElInfo> = Vec.new(),
@@ -2292,8 +2293,25 @@ priv struct Font {
 /// The font of the text in box `b`.
 priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
     let st = ctx.boxes[b].sty
-    let c = ctx.comps[ctx.boxes[st].cx]
+    let cx = ctx.boxes[st].cx
     let hd = ctx.boxes[b].heading
+    // The font of a style stands the same for every box that wears it: one
+    // derivation per style and heading, not one per box. Headings run h1 to
+    // h6, so hd stays below 64 and the key never collides.
+    let key = cx * 64 + hd
+    let found: Option<Font> = try { .Some(ctx.fcache.get(key)?) } catch { _ => .None }
+    match found {
+        .Some(f) => f,
+        .None => {
+            let f = font_build(mut ctx, cx, hd)
+            ctx.fcache.insert(key, f.clone())
+            f
+        },
+    }
+}
+
+priv fn font_build(mut ctx: Ctx, cx: u64, hd: u64) -> Font {
+    let c = ctx.comps[cx]
     let size = std.num.max(std.num.min(if c.font_px > 0 { c.font_px } else { 16 }, 96), 1)
     let q = std.num.max(std.num.min(if c.font_q > 0 { c.font_q } else { size * 64 }, 6144), 64)
     let (mono, bold, italic, nowrap, pre) = (c.mono, c.bold, c.italic, c.nowrap, c.pre)
@@ -2324,11 +2342,37 @@ priv fn font_of(mut ctx: Ctx, b: u64) -> Font {
     f
 }
 
+/// The width of `t` from the layout's advance table alone, or none when a
+/// byte stands beyond ASCII or without its advance: the caller then stands
+/// to the face, as text_w does.
+priv fn advc_w(ctx: Ctx, key: u64, t: str) -> Option<u64> {
+    let tab: Vec<u64> = ctx.advc.get(key) ?? Vec.new()
+    if tab.len() != 128 { return .None }
+    let n = t.len()
+    let i: u64 = 0
+    let total = 0u64
+    while i < n {
+        let c = t.byte(i)
+        if c >= 0x80 { return .None }
+        let a = tab[c]
+        if a == 0 { return .None }
+        total += a
+        i += 1
+    }
+    .Some(total)
+}
+
 /// The width of `t` in the font `f`, in 64ths of a pixel.
 priv fn width_of(mut ctx: Ctx, f: Font, t: str) -> i64 {
-    let base = match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
-        .Some(face) => text_w(mut ctx, face, run_kind(f.bold, f.italic) + if f.mono { 4 } else { 0 }, t, f.q).to_i64(),
-        .None => bloodos.html.char_count(t).to_i64() * 512 * f.scale,
+    let kind = run_kind(f.bold, f.italic) + if f.mono { 4 } else { 0 }
+    // The advance table stands for the text once every byte of it is in: the
+    // face is only stood to for what the table does not know.
+    let base = match advc_w(ctx, f.q * 8 + kind, t) {
+        .Some(w) => w.to_i64(),
+        .None => match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
+            .Some(face) => text_w(mut ctx, face, kind, t, f.q).to_i64(),
+            .None => bloodos.html.char_count(t).to_i64() * 512 * f.scale,
+        },
     }
     // The spacing stands after every glyph, the space between words included,
     // as Chromium counts it.
@@ -3326,9 +3370,11 @@ priv fn put_text(mut ctx: Ctx, mut l: Ln, c: u64) {
         let s = 0u64
         let n = t.len()
         let guard = 0u64
+        // The face stands for the whole word: one lookup, not one per chunk.
+        let faceopt = face_for(ctx, f.mono, run_kind(f.bold, f.italic))
         while s < n && guard < 100000 {
             guard += 1
-            let e = match face_for(ctx, f.mono, run_kind(f.bold, f.italic)) {
+            let e = match faceopt {
                 .Some(face) => px_chunk_end(face, t, s, l.iw * 64, f.q, true),
                 .None => chunk_end(t, s, std.num.max(l.iw / (8 * f.scale), 1), true),
             }

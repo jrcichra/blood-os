@@ -87,7 +87,10 @@ WORDS = ["hello", "Blood", "x", "1234", "the quick brown fox", "aaaa",
          "test.txt", "/hello.html", "file:///pages/a.html", "calc", "42",
          "rm /a.txt", "ls", "cd /", "write /n.txt hi", "beep", "play tone.wav",
          "basic /snd.bas", "date", "mem", "clear", "echo ho", "cat /a.txt"]
-BAD = ["KERNEL FAULT", "PANIC", "out of memory", "System halted",
+# "out of memory: wanted" is the machine's own halt (boot/shim.c); a program that
+# finds no room says "out of memory: the machine has no room left to grow" and
+# ends alone, which is right
+BAD = ["KERNEL FAULT", "PANIC", "out of memory: wanted", "System halted",
        "double fault", "triple fault"]
 BAD_BYTES = [b.lower().encode() for b in BAD]
 

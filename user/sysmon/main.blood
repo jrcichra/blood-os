@@ -1,189 +1,182 @@
 namespace usersysmon
 
-// The System monitor as a program of its own: the machine's numbers from the
-// doors — 43 the listing, 44 the memory, 3 the clock — the window from the
-// winsys contract (32 open, 33 buffer, 34 present, 35 event, 37 timer), the
-// text drawn a glyph at a time the way windemo draws, and one bounded line a
-// second to the serial: `sysmon: N programs`, the count shell `ps` lists.
-// The press on the button at the window's corner is the power door (45); a
-// typed line never touches it.
+// The System monitor as a program of its own: the built-in window's own
+// renderer — bloodos.sysmon.draw with its rows, its shares and its baselines —
+// over the machine's last sample, read through the monitor door as text; the
+// window from the winsys contract; one bounded line a second to the serial as
+// before; the press at the window's corner is the power door, and a press on
+// the row of this program ends it, which is the one row a program may end
+// without a door of its own.
 
 pub const W: u64 = 440
 pub const H: u64 = 360
 
-const BG: u64 = 0x0021_1B26
-const INK: u64 = 0x00E8_E0EC
-const ACC: u64 = 0x00FF_AC23
 /// Anything at or above this is a negative errno.
 const ERR: u64 = 0xFFFF_FFFF_FFFF_FFF0
 
-const FONT: [u64; 95] = [
-    0x0000, 0x2482, 0x5A00, 0x5F7D, 0x3CDE, 0x52A5, 0x2AAB, 0x2400,
-    0x1491, 0x4494, 0x55D5, 0x05D0, 0x0014, 0x01C0, 0x0002, 0x12A4,
-    0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7292,
-    0x7BEF, 0x7BCF, 0x0410, 0x0414, 0x1511, 0x0E38, 0x4454, 0x7282,
-    0x2BE3, 0x2BED, 0x6BAE, 0x3923, 0x6B6E, 0x79A7, 0x79A4, 0x396B,
-    0x5BED, 0x7497, 0x126A, 0x5BAD, 0x4927, 0x5FED, 0x5FFD, 0x2B6A,
-    0x6BA4, 0x2B7B, 0x6BAD, 0x388E, 0x7492, 0x5B6F, 0x5B6A, 0x5BFD,
-    0x5AAD, 0x5A92, 0x72A7, 0x3493, 0x4889, 0x6496, 0x2A00, 0x0007,
-    0x2200, 0x077D, 0x49EF, 0x0723, 0x12EB, 0x0F73, 0x39E4, 0x075E,
-    0x49ED, 0x2197, 0x106A, 0x4975, 0x6497, 0x0FED, 0x0D6D, 0x056A,
-    0x0D74, 0x0759, 0x0BA4, 0x070E, 0x2EAB, 0x0B6B, 0x0B6A, 0x0B7D,
-    0x0A95, 0x0BCE, 0x0E57, 0x1591, 0x2492, 0x44D4, 0x0548
-]
-
-extern service U {
-    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
-    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
-    fn u_win_present(id: u64, x: u64, y: u64, w: u64, h: u64) -> u64 = "u_win_present";
-    fn u_win_event(wait: u64) -> u64 = "u_win_event";
-    fn u_ev_kind() -> u64 = "u_ev_kind";
-    fn u_ev_a() -> i64 = "u_ev_a";
-    fn u_ev_b() -> i64 = "u_ev_b";
-    fn u_win_timer(ms: u64) -> u64 = "u_win_timer";
-    fn u_put32(a: u64, v: u64) -> u64 = "u_put32";
-    fn u_get8(a: u64) -> u64 = "u_get8";
-    fn u_get64(a: u64) -> u64 = "u_get64";
-    fn u_proc_list(out: u64, cap: u64) -> i64 = "u_proc_list";
-    fn u_mem_info(out: u64) -> i64 = "u_mem_info";
-    fn u_power(off: u64) -> u64 = "u_power";
-    fn sys_alloc_buf(n: u64) -> u64 = "sys_alloc_buf";
-    fn sys_time() -> u64 = "sys_time";
-    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
-    fn sys_exit(code: u64) -> u64 = "sys_exit";
+extern service P {
+    fn u_power(off: u64) -> u64 = "u_power"
 }
 
-/// The count of programs in a listing: its lines, the same split the window
-/// draws by, so the count and the lines can never disagree.
-pub fn count_programs(text: str) -> u64 {
-    listing_lines(text).len()
+/// The line from `from` up to its newline, and where the next line starts.
+priv fn next_line(text: str, from: u64) -> (str, u64) {
+    let i = from
+    while i < text.len() && text.byte(i) != 10 { i += 1 }
+    let out: Vec<u8> = Vec.new()
+    let k = from
+    while k < i { out.push(text.byte(k)); k += 1 }
+    let line = std.text.from_utf8_slice(out.view_of()) ?? ""
+    let next = if i < text.len() { i + 1 } else { i }
+    (line, next)
 }
 
-/// The listing as lines: split at the newlines, the empty pieces dropped.
-pub fn listing_lines(text: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let start: u64 = 0
+/// true when `t` starts with `p`.
+priv fn starts(t: str, p: str) -> bool {
+    if t.len() < p.len() { return false }
     let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == 10 {
-            let piece = text[start..i].clone()
-            if piece.len() > 0 { out.push(piece) }
-            start = i + 1
-        }
+    while i < p.len() {
+        if t.byte(i) != p.byte(i) { return false }
         i += 1
     }
-    if start < text.len() {
-        let piece = text[start..text.len()].clone()
-        if piece.len() > 0 { out.push(piece) }
-    }
-    out
+    true
 }
 
-/// The memory line in the kernel window's words and more: free of total, the
-/// peak, the live and the frames in use, in KiB.
-pub fn mem_line(free: u64, total: u64, peak: u64, live: u64, frames: u64) -> str {
-    "${free / 1024} KiB free of ${total / 1024} KiB, peak ${peak / 1024}, live ${live / 1024}, ${frames} frames"
-}
-
-/// The uptime as H:MM:SS, as the kernel window says it; the ticks are
-/// hundredths of a second.
-pub fn up_line(ticks: u64) -> str {
-    let up = ticks / 100
-    "${up / 3600}:${two(up / 60 % 60)}:${two(up % 60)}"
-}
-
-/// Two digits, zero kept.
-priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
-
-/// One pixel of the buffer, checked against the window.
-priv fn put(base: u64, x: i64, y: i64, color: u64) -> () needs { U } {
-    if x < 0 || y < 0 || x.to_u64() >= W || y.to_u64() >= H { return }
-    let _ = U.u_put32(base + (y.to_u64() * W + x.to_u64()) * 4, color)
-}
-
-/// One glyph, 3 by 5, at `x, y`.
-priv fn glyph(base: u64, x: i64, y: i64, ch: u64, color: u64) -> () needs { U } {
-    let i = if ch >= 32 && ch <= 126 { ch - 32 } else { 0 }
-    let g = FONT[i]
-    let r: u64 = 0
-    while r < 5 {
-        let bits = (g >> ((4 - r) * 3)) & 7
-        let cx: u64 = 0
-        while cx < 3 {
-            if (bits >> (2 - cx)) & 1 != 0 { put(base, x + cx.to_i64(), y + r.to_i64(), color) }
-            cx += 1
-        }
-        r += 1
-    }
-}
-
-/// A word of glyphs, four pixels a character.
-priv fn word(base: u64, x: i64, y: i64, text: str, color: u64) -> () needs { U } {
+/// The number at the head of `t`, past its spaces.
+priv fn num_of(t: str) -> u64 {
     let i: u64 = 0
-    while i < text.len() {
-        glyph(base, x + i.to_i64() * 4, y, text.byte(i).to_u64(), color)
+    while i < t.len() && t.byte(i) == 32 { i += 1 }
+    let n: u64 = 0
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        n = n * 10 + (t.byte(i).to_u64() - 48)
         i += 1
     }
+    n
+}
+
+/// `t` with its first word taken off, spaces and all.
+priv fn rest_of(t: str) -> str {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) != 32 { i += 1 }
+    while i < t.len() && t.byte(i) == 32 { i += 1 }
+    t[i..].clone()
+}
+
+/// The machine's last sample as a Mon, with the caller's pid beside it.
+priv fn mon_of(text: str) -> (bloodos.sysmon.Mon, u64) {
+    let m = bloodos.sysmon.Mon.new()
+    let own: u64 = 0
+    let own = own
+    let pos: u64 = 0
+    let pos = pos
+    let (line0, next0) = next_line(text, pos)
+    let line = line0
+    let line = line
+    let next = next0
+    let next = next
+    while line.len() > 0 || next < text.len() {
+        if starts(line, "mem ") {
+            let t = rest_of(line)
+            m.mem_free = num_of(t)
+            m.mem_total = num_of(rest_of(t))
+        }
+        if starts(line, "up ") { m.up = num_of(rest_of(line)) }
+        if starts(line, "net ") { m.net = rest_of(line).clone() }
+        if starts(line, "disk ") { m.disk = rest_of(line).clone() }
+        if starts(line, "win ") {
+            let t = rest_of(line)
+            let part = num_of(t)
+            m.wins.push(bloodos.sysmon.Row { title: rest_of(t).clone(), part: part, pid: 0 })
+        }
+        if starts(line, "prog ") {
+            let t = rest_of(line)
+            let pid = num_of(t)
+            let t2 = rest_of(t)
+            let part = num_of(t2)
+            m.progs.push(bloodos.sysmon.Row { title: rest_of(t2).clone(), part: part, pid: pid })
+        }
+        if starts(line, "self ") { own = num_of(rest_of(line)) }
+        if next >= text.len() { break }
+        let (ln, nx) = next_line(text, next)
+        let ln = ln
+        let ln = ln
+        let nx = nx
+        let nx = nx
+        line = ln
+        next = nx
+    }
+    (m, own)
 }
 
 @export("umain")
-pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
-    let title: str = "System monitor"
-    let id = U.u_win_open(title, W, H)
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, usersysmon.P } {
+    let id = bloodos.mach.win_open("System monitor", W, H)
     if id >= ERR { return 1 }
-    let _ = U.u_win_timer(1000)
-    let buf = U.sys_alloc_buf(8192)
-    if buf == 0 { return 2 }
+    let _ = bloodos.mach.win_timer(1000)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let win = bloodos.wm.Window { id: id, title: "System monitor", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
+    let b = bloodos.user.body_rect(win)
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let first = true
+    let first = first
+    let m = bloodos.sysmon.Mon.new()
+    let m = m
+    let own: u64 = 0
+    let own = own
     while true {
-        // the machine's numbers: the memory first, then the listing over it
-        let mr = U.u_mem_info(buf)
-        if mr < 0 { return 3 }
-        let mfree = U.u_get64(buf)
-        let mtotal = U.u_get64(buf + 8)
-        let mpeak = U.u_get64(buf + 16)
-        let mlive = U.u_get64(buf + 24)
-        let mframes = U.u_get64(buf + 32)
-        let up = U.sys_time()
-        let n = U.u_proc_list(buf, 8192)
-        if n < 0 { return 4 }
-        let bytes: Vec<u8> = Vec.new()
-        let j: u64 = 0
-        while j < n.to_u64() { bytes.push(U.u_get8(buf + j).to_u8()); j += 1 }
-        let listing = std.text.from_utf8_slice(bytes) ?? ""
-        let base = U.u_win_buffer(id)
-        if base >= ERR { return 5 }
-        let k: u64 = 0
-        while k < W * H { U.u_put32(base + k * 4, BG); k += 1 }
-        word(base, 8, 8, "System monitor", ACC)
-        word(base, 8, 24, mem_line(mfree, mtotal, mpeak, mlive, mframes), INK)
-        let uptxt = "up ${up_line(up)}"
-        word(base, 8, 40, uptxt, INK)
-        word(base, W.to_i64() - 112, H.to_i64() - 18, "power off", ACC)
-        let lines = listing_lines(listing)
-        let y: i64 = 56
-        let li: u64 = 0
-        while li < lines.len() && y + 8 < H.to_i64() - 24 {
-            word(base, 8, y, lines[li], INK)
-            y += 10
-            li += 1
+        let text = bloodos.mach.mon_sample(4096)
+        let (mm, oo) = mon_of(text)
+        let mm = mm
+        let oo = oo
+        m = mm
+        own = oo
+        let e = bloodos.mach.win_event(1000)
+        let drew = first
+        let drew = drew
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE { return 0 }
+            if ev.kind == bloodos.user.PRESS {
+                // a press on this program's own row ends it; a press at the
+                // corner is the power door
+                if ev.b >= 0 && ev.a >= 0 && ev.b < H.to_i64() - 24 {
+                    let row = bloodos.sysmon.prog_row_at(b, m, ev.b)
+                    if row < bloodos.sysmon.MAX_ROW && row < m.progs.len() {
+                        if m.progs[row].pid == own && own > 0 { return 0 }
+                    }
+                }
+                if ev.a >= W.to_i64() - 120 && ev.b >= H.to_i64() - 24 { P.u_power(1); return 0 }
+            }
+            drew = true
         }
-        let _ = U.u_win_present(id, 0, 0, W, H)
-        // one bounded line a second: the count the shell's ps lists
-        let np = count_programs(listing)
-        let s = "sysmon: $np programs\n"
-        let _ = U.u_puts(s, s.len())
-        // the wait: a second, an event, or a press on the power button — a
-        // typed line is the shell's, never the window's
-        let got = U.u_win_event(1000)
-        if got == 1 {
-            let kind = U.u_ev_kind()
-            if kind == 8 { U.sys_exit(0); return 0 }
-            if kind == 3 {
-                let px = U.u_ev_a()
-                let py = U.u_ev_b()
-                if px >= W.to_i64() - 120 && py >= H.to_i64() - 24 { U.u_power(1); return 0 }
+        if drew {
+            cv.reset_clip()
+            cv.fill(r, bloodos.user.WIN_BG)
+            bloodos.sysmon.draw(mut cv, mut tf, b, m)
+            // the corner that turns the machine off says so, on a strip of its own
+            cv.fill(bloodos.gfx.Rect { x: 0, y: H.to_i64() - 24, w: W.to_i64(), h: 24 }, bloodos.user.WIN_BG)
+            let _ = bloodos.type.draw(mut cv, mut tf, W.to_i64() - 112, H.to_i64() - 8, "Power off", 13, 0xFFAC23u32, r)
+            let base = bloodos.mach.win_buffer(id)
+            if base == 0 { return 2 }
+            let y = 0i64
+            while y < H.to_i64() {
+                let x = 0i64
+                while x < W.to_i64() {
+                    bloodos.mach.put32(base, (y.to_u64() * W + x.to_u64()), cv.get(x, y).to_u64())
+                    x += 1
+                }
+                y += 1
+            }
+            bloodos.mach.win_present(id, 0, 0, W, H)
+            if first {
+                first = false
+                bloodos.mach.puts("sysmon: presented\n")
             }
         }
+        // one bounded line a second: the programs the monitor lists
+        let s = "sysmon: ${m.progs.len()} programs\n"
+        let _ = bloodos.mach.puts(s)
     }
     0
 }

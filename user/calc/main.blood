@@ -70,6 +70,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     bloodos.mach.win_timer(16)
     let c = bloodos.calc.Calc.new()
     let c = c
+    let h = bloodos.user.Host.new()
     let cv = bloodos.gfx.Canvas.new(W, H)
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
@@ -78,20 +79,57 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
     let first = true
     let first = first
+    // Everything that waits is taken before one drawing: a drawing for each key
+    // left a fast typist seconds behind. 64 at most, so the window still moves.
+    let burst: u64 = 0
+    let dirty = false
     while true {
         let drew = first
         let drew = drew
         let stop = false
         let stop = stop
-        let e = bloodos.mach.win_event(50)
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             let ue = bloodos.user.Event { kind: ev.kind.to_u32(), a: ev.a, b: ev.b, c: ev.c, time: 0 }
-            if ev.kind == 1 { c.key(bloodos.user.key_of(ue)) }
+            if ev.kind == 1 {
+                // the desk stands a ctrl combination as its code with no
+                // character beside it: the built-in window takes its three
+                // from the same library the program now calls
+                let k = if ev.b == 0 {
+                    match ev.a {
+                        3 => bloodos.keyboard.Key.CtrlC,
+                        24 => bloodos.keyboard.Key.CtrlX,
+                        22 => bloodos.keyboard.Key.CtrlV,
+                        _ => bloodos.user.key_of(ue),
+                    }
+                } else { bloodos.user.key_of(ue) }
+                match k {
+                    bloodos.keyboard.Key.CtrlC => {
+                        let clip = bloodos.clip.Clip.new()
+                        bloodos.clip.copy(mut clip, bloodos.calc.Calc.text(c))
+                        bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip))
+                    }
+                    bloodos.keyboard.Key.CtrlX => {
+                        let clip = bloodos.clip.Clip.new()
+                        bloodos.clip.copy(mut clip, bloodos.calc.Calc.cut(mut c))
+                        bloodos.user.sys_clip_put(mut h, bloodos.clip.paste(clip))
+                    }
+                    bloodos.keyboard.Key.CtrlV => {
+                        let clip = bloodos.clip.Clip.new()
+                        bloodos.clip.copy(mut clip, bloodos.user.sys_clip_get(h))
+                        let _ = bloodos.calc.Calc.paste(mut c, bloodos.clip.paste(clip))
+                    }
+                    _ => c.key(k),
+                }
+            }
             if ev.kind == 3 { c.click(r, ev.a, ev.b, 0) }
             if ev.kind == 8 { stop = true }
             drew = true
         }
-        if drew {
+        if drew && !stop && e.is_some() && burst < 64 { burst += 1; dirty = true; continue }
+        burst = 0
+        if drew || dirty {
+            dirty = false
             cv.reset_clip()
             cv.fill(r, bloodos.user.WIN_BG)
             bloodos.calc.draw(mut cv, f, mut tf, r, c)

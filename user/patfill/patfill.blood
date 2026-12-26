@@ -1,0 +1,26 @@
+namespace bloodos.user.patfill
+
+/// Fills the stack below its own frame with a pattern and leaves: the next
+/// program to start must find zeroes where this pattern stood. A program's
+/// pages are cleared at start, and test/mempat.py uses this pair to catch a
+/// leak between one program's memory and the next one's.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, bloodos.user.patfill.P } {
+    let pat: u64 = 0xDEAD_BEEF_CA_FE_F00D
+    // The stack stands at a fixed virtual address: 64 pages with a guard
+    // page below. Fill 160 KiB of it below its own frame and leave it for
+    // the next program to find, or not find.
+    let top = 0x40_4004_0000
+    let at = top - 0x8000
+    let down = top - 0x30000
+    while at > down {
+        P.u_put64(at, pat)
+        at -= 8
+    }
+    bloodos.mach.puts("patfill: filled\n")
+    0
+}
+
+extern service P {
+    fn u_put64(a: u64, v: u64) -> u64 = "u_put64";
+}

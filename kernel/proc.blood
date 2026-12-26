@@ -102,10 +102,15 @@ pub struct Table {
     /// The ends of the programs that ended: (pid, code). A crash is 256 plus its
     /// vector, a killed program 130.
     pub exits: Vec<(u64, u64)>,
+    /// The names of the programs that left with a code of their own for a window
+    /// or a memory they could not get. The
+    /// desk stands them on the task bar, as a refused start stands, so the person
+    /// sees why the window never came.
+    pub refused: Vec<str>,
 }
 
 pub fn table_new(base: u64, size: u64) -> Table {
-    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1, wakes: 0, rotor: 0, heap_limit: 16 << 20, exits: Vec.new() }
+    Table { procs: Vec.new(), frames: bloodos.frame.new(base, size), next_pid: 1, wakes: 0, rotor: 0, heap_limit: 16 << 20, exits: Vec.new(), refused: Vec.new() }
 }
 
 /// The end of each program that has ended, by pid, the last sixty-four: a parent
@@ -114,6 +119,23 @@ pub fn record_exit(mut t: Table, pid: u64, code: u64) {
     for e in t.exits { if e.0 == pid { return } }
     if t.exits.len() >= 64 { t.exits = t.exits.slice(1, t.exits.len()) }
     t.exits.push((pid, code))
+    // code 3 is a program's own word for "no memory" (user/shim.c); code 1 is
+    // any failure, a cp of a file that is not there too, and says nothing here.
+    // A window refused for want of memory is named where it is refused (winsys)
+    if code == 3 {
+        match find(t, pid) {
+            .Some(i) => t.refused.push(name_of(get(t, i))),
+            .None => {},
+        }
+    }
+}
+
+/// The names of the refused starts, once: the desk stands them and empties.
+pub fn take_refused(mut t: Table) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for n in t.refused { out.push(n.clone()) }
+    t.refused = Vec.new()
+    out
 }
 
 /// The recorded end of a program, when it has one.

@@ -6,6 +6,7 @@ pointer and the screen; the serial log carries the machine's own answer.
 
 Usage: test/apps.py [--keep]
 """
+from collections import Counter
 import os
 import re
 import socket
@@ -85,6 +86,27 @@ def _reap_machines():
         except Exception:
             pass
 atexit.register(_reap_machines)
+def page_drawn(path):
+    """Is there anything but one plain colour where the browser shows its page?"""
+    with open(path, "rb") as f:
+        _, size, _, px = f.read().split(b"\n", 3)
+    w = int(size.split()[0])
+    seen = Counter(px[3 * (y * w + x):3 * (y * w + x) + 3]
+                   for y in range(290, 560, 2) for x in range(210, 860, 2))
+    # the mouse pointer alone is some fifty of these points, a page far more
+    return sum(seen.values()) - seen.most_common(1)[0][1] > 500
+
+
+def black_share(path):
+    """How much of the Terminal's inside is black: a buffer nobody drew into."""
+    with open(path, "rb") as f:
+        _, size, _, px = f.read().split(b"\n", 3)
+    w = int(size.split()[0])
+    pts = [px[3 * (y * w + x):3 * (y * w + x) + 3]
+           for y in range(100, 430, 6) for x in range(310, 920, 6)]
+    return pts.count(b"\0\0\0") / len(pts)
+
+
 def main():
     keep = "--keep" in sys.argv
     sock = "/tmp/apps-%d.sock" % os.getpid()
@@ -215,6 +237,18 @@ def main():
             time.sleep(0.5)
             mon.cmd("screendump build/shots/%s.ppm" % name)
             time.sleep(0.3)
+            if name == "term":
+                # its two buffers trade places: a picture missing from one of
+                # them shows as every other look at the window being black
+                for k in range(8):
+                    mon.cmd("sendkey a")
+                    time.sleep(0.12)
+                    mon.cmd("screendump build/shots/term-look.ppm")
+                    time.sleep(0.2)
+                    if black_share("build/shots/term-look.ppm") > 0.5:
+                        print("term in the machine: the window is black at look %d of 8" % (k + 1))
+                        bad += 1
+                        break
             seg = read_log(log)[mark:]
             txt = read_log(log)
             if "faulted" in txt:
@@ -250,6 +284,9 @@ def main():
                 bad += 1
             elif gone:
                 print("menu entry %s: did not stay: %s" % (name, gone.group(0)))
+                bad += 1
+            elif name == "Browser" and not page_drawn("build/shots/menu-browser.ppm"):
+                print("menu entry Browser: its first page never came, the window is empty")
                 bad += 1
             else:
                 print("menu entry %s: %s, and it stayed" % (name, want))

@@ -103,6 +103,13 @@ pub struct Js {
     /// Bytes accounted so far, and the limit (16 MiB).
     mem: u64 = 0
     mem_limit: u64 = 16777216
+    /// The room the host measured at the turn's head, and the cap it yields for
+    /// the scope list: the most envs whose doubling still fits the room. The
+    /// std buffer doubles, so the cap is read from the room before the push, not
+    /// after the host's allocator fails. `set_room` stands them every turn; the
+    /// default is out of reach, so a host that measures no room never caps.
+    room: u64 = 18446744073709551615
+    env_cap: u64 = 18446744073709551615
     /// Steps run since the last budget was set, and the budget itself.
     steps: u64 = 0
     budget: u64 = 0
@@ -856,6 +863,16 @@ pub fn Js.depth(js: Js) -> u64 { js.call_depth }
 /// Stands the bytes of machine stack the host has measured, for the stack
 /// checks at the head of the compile and the run.
 pub fn Js.set_stack_used(mut js: Js, v: u64) -> () { js.stack_used = v }
+
+/// The host's measured room stands read every turn: the scope list is capped by
+/// it, so a script that would grow the envs past the room ends the run at the
+/// memory line with a word for the user, and the host's allocator is never asked
+/// for a block the fragmented heap cannot give. The cap is the largest power of
+/// two whose block still fits the room, the same helper every container uses.
+pub fn Js.set_room(mut js: Js, room: u64) -> () {
+    js.room = room
+    js.env_cap = bloodos.mem.cap_of(room, std.mem.size_of<Env>())
+}
 
 /// Read a global (the prelude's dispatcher).
 pub fn Js.global(js: Js, name: str) -> JsVal {

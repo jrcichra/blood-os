@@ -4,7 +4,7 @@ windows one after another inside the machine (the `windemo 100` shell command,
 the memory flat), and on the desktop a program that opens, draws, follows the
 mouse on a click, is closed, crashes while open, and is killed while open.
 Driven from the serial console and the QEMU monitor."""
-import subprocess, time, os, socket, sys, re
+import threading, subprocess, time, os, socket, sys, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SER = os.path.join(ROOT, "build", "progwin.ser")
@@ -24,6 +24,21 @@ def _reap_machines():
 atexit.register(_reap_machines)
 def step(msg):
     print(msg, flush=True)
+
+def listen(sock, take):
+    """Reads a socket all the time: what nobody reads, QEMU throws away, and a
+    line with a piece missing is a line this gate waits for in vain."""
+    def run():
+        try:
+            while True:
+                b = sock.recv(65536)
+                if not b:
+                    return
+                take(b)
+        except OSError:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
 
 def early_checks():
     """Two checks that need a machine of their own, started before the desktop:
@@ -58,22 +73,13 @@ def early_checks():
     if ser is None:
         q.kill()
         return ["early: the machine never came up"]
-    ser.settimeout(0.5)
-    mon.settimeout(0.5)
     buf = bytearray()
 
+    listen(ser, buf.extend)
+    listen(mon, lambda b: None)
+
     def pump(t):
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                b = ser.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                return
-            if not b:
-                return
-            buf.extend(b)
+        time.sleep(t)                     # the listeners read all the while
 
     def say(line, t=0.6):
         ser.sendall(line.encode() + b"\n")
@@ -180,29 +186,19 @@ def main():
         print("progwin: the machine never came up", flush=True)
         q.kill()
         return 1
-    ser.settimeout(0.5)
-    mon.settimeout(0.5)
-    out = b""
     sout = b""
 
     pos = [512, 384]   # the pointer's place, kept in step with every move
 
+    def heard(b):
+        nonlocal sout
+        sout += b
+
+    listen(ser, heard)
+    listen(mon, lambda b: None)
+
     def pump(s, t):
-        nonlocal out, sout
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                b = s.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                return
-            if not b:
-                return
-            if s is ser:
-                sout += b
-            else:
-                out += b
+        time.sleep(t)                     # the listeners read all the while
 
     def say(line, t=1.0):
         ser.sendall(line.encode() + b"\n")
@@ -311,10 +307,10 @@ def main():
     key("alt-f4", 0.3)
     until("ended", 10, "the close ended the program")
     step("crash while open")
-    # The Terminal stands at (48, 24) with its title bar across it: the
+    # The Terminal program stands at (100, 60) with its title bar across it: the
     # pointer's place is set from the tracked position, never assumed.
-    mon.sendall(("mouse_move %d %d\n" % (300 - pos[0], 36 - pos[1])).encode())
-    pos[0], pos[1] = 300, 36
+    mon.sendall(("mouse_move %d %d\n" % (300 - pos[0], 71 - pos[1])).encode())
+    pos[0], pos[1] = 300, 71
     pump(mon, 0.3)
     mon.sendall(b"mouse_button 1\n")
     pump(mon, 0.2)
@@ -325,8 +321,8 @@ def main():
     until("faulted", 10, "the crash ended the program")
     step("kill while open")
     # The new window took the focus when it opened; back to the Terminal.
-    mon.sendall(("mouse_move %d %d\n" % (300 - pos[0], 36 - pos[1])).encode())
-    pos[0], pos[1] = 300, 36
+    mon.sendall(("mouse_move %d %d\n" % (300 - pos[0], 71 - pos[1])).encode())
+    pos[0], pos[1] = 300, 71
     pump(mon, 0.3)
     mon.sendall(b"mouse_button 1\n")
     pump(mon, 0.2)
@@ -349,8 +345,21 @@ def main():
         type_word("kill ", 0.06)
         type_word(pid, 0.04)
         key("ret", 0.8)
-        pump(ser, 0.8)
-        want("killed", "the kill took")
+        until("killed %s" % pid, 8, "the kill took")
+        # the killed program's window leaves the screen: (760, 480) lies in it
+        # and outside the Terminal, (900, 480) is the bare desktop beside it
+        for _ in range(12):
+            pump(ser, 0.3)
+            mon.sendall(("screendump %s\n" % SHOT2).encode())
+            pump(mon, 0.6)
+            raw = open(SHOT2, "rb").read()
+            px = raw[len(raw) - 1024 * 768 * 3:]
+            one, two = (px[3 * (480 * 1024 + x):][:3] for x in (760, 900))
+            left = max(abs(a - b) for a, b in zip(one, two)) > 4
+            if not left:
+                break
+        if left:
+            fails.append("the killed program's window stands on the screen still")
     step("two windemos and two spins beside each other")
     # The pointer is on the Terminal's title bar; each new window takes the
     # focus when it opens, so click back before typing again.

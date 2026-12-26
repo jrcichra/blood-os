@@ -68,6 +68,24 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             }
         },
         bloodos.abi.SYS_TIME => bloodos.hw.Hw.sys_ret(bloodos.hw.Hw.ticks()),
+        bloodos.abi.SYS_CLOCK => bloodos.hw.Hw.sys_ret(bloodos.hw.now_unix().to_u64()),
+        bloodos.abi.SYS_CPU => {
+            // (ptr, len) -> bytes written: the cpu's name, as ps and the
+            // terminal stand it; a len too small is never an error
+            if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let n = if a1 < 256 { a1 } else { 256 }
+            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let text = bloodos.shell.cpu_name()
+            let bytes: Vec<u8> = Vec.new()
+            let k: u64 = 0
+            while k < text.len() && k < n {
+                bytes.push(text.byte(k))
+                k += 1
+            }
+            fill(scratch, bytes, bytes.len())
+            bloodos.hw.Hw.copyout(a0, scratch, bytes.len())
+            bloodos.hw.Hw.sys_ret(bytes.len())
+        },
         bloodos.abi.SYS_SET_FS => bloodos.hw.Hw.sys_ret(if bloodos.proc.set_fs(bloodos.proc.get(sys.procs, i), a0) { 0 } else { bloodos.abi.EBADADDR }),
         bloodos.abi.SYS_YIELD => bloodos.hw.Hw.sys_ret(0),
         bloodos.abi.SYS_SLEEP => {
@@ -244,6 +262,53 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
             let _ = bloodos.settings.Settings.save(mut sys.files, sys.settings)
             bloodos.hw.Hw.sys_ret(0)
         },
+        bloodos.abi.SYS_MON_SAMPLE => {
+            // (ptr, len) -> bytes written: the last monitor sample as text, one
+            // line each — the memory, the uptime, the network and the disk, the
+            // windows' shares, the programs' shares and the caller's pid — so a
+            // program can draw the rows with the built-in window's own renderer
+            if a0 == 0 || a1 == 0 || a0 >= 0x0001_0000_0000_0000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            let n = if a1 < 4096 { a1 } else { 4096 }
+            if !bloodos.proc.may_write(sys.procs, i, a0, n) { bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR); return }
+            // the desk's last sample stands, when its own turn has it fresh;
+            // a machine with no desk over it samples here and now
+            let pn = bloodos.proc.count(sys.procs)
+            let mon = if sys.mon_pn == pn {
+                sys.mon_last
+            } else {
+                bloodos.desktop.sample_now(bloodos.wm.WM.new(bloodos.gfx.Rect { x: 0, y: 0, w: 640, h: 400 }), sys, mut Vec.new(), 1, Vec.new())
+            }
+            let head = "mem ${mon.mem_free} ${mon.mem_total}\nup ${mon.up}\nnet ${mon.net}\ndisk ${mon.disk}\n"
+            let out: Vec<u8> = Vec.new()
+            let k: u64 = 0
+            while k < head.len() && out.len() < n { out.push(head.byte(k)); k += 1 }
+            for r in mon.wins {
+                let line = "win ${r.part} ${r.title}\n"
+                let k2: u64 = 0
+                while k2 < line.len() && out.len() < n { out.push(line.byte(k2)); k2 += 1 }
+            }
+            for r in mon.progs {
+                let line = "prog ${r.pid} ${r.part} ${r.title}\n"
+                let k2: u64 = 0
+                while k2 < line.len() && out.len() < n { out.push(line.byte(k2)); k2 += 1 }
+            }
+            let me = "self ${pid}\n"
+            let k3: u64 = 0
+            while k3 < me.len() && out.len() < n { out.push(me.byte(k3)); k3 += 1 }
+            fill(scratch, out, out.len())
+            bloodos.hw.Hw.copyout(a0, scratch, out.len())
+            bloodos.hw.Hw.sys_ret(out.len())
+        },
+        bloodos.abi.SYS_TONE => {
+            // (freq Hz, ms) -> 0 or an errno: a tone through the sound card, on
+            // the path the desk plays by: the ring plays itself once the bytes
+            // stand in it, so the machine never waits, and a number out of
+            // bounds is refused before the card is looked for
+            if a0 < 20 || a0 > 20000 || a1 < 1 || a1 > 10000 { bloodos.hw.Hw.sys_ret(bloodos.abi.EINVAL); return }
+            if !sys.sound_ready() { bloodos.hw.Hw.sys_ret(bloodos.abi.ENODEV); return }
+            bloodos.sound.play(mut sys.snd, bloodos.sound.tone(a0, a1))
+            bloodos.hw.Hw.sys_ret(0)
+        },
         bloodos.abi.SYS_CHILD_EXIT => {
             // (pid) -> the end code of a program that ended; EWOULDBLOCK while it
             // runs; ENOENT when there is no such program and no record of it
@@ -255,6 +320,30 @@ pub fn dispatch(mut sys: bloodos.shell.System, pid: u64) -> () needs { bloodos.h
                         .None => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT),
                     }
                 },
+            }
+        },
+        bloodos.abi.SYS_KILL => {
+            // (pid) -> 0 once the program has ended; ENOENT for a pid that is
+            // not there; a pid of 0 or the caller's own answers EACCES, never a
+            // halt. The ending stands in the same place the desktop's kill
+            // stands, System.kill_program, so frames, handles and windows all
+            // go back and the console line says killed.
+            if a0 == 0 || a0 == pid {
+                bloodos.hw.Hw.sys_ret(bloodos.abi.EACCES)
+            } else {
+                match bloodos.proc.find(sys.procs, a0) {
+                    .None => bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT),
+                    .Some(pi) => {
+                        // Its frames and handles go back here. Two things are
+                        // left to others: the table is compacted by schedule(),
+                        // which is walking it now, and the windows are closed by
+                        // the desk's own reap, which also takes them off the
+                        // screen; closed here, they would stay there for good.
+                        sys.reap(pi)
+                        sys.screen.println("killed ${a0}")
+                        bloodos.hw.Hw.sys_ret(0)
+                    },
+                }
             }
         },
         bloodos.abi.SYS_WIN_OPEN | bloodos.abi.SYS_WIN_BUFFER | bloodos.abi.SYS_WIN_PRESENT | bloodos.abi.SYS_WIN_EVENT | bloodos.abi.SYS_WIN_TITLE | bloodos.abi.SYS_WIN_TIMER | bloodos.abi.SYS_CLIP_GET | bloodos.abi.SYS_CLIP_PUT | bloodos.abi.SYS_FONT_MAP | bloodos.abi.SYS_TERM_READ => bloodos.winsys.dispatch(mut sys, i, num, a0, a1, a2, a3),

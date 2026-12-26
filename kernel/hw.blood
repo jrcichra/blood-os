@@ -256,6 +256,27 @@ pub fn unix_time(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
     days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
 }
 
+/// Days since 1970-01-01 back to civil fields, the way unix_time goes in.
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z2 = z + 719468
+    let era = if z2 >= 0 { z2 } else { z2 - 146096 } / 146097
+    let doe = z2 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// Unix seconds as `2026-12-23 04:05:06`, the one place a date is stood out.
+pub fn sec_str(s: i64) -> str {
+    let (y, m, d) = civil_from_days(s / 86400)
+    let r = s % 86400
+    "${y}-${two(m.to_u64())}-${two(d.to_u64())} ${two((r / 3600).to_u64())}:${two((r / 60 % 60).to_u64())}:${two((r % 60).to_u64())}"
+}
+
 /// Seconds since 1970-01-01T00:00:00Z from the CMOS clock (UTC under QEMU).
 pub fn now_unix() -> i64 needs { Hw } {
     let f = clock_fields()

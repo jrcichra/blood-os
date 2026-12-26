@@ -106,7 +106,9 @@ def machine(pages, port, d):
             return int(f.group(1)) if f else None
 
         until(rb"> ", 20)
-        s.sendall(b"write /settings.txt js=1\n")     # the pages say by script that they came
+        s.sendall(b"settings js 1\n")     # the pages say by script that they came
+        time.sleep(0.5)
+        s.sendall(b"apps builtin\n")                 # its `mem` answers on the console read here
         time.sleep(0.5)
         s.sendall(b"desktop\n")
         until(rb"turn:", 10)

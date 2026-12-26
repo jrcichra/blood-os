@@ -346,6 +346,8 @@ scen_desk() {
     {
         i=0
         until grep -qa '^> ' $D/desk1.log 2>/dev/null || [ $i -gt 400 ]; do sleep 0.05; i=$((i + 1)); done
+        # the built-in window; test/savesafe.py and setprog.py do the programs
+        for k in a p p s spc b u i l t i n ret; do printf "sendkey $k\n"; sleep 0.06; done; sleep 0.5
         for k in d e s k t o p; do printf "sendkey $k\n"; sleep 0.06; done
         printf 'sendkey ret\n'; sleep 2.5               # desktop init has no serial signal
         printf 'sendkey esc\n'; sleep 0.3               # menu
@@ -391,6 +393,8 @@ scen_set() {
     {
         i=0
         until grep -qa '^> ' $D/set1.log 2>/dev/null || [ $i -gt 400 ]; do sleep 0.05; i=$((i + 1)); done
+        # the built-in window; test/savesafe.py and setprog.py do the programs
+        for k in a p p s spc b u i l t i n ret; do printf "sendkey $k\n"; sleep 0.06; done; sleep 0.5
         for k in d e s k t o p; do printf "sendkey $k\n"; sleep 0.06; done
         printf 'sendkey ret\n'; sleep 2.5
         printf 'sendkey esc\n'; sleep 0.3

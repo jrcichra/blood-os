@@ -38,9 +38,14 @@ pub struct Settings {
     pub err_sound: bool = false,
     /// True when the menu starts the programs of their own; off until the
     /// agents and the owner have tested them in the machine.
-    pub apps_programs: bool = false,
+    /// The programs of their own are what the menu starts unless a settings
+    /// file or the shell says otherwise.
+    pub apps_programs: bool = true,
     /// True when pages run their JavaScript; off unless chosen.
     pub javascript: bool = false,
+    /// True when the trace of the windows stands on the console: off unless
+    /// chosen, because it is a test's trace and not a user's.
+    pub trace: bool = false,
 }
 
 /// The defaults: what a missing or damaged file means.
@@ -94,6 +99,7 @@ pub fn Settings.from_text(text: str) -> Settings {
     if field(text, "errsound") is .Some(v) { s.err_sound = v == "1" }
     if field(text, "apps") is .Some(v) { s.apps_programs = v == "programs" }
     if field(text, "js") is .Some(v) { s.javascript = v == "1" }
+    if field(text, "trace") is .Some(v) { s.trace = v == "1" }
     s
 }
 
@@ -116,7 +122,8 @@ pub fn Settings.to_text(s: Settings) -> str {
     let apps = if s.apps_programs { "programs" } else { "builtin" }
     let errs = if s.err_sound { "1" } else { "0" }
     let js = if s.javascript { "1" } else { "0" }
-    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\napps=$apps\njs=$js\n"
+    let trace = if s.trace { "1" } else { "0" }
+    "wallpaper=${s.wallpaper}\nmouse=${s.mouse}\nclock=$clock\ntz=${s.tz}\nvolume=${s.volume}\nerrsound=$errs\napps=$apps\njs=$js\ntrace=$trace\n"
 }
 
 /// Reads the settings from `text` strictly: every line must be a known key
@@ -166,6 +173,11 @@ pub fn Settings.parse_checked(text: str) -> Option<Settings> {
             let v = t[3..t.len()].trim()
             if v == "0" { s.javascript = false; ok = true }
             if v == "1" { s.javascript = true; ok = true }
+        }
+        if t.starts_with("trace=") {
+            let v = t[6..t.len()].trim()
+            if v == "0" { s.trace = false; ok = true }
+            if v == "1" { s.trace = true; ok = true }
         }
         if !ok { return .None }
     }

@@ -50,11 +50,13 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
             if ev.kind == bloodos.user.KEY {
                 let r = bloodos.files_app.files_key(mut fi, mut fs, bloodos.user.key_of(ev))
                 act(mut h, mut fi, mut fs, r)
+                bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 if fi.touched { fi.touched = false; bloodos.user.sync_fs(mut h, fs) }
             }
             if ev.kind == bloodos.user.PRESS {
                 let r = bloodos.files_app.files_click(mut fi, mut fs, b, ev.a, ev.b, h.ticks)
                 act(mut h, mut fi, mut fs, r)
+                bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 if fi.touched { fi.touched = false; bloodos.user.sync_fs(mut h, fs) }
             }
             if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
@@ -79,6 +81,14 @@ fn act(mut h: bloodos.user.Host, mut fi: bloodos.files_app.Files, mut fs: bloodo
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    // A machine with no room for the app's first burst says so on the
+    // console and leaves with a code of its own: the runtime's arena would
+    // trap deep inside the first big allocation, and a trap is not an exit.
+    let free = bloodos.mach.mem_free()
+    if free < 1048576 {
+        bloodos.mach.puts("files: not enough memory to run: ${free} bytes free\n")
+        return 3
+    }
     // --names prints the folder's names on the console and leaves: the machine
     // test compares them with what ls lists, without reading a window
     if (bloodos.mach.arg_str(argv, 1) ?? "") == "--names" {
@@ -115,8 +125,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let fi = fi
     let first = true
     let first = first
+    // Everything that waits is taken before one drawing: a drawing for each key
+    // left a fast typist seconds behind. 64 at most, so the window still moves.
+    let burst: u64 = 0
+    let dirty = true
+    let last: u64 = 0
     while true {
-        let e = bloodos.mach.win_event(50)
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE { return 0 }
             // 1. load what this event can need, from the state before it
@@ -131,16 +146,30 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                 if ev.kind == bloodos.user.KEY {
                     let rk = bloodos.files_app.files_key(mut fi, mut fs, bloodos.mach.ev_key(ev))
                     act_machine(mut fi, mut fs, rk)
+                    // the selection stays in sight, as it does in the
+                    // built-in window, by the same two calls
+                    bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 }
                 if ev.kind == bloodos.user.PRESS {
                     let rc = bloodos.files_app.files_click(mut fi, mut fs, b, ev.a, ev.b, bloodos.mach.ticks())
                     act_machine(mut fi, mut fs, rc)
+                    bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 }
                 // 3. flush: the journal to the machine, an error to the line
                 let err = bloodos.realfs.flush(mut fs)
                 if err != "" { fi.msg = err }
             }
         }
+        if e.is_some() {
+            dirty = true
+            if burst < 64 { burst += 1; continue }
+        }
+        burst = 0
+        // nothing happened: the picture stands as it is, drawn anew twice a second
+        let now = bloodos.mach.ticks()
+        if !dirty && now < last + 500 { continue }
+        dirty = false
+        last = now
         cv.reset_clip()
         cv.fill(r, bloodos.user.WIN_BG)
         bloodos.files_app.draw_files(mut cv, font, mut tf, b, fi)

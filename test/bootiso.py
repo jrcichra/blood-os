@@ -9,15 +9,16 @@ may be taken over. KVM runs every session when /dev/kvm is writable — that is
 the proof that the loader works on a real processor, whose segment limits the
 emulator never enforces — plus one ISO and one USB session under TCG.
 Sessions run two at a time; each one gets a 40 s deadline and fails if it
-blows it. With `many` the yardstick too: 24 USB boots, four machines at a time, all of
-them from the one read-only USB image, and every one of them must reach the
-prompt. KVM runs every session when /dev/kvm is writable — that is
-the proof that the loader works on a real processor, whose segment limits the
-emulator never enforces — plus one ISO and one USB session under TCG.
-Known: about one USB boot in
-twenty on a busy host stops after "BloodOS loader", its kernel read wrong; the
-yardstick stays out of the usual run until that is found.
-Usage: timeout 600 python3 test/bootiso.py [many]
+blows it.
+"many" is the loader fault's own yardstick: 120 USB boots, eight machines at
+a time, every one reaching the prompt, with a longer deadline because eight
+machines on one host boot slower than four, and without -no-reboot: a boot
+that starts the machine over must be allowed to. "bad" is the proof that the
+starts stop: a stick with one flipped byte in the kernel must say it cannot
+read the disk after three of them.
+Usage: timeout 600 python3 test/bootiso.py
+       timeout 1800 python3 test/bootiso.py many
+       timeout 600 python3 test/bootiso.py bad
 """
 import hashlib
 import os
@@ -39,6 +40,9 @@ KVMARGS = ["-accel", "kvm", "-cpu", "host"] if kvm else ["-accel", "tcg", "-cpu"
 TCGARGS = ["-accel", "tcg", "-cpu", "max"]
 QEMU = ["qemu-system-x86_64", "-m", "128", "-no-reboot", "-display", "none",
         "-monitor", "none", "-boot", "order=dc", "-serial", "stdio"]
+# The same without -no-reboot: a loader that starts the machine over must be
+# allowed to, and the bad-stick check counts those starts.
+QEMU_FREE = [a for a in QEMU if a != "-no-reboot"]
 
 ISO = ["-cdrom", os.path.join(ROOT, "build", "bloodos.iso")]
 USB = ["-device", "usb-ehci", "-device",
@@ -47,12 +51,13 @@ USB = ["-device", "usb-ehci", "-device",
 IDE = lambda p: ["-drive", "if=ide,index=0,file=" + p + ",format=raw"]
 
 
-def run(name, qemu_args, commands, expects):
+def run(name, qemu_args, commands, expects, deadline=DEADLINE, qemu=None):
     """One session: wait for the prompt before each command, one command at a
     time, then `off`. Returns (ok, output); kills QEMU at the deadline."""
+    base = QEMU if qemu is None else qemu
     buf = bytearray()
     lock = threading.Lock()
-    proc = subprocess.Popen(QEMU + qemu_args, stdin=subprocess.PIPE,
+    proc = subprocess.Popen(base + qemu_args, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def reader():
@@ -69,7 +74,7 @@ def run(name, qemu_args, commands, expects):
         with lock:
             return bytes(buf).replace(b"\r", b"")
 
-    end = time.time() + DEADLINE
+    end = time.time() + deadline
 
     def wait_for(pred):
         while time.time() < end:
@@ -208,20 +213,72 @@ def main():
         ok2, _ = run("blank2", ISO + IDE(os.path.join(D, "blank.img")) + KVMARGS,
                      ["sync", "cat hello.txt"], ["sync: saved", "hello"])
         ok &= ok2
-    if "many" in sys.argv[1:]:
-        # The yardstick: 24 USB boots, four machines at a time, one read-only
-        # image shared by all of them, and every one of them reaching the prompt.
-        usb_ro = ["-device", "usb-ehci", "-device",
-                  "usb-storage,drive=u0", "-drive", "if=none,id=u0,file=" +
-                  os.path.join(ROOT, "build", "bloodos-usb.img") +
-                  ",format=raw,readonly=on"]
-        with ThreadPoolExecutor(max_workers=4) as pool2:
-            loads = [pool2.submit(run, "load-%d" % i, usb_ro + KVMARGS, [],
-                                  ["BloodOS 0.1", "> "]) for i in range(24)]
-            ok &= all(f.result()[0] for f in loads)
     print("bootiso: ok" if ok else "bootiso: FAILED", flush=True)
     return 0 if ok else 1
 
 
+def many():
+    """The loader fault's yardstick: 120 USB boots, eight machines at a time,
+    one read-only image, every one reaching the prompt. A boot that does not
+    answer within 90 s counts against it: eight machines on one host boot
+    slower than four, and the fault this looks for shows as a checksum failure
+    or a silent hang, not as a slow boot: a boot that had to read the image
+    again takes its time under eight machines, and 150 s lets it finish."""
+    usb_ro = ["-device", "usb-ehci", "-device",
+              "usb-storage,drive=u0", "-drive", "if=none,id=u0,file=" +
+              os.path.join(ROOT, "build", "bloodos-usb.img") +
+              ",format=raw,readonly=on"]
+    done = [0]
+    lock = threading.Lock()
+
+    def one(i):
+        t0 = time.time()
+        ok, out = run("many-%d" % i, usb_ro + KVMARGS, [], ["BloodOS 0.1", "> "],
+                    deadline=150.0, qemu=QEMU_FREE)
+        if not ok:
+            # What the machine said before it stopped: a checksum line, a
+            # hang in silence, or a boot merely slow under eight machines.
+            print("many-%d failed after %.0f s, last words: %r"
+                  % (i, time.time() - t0, out[-90:]), flush=True)
+        with lock:
+            done[0] += 1
+            if done[0] % 20 == 0:
+                print("many: %d of 120 done" % done[0], flush=True)
+        return ok
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(one, range(120)))
+    bad = results.count(False)
+    print("bootiso many: %d of 120" % (120 - bad), flush=True)
+    return 0 if bad == 0 else 1
+
+
+def bad():
+    """A stick whose kernel holds one flipped byte: the device reads it well
+    and the sum still fails, so every pass fails and the loader must start the
+    machine over three times and then say, in plain words, that it cannot read
+    the disk. One machine, no -no-reboot: the starts are the point."""
+    os.makedirs(D, exist_ok=True)
+    src = os.path.join(ROOT, "build", "bloodos-usb.img")
+    dst = os.path.join(D, "bad.img")
+    with open(src, "rb") as f:
+        img = bytearray(f.read())
+    # One byte of the kernel, past its first page: the checksum covers every
+    # byte of it, so one flipped byte fails the sum and nothing else.
+    img[63 * 512 + 0x2000] ^= 0x01
+    with open(dst, "wb") as f:
+        f.write(img)
+    usb = ["-device", "usb-ehci", "-device",
+           "usb-storage,drive=u0", "-drive", "if=none,id=u0,file=" + dst +
+           ",format=raw,readonly=on"]
+    ok, out = run("bad", usb + KVMARGS, [],
+                  ["starting over (1 of 3)", "starting over (2 of 3)",
+                   "BloodOS cannot read this disk."],
+                  deadline=400.0, qemu=QEMU_FREE)
+    print("bootiso bad: ok" if ok else "bootiso bad: FAILED", flush=True)
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    sys.exit(many() if mode == "many" else bad() if mode == "bad" else main())

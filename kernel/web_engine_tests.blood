@@ -425,6 +425,27 @@ let r = bloodos.js.Js.load(mut js, "var x = \"x\".repeat(1000000); var o = {}; o
     }
 }
 
+/// The scope list asks the room before it doubles past it: a script that nests
+/// scopes past the cap the room allows stands ended at the engine's word, never
+/// at the host's allocator. A page may fail; the machine never does.
+test "js: the scope list's cap ends a nesting script at the room, not the allocator" {
+    provide { std.sys.Host } {
+        let js = zz_open()
+        // A room of one megabyte stands the cap of the scope list small, so a
+        // recursion that nests past it ends the run at the cap's word, long
+        // before the call depth or the host's allocator could end it otherwise.
+        bloodos.js.Js.set_room(mut js, 1048576)
+        let r = bloodos.js.Js.load(mut js, "function f (n) { return n == 0 ? 0 : 1 + f(n - 1); } f(50000)", 400000000)
+        match r { .Err { msg } => assert msg == "script stopped: not enough memory", _ => assert false }
+        // The machine survived the cut: with the room healthy again -- as the
+        // browser reads it at the head of every turn -- the cap rises and the
+        // realm stands ready for the next script.
+        bloodos.js.Js.set_room(mut js, 67108864)
+        let r2 = bloodos.js.Js.load(mut js, "String(1 + 1)", 10000)
+        match r2 { .Ok(s) => assert s == "2", _ => assert false }
+    }
+}
+
 /// Whether a run stands ended at the engine's memory line.
 priv fn zz_oom(r: bloodos.js.JsRun) -> bool {
     match r { .Err { msg } => msg == "out of memory", _ => false }

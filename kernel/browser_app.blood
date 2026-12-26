@@ -77,9 +77,12 @@ pub fn start(name: str, fs: bloodos.fs.Fs, wm: bloodos.wm.WM, id: u64) -> bloodo
     bloodos.browser.set_room(mut nb, bloodos.mem.room())
     if name == "Browser" {
         if bloodos.wm.WM.window(wm, id) is .Some(win) {
-            let ot = bloodos.hw.Hw.ticks()
-            bloodos.browser.open(mut nb, fs, "about:home", win.rect)
-            nb.sp_parse = nb.sp_parse + (bloodos.hw.Hw.ticks() - ot)
+            // The first page stands opened on the first turn, not in the
+            // menu's turn: a page's work would otherwise stand between the
+            // click and the window's first picture. The parse stands counted
+            // where the page stands opened, as the other opens stand counted.
+            nb.wrect = win.rect
+            nb.pending = "about:home"
         }
     }
     nb
@@ -148,12 +151,31 @@ pub fn event(e: Ev, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut
     false
 }
 
+
 /// One turn of the whole browser side, in the order the desktop ran it: the
 /// load machine first, then the room and the decode bite, the refit, and the
 /// moving pictures. True when anything changed, and whether a picture moved.
 pub fn turn(mut app: App, mut slots: Vec<bloodos.desktop.Slot>, wm: bloodos.wm.WM, mut online: bloodos.online.Online, mut fs: bloodos.fs.Fs, mut scr: bloodos.screen.Screen, now: u64, budget: u64) -> (bool, bool) needs { bloodos.hw.Hw, std.Unsafe } {
     let changed = false
     let anim_draw = false
+    // The window whose first page is still waiting opens it now: the page's
+    // work stands on a turn of its own, and the window's chrome stands drawn
+    // on the turn the menu opened it.
+    for s in mut slots {
+        // and not on the turn that opened the window: that turn stands drawn
+        // first, so the click and the first picture are never a page apart
+        if s.kind == .Browser && s.browser.pending.len() > 0 && s.pic_at != 0 {
+            let pend: str = s.browser.pending.clone()
+            let r = match bloodos.wm.WM.window(wm, s.id) { .Some(win) => win.rect, .None => s.browser.wrect }
+            let ot = bloodos.hw.Hw.ticks()
+            bloodos.browser.open(mut s.browser, fs, pend, r)
+            s.browser.sp_parse = s.browser.sp_parse + (bloodos.hw.Hw.ticks() - ot)
+            // the page is open: the pending name stands cleared, or the next
+            // turn would open it again and lay the page out anew every pass
+            s.browser.pending = ""
+            changed = true
+        }
+    }
     // One page at a time: the window under way is stepped once, and the
     // first window waiting gets its turn. The clock, the mouse and the other
     // windows keep moving while a page is on its way in. The sealed side of

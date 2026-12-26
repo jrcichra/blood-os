@@ -101,6 +101,11 @@ pub struct Page {
     cstyle: Vec<(u64, u64)> = Vec.new(),
     /// The text of each style, by the number `cstyle` names; 0 is no text.
     ctexts: Vec<str> = Vec.new(),
+    /// Where each node stands in geo and cstyle, by its number. The layout
+    /// gives both lists the same nodes in the same order, so one index serves
+    /// both; copy_geo stands it once per layout, so a lookup is one hop and
+    /// not a walk of the whole list for every element.
+    node_at: std.Map<u64, u64> = std.Map.new(),
     /// The navigation the page stands asked for: location.href, or a reload.
     nav_url: str = "",
     nav_reload: bool = false,
@@ -448,8 +453,8 @@ priv fn win(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, s
         // a declaration on the element stands over the cascade.
         let n = node_of(p.doc, a)
         let cs: str = "".clone()
-        let i: u64 = 0
-        while i < p.cstyle.len() { if p.cstyle[i].0 == n { if p.cstyle[i].1 < p.ctexts.len() { cs = p.ctexts[p.cstyle[i].1].clone() }; break }; i += 1 }
+        let i: u64 = p.node_at.get(n) ?? p.cstyle.len()
+        if i < p.cstyle.len() && p.cstyle[i].0 == n && p.cstyle[i].1 < p.ctexts.len() { cs = p.ctexts[p.cstyle[i].1].clone() }
         let sa = dom(mut p.doc, "getattr", [.Str(a.clone()), .Str("style".clone()), .Str("".clone())])
         let inline = if sa is .Str(txt) { inline_prop(txt, prop) } else { "".clone() }
         if inline.len() > 0 { return .Ok(.Str(inline)) }
@@ -480,11 +485,8 @@ priv fn geo(mut p: Page, args: [bloodos.js.JsVal]) -> Result<bloodos.js.JsVal, s
     let w: i64 = 0
     let h: i64 = 0
     let found: bool = false
-    let i: u64 = 0
-    while i < p.geo.len() {
-        if p.geo[i].0 == n { x = p.geo[i].1; y = p.geo[i].2; w = p.geo[i].3; h = p.geo[i].4; found = true; break }
-        i += 1
-    }
+    let i: u64 = p.node_at.get(n) ?? p.geo.len()
+    if i < p.geo.len() && p.geo[i].0 == n { x = p.geo[i].1; y = p.geo[i].2; w = p.geo[i].3; h = p.geo[i].4; found = true }
     if !found { return .Ok(.Str("".clone())) }
     if op == "rect" { return .Ok(.Str("${x},${y - p.scroll_y},${w},${h}")) }
     if op == "offset" { return .Ok(.Str("${x},${y},${w},${h}")) }

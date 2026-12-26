@@ -7,3 +7,63 @@ test "a BASIC file run in the Terminal leaves its sound for the machine" {
     term_cmd(mut fs, mut t, "basic /s.bas", 80, "", "", "", "")
     assert t.tone is .Some(w) && w.0 == 440 && w.1 == 300
 }
+
+test "select all takes the output in order and copy puts it in the clip" {
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    assert !term_has_sel(t)
+    let t2 = t
+    bloodos.term_app.push_text(mut t2, "one\ntwo", 80)
+    bloodos.term_app.term_select_all(mut t2)
+    assert term_has_sel(t2)
+    let (a, ac, b, bc) = term_sel_now(t2)
+    assert a == 0 && ac == 0 && b == 1 && bc == 3
+    let clip = bloodos.clip.Clip.new()
+    bloodos.term_app.term_copy(t2, mut clip)
+    assert bloodos.clip.paste(clip) == "one\ntwo"
+}
+
+test "a selection over wrapped output runs over every piece of it" {
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    bloodos.term_app.push_text(mut t, "0123456789012345678901234567890123456789", 20)
+    assert t.lines.len() == 2
+    bloodos.term_app.term_select_all(mut t)
+    let (a, _, b, bc) = term_sel_now(t)
+    assert a == 0 && b == 1 && bc == 20
+    let clip = bloodos.clip.Clip.new()
+    bloodos.term_app.term_copy(t, mut clip)
+    assert bloodos.clip.paste(clip).len() == 41
+}
+
+test "select all on empty output leaves no selection" {
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    bloodos.term_app.term_select_all(mut t)
+    assert !term_has_sel(t)
+    let clip = bloodos.clip.Clip.new()
+    bloodos.term_app.term_copy(t, mut clip)
+    assert bloodos.clip.paste(clip) == ""
+}
+
+test "the history step leaves a typed line alone when the history is empty" {
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    let t = t
+    t.input = "half typed"
+    term_hist_step(mut t, true)
+    assert t.input == "half typed"
+    term_hist_step(mut t, false)
+    assert t.input == "half typed"
+}
+
+test "the history step walks back and forth over the commands" {
+    let fs = bloodos.fs.Fs.new()
+    let t = Term { lines: Vec.new(), cwd: "/", prog: bloodos.basic.Basic.new() }
+    let t = t
+    term_cmd(mut fs, mut t, "pwd", 80, "", "", "", "")
+    term_cmd(mut fs, mut t, "ls", 80, "", "", "", "")
+    t.input = ""
+    term_hist_step(mut t, true)
+    assert t.input == "ls"
+    term_hist_step(mut t, true)
+    assert t.input == "pwd"
+    term_hist_step(mut t, false)
+    assert t.input == "ls"
+}

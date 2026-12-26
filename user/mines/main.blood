@@ -76,12 +76,16 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
     let first = true
     let first = first
+    // Everything that waits is taken before one drawing: a drawing for each key
+    // left a fast typist seconds behind. 64 at most, so the window still moves.
+    let burst: u64 = 0
+    let dirty = false
     while true {
         let drew = first
         let drew = drew
         let stop = false
         let stop = stop
-        let e = bloodos.mach.win_event(50)
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             let ue = bloodos.user.Event { kind: ev.kind.to_u32(), a: ev.a, b: ev.b, c: ev.c, time: 0 }
             if ev.kind == bloodos.user.KEY { g.key(bloodos.user.key_of(ue)) }
@@ -90,7 +94,10 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             if ev.kind == bloodos.user.CLOSE { stop = true }
             drew = true
         }
-        if drew {
+        if drew && !stop && e.is_some() && burst < 64 { burst += 1; dirty = true; continue }
+        burst = 0
+        if drew || dirty {
+            dirty = false
             cv.reset_clip()
             cv.fill(r, bloodos.user.WIN_BG)
             bloodos.mines.draw(mut cv, f, mut tf, r, g)

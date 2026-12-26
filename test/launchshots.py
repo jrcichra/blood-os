@@ -2,7 +2,16 @@
 entry whose program stands in the image opens that program, and an entry the
 image has no program for opens the built-in window and stands one line on the
 console. The shots stand in build/shots and are looked at, by eye or by a
-machine test; this driver takes them and names each one."""
+machine test; this driver takes them and names each one.
+
+It also measures what the brief asks: from the click on the entry to the first
+picture of the window — alone on the desk and in a crowd of ten windows. The
+measure stands in the machine's own trace, behind trace=1 in /settings.txt:
+the desk stands a `trace: click` line when the menu chooses an entry and a
+`trace: picture` line when the window's body stands drawn the first time, and
+the ticks between the two are the milliseconds from the click to the first
+picture. The driver writes the settings file before the desktop starts, so the
+trace stands for the measurement and nowhere else."""
 import os
 import socket
 import subprocess
@@ -16,6 +25,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRIES = [("Terminal", 0), ("Files", 1), ("Editor", 2), ("Browser", 3),
            ("About", 4), ("Mines", 5), ("Calculator", 6), ("Pictures", 7),
            ("Paint", 8), ("Settings", 9), ("System monitor", 10)]
+
+# the limits of the brief: milliseconds from the click to the first picture
+ALONE_MS = 300
+CROWD_MS = 1000
 
 
 class Mon:
@@ -64,30 +77,94 @@ class Mon:
         self.m.sendall(("screendump %s\n" % name).encode()); time.sleep(0.7)
         return name
 
+    def lines(self):
+        return self.out.decode(errors="replace").split("\r\n")
+
     def kill(self):
         self.stop = True
         self.q.kill(); self.q.wait()
 
 
+def nav_entry(m, idx):
+    m.key("esc")
+    for _ in range(idx):
+        m.key("down", 0.12)
+
+
+def press_ret(m):
+    """The click on the entry: a turn stands between the last down and the
+    ret, so the machine has laid out the menu before the click asks it to
+    choose."""
+    time.sleep(0.15)
+    m.m.sendall(b"sendkey ret\n")
+    return time.monotonic()
+
+
+def open_entry(m, idx, t=1.0):
+    nav_entry(m, idx)
+    m.key("ret", t)
+
+
+def measure(m, name, limit):
+    """The milliseconds from the click on `name` to its first picture, read
+    out of the machine's own trace: the click tick and the picture tick."""
+    click = -1
+    pic = -1
+    end = time.monotonic() + 4.0
+    while time.monotonic() < end:
+        for line in m.lines():
+            if click < 0 and line.startswith("trace: click %s t " % name):
+                click = int(line.rsplit(" t ", 1)[1])
+            if pic < 0 and line.startswith("trace: picture %s t " % name):
+                pic = int(line.rsplit(" t ", 1)[1])
+        if click >= 0 and pic >= 0:
+            break
+        time.sleep(0.03)
+    if click < 0 or pic < 0:
+        print("%s: the trace stands no click (%d) or picture (%d) within 4 s" % (name, click, pic))
+        return 10 ** 9
+    ms = pic - click
+    print("%s: first picture %d ms (limit %d)" % (name, ms, limit))
+    return ms
+
+
 def main():
     shots = os.path.join(ROOT, "build", "shots")
     if not os.path.isdir(shots): os.makedirs(shots)
-    m = Mon("shots")
     bad = 0
-    try:
-        m.say("apps programs", 0.4)
-        m.say("desktop", 1.5)
-        for name, idx in ENTRIES:
-            m.key("esc")
-            for _ in range(idx):
-                m.key("down", 0.12)
-            m.key("ret", 1.4)
+    # alone: a fresh machine per entry, one window on the desk
+    for name, idx in ENTRIES:
+        m = Mon("alone-%02d" % idx)
+        try:
+            m.say("apps programs", 0.4)
+            m.say("settings trace 1", 0.3)
+            m.say("desktop", 1.5)
+            nav_entry(m, idx)
+            press_ret(m)
+            ms = measure(m, name, ALONE_MS)
+            if ms > ALONE_MS: bad += 1
             path = m.shot(os.path.join(shots, "launch-%02d-%s.ppm" % (idx, name.split()[0].lower())))
             if not os.path.exists(path):
                 print("no shot for %s" % name); bad += 1
-            else:
-                print("shot %s at build/shots/%s" % (name, os.path.basename(path)))
+        finally:
+            try: m.say("settings trace 0", 0.3)
+            except Exception: pass
+            m.kill()
+    # crowd: ten windows stand, and the eleventh entry is measured in the crowd
+    m = Mon("crowd")
+    try:
+        m.say("apps programs", 0.4)
+        m.say("settings trace 1", 0.3)
+        m.say("desktop", 1.5)
+        for name, idx in ENTRIES[:10]:
+            open_entry(m, idx, 0.6)
+        nav_entry(m, 10)
+        press_ret(m)
+        ms = measure(m, ENTRIES[10][0], CROWD_MS)
+        if ms > CROWD_MS: bad += 1
     finally:
+        try: m.say("settings trace 0", 0.3)
+        except Exception: pass
         m.kill()
     return bad
 

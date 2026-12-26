@@ -55,6 +55,14 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    // A machine with no room for the app's first burst says so on the
+    // console and leaves with a code of its own: the runtime's arena would
+    // trap deep inside the first big allocation, and a trap is not an exit.
+    let free = bloodos.mach.mem_free()
+    if free < 1572864 {
+        bloodos.mach.puts("editor: not enough memory to run: ${free} bytes free\n")
+        return 3
+    }
     let id = bloodos.mach.win_open("Editor", W, H)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
@@ -87,8 +95,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     fs.journal_on()
     let first = true
     let first = first
+    // Everything that waits is taken before one drawing: a drawing for each key
+    // left a fast typist seconds behind. 64 at most, so the window still moves.
+    let burst: u64 = 0
+    let dirty = true
+    let last: u64 = 0
     while true {
-        let e = bloodos.mach.win_event(50)
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE {
                 ed.loaded = true
@@ -129,6 +142,16 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             let err = bloodos.realfs.flush(mut fs)
             if err != "" { ed.msg = err }
         }
+        if e.is_some() {
+            dirty = true
+            if burst < 64 { burst += 1; continue }
+        }
+        burst = 0
+        // nothing happened: the picture stands as it is, drawn anew twice a second
+        let now = bloodos.mach.ticks()
+        if !dirty && now < last + 500 { continue }
+        dirty = false
+        last = now
         cv.reset_clip()
         cv.fill(r, bloodos.user.WIN_BG)
         bloodos.editor_app.draw_editor(mut cv, mut tf, mut tm, win, b, ed)

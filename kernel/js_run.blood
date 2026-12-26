@@ -4445,6 +4445,15 @@ pub enum RunV {
 /// region when there is one; other errors fail out.
 fn Js.vm_run(mut js: Js, stop: u64) -> RunV fails { JsErr } {
     loop {
+        // The scope list asks the room before it doubles past it: the cap was
+        // read from the room at the turn's head. Only a list with no pooled
+        // scope left to recycle stands ended here -- before the push that would
+        // ask the host for a block the fragmented heap cannot give; a list that
+        // can reuse a pooled scope runs on, for no new slot stands taken. A page
+        // may fail; the machine never does.
+        if js.env_free.len() == 0 && js.envs.len() >= js.env_cap {
+            fail .Abort { line: 0, msg: "script stopped: not enough memory".clone() }
+        }
         // The memory limit ends the run at the top of every turn of this loop,
         // the microtask and timer-task turns included: those turns `continue`
         // back here and never reach the checks further down, so a job that

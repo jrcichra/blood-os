@@ -138,6 +138,38 @@ pub fn load_dir(mut fs: bloodos.fs.Fs, dir: str) -> str needs { bloodos.mach.M }
     ""
 }
 
+/// Loads exactly what one line names, and nothing more: the folder the line
+/// stands in, by name only; for every word, resolved against that folder, the
+/// folder it lies in and, when it is a folder, its own names. Only `cat` and
+/// `basic` read a file, so only they load one, whole. A file that cannot be
+/// loaded gives its reason back; a word the machine has not is left to the
+/// command's own answer.
+pub fn load_for(mut fs: bloodos.fs.Fs, cwd: str, line: str) -> str needs { bloodos.mach.M } {
+    let dw = load_dir(mut fs, cwd)
+    if dw != "" { return dw }
+    let (cmd, rest) = bloodos.shell.split(line)
+    // the words of echo are no names, and of write only the first is one
+    if cmd == "echo" { return "" }
+    let reads = cmd == "cat" || cmd == "basic"
+    let r = rest.clone()
+    while true {
+        let (w, left) = bloodos.shell.split(r)
+        if w == "" { break }
+        let p = bloodos.fs.resolve(cwd, w)
+        r = if cmd == "write" { "" } else { left.clone() }
+        let _ = load_dir(mut fs, folder_of(p))
+        if !fs.exists(p) { continue }
+        if fs.is_dir(p) {
+            let fw = load_dir(mut fs, p)
+            if fw != "" { return fw }
+        } else if reads {
+            let fw = load_file(mut fs, p)
+            if fw != "" { return fw }
+        }
+    }
+    ""
+}
+
 /// Puts the first `n` bytes of one file of the machine into the cache, for the
 /// kinds and the magic bytes: "" when it went, the error's text when not. A
 /// file the cache already holds, whole or in head, is left alone.

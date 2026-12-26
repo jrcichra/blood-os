@@ -1,0 +1,29 @@
+namespace bloodos.user.patfind
+
+/// Looks for patfill's pattern on the stack: reads the band below its own
+/// frame without writing to it, and counts the matches. "clean" means the
+/// pages it started on are zero, as they should be; a SEES count means the
+/// program inherited another program's memory instead of its own.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, bloodos.user.patfind.F } {
+    let pat: u64 = 0xDEAD_BEEF_CA_FE_F00D
+    let top = 0x40_4004_0000
+    let at = top - 0x8000
+    let down = top - 0x30000
+    let hits: u64 = 0
+    while at > down {
+        if F.u_get64(at) == pat { hits += 1 }
+        at -= 8
+    }
+    if hits > 0 {
+        bloodos.mach.puts("patfind: SEES $hits\n")
+        1
+    } else {
+        bloodos.mach.puts("patfind: clean\n")
+        0
+    }
+}
+
+extern service F {
+    fn u_get64(a: u64) -> u64 = "u_get64";
+}

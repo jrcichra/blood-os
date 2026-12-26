@@ -43,6 +43,14 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    // A machine with no room for the app's first burst says so on the
+    // console and leaves with a code of its own: the runtime's arena would
+    // trap deep inside the first big allocation, and a trap is not an exit.
+    let free = bloodos.mach.mem_free()
+    if free < 1048576 {
+        bloodos.mach.puts("pictures: not enough memory to run: ${free} bytes free\n")
+        return 3
+    }
     let id = bloodos.mach.win_open("Pictures", W, H)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
@@ -58,9 +66,24 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     // first picture of it shown at once, and before every key the folder
     // listed again — which re-stubs every entry and so unloads the rest —
     // with the shown picture and its neighbour on each side loaded.
-    let dir = bloodos.mach.arg_str(argv, 1) ?? "/demo"
+    let arg = bloodos.mach.arg_str(argv, 1) ?? "/demo"
     let fs = bloodos.fs.Fs.new()
-    let _e0 = bloodos.realfs.load_dir(mut fs, dir.clone())
+    let e0 = bloodos.realfs.load_dir(mut fs, arg.clone())
+    // argv may name a file rather than a folder ("open with Pictures"): the
+    // folder that holds the file is what gets listed and shown from
+    let dir = arg.clone()
+    let dir = dir
+    if e0.len() > 0 {
+        let cut: i64 = -1
+        let j: u64 = 0
+        while j < arg.len() {
+            if arg.byte(j) == 0x2F { cut = j.to_i64() }
+            j += 1
+        }
+        let parent = if cut <= 0 { "/".clone() } else { arg[0..cut.to_u64()].clone() }
+        let _e1 = bloodos.realfs.load_dir(mut fs, parent.clone())
+        dir = parent
+    }
     // The small files of the folder, loaded whole and bounded: the viewer's
     // head probe then sees the pictures, and the shown picture and its
     // neighbours read out of the cache
@@ -89,9 +112,13 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     if shown.len() > 0 {
         bloodos.viewer.load(mut v, fs, dir.clone(), shown.clone())
     }
+    bloodos.mach.puts("dbg name=${bloodos.viewer.name(v)} msg=${bloodos.viewer.msg(v)} busy=${bloodos.viewer.busy(v)}\n")
     fs.journal_on()
     let first = true
     let first = first
+    // drawn when something changed: an event, the next frame of a moving
+    // picture, a picture that finished loading; else twice a second
+    let last: u64 = 0
     while true {
         let e = bloodos.mach.win_event(50)
         if e is .Some(ev) {
@@ -133,9 +160,15 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             }
             let _ = bloodos.realfs.flush(mut fs)
         }
+        // an animated picture steps by the clock in the built-in window too,
+        // by the same library call: without it the frames stand still
+        let moved = bloodos.viewer.tick_anim(mut v, bloodos.mach.ticks(), true)
+        let loaded = bloodos.viewer.step(mut v, 131072)
+        let now = bloodos.mach.ticks()
+        if e.is_none() && !moved && !loaded && now < last + 500 { continue }
+        last = now
         cv.reset_clip()
         cv.fill(r, bloodos.user.WIN_BG)
-        let _ = bloodos.viewer.step(mut v, 131072)
         bloodos.viewer.draw(mut cv, mut tf, r, v)
         let base = bloodos.mach.win_buffer(id)
         if base == 0 { return 2 }

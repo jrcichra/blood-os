@@ -56,6 +56,11 @@ priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len:
     let pages = pages_of(w, h)
     // The window's memory counts for the program: it must fit its heap room.
     if 2 * pages * bloodos.pagemap.PAGE > bloodos.proc.heap_room(bloodos.proc.get(sys.procs, i)) {
+        // the refusal stands said on the console too: a start the spawn stood
+        // and the window would not is refused for want of memory all the same
+        let nm = bloodos.proc.name_of(bloodos.proc.get(sys.procs, i))
+        sys.screen.println("$nm: not enough memory for this program")
+        sys.procs.refused.push(nm.clone())
         bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
         return
     }
@@ -72,6 +77,9 @@ priv fn win_open(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len:
     }
     if bad {
         for f in frames { bloodos.frame.free(mut sys.procs.frames, f) }
+        let nm = bloodos.proc.name_of(bloodos.proc.get(sys.procs, i))
+        sys.screen.println("$nm: not enough memory for this program")
+        sys.procs.refused.push(nm.clone())
         bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM)
         return
     }
@@ -120,7 +128,7 @@ priv fn win_present(mut sys: bloodos.shell.System, i: u64, pid: u64, id: u64, x:
     let wid = if id == 0 { win_id_of(sys.wins, pid) } else { id }
     let r = bloodos.progwin.Table.present(mut sys.wins, wid, pid, x, y, w, h)
     match r {
-        .Ok(_) => bloodos.hw.Hw.sys_ret(0),
+        .Ok(_) => { sys.presented = true; bloodos.hw.Hw.sys_ret(0) },
         .Err(e) => bloodos.hw.Hw.sys_ret(errno_of(e)),
     }
 }
@@ -133,9 +141,9 @@ priv fn win_event(mut sys: bloodos.shell.System, i: u64, pid: u64, out: u64, wai
     let r = bloodos.progwin.Table.fetch(mut sys.wins, wid, pid)
     match r {
         .Ok(.Some(ev)) => {
-            if ev.kind == 8 { let nowt = (bloodos.hw.Hw.ticks() * 1000) / bloodos.hw.HZ; sys.screen.println("close: fetch pid $pid wid $wid t $nowt") }
+            if ev.kind == 8 && sys.settings.trace { let nowt = (bloodos.hw.Hw.ticks() * 1000) / bloodos.hw.HZ; sys.screen.println("close: fetch pid $pid wid $wid t $nowt") }
             let bytes = bloodos.progwin.Event.pack(ev)
-            if !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), out, EV_BYTES) {
+            if !bloodos.proc.may_write(sys.procs, i, out, EV_BYTES) {
                 bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
                 return
             }
@@ -162,7 +170,7 @@ priv fn win_title(mut sys: bloodos.shell.System, i: u64, pid: u64, ptr: u64, len
     let text = match bloodos.progwin.Table.title(sys.wins, wid, pid) { .Ok(t) => t.clone(), .Err(_) => "" }
     let bytes = std.bytes.of_str(text)
     let n = if bytes.len() < len { bytes.len() } else { len }
-    if n > 0 && !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+    if n > 0 && !bloodos.proc.may_write(sys.procs, i, ptr, n) {
         bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
         return
     }
@@ -187,7 +195,7 @@ priv fn clip_get(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> (
     let text = sys.wins_clip.clone()
     let bytes = std.bytes.of_str(text)
     let n = if bytes.len() < len { bytes.len() } else { len }
-    if n > 0 && !bloodos.pagemap.may_write(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+    if n > 0 && !bloodos.proc.may_write(sys.procs, i, ptr, n) {
         bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
         return
     }
@@ -199,7 +207,7 @@ priv fn clip_get(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> (
 priv fn clip_put(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 4096 { len } else { 4096 }
     if n == 0 { bloodos.hw.Hw.sys_ret(0); return }
-    if !bloodos.pagemap.may_read(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) {
+    if !bloodos.proc.may_read(sys.procs, i, ptr, n) {
         bloodos.hw.Hw.sys_ret(bloodos.abi.EBADADDR)
         return
     }
@@ -263,7 +271,7 @@ priv fn fill_scratch(bytes: Vec<u8>, n: u64) -> () needs { bloodos.hw.Hw, std.Un
 priv fn title_of(sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> Option<str> needs { bloodos.hw.Hw, std.Unsafe } {
     let n = if len < 256 { len } else { 256 }
     if n == 0 { return .None }
-    if !bloodos.pagemap.may_read(bloodos.proc.store_of(bloodos.proc.get(sys.procs, i)), ptr, n) { return .None }
+    if !bloodos.proc.may_read(sys.procs, i, ptr, n) { return .None }
     bloodos.hw.Hw.copyin(bloodos.hw.Hw.scratch(), ptr, n)
     let m = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.scratch())
     let bytes: Vec<u8> = Vec.new()
@@ -501,7 +509,7 @@ pub fn reap(mut sys: bloodos.shell.System) -> Vec<u64> needs { bloodos.hw.Hw, st
             for f in all_frames(mut sys, id) { bloodos.frame.free(mut sys.procs.frames, f) }
             let owner = match win_info(sys, id) { .Some(inf) => inf.owner, .None => 0 }
             let _ = bloodos.progwin.Table.close(mut sys.wins, id, owner)
-            sys.screen.println("close: reap id $id t ${bloodos.hw.Hw.ticks()}")
+            if sys.settings.trace { sys.screen.println("close: reap id $id t ${bloodos.hw.Hw.ticks()}") }
             closed.push(id)
         }
     }

@@ -5,6 +5,7 @@ Its other checks hand it the command as an argument, and so never saw that
 Enter did nothing. Here "lz", Backspace, an arrow key, "s" and Enter must run
 `ls` and nothing else, in a window that was opened before the desktop.
 """
+import re
 import os, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +59,8 @@ def main():
             raise SystemExit("termkeys: FAILED, %s: %r" % (what, bytes(out[-300:])))
 
         until(b"> ", 20, "no prompt")
+        s.sendall(b"run filldisk /home/big.txt 200\n")   # far over any small bound
+        until(b"filldisk: wrote 200 KiB", 15, "no big file")
         s.sendall(b"run term &\n")
         until(b"win Terminal", 10, "no window")
         s.sendall(b"desktop\n")
@@ -66,6 +69,23 @@ def main():
             m.sendall(("sendkey %s\n" % k).encode())
             time.sleep(0.15)
         until(b"term: ran ls code 0", 10, "the typed command did not run")
+        # a file is read whole, by a path through a folder and however big it is
+        names = {"/": "slash", ".": "dot", " ": "spc"}
+        for line, least in (("cat demo/primes.bas", 20), ("cat /home/big.txt", 200 * 1024)):
+            here = len(out)
+            for c in line:
+                m.sendall(("sendkey %s\n" % names.get(c, c)).encode())
+                time.sleep(0.12)
+            m.sendall(b"sendkey ret\n")
+            end = time.time() + 20
+            got = None
+            while time.time() < end and not got:
+                got = re.search(rb"term: ran cat code 0 bytes (\d+)", bytes(out[here:]))
+                time.sleep(0.05)
+            n = int(got.group(1)) if got else -1
+            print("termkeys: %s gave %d bytes" % (line, n))
+            if n < least:
+                raise SystemExit("termkeys: FAILED, %s: %d bytes, at least %d wanted" % (line, n, least))
         print("termkeys: passed")
     finally:
         q.kill()

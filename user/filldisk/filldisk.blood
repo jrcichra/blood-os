@@ -1,0 +1,41 @@
+namespace bloodos.user.filldisk
+
+/// Fills one file of the machine's disk with a pattern, for the checks that
+/// need a big file: `filldisk PATH KIB` writes KIB KiB of 'x' through the
+/// write door, in pieces of 64 KiB, and leaves. The word comes back: the
+/// bytes written, or an error above the line.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let path = bloodos.mach.arg_str(argv, 1) ?? ""
+    let kib = bloodos.mach.arg_str(argv, 2) ?? ""
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < kib.len() {
+        let c = kib.byte(i)
+        if c >= 48 && c <= 57 { size = size * 10 + (c - 48).to_u64() }
+        i += 1
+    }
+    let h = bloodos.mach.open_w(path, 1)
+    if h >= bloodos.mach.ERR { return h }
+    let chunk: u64 = 65536
+    let whole: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < chunk { whole.push(120); k += 1 }
+    let left = size * 1024
+    let done: u64 = 0
+    while left > 0 {
+        let n = if left < chunk { left } else { chunk }
+        let piece: Vec<u8> = if n == chunk { whole.clone() } else {
+            let p: Vec<u8> = Vec.new()
+            let j: u64 = 0
+            while j < n { p.push(120); j += 1 }
+            p
+        }
+        let w = bloodos.mach.write_all(h, piece)
+        if w >= bloodos.mach.ERR { let _ = bloodos.mach.close_handle(h); return w }
+        left -= n
+    }
+    let _ = bloodos.mach.close_handle(h)
+    bloodos.mach.puts("filldisk: wrote $size KiB\n")
+    0
+}

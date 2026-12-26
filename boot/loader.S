@@ -77,6 +77,7 @@
 .set TOTB,   0x7B74               // kernel image bytes
 .set CSZ,    0x7B78               // bytes per chunk, halved on each re-read
 .set SO,     0x7B7A               // the chunk's offset inside BUF
+.set KCH,    0x7B7C               // times this chunk came back like its neighbour
 .set E8TRY,  0x7B64               // INT 15h E820 retries left for this entry
 .set CS16,   0x7B66               // the CS the loader was entered with
 .set RETOFF, 0x7B68               // far pointer back into real mode: offset
@@ -149,7 +150,59 @@ kl_ent:
     movw  %ax, %es
     movw  %ax, %ss
     movw  $0x7A00, %sp
+#ifdef PROBE_MEM
+    // Diagnostic build: where can a counter stand so a warm reset keeps it?
+    // CMOS writes do not stick in this QEMU, and low RAM may be the BIOS's
+    // own. For each candidate address: print the byte as it stands, stand a
+    // 0x5A marker in it, reset through the keyboard controller, print again.
+    // From the second round on, an address that survived shows as a 'Z'.
+    xorw  %si, %si
+1:  movw  probe_mem(%si), %ax
+    cmpw  $0xFFFF, %ax
+    je    2f
+    pushw %si
+    pushw %ax
+    shrw  $4, %ax
+    movw  %ax, %es
+    xorw  %bx, %bx
+    movb  (%bx), %al
+    pushw %ax
+    call  ser_put
+    popw  %ax
+    popw  %ax
+    shrw  $4, %ax
+    movw  %ax, %es
+    xorw  %bx, %bx
+    movb  $0x5A, (%bx)
+    popw  %si
+    addw  $2, %si
+    jmp   1b
+2:  movb  $0x20, %al
+    call  ser_put
+    movb  $0x0A, %al
+    call  ser_put
+    movb  $0xFE, %al
+    out   %al, $0x64
+    hlt
+#endif
     movb  %dl, DRV
+    // The start count: two bytes of low RAM, 0x2000 and 0x2001, that the
+    // warm-reset probe (PROBE_MEM) shows the BIOS leaves alone, with the
+    // count's check beside it. The entry of every start stands the next try's
+    // number in them, because that is the one window a warm reset keeps: a
+    // write made later in the boot does not live until the entry of the
+    // start after it, which the probes say plainly. kl_reset only reads the
+    // number back out of RAM, and the kernel clears the count when it starts.
+    movb  0x2000, %al
+    movb  %al, %bl
+    xorb  $0xC3, %bl
+    cmpb  0x2001, %bl
+    je    18f
+    movb  $0, %al
+18: incb  %al
+    movb  %al, 0x2000
+    xorb  $0xC3, %al
+    movb  %al, 0x2001
     // A CD drive number is 0xE0 or above and this BIOS talks to it in
     // 2048-byte blocks; a disk or USB stick speaks 512-byte sectors. SHIFT
     // holds log2 of whichever one applies, for the kernel read below.
@@ -255,7 +308,7 @@ no_mem:
 kl_fail:
     movw  $m_disk, %si
     call  puts
-    jmp   die
+    jmp   kl_reset
 sum_fail:
     movw  $m_sum, %si
     call  puts
@@ -584,14 +637,12 @@ kl_ext:
     movw  CS16, %ax
     movw  %ax, RETSEG
     movl  $0, DONE
-    // The chunk: 2048 bytes at first, half again on every re-read. The
-    // window below pays a fixed price per chunk and the chunks cannot grow
-    // past what the BIOS reads at once, so a bad read is retried smaller
-    // each time rather than given up on at once.
-    movl  $2048, %eax
-    movb  KATT, %cl
-    shrl  %cl, %eax
-    movw  %ax, CSZ
+    // The chunk: 2048 bytes, and the same size on every re-read. Halving the
+    // chunk on a re-read was tried: it never healed a bad read, and it made a
+    // recovery take minutes, because each pass then reads half as much again
+    // and the window below pays a fixed price per chunk. The chunk cannot grow
+    // past what the BIOS reads at once either.
+    movw  $2048, CSZ
     movl  $KERNEL_SECTORS, %eax
     shll  $9, %eax
     movl  %eax, TOTB
@@ -606,6 +657,7 @@ kl_ext:
     movw  $0x500, 0x7B06
     movl  $0, 0x7B0C                // the LBA is a quad: clear its top half too
 kl_loop:
+    movb  $0, KCH                   // a fresh chunk gets its whole suspicion
     movl  TOTB, %eax
     subl  DONE, %eax
     testl %eax, %eax
@@ -661,6 +713,17 @@ kl_retry:
     jnc   kl_read
     decb  KLTRY
     jz    kl_fail
+    // The read failed: the BIOS timed out inside the USB transfer, and the
+    // completion it lost leaves every later read one block behind. Read the
+    // chunk once more and throw the answer away: that is the read which
+    // absorbs the lag, so the retry below gets the block it asked for.
+    movb  $0x42, %ah
+    movb  DRV, %dl
+    movw  $0x7B00, %si
+    sti
+    int   $0x13
+    cli
+    cld
     movb  $64, %dl                   // a pause between tries: a drive that
 kl_pause1:
     movw  $0, %cx                    // is still settling needs a moment
@@ -689,7 +752,28 @@ kl_pm1:
     movzwl CHW, %ecx
     .byte 0x67                      // addr32: ESI/EDI as 32-bit pointers
     rep movsw
-    movw  $0x18, %ax                 // a 64 KiB segment, like real mode
+    // Stale check: a device out of step answers with the block before it, so
+    // the chunk just read is compared with the one copied immediately below it
+    // in memory. Equal means out of step -- or a chunk truly like its
+    // neighbour, which the whole-image sum still guards: a dummy read absorbs
+    // the lag and the chunk is read again, at most eight times, then it stands.
+    cmpl  $0x100000, %edi
+    jbe   2f                          // the first chunk has no neighbour
+    movl  $BUF, %esi
+    addl  SO, %esi
+    movl  DONE, %edi
+    movzwl CHB, %eax
+    subl  %eax, %edi
+    addl  $0x100000, %edi
+    movzwl CHB, %ecx
+    .byte 0x67
+    rep cmpsb
+    jne   2f                          // different: a true read
+    incb  KCH
+    cmpb  $8, KCH
+    jae   2f                          // taken as it stands
+    movw  $kl_rt16c, RETOFF           // out of step: reset, read it again
+2:  movw  $0x18, %ax                 // a 64 KiB segment, like real mode
     movw  %ax, %ds
     movw  %ax, %es
     movl  %cr0, %eax
@@ -702,21 +786,53 @@ kl_rt16:
     movw  %ax, %es
     cld
     sti
-    // Add the chunk's words into the running sum (SI walks BUF + the offset).
+    // Add the chunk's words into the running sum (SI walks BUF + the offset),
+    // counting the zero words on the way: a chunk that came back all zeroes is
+    // a read the device answered with nothing. No true chunk of this image is
+    // all zeroes but the padding at its end, and that stands after eight tries.
     movl  $BUF, %esi
     addl  SO, %esi
     movzwl CHW, %ecx
+    xorw  %dx, %dx
 kl_sum1:
     lodsw
     addw  %ax, %bp
     jnc   kl_sum2
     incw  %bx
 kl_sum2:
+    testw %ax, %ax
+    jne   kl_sum3
+    incw  %dx
+kl_sum3:
     loop  kl_sum1
+    cmpw  CHW, %dx
+    jne   kl_sum4
+    incb  KCH
+    cmpb  $8, KCH
+    jae   kl_sum4
+    jmp   kl_rt16c               // out of step or answered with nothing
+kl_sum4:
     // DONE += this chunk's bytes; one chunk done.
     movzwl CHB, %eax
     addl  %eax, DONE
     jmp   kl_loop
+// The chunk came back like the one below it: the device is out of step. Read
+// it once more and throw the answer away, so the read after it gets the block
+// it asked for. The DAP still holds the chunk; the sum has not seen it yet.
+kl_rt16c:
+    xorw  %ax, %ax
+    movw  %ax, %ds
+    movw  %ax, %es
+    cld
+    cli
+    movb  $0x42, %ah
+    movb  DRV, %dl
+    movw  $0x7B00, %si
+    sti
+    int   $0x13
+    cli
+    movb  $4, KLTRY
+    jmp   kl_retry
 kl_bss:
     // Zero what is past the end of the file: the kernel's .bss. It starts
     // KERNEL_SECTORS sectors in bytes above 1 MiB and runs above 1 MiB as
@@ -758,17 +874,86 @@ kl_rt16b:
 kl_sum:
     // The sum must match: BP holds the low 16 bits, BX the carry count.
     cmpw  $SUMLO_EXP, %bp
-    jne   kl_reread
+    jne   kl_bad
     cmpw  $SUMHI_EXP, %bx
-    jne   kl_reread
+    jne   kl_bad
     ret
+kl_bad:
+#ifdef HALT_FIRST_BAD
+    // Diagnostic build: stop at the first bad sum, so a catcher can dump the
+    // machine and compare it with the image while the fault is fresh.
+    jmp   sum_fail
+#endif
+    jmp   kl_reread
 kl_reread:
-    // The sum is not the image's: the read was bad. Read again at half the
-    // chunk, three times, before giving up.
-    cmpb  $3, KATT
-    jae   sum_fail
+    // The sum is not the image's: the read was bad. Read the whole image
+    // again at the same chunk size, twice, before giving up on the disk and
+    // starting over: a re-read is said on the screen, "reading again (2 of
+    // 3)", so a slow boot can be told from a broken one.
+    cmpb  $2, KATT
+    jae   kl_reset
     incb  KATT
+    movw  $m_again, %si
+    movw  $0x7A00, %di
+1:  lodsb
+    cmpb  $0x23, %al                  // the placeholder: the attempt's number
+    jne   2f
+    movb  KATT, %al
+    addb  $0x31, %al
+2:  testb %al, %al
+    jz    3f
+    movb  %al, (%di)
+    incw  %di
+    jmp   1b
+3:  movb  $0, (%di)
+    movw  $0x7A00, %si
+    call  puts
     jmp   kl_body
+// ---- the disk answers wrong: start over ---------------------------------------
+// kl_reset: the read was bad and reading again did not heal it. TASK32 proved
+// the device's own state stays wrong for the whole boot and that nothing in
+// the loader puts it back — a machine reset does. So count the starts in two
+// bytes of low RAM the warm-reset probe (PROBE_MEM) shows the BIOS leaves
+// alone, with a check byte's worth of paranoia beside the count: a warm reset
+// keeps both. Three starts and the machine stops with a sentence instead of
+// looping for ever; the kernel clears the count when it starts.
+kl_reset:
+    movb  0x2000, %al              // the try's number the entry stood in
+    cmpb  $3, %al
+    jae   kl_dead
+    movw  $m_reset, %si            // say the try: "starting over (2 of 3)"
+    movw  $0x7A00, %di
+2:  lodsb
+    cmpb  $0x23, %al               // the placeholder: the try's number
+    jne   3f
+    movb  0x2000, %al
+    addb  $0x30, %al
+3:  testb %al, %al
+    jz    4f
+    movb  %al, (%di)
+    incw  %di
+    jmp   2b
+4:  movb  $0, (%di)
+    movw  $0x7A00, %si
+    call  puts
+    // Reset the machine: the reset port first, then the keyboard controller,
+    // then a triple fault. Whichever one the machine answers, it never comes
+    // back here; a port the machine ignores simply falls through to the next
+    // one, and the die under the last is what a machine that answers none of
+    // them ends in.
+    movw  $0xCF9, %dx               // past 0xFF a port is named in DX only
+    movb  $0x06, %al
+    outb  %al, %dx
+    movb  $0xFE, %al
+    out   %al, $0x64
+    cli
+    lidt  kl_idtr
+    int   $0x03
+    jmp   die
+kl_dead:
+    movw  $m_dead, %si
+    call  puts
+    jmp   die
 // ---- the text-mode glyphs ---------------------------------------------------------
 // glyph_copy: copy the 8x16 font out of the VGA glyph plane (plane 2, 32 bytes
 // per glyph slot, first 16 bytes used) into GLYPH, before a graphics mode
@@ -1079,6 +1264,20 @@ m_disk:
     .asciz "BloodOS: disk error reading the kernel\r\n"
 m_sum:
     .asciz "BloodOS: kernel checksum failed\r\n"
+m_again:
+    .ascii "reading again (# of 3)\r\n"
+    .byte 0
+m_reset:
+    .ascii "BloodOS: the disk answers wrong, starting over (# of 3)\r\n"
+    .byte 0
+m_dead:
+    .ascii "BloodOS cannot read this disk.\r\n"
+    .byte 0
+kl_idtr:
+    .word 0, 0, 0                  // limit 0, base 0: an int is a triple fault
+probe_mem:
+    .word 0x1000, 0x2000, 0x3000, 0x4000, 0x6000, 0x7000, 0x7C00, 0x2000
+    .word 0x9000, 0x9800, 0x9C00, 0x9FC0, 0xFFFF
 m_chs:
     .asciz "BloodOS: this BIOS reads the disk in CHS mode only, no LBA\r\n"
 m_name:

@@ -39,8 +39,10 @@ static void out_s(const char *s) { long n = 0; while (s[n]) n++; sys(1, 1, (long
 void shim_unwind_report(void) {
   out_s(prog_name);
   out_s(": ");
-  if (last_msg_len > 0) out_s(last_msg);
-  else if (heap_oom) out_s("out of memory");
+  // A heap that cannot grow is a plain statement, not a trap report: the
+  // program says it has no room and leaves with its own code.
+  if (heap_oom) out_s("out of memory: the machine has no room left to grow");
+  else if (last_msg_len > 0) out_s(last_msg);
   else out_s("trap");
   out_s("\n");
   exit_code(3);
@@ -311,6 +313,14 @@ long u_run_io(const char *path, long plen, uint64_t argv, long argc, long in_h, 
 long u_proc_list(char *out, long cap) { return sys(43, (long)out, cap, 0, 0, 0, 0); }
 long u_mem_info(uint64_t out) { return sys(44, (long)out, 0, 0, 0, 0, 0); }
 long u_power(long off) { return sys(45, off, 0, 0, 0, 0, 0); }
+// The kill door: a pid, and 0 once the program has ended; ENOENT for no such
+// pid, EACCES for 0 and for the caller itself.
+long u_kill(long pid) { return sys(54, pid, 0, 0, 0, 0, 0); }
+// The last monitor sample as text, one line each, for a program that draws
+// the rows with the built-in window's own renderer.
+long u_mon_sample(char *out, long cap) { return sys(53, (long)out, cap, 0, 0, 0, 0); }
+// A tone through the sound card: the frequency in Hz and the length in ms.
+long u_tone(long freq, long ms) { return sys(55, (long)freq, (long)ms, 0, 0, 0, 0); }
 // The machine's settings: the text as it is, and the text a program saves.
 long u_settings_get(char *out, long cap) { return sys(47, (long)out, cap, 0, 0, 0, 0); }
 long u_settings_put(const char *text, long len) { return sys(48, (long)text, len, 0, 0, 0, 0); }
@@ -348,6 +358,8 @@ long sys_exit(int c) { exit_code(c); __builtin_unreachable(); }
 long u_win_title(const char *t, long l) { return sys(36, (long)t, l, 0, 0, 0, 0); }
 long sys_font_map(long i) { return sys(42, i, 0, 0, 0, 0, 0); }
 long sys_time(void) { return sys(3, 0, 0, 0, 0, 0, 0); }
+long sys_clock(void) { return sys(51, 0, 0, 0, 0, 0, 0); }
+long sys_cpu_name(char *buf, long cap) { return sys(52, (long)buf, cap, 0, 0, 0, 0); }
 long sys_open(const char *p, long l) { return sys(6, (long)p, l, 0, 0, 0, 0); }
 long sys_read(long h, char *out, long n) { return sys(7, h, (long)out, n, 0, 0, 0); }
 long sys_write_file(long h, const char *p, long n) { return sys(8, h, (long)p, n, 0, 0, 0); }

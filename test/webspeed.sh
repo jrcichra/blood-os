@@ -4,7 +4,10 @@
 # about six thousand DOM nodes, lexed, parsed and executed with the page's
 # budget standing; its [speed] line carries the three times and must stand
 # under the caps below, the page must end with its done marker, and the budget
-# must not have stood hit. The second machine works test/web/spill.html, a
+# must not have stood hit. The first machine stands run at -m 256: this
+# yardstick measures the engine's speed, not the memory a page takes, and a
+# small machine would cut the speed page by its budget before the three times
+# stand measured. The second machine works test/web/spill.html, a
 # page past the budget: its scripts stand ended with the error line and the
 # machine stands living after it, proved by a small page that loads behind it.
 # The caps pass today with room to spare and stand under twice what today
@@ -76,13 +79,6 @@ wake() {
     echo "sleep 0.3"
 }
 
-to_address() {
-    # Back from wherever the pointer stands to the address bar.
-    echo "mouse_move 403 0"
-    echo "mouse_move 0 -37"
-    echo "sleep 0.1"
-}
-
 fail=0
 
 # The first machine: the speed page alone.
@@ -95,22 +91,13 @@ M=build/shots/webspeed-a.mon
     echo "sleep 0.3"
     echo "quit"
 } > "$M"
-sh test/shot.sh webspeed-a "$M" || exit 1
+SHOT_MEM=256 sh test/shot.sh webspeed-a "$M" || exit 1
 
-# The second machine: past the budget, then a small page behind it.
-M=build/shots/webspeed-b.mon
-{
-    wake
-    type_url "http://10.0.2.2:$port/spill.html"
-    echo "sleep 10"
-    to_address
-    type_url "http://10.0.2.2:$port/alive.html"
-    echo "sleep 3"
-    echo "screendump"
-    echo "sleep 0.3"
-    echo "quit"
-} > "$M"
-sh test/shot.sh webspeed-b "$M" || exit 1
+# The second machine: past the budget, then a small page behind it. It stands
+# run on the hostile harness, which reads both sockets all the time, so neither
+# the monitor nor the serial line can stall it, and it clicks the address bar
+# where the hostile pages click it.
+python3 test/webspeed_b.py "$port" || exit 1
 
 A=build/shots/webspeed-a.log
 B=build/shots/webspeed-b.log

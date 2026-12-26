@@ -47,6 +47,14 @@ pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>) {
 
 @export("umain")
 pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    // A machine with no room for the app's first burst says so on the
+    // console and leaves with a code of its own: the runtime's arena would
+    // trap deep inside the first big allocation, and a trap is not an exit.
+    let free = bloodos.mach.mem_free()
+    if free < 524288 {
+        bloodos.mach.puts("settings: not enough memory to run: ${free} bytes free\n")
+        return 3
+    }
     let id = bloodos.mach.win_open("Settings", W, H)
     if id == 0 { return 1 }
     bloodos.mach.win_timer(50)
@@ -54,17 +62,24 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
-    let s = bloodos.settings.Settings.from_text(bloodos.mach.settings_get(4096))
+    // the machine's own text read the machine's own way: parse_checked, the
+    // function the settings door stands, with the default behind it
+    let text = bloodos.mach.settings_get(4096)
+    let s = bloodos.settings.Settings.parse_checked(text) ?? bloodos.settings.Settings.default()
     let s = s
     let win = bloodos.wm.Window { id: id, title: "Settings", rect: bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() } }
     let b = bloodos.user.body_rect(win)
     let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
     let first = true
     let first = first
+    // Everything that waits is taken before one drawing: a drawing for each key
+    // left a fast typist seconds behind. 64 at most, so the window still moves.
+    let burst: u64 = 0
+    let dirty = false
     while true {
         let drew = first
         let drew = drew
-        let e = bloodos.mach.win_event(50)
+        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
         if e is .Some(ev) {
             if ev.kind == bloodos.user.PRESS {
                 if bloodos.settings.click(b, s, ev.a, ev.b) is .Some(n) {
@@ -75,7 +90,10 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             if ev.kind == bloodos.user.CLOSE { return 0 }
             drew = true
         }
-        if drew {
+        if drew && e.is_some() && burst < 64 { burst += 1; dirty = true; continue }
+        burst = 0
+        if drew || dirty {
+            dirty = false
             cv.reset_clip()
             cv.fill(r, bloodos.user.WIN_BG)
             bloodos.settings.draw(mut cv, mut tf, b, s)

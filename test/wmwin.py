@@ -155,6 +155,9 @@ def main():
         return px[i], px[i + 1], px[i + 2]
 
     pump(2.5)
+    # this check stands the built-in windows' geometry: the default menu
+    # starts the programs of their own, so the check says what it wants
+    ser.sendall(b"apps builtin\n")
     ser.sendall(b"desktop\n")
     pump(1.0)
     fails = []

@@ -1,0 +1,61 @@
+namespace badall
+
+extern service U {
+    fn u_call(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_call";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+/// The numbers a hostile program puts into every argument of every call: the
+/// edges of a word, and a place that is outside this program's memory.
+priv const VALS: [u64; 6] = [0, 1, 4294967296, 9223372036854775808, 18446744073709551615, 4611686018427387904]
+
+/// One sweep over the machine's own calls, TASK36: every call of
+/// kernel/abi.blood except the two that end things on purpose (0 ends the
+/// program, 45 ends the machine) takes each of those numbers in each argument
+/// in turn, and then all six at once. The machine must live and answer a
+/// number every time: a trap in the kernel halts it, and a test can only see
+/// the silence.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let n: u64 = 1
+    while n < 55 {
+        if n != 45 {
+            let i: u64 = 0
+            while i < 6 {
+                let k: u64 = 0
+                while k < 6 {
+                    let v = VALS[k]
+                    let r = if i == 0 { U.u_call(n, v, 0, 0, 0, 0, 0) } else {
+                        if i == 1 { U.u_call(n, 0, v, 0, 0, 0, 0) } else {
+                            if i == 2 { U.u_call(n, 0, 0, v, 0, 0, 0) } else {
+                                if i == 3 { U.u_call(n, 0, 0, 0, v, 0, 0) } else {
+                                    if i == 4 { U.u_call(n, 0, 0, 0, 0, v, 0) } else { U.u_call(n, 0, 0, 0, 0, 0, v) }
+                                }
+                            }
+                        }
+                    }
+                    // a call that ends this program or the machine would be a
+                    // fault; the lines below only stand if it answered
+                    let _ = r
+                    k += 1
+                }
+                i += 1
+            }
+            let k2: u64 = 0
+            while k2 < 6 {
+                let v = VALS[k2]
+                let _ = U.u_call(n, v, v, v, v, v, v)
+                k2 += 1
+            }
+            say("badall n=$n lived\n")
+        }
+        n += 1
+    }
+    say("badall done\n")
+    let _ = U.u_call(0, 0, 0, 0, 0, 0, 0)
+    return 0
+}

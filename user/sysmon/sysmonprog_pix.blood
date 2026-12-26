@@ -1,16 +1,20 @@
 namespace usersysmon
 
-/// The program says what the kernel's window says: for one sample, the memory
-/// line begins in the window's own words and the uptime is the window's
-/// H:MM:SS — the same numbers the desktop's window would sample, in the
-/// window's own text.
+/// The program says what the kernel's window says: a sample read out of the
+/// door's text stands a Mon whose memory and uptime lines are the window's own
+/// words, by the window's own functions.
 test "sysmon program: the program says what the window says" {
-    let m = bloodos.sysmon.Mon.new()
-    m.mem_free = 96 * 1024
-    m.mem_total = 128 * 1024
-    m.up = 7225
-    // the memory line begins in the window's words
-    assert mem_line(96 * 1024, 128 * 1024, 100 * 1024, 32 * 1024, 5).starts_with(bloodos.sysmon.mem_text(m))
-    // the uptime is the window's H:MM:SS; the ticks are hundredths of a second
-    assert up_line(722500) == bloodos.sysmon.up_text(m)
+    let free: u64 = 96 * 1024
+    let total: u64 = 128 * 1024
+    let text = "mem ${free} ${total}\nup 7225\n"
+    let (m, _) = mon_of(text)
+    assert bloodos.sysmon.mem_text(m) == "96 KiB free of 128 KiB"
+    assert bloodos.sysmon.up_text(m) == "2:00:25"
+    // the same sample as the window's own stands the same words
+    let w = bloodos.sysmon.Mon.new()
+    w.mem_free = 96 * 1024
+    w.mem_total = 128 * 1024
+    w.up = 7225
+    assert bloodos.sysmon.mem_text(m) == bloodos.sysmon.mem_text(w)
+    assert bloodos.sysmon.up_text(m) == bloodos.sysmon.up_text(w)
 }
