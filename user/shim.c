@@ -395,3 +395,13 @@ long u_read_file(const char *src, long len) {
   sys(1, 1, (long)buf, n, 0, 0, 0);     // the file, to the serial line
   return n;
 }
+
+// ---- the bounds of the program's own memory, for the edges test -----------
+// Where text ends and where data ends, from the linker's own symbols, and one
+// address in each of the read-only and the text parts: a program that lies
+// about its own memory needs the true edges to lie against.
+extern char __text_end[], __data_end[];
+uint64_t u_text_end(void) { return (uint64_t)(uintptr_t)__text_end; }
+uint64_t u_data_end(void) { return (uint64_t)(uintptr_t)__data_end; }
+uint64_t u_ro_addr(void) { static const unsigned char ro_byte = 7; return (uint64_t)(uintptr_t)&ro_byte; }
+uint64_t u_text_addr(void) { return (uint64_t)(uintptr_t)&u_text_addr; }

@@ -108,12 +108,29 @@ pub fn term_cmd(mut fs: bloodos.fs.Fs, mut t: Term, line: str, cols: i64, date: 
             if ok { t.touched = true }
         }
         "basic" => {
+            t.basic = true
+            t.prog = bloodos.basic.Basic.new_sliced()
             if rest.len() == 0 {
-                t.basic = true
-                t.prog = bloodos.basic.Basic.new_sliced()
                 push_text(mut t, "BASIC. BYE to leave.", cols)
             } else {
-                try { push_text(mut t, run_basic_text(mut t, fs.read(path)?), cols) } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
+                // The file's lines go into the sliced machine and RUN starts the
+                // run there, in slices: an endless program runs a slice per pass
+                // and a key stops it, instead of freezing the window whole.
+                try {
+                    let src = fs.read(path)?
+                    for line in src.lines() { if line.trim().len() > 0 { let _ = t.prog.enter(line) } }
+                    let _ = t.prog.enter("RUN")
+                    // One slice now: a short program finishes and its sound is
+                    // left for the machine, and an endless one is already past
+                    // its first slice instead of freezing the window.
+                    let out = t.prog.slice()
+                    if out.len() > 0 { push_text(mut t, out, cols) }
+                    if t.prog.snd_freq != 0 {
+                        t.tone = .Some((t.prog.snd_freq, t.prog.snd_ms))
+                        t.prog.snd_freq = 0
+                        t.prog.snd_ms = 0
+                    }
+                } catch { e => push_text(mut t, bloodos.shell.explain(e), cols) }
             }
         }
         "date" => push_text(mut t, date, cols),

@@ -140,15 +140,28 @@ test "progwin: moves merge, a full queue drops moves first, never the rest" {
     assert t.post_move(id, 3, 4)
     assert t.post_move(id, 5, 6)
     if one(t.fetch(id, 1)) is .Some(ev) { assert ev.kind == EV_MOVE && ev.a == 5 && ev.b == 6 } else { assert false }
-    // Sixty-four keys fill the queue; the sixty-fifth is refused.
+    // Sixty-four keys fill the queue; the sixty-fifth still goes on: a key is
+    // never dropped, the queue grows past its mark rather than lose one.
     let i = 0u64
     while i < 64 {
         assert t.post_key(id, i.to_i64(), 0, 0)
         i += 1
     }
-    assert !t.post_key(id, 99, 0, 0)
-    // With no move to drop, even a move is refused while the queue is full.
-    assert !t.post_move(id, 0, 0)
+    assert t.post_key(id, 99, 0, 0)
+    // With no move to drop, a move grows the queue too.
+    assert t.post_move(id, 0, 0)
+    // Nothing was lost: all sixty-five keys and the move come back in order.
+    let seen = 0u64
+    let last_key = -1i64
+    while true {
+        let e = one(t.fetch(id, 1))
+        if e.is_none() { break }
+        if e is .Some(v) {
+            if v.kind == EV_KEY { last_key = v.a }
+            seen += 1
+        }
+    }
+    assert seen == 66 && last_key == 99
     // A release evicts the oldest move and stays.
     let id2 = id_of(t.open(1, "w2", 20, 20))
     let j = 0u64
@@ -187,15 +200,24 @@ test "progwin: moves merge, a full queue drops moves first, never the rest" {
     }
     assert got_close
     assert muts == 0
-    // With nothing to evict — all keys — a new event is refused, not forced in.
+    // With nothing to evict — all keys — the queue grows rather than lose the
+    // close or the release: a key, a release and a close are never dropped.
     let id4 = id_of(t.open(1, "w4", 20, 20))
     let m = 0u64
     while m < 64 {
         assert t.post_key(id4, m.to_i64(), 0, 0)
         m += 1
     }
-    assert !t.post_close(id4)
-    assert !t.post_button(id4, false, 0, 0, 1)
+    assert t.post_close(id4)
+    assert t.post_button(id4, false, 0, 0, 1)
+    let n4 = 0u64
+    let closed = false
+    while true {
+        let e = one(t.fetch(id4, 1))
+        if e.is_none() { break }
+        if e is .Some(v) { n4 += 1; if v.kind == EV_CLOSE { closed = true } }
+    }
+    assert n4 == 66 && closed
 }
 
 test "progwin: the timer fires on the clock, and fetching resets it" {
@@ -685,4 +707,13 @@ test "two resizes before the program asks again lose no frame" {
     for f in old { sum += f }
     assert sum == 10
     assert Table.take_old(mut t, id).len() == 0
+}
+
+test "progwin: a queue nobody reads grows to its end and no further" {
+    let t = Table.new(1024, 768)
+    let id = 0u64
+    if t.open(1, "deaf", 100, 100) is .Ok(w) { id = w } else { assert false }
+    let k: u64 = 0
+    while k < QUEUE_HARD { assert t.post_key(id, 97, 0, 0); k += 1 }
+    assert !t.post_key(id, 98, 0, 0) && !t.post_move(id, 3, 3) && !t.post_wheel(id, 1)
 }

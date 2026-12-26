@@ -11,6 +11,9 @@ namespace bloodos.progwin
 pub const MAX_WINS: u64 = 16
 /// The event queue of one window: at most this many events.
 pub const QUEUE_MAX: u64 = 64
+/// Keys may go past the mark, up to here: a program that reads nothing at all
+/// must not eat the kernel's memory.
+pub const QUEUE_HARD: u64 = 1024
 /// A program that has not fetched events for this many milliseconds is not
 /// responding, and its title says so.
 pub const NOT_RESPONDING_MS: u64 = 3000
@@ -238,15 +241,19 @@ priv fn push_ev(mut t: Table, i: u64, move ev: Event) -> bool {
         for j in 0..n {
             if t.wins[i].events[j].kind == EV_MOVE { drop_at = j.to_i64(); break }
         }
-        if drop_at < 0 { return false }
-        let kept = Vec.with_capacity(QUEUE_MAX)
-        for j in 0..n {
-            if j.to_i64() != drop_at {
-                let e = t.wins[i].events[j]
-                kept.push(Event.new(e.kind, e.a, e.b, e.c, e.time))
+        if drop_at >= 0 {
+            let kept = Vec.with_capacity(QUEUE_MAX)
+            for j in 0..n {
+                if j.to_i64() != drop_at {
+                    let e = t.wins[i].events[j]
+                    kept.push(Event.new(e.kind, e.a, e.b, e.c, e.time))
+                }
             }
+            t.wins[i].events = kept
         }
-        t.wins[i].events = kept
+        if drop_at < 0 && n >= QUEUE_HARD { return false }
+        // With no move to drop the queue grows rather than losing a key: a
+        // key may never be dropped while the program has not read it yet.
     }
     t.wins[i].events.push(ev)
     true

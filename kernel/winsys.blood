@@ -38,8 +38,15 @@ priv fn win_id_of(t: bloodos.progwin.Table, pid: u64) -> u64 {
 }
 
 /// The pages a buffer of `w` by `h` pixels takes: four bytes a pixel, rounded
-/// up. Sizes the table refuses stay far below any overflow.
+/// up. `w` and `h` arrive raw from a program's registers, and `w * 4 * h` on
+/// two large ones would not fit the word - an overflow in the kernel halts the
+/// machine. A width or height past any window the desk could hold (its max is
+/// a screen's, far below 16384) is stood off here as zero pages, before the
+/// multiplication: the open or resize that follows refuses the size anyway.
 priv fn pages_of(w: u64, h: u64) -> u64 {
+    if w > 16384 || h > 16384 {
+        return 0
+    }
     let room = w * 4 * h
     (room + bloodos.pagemap.PAGE - 1) / bloodos.pagemap.PAGE
 }

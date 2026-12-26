@@ -1,0 +1,300 @@
+/// TASK41: no program can bring the machine down. Every call of the machine,
+/// 0 to 75, takes its arguments from the nasty set the task stands: the edges
+/// of a word, the ends of the program's own memory (heap, text, data, stack),
+/// the read-only parts, the window buffers' ends, the kernel's addresses, and
+/// lengths the same way. All pairs for pointer+length, seeded random for the
+/// rest, and a line on the console after each group: the machine must live and
+/// answer a number every time, and the last line standing says which call took
+/// it down. The three calls that end things on purpose (exit, power, grant)
+/// stand last, as the task stands them.
+namespace edges
+
+extern service E {
+    fn u_call(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_call";
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_text_end() -> u64 = "u_text_end";
+    fn u_data_end() -> u64 = "u_data_end";
+    fn u_ro_addr() -> u64 = "u_ro_addr";
+    fn u_text_addr() -> u64 = "u_text_addr";
+    fn u_win_open(t: [u8], w: u64, h: u64) -> u64 = "u_win_open";
+    fn u_win_buffer(id: u64) -> u64 = "u_win_buffer";
+    fn u_arg_num(argc: u64, argv: u64, i: u64, dflt: u64) -> u64 = "u_arg_num";
+}
+
+/// The window buffers stand at this fixed place, the way kernel/winsys.blood
+/// maps them: two buffers of pages each, and the end past both is a value the
+/// sweep lies against.
+const WIN_VA: u64 = 0x0050_0000_0000
+/// A program's stack: kernel/pagemap.blood's STACK_LO plus STACK_PAGES pages,
+/// the top byte of the last one.
+const STACK_TOP: u64 = 0x0040_4004_0000
+/// The kernel image is linked at 1 MiB (boot/linker.ld); a program's tables
+/// carry the kernel's entries, so the sweep lies about kernel addresses too.
+const KERNEL_VA: u64 = 0x0000_0000_0010_0000
+/// Anything at or above this is a negative errno, as user/lib/mach.blood says.
+const ERR: u64 = 0xFFFF_FFFF_FFFF_F000
+
+priv fn say(s: str) -> () needs { E } {
+    let _ = E.u_puts(s, s.len())
+}
+
+/// xorshift64: the seeded randomness the rest of the arguments ride on. The
+/// state and the answer are the same word; the seed stands in the first call.
+priv fn rnd(s0: u64) -> (u64, u64) {
+    let s: u64 = s0 ^ (s0 << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    (s, s)
+}
+
+/// The shape of a call's arguments: 0 no pointer+length pair, 1 the pair at
+/// (0,1), 2 the pair at (1,2), 3 two pairs at (0,1) and (2,3), 4 the pair at
+/// (0,1) with a millisecond argument at (2).
+priv fn shape(n: u64) -> u64 {
+    if n == 6 || n == 14 || n == 15 || n == 17 || n == 18 || n == 20 || n == 36 || n == 38 || n == 39 || n == 43 || n == 46 || n == 47 || n == 48 || n == 49 || n == 52 || n == 53 || n == 72 {
+        1
+    } else if n == 1 || n == 7 || n == 8 || n == 22 || n == 23 || n == 28 || n == 29 || n == 66 || n == 67 {
+        2
+    } else if n == 10 || n == 16 {
+        3
+    } else if n == 64 {
+        4
+    } else {
+        0
+    }
+}
+
+/// A millisecond argument that would put the program to sleep for seconds
+/// stands bounded: the sweep's budget is the test's, and the clamp itself is
+/// the kernel's own, standing before any arithmetic (sys.blood's SLEEP and
+/// winsys' WIN_EVENT). Only 0..3 ride a millisecond argument here. A pid for
+/// the kill door stands likewise: a small pid is another program's or the
+/// console's own, and 0 is refused with EACCES, which is the gate to stand.
+priv fn arg_fix(n: u64, pos: u64, v: u64) -> u64 {
+    if (n == 5 && pos == 0) || (n == 35 && pos == 1) || (n == 64 && pos == 2) {
+        if v > 3 { 0 } else { v }
+    } else if n == 54 && pos == 0 {
+        if v < 100 { 0 } else { v }
+    } else {
+        v
+    }
+}
+
+/// One call, fired. A small positive answer from a call that makes handles is
+/// a handle: it stands kept, and closed before the end, so no handle is lost
+/// and no wait sleeps on one.
+priv fn fire(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, mut holds: Vec<u64>) -> () needs { E } {
+    let r: u64 = E.u_call(n, a0, a1, a2, a3, a4, a5)
+    if (n == 6 || n == 20 || n == 27) && r > 0 && r < 65536 {
+        holds.push(r)
+    }
+}
+
+/// The length argument of WRITE, kept to the boundaries that stand apart. The
+/// kernel clamps every length over 4096 to 4096, so a length of 2^63 and a
+/// length of 4096 take the same path and dump the same bytes; a pair sweep that
+/// multiplied every readable buffer by a dozen lengths all meaning 4096 would
+/// pour megabytes at the serial port a byte at a time, and the test would run
+/// for minutes instead of seconds. The great lengths still ride WRITE in the
+/// one-nasty, all-the-same and random groups, where they cost one call each.
+priv fn wlen(n: u64, pj: u64, vals: Vec<u64>) -> u64 {
+    if n != 1 {
+        return vals[pj]
+    }
+    let k: u64 = pj % 6
+    if k == 0 { 0 } else if k == 1 { 1 } else if k == 2 { 15 } else if k == 3 { 16 } else if k == 4 { 4095 } else { 4096 }
+}
+
+/// One call's whole group: the pointer+length pairs, then one nasty value in
+/// each argument in turn, then all the same, then seeded random tuples. The
+/// answer is the next state of the seed.
+priv fn sweep_call(n: u64, vals: Vec<u64>, rs0: u64, mut holds: Vec<u64>) -> u64 needs { E } {
+    let rs: u64 = rs0
+    let sh: u64 = shape(n)
+    let nv: u64 = vals.len()
+    // the pairs at (0,1): the rest of the arguments seeded random
+    if sh == 1 || sh == 3 || sh == 4 {
+        let pi: u64 = 0
+        while pi < nv {
+            let pj: u64 = 0
+            while pj < nv {
+                let (x2, r1) = rnd(rs)
+                rs = r1
+                let (x3, r2) = rnd(rs)
+                rs = r2
+                let (x4, r3) = rnd(rs)
+                rs = r3
+                let (x5, r4) = rnd(rs)
+                rs = r4
+                fire(n, arg_fix(n, 0, vals[pi]), arg_fix(n, 1, vals[pj]), arg_fix(n, 2, vals[x2 % nv]), arg_fix(n, 3, vals[x3 % nv]), arg_fix(n, 4, vals[x4 % nv]), arg_fix(n, 5, vals[x5 % nv]), mut holds)
+                pj += 1
+            }
+            pi += 1
+        }
+    }
+    // the pairs at (1,2)
+    if sh == 2 {
+        let pi: u64 = 0
+        while pi < nv {
+            let pj: u64 = 0
+            while pj < nv {
+                let (x0, r1) = rnd(rs)
+                rs = r1
+                let (x3, r2) = rnd(rs)
+                rs = r2
+                let (x4, r3) = rnd(rs)
+                rs = r3
+                let (x5, r4) = rnd(rs)
+                rs = r4
+                fire(n, arg_fix(n, 0, vals[x0 % nv]), vals[pi], wlen(n, pj, vals), arg_fix(n, 3, vals[x3 % nv]), arg_fix(n, 4, vals[x4 % nv]), arg_fix(n, 5, vals[x5 % nv]), mut holds)
+                pj += 1
+            }
+            pi += 1
+        }
+    }
+    // the second pair at (2,3) of a two-pair call
+    if sh == 3 {
+        let pi: u64 = 0
+        while pi < nv {
+            let pj: u64 = 0
+            while pj < nv {
+                let (x0, r1) = rnd(rs)
+                rs = r1
+                let (x1, r2) = rnd(rs)
+                rs = r2
+                let (x4, r3) = rnd(rs)
+                rs = r3
+                let (x5, r4) = rnd(rs)
+                rs = r4
+                fire(n, arg_fix(n, 0, vals[x0 % nv]), arg_fix(n, 1, vals[x1 % nv]), vals[pi], vals[pj], arg_fix(n, 4, vals[x4 % nv]), arg_fix(n, 5, vals[x5 % nv]), mut holds)
+                pj += 1
+            }
+            pi += 1
+        }
+    }
+    // one nasty value in each argument in turn
+    let pos: u64 = 0
+    while pos < 6 {
+        let k: u64 = 0
+        while k < nv {
+            let v: u64 = vals[k]
+            if pos == 0 {
+                fire(n, arg_fix(n, 0, v), 0, 0, 0, 0, 0, mut holds)
+            } else if pos == 1 {
+                fire(n, 0, arg_fix(n, 1, v), 0, 0, 0, 0, mut holds)
+            } else if pos == 2 {
+                fire(n, 0, 0, arg_fix(n, 2, v), 0, 0, 0, mut holds)
+            } else if pos == 3 {
+                fire(n, 0, 0, 0, arg_fix(n, 3, v), 0, 0, mut holds)
+            } else if pos == 4 {
+                fire(n, 0, 0, 0, 0, arg_fix(n, 4, v), 0, mut holds)
+            } else {
+                fire(n, 0, 0, 0, 0, 0, arg_fix(n, 5, v), mut holds)
+            }
+            k += 1
+        }
+        pos += 1
+    }
+    // all the same
+    let k: u64 = 0
+    while k < nv {
+        let v: u64 = vals[k]
+        fire(n, arg_fix(n, 0, v), arg_fix(n, 1, v), arg_fix(n, 2, v), arg_fix(n, 3, v), arg_fix(n, 4, v), arg_fix(n, 5, v), mut holds)
+        k += 1
+    }
+    // seeded random tuples
+    let t: u64 = 0
+    while t < 24 {
+        let (x0, r1) = rnd(rs)
+        rs = r1
+        let (x1, r2) = rnd(rs)
+        rs = r2
+        let (x2, r3) = rnd(rs)
+        rs = r3
+        let (x3, r4) = rnd(rs)
+        rs = r4
+        let (x4, r5) = rnd(rs)
+        rs = r5
+        let (x5, r6) = rnd(rs)
+        rs = r6
+        fire(n, arg_fix(n, 0, vals[x0 % nv]), arg_fix(n, 1, vals[x1 % nv]), arg_fix(n, 2, vals[x2 % nv]), arg_fix(n, 3, vals[x3 % nv]), arg_fix(n, 4, vals[x4 % nv]), arg_fix(n, 5, vals[x5 % nv]), mut holds)
+        t += 1
+    }
+    rs
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { E } {
+    let seed: u64 = E.u_arg_num(argc, argv, 1, 1)
+    let rs: u64 = if seed == 0 { 1 } else { seed }
+    // the heap's end: one page more stands the call answering the new end
+    let he_r: u64 = E.u_call(2, 1, 0, 0, 0, 0, 0)
+    let vals: Vec<u64> = Vec.new()
+    vals.push(0)
+    vals.push(1)
+    vals.push(4095)
+    vals.push(4096)
+    if he_r < ERR && he_r >= 8 {
+        vals.push(he_r - 2)
+        vals.push(he_r - 1)
+        vals.push(he_r)
+        vals.push(he_r + 1)
+    }
+    let te: u64 = E.u_text_end()
+    vals.push(te - 3)
+    vals.push(te - 2)
+    vals.push(te - 1)
+    let de: u64 = E.u_data_end()
+    vals.push(de - 3)
+    vals.push(de - 2)
+    vals.push(de - 1)
+    vals.push(STACK_TOP - 3)
+    vals.push(STACK_TOP - 2)
+    vals.push(STACK_TOP - 1)
+    vals.push(E.u_ro_addr())
+    vals.push(E.u_text_addr())
+    vals.push(WIN_VA + 4096)
+    vals.push(WIN_VA + 8192)
+    vals.push(KERNEL_VA)
+    vals.push(0xFFFF_8000_0000_0000)
+    vals.push(0x0000_7FFF_FFFF_FFFF)
+    vals.push(0x0000_8000_0000_0000)
+    vals.push(0x8000_0000_0000_0000)
+    vals.push(0xFFFF_FFFF_FFFF_FFFF)
+    let holds: Vec<u64> = Vec.new()
+    say("edges start seed $seed vals ${vals.len()}\n")
+    // The known hole, knocked on directly first: win_open sizes the two
+    // buffers before the table checks the size, so a width or height over the
+    // word's edge is multiplied into a product the kernel cannot hold, and an
+    // overflow in the kernel halts the machine. A title that reads stands
+    // under the ask - read-only text is a byte that reads, and the length is
+    // one - so it reaches the sizing. Before the repair the machine halts
+    // here; after it, the ask is refused and the sweep goes on.
+    let huge: u64 = 0x4000_0000_0000_0000
+    let rw: u64 = E.u_call(32, E.u_ro_addr(), 1, huge, 1, 0, 0)
+    say("edges win_open huge w answered $rw\n")
+    let rh: u64 = E.u_call(32, E.u_ro_addr(), 1, 1, huge, 0, 0)
+    say("edges win_open huge h answered $rh\n")
+    let n: u64 = 1
+    while n <= 75 {
+        if n != 18 && n != 45 {
+            rs = sweep_call(n, vals, rs, mut holds)
+            say("edges n=$n lived\n")
+        }
+        n += 1
+    }
+    // the three the task stands aside: grant, power and exit, last
+    rs = sweep_call(18, vals, rs, mut holds)
+    say("edges n=18 lived\n")
+    rs = sweep_call(45, vals, rs, mut holds)
+    say("edges n=45 lived\n")
+    // close every handle the sweep stood, so nothing is lost after the end
+    let k: u64 = 0
+    while k < holds.len() {
+        let _ = E.u_call(9, holds[k], 0, 0, 0, 0, 0)
+        k += 1
+    }
+    say("edges done seed $seed\n")
+    let _ = E.u_call(0, 0, 0, 0, 0, 0, 0)
+    return 0
+}

@@ -6,6 +6,7 @@ PHDRS { text PT_LOAD FLAGS(5); ro PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }
 SECTIONS {
   . = 0x4000000000;
   .text : { *(.text .text.*) *(.ltext .ltext.*) } :text
+  __text_end = .;
   .rodata ALIGN(4096) : { *(.rodata .rodata.*) } :ro
   .lrodata : { *(.lrodata .lrodata.*) *(.blood_blame) } :ro
   . = ALIGN(4096);
@@ -14,6 +15,7 @@ SECTIONS {
   .tdata ALIGN(64) : { __tdata_start = .; *(.tdata .tdata.*) } :data
   .tbss : { *(.tbss .tbss.*) } :data
   .bss : { *(.bss .bss.*) *(.lbss .lbss.*) *(COMMON) } :data
+  __data_end = .;
   __tdata_size = SIZEOF(.tdata);
   __tls_size = ALIGN(ADDR(.tbss) + SIZEOF(.tbss) - ADDR(.tdata), 64);
   /* The linker resolves the thread-local symbols of this script (no PT_TLS

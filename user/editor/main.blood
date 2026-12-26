@@ -78,7 +78,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     // The cache of the machine's tree. The one path of this window is loaded
     // before any event; the journal is played back after it; on close the
     // buffer is saved first, so the note is kept.
-    let path = bloodos.mach.arg_str(argv, 1) ?? "/untitled"
+    let asked = bloodos.mach.arg_str(argv, 1)
+    let path = asked ?? "/untitled"
     let fs = bloodos.fs.Fs.new()
     let ed = bloodos.editor_app.Editor { path: path.clone(), buf: bloodos.edit.Buffer.from_text("") }
     let ed = ed
@@ -89,20 +90,28 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         ed.witness = t.clone()
         ed.loaded = true
         ed.msg = "opened $path"
-    } else {
+    } else if asked is .Some(_) {
+        // A file was asked for and is not there: say so. A fresh Editor with no
+        // argument is a new blank document, not a failed open.
         ed.msg = "cannot open: $le"
     }
     fs.journal_on()
     let first = true
     let first = first
-    // Everything that waits is taken before one drawing: a drawing for each key
-    // left a fast typist seconds behind. 64 at most, so the window still moves.
-    let burst: u64 = 0
     let dirty = true
     let last: u64 = 0
     while true {
-        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 50 })
-        if e is .Some(ev) {
+        // Everything that waits is taken before one drawing: a drawing for each
+        // key left a fast typist seconds behind, and the queue is a place a key
+        // can be lost, so all of it is read before the window draws.
+        // The first ask waits, the others only take what is there; 512 at most, so
+        // the window still moves under a flood.
+        let taken: u64 = 0
+        while taken < 512 {
+            let e = bloodos.mach.win_event(if taken > 0 { 0 } else { 50 })
+            if e.is_none() { break }
+            taken += 1
+            if e is .Some(ev) {
             if ev.kind == bloodos.user.CLOSE {
                 ed.loaded = true
                 let _ = bloodos.editor_app.save_editor(mut ed, mut fs)
@@ -125,9 +134,12 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                     let _ = bloodos.realfs.load_dir(mut fs, folder)
                 }
                 let clip = bloodos.clip.Clip.new()
-                bloodos.clip.copy(mut clip, bloodos.mach.clip_get(4096))
+                // the clipboard is asked for only by a key that can use it
+                let k = bloodos.mach.ev_key(ev)
+                let clips = k == bloodos.keyboard.Key.CtrlC || k == bloodos.keyboard.Key.CtrlX || k == bloodos.keyboard.Key.CtrlV
+                if clips { bloodos.clip.copy(mut clip, bloodos.mach.clip_get(4096)) }
                 let _ = bloodos.editor_app.editor_key(mut ed, bloodos.mach.ev_key(ev), ev.c != 0, mut clip, mut fs, bloodos.mach.heap_free(), bloodos.mach.heap_total())
-                bloodos.mach.clip_put(bloodos.clip.paste(clip))
+                if clips { bloodos.mach.clip_put(bloodos.clip.paste(clip)) }
             }
             if ev.kind == 5 {
                 // The wheel walks the cursor a line a notch, as Up and Down
@@ -154,11 +166,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
             let err = bloodos.realfs.flush(mut fs)
             if err != "" { ed.msg = err }
         }
-        if e.is_some() {
-            dirty = true
-            if burst < 64 { burst += 1; continue }
         }
-        burst = 0
+        if taken > 0 { dirty = true }
         // nothing happened: the picture stands as it is, drawn anew twice a second
         let now = bloodos.mach.ticks()
         if !dirty && now < last + 500 { continue }

@@ -603,9 +603,6 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
     let k: u64 = 0
     while k < 512u64 { rb.push(0); k += 1 }
     let last: u64 = 0
-    // Everything that waits is taken before one drawing: a drawing for each key
-    // left a fast typist seconds behind. 64 at most, so the window still moves.
-    let burst: u64 = 0
     // Drawn when something changed, and twice a second for the cursor.
     let dirty = true
     while true {
@@ -617,14 +614,37 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M, U } {
                 if c >= 0 { finish_job(mut j, mut t, c) }
             }
         }
-        let e = bloodos.mach.win_event(if burst > 0 { 0 } else { 20 })
-        if e is .Some(ev) {
-            if ev.kind == bloodos.user.CLOSE { let _ = U.sys_exit(0); return 0 }
-            if ev.kind == bloodos.user.KEY || ev.kind == 5 { dirty = true }
-            if ev.kind == bloodos.user.KEY || ev.kind == 5 { key(mut h, mut fs, mut t, mut j, ev) }
+        // Everything that waits is taken before one drawing: a key left in the
+        // queue is a key the queue may one day lose.
+        // The first ask waits, unless a BASIC run goes on; 512 at most, so the
+        // window still moves under a flood.
+        let taken: u64 = 0
+        while taken < 512 {
+            let e = bloodos.mach.win_event(if taken > 0 || bloodos.basic.Basic.is_running(t.prog) { 0 } else { 20 })
+            if e.is_none() { break }
+            taken += 1
+            if e is .Some(ev) {
+                if ev.kind == bloodos.user.CLOSE { let _ = U.sys_exit(0); return 0 }
+                if ev.kind == bloodos.user.KEY || ev.kind == 5 { dirty = true }
+                if ev.kind == bloodos.user.KEY || ev.kind == 5 { key(mut h, mut fs, mut t, mut j, ev) }
+            }
         }
-        if e.is_some() && burst < 64 { burst += 1; continue }
-        burst = 0
+        // A sliced BASIC run takes one slice per pass, so an endless program
+        // runs a little at a time and the window keeps answering its keys.
+        if bloodos.basic.Basic.is_running(t.prog) {
+            let out = t.prog.slice()
+            if out.len() > 0 {
+                dirty = true
+                bloodos.term_app.push_text(mut t, out, bloodos.term_app.term_cols(W.to_i64()))
+            }
+            if t.prog.snd_freq != 0 {
+                let f = t.prog.snd_freq
+                let d = t.prog.snd_ms
+                t.prog.snd_freq = 0
+                t.prog.snd_ms = 0
+                let _ = bloodos.mach.tone(f, d)
+            }
+        }
         let now = bloodos.mach.ticks()
         if (dirty && now >= last + 25) || now >= last + 500 {
             last = now
