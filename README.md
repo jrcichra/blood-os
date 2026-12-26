@@ -99,6 +99,20 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
   the machine with a message. A fault in the kernel itself stops the machine and says why.
 
+## Next steps
+
+Small ones, each a fault listed above:
+
+1. The Browser's local pages: load a page's pictures from the machine's files, and find which memory limit
+   cuts a 300 KB page.
+2. `run get`: wait for a slow server with a limit of its own, and say so when a file is too big.
+3. Let a program that has a question up keep Escape to itself.
+4. Tell a program when the disk refused its save, so its window can keep the unsaved mark.
+
+The large one is a real computer. An ordinary PC starts by UEFI, and this build only by BIOS, so that comes
+first; then the UEFI framebuffer for the picture, USB keys and mouse (xHCI), a SATA (AHCI) or NVMe disk, and
+one common network card. That is weeks of work, and none of it is begun.
+
 ## Checks
 
 The checks that judge the machine run in QEMU and print ok or FAILED for each line:
