@@ -54,13 +54,16 @@ extern service M {
     fn u_settings_put(buf: u64, len: u64) -> u64 = "u_settings_put";
     fn u_mon_sample(buf: u64, cap: u64) -> i64 = "u_mon_sample";
     fn u_tone(freq: u64, ms: u64) -> i64 = "u_tone";
+    fn u_ev_time() -> u64 = "u_ev_time";
+    fn u_ask_run(name: [u8], path: [u8]) -> u64 = "u_ask_run";
 }
 
 /// Anything at or above this is a negative errno.
 pub const ERR: u64 = 0xFFFF_FFFF_FFFF_F000
 
 /// One event, the 32 bytes the kernel packs, as the library's Event.
-pub struct Ev { pub kind: u64, pub a: i64, pub b: i64, pub c: i64 }
+/// `time` is the tick the event came at, not the one it is read at.
+pub struct Ev { pub kind: u64, pub a: i64, pub b: i64, pub c: i64, pub time: u64 = 0 }
 
 /// The errno as a word a person can read, as realfs.why stands the file's
 /// errors: a number alone tells nothing to anyone who is not the kernel.
@@ -144,7 +147,7 @@ pub fn win_title(title: str) -> () needs { M } {
 pub fn win_event(wait_ms: u64) -> Option<Ev> needs { M } {
     let got = M.u_win_event(wait_ms)
     if got != 1 { return .None }
-    .Some(Ev { kind: M.u_ev_kind(), a: M.u_ev_a(), b: M.u_ev_b(), c: M.u_ev_c() })
+    .Some(Ev { kind: M.u_ev_kind(), a: M.u_ev_a(), b: M.u_ev_b(), c: M.u_ev_c(), time: M.u_ev_time() })
 }
 
 pub fn ev_key(e: Ev) -> bloodos.keyboard.Key {
@@ -404,6 +407,9 @@ pub fn close_handle(h: u64) -> u64 needs { M } { M.sys_close(h) }
 pub fn mkdir(path: str) -> u64 needs { M } { M.sys_mkdir(path) }
 pub fn remove(path: str) -> u64 needs { M } { M.sys_remove(path) }
 pub fn rename(from: str, to: str) -> u64 needs { M } { M.sys_rename(from, to) }
+/// Starts the program `name` with one word, a file as a rule: its pid, or an
+/// error above the line.
+pub fn run(name: str, word: str) -> u64 needs { M } { M.u_ask_run(name, word) }
 pub fn truncate(h: u64, size: u64) -> u64 needs { M } { M.sys_truncate(h, size) }
 pub fn stat(path: str) -> u64 needs { M } { M.sys_stat(path) }
 

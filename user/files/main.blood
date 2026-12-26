@@ -150,7 +150,7 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
                     bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 }
                 if ev.kind == bloodos.user.PRESS {
-                    let rc = bloodos.files_app.files_click(mut fi, mut fs, b, ev.a, ev.b, bloodos.mach.ticks())
+                    let rc = bloodos.files_app.files_click(mut fi, mut fs, b, ev.a, ev.b, ev.time)
                     act_machine(mut fi, mut fs, rc)
                     bloodos.files_app.files_scroll(mut fi, bloodos.files_app.files_fit_win(b, fi))
                 }
@@ -207,8 +207,12 @@ fn heads_of_dir(mut fs: bloodos.fs.Fs, dir: str) -> str needs { bloodos.mach.M }
     while i < kids.len() {
         let en = kids[i]
         if !en.dir {
-            let e = bloodos.realfs.load_head(mut fs, bloodos.files_app.join(dir, en.name.clone()), 512)
-            if e != "" { return e }
+            let p = bloodos.files_app.join(dir, en.name.clone())
+            let e = bloodos.realfs.load_head(mut fs, p.clone(), 512)
+            // gone since the listing: another program took it away, as every save
+            // does with its own helper file; no reason to refuse the folder
+            if e == bloodos.realfs.why(bloodos.abi.ENOENT) { fs.drop_path(p); i += 1; continue }
+            if e != "" { return "${en.name}: $e" }
         }
         i += 1
     }
@@ -271,6 +275,19 @@ fn load_tree_full(mut fs: bloodos.fs.Fs, root: str) -> str needs { bloodos.mach.
     ""
 }
 
+/// Every folder from the root down to `path`, listed; a part that is no folder
+/// ends the way, and the job says so in its own words.
+fn load_way(mut fs: bloodos.fs.Fs, path: str) needs { bloodos.mach.M } {
+    let k: u64 = 1
+    while k <= path.len() {
+        if k == path.len() || path.byte(k) == 47 {
+            let part = path[0..k].clone()
+            if !fs.is_dir(part) || bloodos.realfs.load_dir(mut fs, part) != "" { return }
+        }
+        k += 1
+    }
+}
+
 /// What one event can need, from the state before it: the folder shown and the
 /// head of every file in it; the source tree whole when a copy, move or rename
 /// job is up; the listing below the selection when the delete question can
@@ -287,7 +304,13 @@ fn load_for_event(mut fs: bloodos.fs.Fs, fi: bloodos.files_app.Files) -> str nee
         .Some(en) => {
             let p = bloodos.files_app.join(fi.dir.clone(), en.name.clone())
             if fi.mode == 2 || fi.mode == 3 || fi.mode == 4 {
-                return load_tree_full(mut fs, p)
+                // a copy or a move goes into a folder that may lie anywhere: every
+                // folder on the way to it is listed, so a name already there is seen
+                if fi.mode != 2 { load_way(mut fs, bloodos.fs.resolve(fi.dir.clone(), fi.input)) }
+                if en.dir { return load_tree_full(mut fs, p) }
+                // a file is no folder: its own bytes and nothing else
+                if en.size > 4194304 { return "too large to copy here" }
+                return if fs.is_stub(p) { bloodos.realfs.load_file(mut fs, p) } else { "" }
             }
             if en.dir { return load_tree_list(mut fs, p) }
             ""
@@ -318,7 +341,15 @@ fn act_machine(mut fi: bloodos.files_app.Files, mut fs: bloodos.fs.Fs, r: Option
         },
         .Some(.Say(m)) => fi.msg = m.clone(),
         .Some(.Sound(p)) => fi.msg = "sound needs the machine: $p",
-        .Some(.App(app, p)) => fi.msg = "opening $app with $p needs the machine",
+        .Some(.App(app, p)) => {
+            // the program that shows this kind of file, by its name in the image
+            let name = if app == "Pictures" { "pictures" } else if app == "Editor" { "editor" } else { "" }
+            if name == "" { fi.msg = "type $p into the address bar of the $app"; return }
+            let pid = bloodos.mach.run(name, p.clone())
+            fi.msg = if pid == bloodos.abi.ENOMEM { "not enough memory for $app" }
+                else if pid >= bloodos.mach.ERR { "$app did not start: ${bloodos.realfs.why(pid)}" }
+                else { "opened $p" }
+        },
         .None => {}
     }
 }

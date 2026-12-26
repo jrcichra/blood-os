@@ -1,0 +1,29 @@
+// The frame eater for test/nomem.py: build a heap that never stops growing, so
+// the runtime asks the machine for room and every page it writes to lands a
+// frame under it and the pool an inch lower. Neither end halts the machine: the
+// address room filling leaves the program with its own code 3 and the plain
+// "out of memory" line (user/shim.c), and the pool going dry under a touch ends
+// it the same way through the kernel's fault_word. It eats until one of them
+// comes, which is the point: a program with no memory left ends, it does not
+// take the machine with it.
+namespace gulp
+
+extern service U {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_sleep(ms: u64) -> u64 = "u_sleep";
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let keep: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while true {
+        // one word at a time: the runtime grows the heap and the write touches
+        // the page, so a frame lands under it. When the room runs out the next
+        // push leaves by the program's own code 3, and we never come back here.
+        keep.push(i)
+        i += 1
+        if i % 65536 == 0 { let _ = U.u_sleep(1) }   // let the desk breathe
+    }
+    0
+}

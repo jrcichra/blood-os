@@ -343,6 +343,7 @@ long u_ev_kind() { unsigned v; __builtin_memcpy(&v, evbuf, 4); return (long)v; }
 long u_ev_a() { int v; __builtin_memcpy(&v, evbuf + 4, 4); return (long)v; }
 long u_ev_b() { int v; __builtin_memcpy(&v, evbuf + 8, 4); return (long)v; }
 long u_ev_c() { int v; __builtin_memcpy(&v, evbuf + 12, 4); return (long)v; }
+long u_ev_time() { long v; __builtin_memcpy(&v, evbuf + 16, 8); return v; }
 long u_win_timer(long ms) { return sys(37, ms, 0, 0, 0, 0, 0); }
 void u_put32(long a, unsigned v) { *(volatile unsigned *)a = v; }
 long u_get8(long a) { return (long)*(volatile unsigned char *)a; }

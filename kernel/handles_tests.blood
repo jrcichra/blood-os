@@ -656,3 +656,55 @@ test "pipes: a pipe whose owner has died passes to no stranger" {
     let ends = pipe_ends(h, id)
     assert ends.0 == 1 && ends.1 == 0
 }
+
+
+/// The number of a call that must answer one.
+fn num(r: Result<u64, HErr>) -> u64 {
+    match r { .Ok(n) => n, .Err(_) => assert false }
+}
+
+test "handles: a character cut by a read, a write or a jump is no trap and no loss" {
+    let h = Handles.new()
+    let f = bloodos.fs.Fs.new()
+    let pid = fresh(mut h)
+    assert grant(mut h, pid, b("/"), true) is .Ok(_)
+    // "aäöü€😀z" written in pieces of one byte comes back whole
+    let want = b("aäöü€😀z")
+    let w = num(open(mut h, mut f, pid, b("/u.txt"), .Create))
+    for x in want {
+        let one: Vec<u8> = Vec.new()
+        one.push(x)
+        assert write(mut h, mut f, pid, w, one) is .Ok(1)
+    }
+    assert (try { f.read("/u.txt")? } catch { _ => "" }) == "aäöü€😀z"
+    // read in pieces of every size, the bytes are the same
+    for step in 1..6u64 {
+        let r = num(open(mut h, mut f, pid, b("/u.txt"), .Read))
+        let got: Vec<u8> = Vec.new()
+        while true {
+            let piece: Vec<u8> = match read(mut h, mut f, pid, r, step) { .Ok(v) => v, .Err(_) => Vec.new() }
+            if piece.len() == 0 { break }
+            for x in piece { got.push(x) }
+        }
+        assert got == want
+    }
+    // a jump into the middle of a character: what would break it is refused and
+    // the file stays as it was; so is what is no text at all
+    assert seek(mut h, mut f, pid, w, 2, 0) is .Ok(2)
+    assert write(mut h, mut f, pid, w, b("x")) is .Err(.BadText)
+    assert seek(mut h, mut f, pid, w, 0, 0) is .Ok(0)
+    let junk: Vec<u8> = Vec.new()
+    junk.push(0xFF)
+    junk.push(0x41)
+    assert write(mut h, mut f, pid, w, junk) is .Err(.BadText)
+    assert (try { f.read("/u.txt")? } catch { _ => "" }) == "aäöü€😀z"
+    // and no jump is too far to be answered
+    for far in [9223372036854775807i64, -9223372036854775807, 1 << 50] {
+        for how in 0..3u64 { assert seek(mut h, mut f, pid, w, far, how) is .Err(_) }
+    }
+    assert seek(mut h, mut f, pid, w, 1 << 39, 0) is .Ok(_)
+    assert write(mut h, mut f, pid, w, b("x")) is .Err(.NoSpace)
+    assert read(mut h, mut f, pid, w, 0xFFFF_FFFF_FFFF_FFFF) is .Ok(_)
+    assert clip_put(mut h, b("äöü")) is .Ok(_)
+    for n in 0..8u64 { assert clip_get(h, n) is .Ok(_) }
+}

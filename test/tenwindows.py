@@ -19,7 +19,7 @@ failure of this test: every program here answers its close.
 import os, socket, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 20
 W = {"calc": (245, 325), "mines": (423, 367), "stuck": (320, 200)}
 ORDER = ["calc", "mines"] + ["stuck"] * 8
 TASK_Y = 768 - 36 + 4 + 14
@@ -296,22 +296,26 @@ def raise_band(m, idx, n, path):
 
 # ---- the same program alone: what each window's inside stands like ----------
 ref = {}
-for name in ("calc", "mines", "stuck quit"):
-    key = name.split()[0]
-    m = Machine("ref-" + key)
-    try:
-        m.say("run " + name + " &", 0.3)
-        m.say("desktop", 0.3)
-        if not m.buttons_now(2, 6, "/tmp/tw-ref-%s-b.ppm" % key):
-            print("ref %s: the window never stood up" % name)
-        ax, ay = place(0)
-        w, h = W[key]
-        m.shot("/tmp/tw-ref-%s.ppm" % key)
-        ref[key] = crop(ppm("/tmp/tw-ref-%s.ppm" % key), ax + 2, ay + 28, w - 4, h - 30)
-        m.click(ax + w - 13, ay + 13, 0.3)
-    finally:
-        m.kill()
-print("REFS:", sorted(ref.keys()))
+
+
+def take_refs():
+    for name in ("calc", "mines", "stuck quit"):
+        key = name.split()[0]
+        m = Machine("ref-" + key)
+        try:
+            m.say("run " + name + " &", 0.3)
+            m.say("desktop", 0.3)
+            if not m.buttons_now(2, 6, "/tmp/tw-ref-%s-b.ppm" % key):
+                print("ref %s: the window never stood up" % name)
+            ax, ay = place(0)
+            w, h = W[key]
+            m.shot("/tmp/tw-ref-%s.ppm" % key)
+            ref[key] = crop(ppm("/tmp/tw-ref-%s.ppm" % key), ax + 2, ay + 28, w - 4, h - 30)
+            m.click(ax + w - 13, ay + 13, 0.3)
+        finally:
+            m.kill()
+    print("REFS:", sorted(ref.keys()))
+
 
 base = None
 import os
@@ -412,6 +416,7 @@ def refuse_scenario(fails):
         m.kill()
 
 def main():
+    take_refs()
     stats = []
     for rnd in range(1, ROUNDS + 1):
         m = Machine("r%d" % rnd)

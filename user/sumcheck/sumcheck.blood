@@ -1,0 +1,38 @@
+// The registers-not-leaked check for test/hostile.py: a program computing sums
+// for a few seconds while other programs run beside it. Every slice that ends
+// mid-sum must leave the registers and the SSE state whole, or the sums come
+// out wrong and this says BAD. Run in the background while the attacks fire, so
+// an attack that leaked a register or an SSE state into the next program to run
+// would show here. The float sum of 1.75, i times, is exactly i * 1.75 when
+// nothing was lost between slices; dividing it back must give exactly i.
+namespace sumcheck
+
+extern service U {
+    fn u_puts(s: [u8], len: u64) -> u64 = "u_puts";
+    fn u_call(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "u_call";
+}
+
+priv fn say(s: str) -> () needs { U } {
+    let _ = U.u_puts(s, s.len())
+}
+
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { U } {
+    let t0 = U.u_call(3, 0, 0, 0, 0, 0, 0)
+    let i: u64 = 0
+    let isum: u64 = 0
+    let fsum: f64 = 0.0
+    while U.u_call(3, 0, 0, 0, 0, 0, 0) - t0 < 8000 {
+        let j: u64 = 0
+        while j < 50000 {
+            i += 1
+            let m = i % 4096
+            isum = isum + m * m
+            fsum = fsum + 1.75
+            j += 1
+        }
+    }
+    let ok = fsum / 1.75 == i.to_f64()
+    if ok { say("sumcheck OK $i $isum\n") } else { say("sumcheck BAD $i $isum ${fsum}\n") }
+    if ok { 0 } else { 100 }
+}

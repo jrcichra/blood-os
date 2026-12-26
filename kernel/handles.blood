@@ -98,7 +98,7 @@ pub enum OpenMode { Read, Write, Create, Append }
 pub enum SockPhase { Lookup, Resolved, Connecting, Open, PeerClosed, Closed, Failed }
 
 /// One slot of the files or dirs table.
-struct FileSlot { live: bool = false, gen: u64 = 0, path: str = "", mode: OpenMode = .Read, pos: u64 = 0 }
+struct FileSlot { live: bool = false, gen: u64 = 0, path: str = "", mode: OpenMode = .Read, pos: u64 = 0, held: Vec<u8> = Vec.new() }
 
 
 /// One slot of the pipes table: which pipe, and which end.
@@ -351,6 +351,7 @@ fn alloc(mut h: Handles, pi: u64, dir: bool, path: str, mode: OpenMode) -> Resul
             h.procs[pi].files[i].path = path.clone()
             h.procs[pi].files[i].mode = mode
             h.procs[pi].files[i].pos = 0
+            h.procs[pi].files[i].held = Vec.new()
         }
         let kind = if dir { KIND_DIR } else { KIND_FILE }
         return .Ok(encode(kind, i, ng))
@@ -511,33 +512,64 @@ pub fn read(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, hnd: u64, max: u64) 
     let pos = h.procs[t.0].files[t.1].pos
     let out: Vec<u8> = Vec.new()
     if pos >= text.len() { return .Ok(out) }
-    let end = std.num.min(pos + max, text.len())
-    let chunk: Vec<u8> = std.bytes.of_str(text[pos..end].clone())
-    for x in chunk { out.push(x) }
+    let end = pos + std.num.min(max, text.len() - pos)
+    // byte by byte: a piece may end inside a character, and a text cut there
+    // by its slice would halt the machine
+    let k = pos
+    while k < end { out.push(text.byte(k)); k += 1 }
     h.procs[t.0].files[t.1].pos = end
     .Ok(out)
 }
 
+/// How many bytes at the end of `b` begin a character that is not whole yet: 0
+/// to 3. A piece of a longer text may end there.
+pub fn cut_char(b: Vec<u8>) -> u64 {
+    let n = b.len()
+    let k: u64 = 1
+    while k <= 3 && k <= n {
+        let c = b[n - k]
+        if c & 0xC0 != 0x80 {
+            let want: u64 = if c & 0xE0 == 0xC0 { 2 } else if c & 0xF0 == 0xE0 { 3 } else if c & 0xF8 == 0xF0 { 4 } else { 1 }
+            return if want > k { k } else { 0 }
+        }
+        k += 1
+    }
+    0
+}
+
 /// Writes `data` at the handle's position, growing the file and moving the position
-/// on. Writing past the end pads with NUL bytes; the file system's own size cap
-/// answers NoSpace when it is full.
+/// on. Writing past the end pads with NUL bytes. A file is text: a character
+/// that `data` ends inside of waits in the handle for the next write, and bytes
+/// that are no text at all are refused with the file left as it was.
 pub fn write(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, hnd: u64, data: [u8]) -> Result<u64, HErr> {
     let t = match file_slot(h, pid, hnd, true) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let text = match text_of(f, t.2) { .Ok(s) => s, .Err(e) => return .Err(e) }
     let pos = h.procs[t.0].files[t.1].pos
     let old = text.len()
-    let head = if pos < old { text[0..pos].clone() } else { text.clone() }
-    let b = std.bytes.Bytes.new()
-    b.push_str(head)
-    if pos > old {
-        while b.len() < pos { b.push_byte(0) }
+    let fresh: Vec<u8> = h.procs[t.0].files[t.1].held.clone()
+    for x in data { fresh.push(x) }
+    let rest = cut_char(fresh)
+    let n = fresh.len() - rest
+    if pos > bloodos.fs.MAX_FILE || n > bloodos.fs.MAX_FILE - pos { return .Err(.NoSpace) }
+    if n > 0 {
+        let b = std.bytes.Bytes.with_capacity(std.num.max(old, pos + n))
+        let k: u64 = 0
+        while k < pos { b.push_byte(if k < old { text.byte(k) } else { 0 }); k += 1 }
+        k = 0
+        while k < n { b.push_byte(fresh[k]); k += 1 }
+        k = pos + n
+        while k < old { b.push_byte(text.byte(k)); k += 1 }
+        let made: Option<str> = try { .Some(b.to_str()?) } catch { _ => .None }
+        match made {
+            .Some(full) => put(mut f, t.2, full)?,
+            .None => return .Err(.BadText),
+        }
     }
-    for x in data { b.push_byte(x) }
-    let tail = if pos < old { text[pos..old].clone() } else { "" }
-    b.push_str(tail)
-    let full = b.to_str() ?? ""
-    put(mut f, t.2, full)?
-    h.procs[t.0].files[t.1].pos = pos + data.len()
+    let held: Vec<u8> = Vec.new()
+    let q = n
+    while q < fresh.len() { held.push(fresh[q]); q += 1 }
+    h.procs[t.0].files[t.1].held = held
+    h.procs[t.0].files[t.1].pos = pos + n
     .Ok(data.len())
 }
 
@@ -549,8 +581,13 @@ pub fn seek(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, hnd: u64, offset: i6
     let text = match text_of(f, t.2) { .Ok(s) => s, .Err(e) => return .Err(e) }
     let size = text.len().to_i64()
     let base = match whence { 0 => 0, 1 => h.procs[t.0].files[t.1].pos.to_i64(), _ => size }
+    // an offset is the program's number: one no file can hold is refused before
+    // it is added to anything
+    let far: i64 = 1 << 40
+    if offset > far || offset < -far || base > far { return .Err(.BadName) }
     let np = base + offset
-    if np < 0 { return .Err(.BadName) }
+    if np < 0 || np > far { return .Err(.BadName) }
+    h.procs[t.0].files[t.1].held = Vec.new()
     h.procs[t.0].files[t.1].pos = np.to_u64()
     .Ok(np.to_u64())
 }
@@ -565,6 +602,7 @@ pub fn size(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, hnd: u64) -> Result<
 /// Cuts the file behind the handle down to or up to `size` bytes.
 pub fn truncate(mut h: Handles, mut f: bloodos.fs.Fs, pid: u64, hnd: u64, size: u64) -> Result<(), HErr> {
     let t = match file_slot(h, pid, hnd, true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    h.procs[t.0].files[t.1].held = Vec.new()
     let r = try { f.truncate(t.2, size)? }
     match r {
         .Ok(_) => .Ok(()),
@@ -931,9 +969,7 @@ pub fn clip_put(mut h: Handles, text: [u8]) -> Result<(), HErr> {
 /// Up to `max` bytes of the clipboard's text, for a program that asks.
 pub fn clip_get(h: Handles, max: u64) -> Result<Vec<u8>, HErr> {
     if h.clip.len() == 0 { return .Ok(Vec.new()) }
-    let end = std.num.min(max, h.clip.len())
-    let cut = h.clip[0..end].clone()
-    let safe = cut[0..cut.floor_char_boundary(cut.len())].clone()
+    let safe = h.clip[0..h.clip.floor_char_boundary(std.num.min(max, h.clip.len()))].clone()
     let out: Vec<u8> = Vec.new()
     for c in std.bytes.of_str(safe) { out.push(c) }
     .Ok(out)
