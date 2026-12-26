@@ -87,17 +87,90 @@ def gap_intervals(mono, rate):
     return out
 
 
+def class_of(v):
+    if abs(v) > 4000:
+        return 2
+    if abs(v) > Loud:
+        return 1
+    return 0
+
+
+def class_windows(mono, rate):
+    # One window per run of samples of a single loudness class, held for at
+    # least a tenth of a second, so a tone and a hole in it are one window
+    # and a dip in a sine is never a window.
+    min_run = rate // 10
+    out = []
+    # The first sample of a recording can be a sine's own dip: the opening
+    # class is the one the first window mostly holds, not the first sample's.
+    tally = [0, 0, 0]
+    for x in mono[:min(min_run, len(mono))]:
+        tally[class_of(x)] += 1
+    cur = tally.index(max(tally))
+    start = 0
+    dip = 0
+    ign = 0
+    for i in range(1, len(mono)):
+        c = class_of(mono[i])
+        if c == cur:
+            dip = 0
+            ign = 0
+        elif c == 0 and cur != 0:
+            # Quiet after a tone: a sine's own dip near its zero crossings is
+            # short and is not news, but quiet held for a tenth of a second
+            # is the next window beginning.
+            ign += 1
+            if ign > min_run:
+                if i - ign - start >= min_run:
+                    out.append((start, i - ign))
+                start = i - ign + 1
+                cur = 0
+                dip = 0
+        else:
+            ign = 0
+            dip += 1
+            if dip > min_run:
+                if i - dip - start >= min_run:
+                    out.append((start, i - dip))
+                start = i - dip + 1
+                cur = c
+                dip = 0
+    if len(mono) - start >= min_run:
+        out.append((start, len(mono) - 1))
+    return out
+
+
 def freq_of(mono, lo, hi, rate):
+    # Pitch is measured over the samples that hold sound, not over the window:
+    # a hole in the recording cuts cycles at its edges, and counting them as
+    # slow sound would fail a pitch complaint off a hole the desk lane is
+    # meant to excuse on its own.
     if hi - lo < 2:
         return 0.0
     cross = 0
     prev = mono[lo]
-    for i in range(lo + 1, hi):
-        v = mono[i]
+    for v in mono[lo + 1:hi]:
         if prev <= 0 and v > 0:
             cross += 1
         prev = v
-    return cross / ((hi - lo) / rate)
+    # The quiet dips a sine makes near zero crossings are not silence; a run
+    # of quiet longer than any dip can make is a hole, and a hole's samples
+    # carry no cycles, so its samples leave the pitch's denominator too.
+    sil = 0
+    run = 0
+    for v in mono[lo:hi]:
+        if abs(v) <= Loud:
+            run += 1
+        else:
+            if run > 32:
+                sil += run
+            run = 0
+    if run > 32:
+        sil += run
+    dur = hi - lo - sil
+    if dur < 2:
+        return 0.0
+    return cross / (dur / rate)
 
 
 def peak_of(mono, lo, hi):
@@ -109,15 +182,19 @@ def peak_of(mono, lo, hi):
 
 
 def hole_of(mono, lo, hi, hole):
+    # The longest quiet spell in the window, not the first moment one grows
+    # past the threshold: the desk lane excuses a hole only up to a size, and
+    # a size it cannot measure is a size it cannot excuse.
     run = 0
+    worst = 0
     for v in mono[lo:hi]:
         if abs(v) <= Loud:
             run += 1
-            if run > hole:
-                return run
+            if run > worst:
+                worst = run
         else:
             run = 0
-    return 0
+    return worst if worst > hole else 0
 
 
 def main():
@@ -164,6 +241,16 @@ def main():
             return 1
         lo, hi = ivs[0][0], ivs[0][1]
         windows = ivs
+    elif volume:
+        # The recording's tones are not cut on a fixed clock: the card resamples
+        # 48 kHz into the 44.1 kHz file, so each tone lands a few milliseconds
+        # long or short of its name and a fixed cut from the first loud sample
+        # catches the next tone's tail in the last window -- a hole-free
+        # recording of a silent third tone then reads "volume 0 is not
+        # silent". The windows are the tones themselves: a run of samples of
+        # one loudness class, held long enough that a sine's own dips near its
+        # zero crossings cannot cut it.
+        windows = class_windows(mono, rate)
     else:
         windows = []
         t = lo

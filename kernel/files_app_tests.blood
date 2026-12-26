@@ -120,3 +120,33 @@ test "a UTF-8 text file is text, not binary" {
     f.write("/u.txt", "aä€😀b\n")?
     assert file_kind(f, "/u.txt") == KIND_TEXT
 }
+
+test "the bad-name message promises only what good_name refuses" {
+    // the message said "no dots" while good_name accepts them: a name like
+    // a.b is fine and the message must not say otherwise
+    let msg = ""
+    let fi = Files { dir: "/" }
+    fi.dir = "/"
+    fi.mode = 1
+    fi.input = "a/b"
+    let _ = run_job(mut fi, mut cache())
+    msg = fi.msg
+    let has_dots = false
+    for i in 0..4 {
+        if msg.len() > i + 4 && msg.byte(i) == 'd' && msg.byte(i + 1) == 'o' && msg.byte(i + 2) == 't' && msg.byte(i + 3) == 's' { has_dots = true }
+    }
+    assert has_dots == false
+    fi = Files { dir: "/" }
+    fi.dir = "/"
+    fi.mode = 1
+    fi.input = "a/b"
+    let _ = run_job(mut fi, mut cache())
+    assert fi.msg == bloodos.files_app.BAD_NAME
+    // dots are accepted, slashes are not, and the length rule holds
+    fi = Files { dir: "/" }
+    fi.dir = "/"
+    fi.mode = 1
+    fi.input = "a.b"
+    let _ = run_job(mut fi, mut cache())
+    assert fi.msg != bloodos.files_app.BAD_NAME
+}

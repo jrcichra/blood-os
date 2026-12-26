@@ -43,3 +43,24 @@ test "netsys: a close spends the socket for good" {
     assert again >= 0
     assert again.to_u64() != id
 }
+
+/// The guard hunt of TASK49: the pointer a program sends names no place inside
+/// its window, and the subtraction that turns it into an offset stands below
+/// the window's length: a pointer under the base or past the end must come
+/// back an error, never a trap, because a trap halts the whole machine.
+test "netsys: a pointer outside the window is refused, not trapped" {
+    let t = bloodos.netsys.NetSys.new()
+    let pid: u64 = 11
+    match bloodos.netsys.spawn_pid(mut t, pid) { .Ok(_) => (), .Err(_) => assert false }
+    // a pointer under the base: the offset would stand under zero
+    let under: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let r1 = bloodos.netsys.net_call(mut t, pid, bloodos.netsys.NET_SEND, under)
+    // the window stands empty: any offset at all is past its end
+    let over: [u64; 6] = [0, 100, 4, 0, 0, 0]
+    let r2 = bloodos.netsys.net_call(mut t, pid, bloodos.netsys.NET_SEND, over)
+    let far: [u64; 6] = [0, 0xFFFF_FFFF_FFFF_FFF0, 4, 0, 0, 0]
+    let r3 = bloodos.netsys.net_call(mut t, pid, bloodos.netsys.NET_SEND, far)
+    assert r1 != 0
+    assert r2 != 0
+    assert r3 != 0
+}

@@ -78,6 +78,17 @@ pub struct State {
     /// ends the run.
     last_move: u64 = 0
     last_civ: u64 = 0
+    /// The spells in which the ring stood empty behind the card, or the card
+    /// halted with source left: counted once per spell, and carried on the
+    /// turn line, so a test can tell a hole the kernel made from one the
+    /// recording machine made while the host starved it.
+    pub starved: u64 = 0
+    low: bool = false
+    /// How far the card has travelled around the ring, laps and all: `prod`
+    /// counts fills and never wraps, so the difference is the descriptors
+    /// filled and waiting, exact and without the wrap's ambiguity.
+    civ_tot: u64 = 0
+    prev_civ: u64 = 0
     /// The tick the source ran out, 0 while sound is still being filled: a
     /// dry run that never goes idle ends after three seconds too.
     dry_from: u64 = 0
@@ -373,6 +384,10 @@ pub fn play(mut st: State, move src: Vec<u8>) -> () needs { bloodos.hw.Hw, std.U
     st.pos = 0
     st.prod = 0
     st.last_civ = 0
+    st.starved = 0
+    st.low = false
+    st.civ_tot = 0
+    st.prev_civ = 0
     st.last_move = bloodos.hw.Hw.ticks()
     st.dry_from = 0
     // Stop any old run, then start the ring: descriptors and buffers are fixed
@@ -477,10 +492,29 @@ priv fn fill_ring(mut st: State) -> () needs { bloodos.hw.Hw } {
 /// the card has played everything and gone idle.
 pub fn tick(mut st: State) -> () needs { bloodos.hw.Hw } {
     if !st.playing { return }
+    let sr = bloodos.hw.Hw.inw(pbm(st, PO_SR)).to_u64()
+    // The ring is judged before the refill fills it, never after: a spell in
+    // which the descriptors between the card and the fill cursor run out, or
+    // in which the card has already halted with source left, is one the sound
+    // went quiet for, and the count says so on the turn line. Judging after
+    // the refill would see a ring the refill had just filled and call it
+    // healthy however empty the card had found it.
+    let civ0 = bloodos.hw.Hw.inb(pbm(st, PO_CIV)).to_u64()
+    if civ0 < st.prev_civ { st.civ_tot += NBD }
+    st.prev_civ = civ0
+    // never below zero: a card that has not taken its reset yet may name a
+    // place the fill cursor has not reached
+    let gone = st.civ_tot + civ0
+    let filled = if st.prod > gone { st.prod - gone } else { 0 }
+    if st.prod > 0 && st.pos < st.src.len() && (filled == 0 || (sr & SR_DCH != 0 && st.civ_tot > 0)) {
+        if !st.low { st.low = true; st.starved += 1 }
+    } else if filled > 0 {
+        st.low = false
+    }
     // The idle bit is looked at before anything is filled: writing the last
     // valid index while the card is idle takes it out of idle, so the refill
     // must not write the index before this check has run.
-    if bloodos.hw.Hw.inw(pbm(st, PO_SR)).to_u64() & SR_DCH != 0 {
+    if sr & SR_DCH != 0 {
         // The stream ends when the card reaches the last valid index, so a
         // source longer than the ring is played one lap at a time. Filling
         // the next lap and writing the index again takes the card out of

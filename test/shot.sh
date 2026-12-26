@@ -52,6 +52,22 @@ feed() {
                     sleep 0.3
                     ;;
                 ''|'#'*) ;;
+                waitword*)
+                    # A line of its own: stand until the machine's own line
+                    # stands on the serial log, up to a limit in seconds, so
+                    # the next address is typed over a page that stands loaded.
+                    w=${l#waitword}
+                    w=${w# }
+                    lim=${w##* }
+                    w=${w% *}
+                    i=0
+                    n2=$((lim * 5))
+                    while [ $i -lt $n2 ]; do
+                        grep -q "$w" "build/shots/$name.log" 2>/dev/null && break
+                        sleep 0.2
+                        i=$((i + 1))
+                    done
+                    ;;
                 gap*)
                     # A line of its own that changes the gap after a command.
                     g2=${l#gap}

@@ -208,10 +208,15 @@ priv fn mark(mut t: Table, i: u64, x: u64, y: u64, w: u64, h: u64) {
 priv fn push_ev(mut t: Table, i: u64, move ev: Event) -> bool {
     let n = t.wins[i].events.len()
     if ev.kind == EV_MOVE {
-        // Moves merge: the newest position replaces the queued one, wherever
-        // it sits, so a fast pointer never floods the queue.
-        for j in 0..n {
-            if t.wins[i].events[j].kind == EV_MOVE {
+        // Moves merge: the newest position replaces the queued one, so a fast
+        // pointer never floods the queue. But never across a button: a move
+        // after a press written over the one before it lost the whole stroke.
+        let j = n
+        while j > 0 {
+            j -= 1
+            let k = t.wins[i].events[j].kind
+            if k == EV_PRESS || k == EV_RELEASE { break }
+            if k == EV_MOVE {
                 t.wins[i].events[j].a = ev.a
                 t.wins[i].events[j].b = ev.b
                 t.wins[i].events[j].time = ev.time
@@ -567,6 +572,12 @@ pub fn Table.fetch(mut t: Table, id: u64, owner: u64) -> Result<Option<Event>, E
     let ev = Event.new(e0.kind, e0.a, e0.b, e0.c, e0.time)
     t.wins[i].events = t.wins[i].events.slice(1, n)
     .Ok(.Some(ev))
+}
+
+/// The pid that owns the window at `id`, or 0 when no window stands at it.
+pub fn Table.owner_of(t: Table, id: u64) -> u64 {
+    let .Some(i) = index_of(t, id) else { return 0 }
+    t.wins[i].owner
 }
 
 /// Posts an event of any kind by the queue rules. True when it went on.

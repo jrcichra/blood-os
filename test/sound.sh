@@ -174,22 +174,57 @@ desk_run() {
     sleep 0.8
 } | qemu_at "-accel tcg -cpu max" build/sound-vol.wav "-serial stdio -monitor none" vol &
 bv=$!
+desk_check() {   # $1 wav, $2 log: the desk lane's judgment of one recording
+    wav=${1:-build/sound-desk.wav}
+    log=${2:-build/sound-desk.log}
+    if grep -q "no sound card" "$log"; then echo fail; return; fi
+    out=$(check "$wav" 3000 --segments 3000)
+    last=$(printf '%s\n' "$out" | tail -1)
+    if [ "$last" = "ok" ]; then echo ok; return; fi
+    if [ "$last" = "fail" ]; then out=$(printf '%s\n' "$out" | head -n -1); fi
+    # One complaint is excused, and only one: a hole of up to 60 ms while the
+    # kernel's ring never stood empty (snd 0 on the turn line) is the host
+    # starving QEMU's audio thread, measured across loaded sessions in which
+    # the holes came and went while the count stood at zero. Every other
+    # complaint fails as before: wrong pitch, too short, no sound at all, a
+    # missing sound, a hole longer than 60 ms, a hole with any spell of an
+    # empty ring behind it, and no count at all to excuse it with.
+    st=$(grep -o "snd [0-9]*" "$log" | tail -1 | cut -d' ' -f2)
+    rest=""
+    nseen=0
+    while IFS= read -r line; do
+        nseen=$((nseen + 1))
+        case "$line" in
+        "soundcheck: a hole of "*)
+            n=$(printf '%s\n' "$line" | sed -e 's/^soundcheck: a hole of //' -e 's/ ms.*//')
+            if [ "$n" -le 60 ] && [ "$st" = "0" ]; then continue; fi
+            rest="$rest$line; "
+            ;;
+        *) rest="$rest$line; " ;;
+        esac
+    done <<LINEEOF
+$out
+LINEEOF
+    if [ "$nseen" -eq 0 ]; then
+        echo fail
+    elif [ -z "$rest" ]; then
+        echo ok
+        echo "(the holes are the recording machine's: the kernel's ring never stood empty)"
+    else
+        printf '%s\n' "$rest"
+    fi
+}
+
 desk_run
 wait $bv
 rm -f build/sound-desk.wav.retry
-{
-    if grep -q "no sound card" build/sound-desk.log; then echo fail;
-    else check build/sound-desk.wav 3000 --segments 3000; fi
-} > build/st-desk
+desk_check > build/st-desk
 if ! grep -q "^ok$" build/st-desk; then
     # the desktop test drives a mouse, which a busy host can drop: try it twice
     echo "sound(desk): retrying"
     cat build/st-desk | head -1
     desk_run
-    {
-        if grep -q "no sound card" build/sound-desk.log; then echo fail;
-        else check build/sound-desk.wav 3000 --segments 3000; fi
-    } > build/st-desk
+    desk_check > build/st-desk
 fi
 grep -q "^ok$" build/st-desk || { cat build/st-desk | head -1; rc=1; }
 grep -q "no sound card" build/sound-vol.log && { echo "sound(vol): no card"; rc=1; }

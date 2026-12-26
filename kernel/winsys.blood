@@ -531,9 +531,21 @@ pub fn not_resp_wins(sys: bloodos.shell.System, id: u64) -> bool {
     bloodos.progwin.Table.not_responding(sys.wins, id)
 }
 
+/// An event posted to a program that sleeps stands it awake at once: the
+/// sleep's own end is a quantum of the machine away, and a window's close or
+/// a key would stand behind it on a busy machine.
+priv fn post_wake(mut sys: bloodos.shell.System, id: u64) -> () needs { bloodos.hw.Hw } {
+    let owner = bloodos.progwin.Table.owner_of(sys.wins, id)
+    if owner > 0 {
+        let _ = bloodos.proc.wake_sleeper(mut sys, owner, bloodos.hw.Hw.ticks())
+    }
+}
+
 /// The close ask, the end ask, the focus ask, the keys and the pointer.
-pub fn post_close_wins(mut sys: bloodos.shell.System, id: u64) -> bool {
-    bloodos.progwin.Table.post_close(mut sys.wins, id)
+pub fn post_close_wins(mut sys: bloodos.shell.System, id: u64) -> bool needs { bloodos.hw.Hw } {
+    let went = bloodos.progwin.Table.post_close(mut sys.wins, id)
+    if went { post_wake(mut sys, id) }
+    went
 }
 pub fn request_end_wins(mut sys: bloodos.shell.System, id: u64) {
     bloodos.progwin.Table.request_end(mut sys.wins, id)

@@ -725,3 +725,25 @@ test "progwin: a queue nobody reads grows to its end and no further" {
     while k < QUEUE_HARD { assert t.post_key(id, 97, 0, 0); k += 1 }
     assert !t.post_key(id, 98, 0, 0) && !t.post_move(id, 3, 3) && !t.post_wheel(id, 1)
 }
+
+test "progwin: a move never merges across a button, so a quick stroke keeps its path" {
+    let t = desk()
+    let id = id_of(t.open(1, "w", 50, 50))
+    assert t.post_move(id, 1, 1)
+    assert t.post_button(id, true, 1, 1, 1)
+    assert t.post_move(id, 20, 5)
+    assert t.post_move(id, 40, 9)
+    assert t.post_button(id, false, 40, 9, 1)
+    assert t.post_move(id, 3, 3)
+    let kinds: Vec<u64> = Vec.new()
+    let xs: Vec<i64> = Vec.new()
+    while true {
+        if one(t.fetch(id, 1)) is .Some(ev) { kinds.push(ev.kind); xs.push(ev.a) } else { break }
+    }
+    assert kinds.len() == 5
+    assert kinds[0] == EV_MOVE && xs[0] == 1
+    assert kinds[1] == EV_PRESS
+    assert kinds[2] == EV_MOVE && xs[2] == 40
+    assert kinds[3] == EV_RELEASE
+    assert kinds[4] == EV_MOVE && xs[4] == 3
+}

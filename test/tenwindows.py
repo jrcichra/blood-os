@@ -34,13 +34,13 @@ def ptag(name): return "%s%d" % (name, os.getpid())
 def place(n): return (100 + (n * 48) % 320, 60 + (n * 30) % 120)
 
 class Machine:
-    def __init__(self, tag, wav=None, extra=None):
+    def __init__(self, tag, wav=None, extra=None, mem=128):
         self.ser = os.path.join(ROOT, "build", "tw-%s.ser" % tag)
         self.mon = os.path.join(ROOT, "build", "tw-%s.mon" % tag)
         for f in (self.ser, self.mon):
             try: os.unlink(f)
             except OSError: pass
-        cmd = ["qemu-system-x86_64", "-m", "128", "-kernel", ROOT + "/build/bloodos.elf",
+        cmd = ["qemu-system-x86_64", "-m", str(mem), "-kernel", ROOT + "/build/bloodos.elf",
                "-no-reboot", "-display", "none", "-cpu", "max", "-accel", "tcg",
                "-serial", "unix:%s,server,nowait" % self.ser,
                "-monitor", "unix:%s,server,nowait" % self.mon]

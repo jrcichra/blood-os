@@ -597,6 +597,26 @@ pub fn clear_wait(mut t: Table, i: u64) {
     t.procs[i].wait_hnd = 0
 }
 
+/// Wakes the sleeping program at `pid` at once: an event posted to a program
+/// that sleeps must not wait for its sleep to end, or the window's close
+/// stands a whole quantum of a busy machine behind the click. True when the
+/// program stood asleep and is woken.
+pub fn wake_sleeper(mut sys: bloodos.shell.System, pid: u64, now: u64) -> bool {
+    let n = sys.procs.procs.len()
+    let i: u64 = 0
+    while i < n {
+        if sys.procs.procs[i].pid == pid && sys.procs.procs[i].alive {
+            if sleeping(sys.procs.procs[i], now) {
+                sys.procs.procs[i].sleep_until = 0
+                return true
+            }
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
 pub fn set_sleep(mut sys: bloodos.shell.System, i: u64, until: u64) {
     sys.procs.procs[i].sleep_until = until
     sys.procs.procs[i].sleep_reason = 0

@@ -171,3 +171,35 @@ test "a BASIC SOUND line remembers the request for the caller to play" {
     let _ = b2.enter("SOUND 1,3000")
     assert b2.snd_freq == 0
 }
+
+/// The guard hunt of TASK49: the sample subtracts 128 and 65536 to stand
+/// signed, in i64 on purpose: the ends of the range must come out signed, and
+/// the mono copy reads the two bytes it just wrote: neither may trap.
+test "sound: the sample stands signed at the ends, and mono copies both" {
+    let d8: Vec<u8> = Vec.new()
+    d8.push(0)
+    d8.push(255)
+    let w8 = bloodos.sound.Wav { rate: 8000, channels: 1, bits: 8, frames: 2, data: d8 }
+    let a = sample(w8, 0, 0)
+    let b = sample(w8, 1, 0)
+    assert a == -32768
+    assert b == 32512
+    let d16: Vec<u8> = Vec.new()
+    d16.push(0x00)
+    d16.push(0x80)
+    d16.push(0xFF)
+    d16.push(0x7F)
+    let w16 = bloodos.sound.Wav { rate: 8000, channels: 1, bits: 16, frames: 2, data: d16 }
+    assert sample(w16, 0, 0) == -32768
+    assert sample(w16, 1, 0) == 32767
+    // one frame of 8 kHz mono: six output frames, each four bytes, the pair
+    // copied to both speakers
+    let dw: Vec<u8> = Vec.new()
+    dw.push(0x00)
+    dw.push(0x80)
+    let wmono = bloodos.sound.Wav { rate: 8000, channels: 1, bits: 16, frames: 1, data: dw }
+    let out = bloodos.sound.to_48k(wmono)
+    assert out.len() == 6 * 4
+    assert out[0] == out[2]
+    assert out[1] == out[3]
+}

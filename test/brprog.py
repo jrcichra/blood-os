@@ -182,6 +182,28 @@ class Mon:
             self.out.append(b)
     def text(self):
         return b"".join(self.out).decode(errors="replace")
+    def settle(self, pre=None, limit=15.0):
+        # The page stands drawn when it stands changed off the shot before the
+        # Enter and two shots a moment apart then stand equal: the wait ends
+        # with the page, not with a fixed sleep, so a quiet machine walks a
+        # page in a second and a busy one waits its share. A shot equal to the
+        # one before the Enter stands the old page still under the new walk.
+        end = time.time() + limit
+        prev = None
+        while time.time() < end:
+            cur = self.shot("settle")
+            if pre is not None:
+                if cur == pre:
+                    prev = None
+                    time.sleep(0.2)
+                    continue
+                pre = None
+            if prev is not None and cur == prev:
+                return True
+            prev = cur
+            time.sleep(0.5)
+        return False
+
     def until(self, word, limit=10):
         end = time.time() + limit
         while time.time() < end:
@@ -254,7 +276,7 @@ class Mon:
         time.sleep(1.0)
     def url(self, path):
         return "http://10.0.2.2:%d%s" % (self.port, path)
-    def type_url(self, path):
+    def type_url(self, path, draw=True):
         # a burst of keys can lose bytes below the window when the host CPU is
         # shared: the click can stand lost, and a lost click types into
         # nothing. The address stands read back from the server, and a miss is
@@ -263,9 +285,19 @@ class Mon:
             self.click(*BAR)
             self.key("ctrl-a", 0.15)
             for ch in self.url(path):
-                self.key(KEYS.get(ch, ch), 0.3)
+                # The burst stands read back from the server and typed again on
+                # a miss, so the keys need not stand slow to stand whole.
+                self.key(KEYS.get(ch, ch), 0.12)
+            pre = self.shot("presettle")
             self.key("ret", 0.3)
-            time.sleep(5.0)  # the page stands drawn before the middle pixel is read
+            # The walk stands waited on before the pixels: a page the machine
+            # has not fetched yet stands blank white, and a blank white is
+            # stable enough to fool a shot pair alone.
+            end = time.time() + 8.0
+            while time.time() < end and not any(e["path"] == path for e in self.log):
+                time.sleep(0.2)
+            if draw:
+                self.settle(pre)  # the page stands drawn before the pixel is read
             if any(e["path"] == path for e in self.log):
                 return
 
@@ -429,19 +461,31 @@ def case_click(m):
         red(m, "click", "the click walked no link")
     elif m.mid("after") != GREEN:
         red(m, "click", "the middle pixel stood %s after the walk" % (m.mid("after"),))
+def mid_is(m, name, want, limit=10.0):
+    # the page stands when its colour stands: a loaded host makes a load slow,
+    # and only a page that never comes is red
+    end = time.time() + limit
+    while True:
+        got = m.mid(name)
+        if got == want or time.time() > end: return got
+        time.sleep(0.3)
+
 def case_back_fwd(m):
     m.start()
     m.type_url("/red.html")
     m.click(*MID)
-    time.sleep(1.5)
+    got = mid_is(m, "linked", GREEN)
+    if got != GREEN:
+        red(m, "back", "the link stood %s, the green page wanted" % (got,))
+        return
     m.click(*BACK)
-    time.sleep(1.5)
-    if m.mid("back") != RED:
-        red(m, "back", "Back stood %s, the red page wanted" % (m.mid("back"),))
+    got = mid_is(m, "back", RED)
+    if got != RED:
+        red(m, "back", "Back stood %s, the red page wanted" % (got,))
     m.click(*FWD)
-    time.sleep(1.5)
-    if m.mid("fwd") != GREEN:
-        red(m, "forward", "Forward stood %s, the green page wanted" % (m.mid("fwd"),))
+    got = mid_is(m, "fwd", GREEN)
+    if got != GREEN:
+        red(m, "forward", "Forward stood %s, the green page wanted" % (got,))
 def case_reload(m):
     m.start()
     m.type_url("/red.html")
@@ -466,15 +510,27 @@ def case_cookies(m):
     if not any(e["cookie"] for e in m.log if e["path"] == "/cookie.html"):
         red(m, "cookies", "the second load carried no cookie")
 def case_cache(m):
+    # The cache case reads the server's ledger, not the pixels: the walk over
+    # the pages needs no draw wait for it.
     m.start()
-    m.type_url("/cache.html")
+    m.type_url("/cache.html", draw=False)
     n = sum(1 for e in m.log if e["path"] == "/cache.html")
-    m.type_url("/cache.html")
+    m.type_url("/cache.html", draw=False)
+    # A max-age page must not ask again: the ledger stands watched a while,
+    # for an ask that would stand late still stands an ask.
+    end = time.time() + 5.0
+    while time.time() < end and sum(1 for e in m.log if e["path"] == "/cache.html") == n:
+        time.sleep(0.2)
     if sum(1 for e in m.log if e["path"] == "/cache.html") > n:
         red(m, "cache", "a max-age page asked the server again")
-    m.type_url("/nostore.html")
+    m.type_url("/nostore.html", draw=False)
     n = sum(1 for e in m.log if e["path"] == "/nostore.html")
-    m.type_url("/nostore.html")
+    m.type_url("/nostore.html", draw=False)
+    # A no-store page must ask again: the second ask stands waited on, for a
+    # fetch still in flight is not a page stood in memory.
+    end = time.time() + 8.0
+    while time.time() < end and sum(1 for e in m.log if e["path"] == "/nostore.html") < n + 1:
+        time.sleep(0.2)
     if sum(1 for e in m.log if e["path"] == "/nostore.html") < n + 1:
         red(m, "cache", "a no-store page stood in memory anyway")
 def case_post(m):
@@ -608,9 +664,16 @@ def case_memory(m):
     m.cmd("mouse_button 1", 0.12)
     m.cmd("mouse_button 0", 0.35)
     a = m.shot("mem-a")
-    time.sleep(4.0)
-    b = m.shot("mem-b")
-    if shot_diff(a, b) < 200:
+    # The refusal line stands on the task bar when the desk stands it: the
+    # pixels stand waited on, not a fixed sleep.
+    stood = False
+    end = time.time() + 6.0
+    while time.time() < end:
+        time.sleep(0.5)
+        if shot_diff(a, m.shot("mem-b")) >= 200:
+            stood = True
+            break
+    if not stood:
         red(m, "mem", "the twelfth window stood no words of its own: the task bar never changed")
         return
     if not m.until("turn:", 4):
@@ -623,7 +686,7 @@ def case_memory(m):
     for n in opened:
         if n == "term":
             continue
-        m.say("killall %s" % n, 0.5)
+        m.say("killall %s" % n, 0.25)
     # closing gave the frames back: a browser stands again through the menu.
     # On the desk the win line stands on the video and not the serial line, so
     # the standing is read in pixels: the screen changes by a window.
@@ -651,7 +714,9 @@ def case_jsbomb(m):
     m.say("settings js 1", 1.0)
     m.start()
     m.type_url("/bomb.html")
-    end = time.time() + 30
+    # The bomb's million scopes stand eaten in the machine's own time: a
+    # busy host stretches the guest, and the line comes when it comes.
+    end = time.time() + 60
     stood = False
     while time.time() < end:
         tx = m.text()
@@ -666,12 +731,24 @@ def case_jsbomb(m):
         red(m, "jsbomb", "the bomb page stood no error line in the program window")
         return
     m.type_url("/red.html")
-    if m.mid("jsbomb-red") != RED:
+    # The page after the bomb stands drawn in the machine's own time, a busy
+    # host stretched: the middle pixel stands waited on, not read once.
+    stood = False
+    end = time.time() + 25.0
+    while time.time() < end:
+        if m.mid("jsbomb-red") == RED:
+            stood = True
+            break
+        time.sleep(0.5)
+    if not stood:
         red(m, "jsbomb", "the machine stood silent after the bomb page in the program window")
-        return
+
+
+def case_jsbomb_builtin(m):
     # The built-in window runs the same engine in the kernel. It stands in a
-    # machine of its own: the first window of the cascade is the one whose bar
-    # the walk knows, and a second machine stands the bomb page once more.
+    # machine of its own, beside the program's: the two halves of the bomb
+    # stand in parallel, for each machine eats its million scopes in its own
+    # time and the walk's wall stands on the slower of them.
     server_log = m.log
     case_port = m.port
     m.kill()
@@ -698,7 +775,7 @@ def case_jsbomb(m):
         m.kill()
         return
     m.type_url("/bomb2.html")
-    end = time.time() + 30
+    end = time.time() + 60
     stood = False
     while time.time() < end:
         tx = m.text()
@@ -715,13 +792,20 @@ def case_jsbomb(m):
         m.kill()
         return
     m.type_url("/red.html")
-    if m.mid("jsbomb-red2") != RED:
+    stood = False
+    end = time.time() + 25.0
+    while time.time() < end:
+        if m.mid("jsbomb-red2") == RED:
+            stood = True
+            break
+        time.sleep(0.5)
+    if not stood:
         red(m, "jsbomb", "the machine stood silent after the bomb page in the built-in window")
     m.kill()
 
 CASES = [case_window, case_imgs, case_clip, case_fast, case_click, case_back_fwd, case_reload, case_stop,
          case_cookies, case_cache, case_post, case_gzip, case_bigpost, case_resize,
-         case_close_slow, case_two, case_jsbomb, case_parity, case_memory,
+         case_close_slow, case_two, case_jsbomb, case_jsbomb_builtin, case_parity, case_memory,
          lambda m: case_scripts(m, False), lambda m: case_scripts(m, True)]
 def main():
     write_www()
@@ -761,6 +845,7 @@ def main():
     def one(pair):
         i, case = pair
         log = logs[i]
+        t0 = time.time()
         m = Mon("c%02d" % i, PORT + i)
         m.log = log
         try:
@@ -772,12 +857,15 @@ def main():
         finally:
             m.kill()
         with lock:
-            print("  %s asked: %s" % (m.tag, [e["path"] for e in log]))
+            print("  %s asked: %s (%.1fs)" % (m.tag, [e["path"] for e in log], time.time() - t0))
     # a walk can stand a few cases by name, for the inner loop of a repair
     want = sys.argv[1:]
     pairs = [(i, c) for i, c in enumerate(CASES)
              if not want or any(a in c.__name__ for a in want)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    # The cases stand on separate ports and separate machines: the host carries
+    # them in parallel, and the walk's wall stands on the longest case, not on
+    # the sum of them all.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         list(pool.map(one, pairs))
     for srv in servers:
         srv.shutdown()

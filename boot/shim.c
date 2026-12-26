@@ -333,5 +333,8 @@ void shim_start(uint32_t magic, uint32_t *info) {
   freelist->size = heap_total = heap_free = (top - heap) & ~15UL;
   freelist->next = 0;
   kmain(magic, (uint64_t)(uintptr_t)info, heap_total);
-  die("kmain returned");
+  // A trap in the kernel (an overflow, an index out of range) unwinds out of
+  // kmain, which never returns by itself: the runtime keeps the reason here.
+  extern __thread char __blood_export_err[1024];
+  die(__blood_export_err[0] ? __blood_export_err : "kmain returned");
 }

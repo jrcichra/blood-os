@@ -53,14 +53,24 @@ def ended_count(m):
     return sum(1 for l in m.lines() if "ended: code" in l)
 
 def close_one(d):
-    """Alt-F4 on the window in front; True when a program ended by it."""
+    """Alt-F4 on the window in front; True when a program ended by it. When the
+    unsaved question stands in its place it is answered with Don't save."""
     k = ended_count(d.m)
     d.m.key("alt-f4", 0.2)
     end = time.time() + 3
+    c1 = False
+    c2 = False
     while time.time() < end:
         if ended_count(d.m) > k: return True
+        t = end - time.time()
+        if not c1 and t < 2.5:
+            d.m.click(440, 426, 0.2)   # Discard on the two-button question
+            c1 = True
+        if not c2 and t < 1.5:
+            d.m.click(512, 426, 0.2)   # Discard on the three-button question
+            c2 = True
         d.m.pump(0.1)
-    return False
+    return ended_count(d.m) > k
 
 def run(minutes, seed):
     rng = random.Random(seed)
@@ -129,9 +139,14 @@ def run(minutes, seed):
             # a minute with closed=0 was printed FAILED sixty times before: stop
             # at the first such minute and keep its picture
             break
-    # close every window still standing, then judge the end
-    for _ in range(20):
-        if not close_one(d): break
+    # close every window still standing, answering the unsaved question, until
+    # no window stands
+    for _ in range(80):
+        s = stats(m)
+        if s and s.get("procs", 0) == 0: break
+        if not close_one(d):
+            s = stats(m)
+            if s and s.get("procs", 0) == 0: break
     time.sleep(1.0)
     end = stats(m)
     tail = m.lines()[-5:]
@@ -139,11 +154,16 @@ def run(minutes, seed):
     except Exception: pass
     okend = True
     if end and start:
-        # an Editor or a Paint with unsaved work rightly stays and asks; what
-        # stays must be whole programs, each with its window, and few
-        if end["procs"] > 8 or end["handles"] > end["procs"]: okend = False
-        if end["procs"] == 0 and end["frames"] != 0: okend = False
+        if end["procs"] != 0: okend = False
+        if end["handles"] != start["handles"]: okend = False
+        if end["frames"] != 0: okend = False
     print("END %s start=%s %s" % (end, start, "ok" if okend else "FAILED"))
+    if end and start:
+        nwin = sum(r[4] for r in rows)
+        db = end["blocks"] - start["blocks"]
+        dby = end["bytes"] - start["bytes"]
+        per = (db / nwin) if nwin else 0.0
+        print("leak: blocks %+d bytes %+d over %d opened (%.1f blocks/window)" % (db, dby, nwin, per))
     if not okend:
         for l in tail: print("serial: %s" % l, flush=True)
     print("table seed=%d" % seed)
