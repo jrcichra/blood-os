@@ -31,6 +31,9 @@ pub struct Term {
     pub touched: bool = false,
     /// A sound a BASIC file asked for: frequency and milliseconds.
     pub tone: Option<(u64, u64)> = .None,
+    /// Lines stood back from the newest: the wheel and Shift-PageUp move it
+    /// and a new line stands it at 0, as the view follows what is said.
+    pub scroll: i64 = 0,
     /// Bytes of text the window has stood, whole: a command's answer is the
     /// difference across the call, the same count the run door gives a job.
     pub written: u64 = 0,
@@ -258,6 +261,7 @@ pub fn term_cut_output(mut t: Term) {
 /// Pushes text as wrapped lines into the terminal, capped at 400 lines.
 pub fn push_text(mut t: Term, text: str, cols: i64) {
     t.written += text.len()
+    t.scroll = 0
     let src = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
     for line in src.lines() {
         if line.len() == 0 { t.lines.push(""); continue }
@@ -276,6 +280,13 @@ pub fn push_text(mut t: Term, text: str, cols: i64) {
 /// Steps the history one step: up walks back toward the oldest command, down
 /// walks forward toward the fresh; the desk's Up and Down arms and the
 /// program's keys ride this one, so neither stands its own walk.
+/// Moves the view back (positive) or forward (negative) through the held
+/// lines: the wheel and Shift-PageUp stand on it in both Terminals.
+pub fn term_scroll(mut t: Term, d: i64) {
+    t.scroll = t.scroll + d
+    if t.scroll < 0 { t.scroll = 0 }
+}
+
 pub fn term_hist_step(mut t: Term, up: bool) -> () {
     // nothing in the history stands: the typed line stays as it is
     if t.hist.len() == 0 { return }
@@ -301,11 +312,14 @@ pub fn draw_term(mut c: bloodos.gfx.Canvas, mut tm: bloodos.type.Face, body: blo
     let row: i64 = 16
     let iy = body.y + body.h - row - 2
     let avail = if iy - body.y - 4 > row { (iy - body.y - 4) / row } else { 0 }
-    let start = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    let top = if t.lines.len().to_i64() > avail { t.lines.len().to_i64() - avail } else { 0 }
+    let sc = if t.scroll > top { top } else { if t.scroll < 0 { 0 } else { t.scroll } }
+    let start = top - sc
+    let stop = t.lines.len().to_i64() - sc
     let has = term_has_sel(t)
     let (sl0, sc0, sl1, sc1) = if has { term_sel_now(t) } else { (0u64, 0u64, 0u64, 0u64) }
     let cl = c.clip
-    for i in start..t.lines.len().to_i64() {
+    for i in start..stop {
         let li = i.to_u64()
         let y = body.y + 4 + (i - start) * row
         let base = y + 12

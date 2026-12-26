@@ -4,13 +4,40 @@ in the window that started it, its keys come from that window and Ctrl-C ends
 it, a program that stops answering is ended from its title bar, a flood of
 output leaves the desktop turning, and closing the Terminal ends the programs
 it started in the foreground while the windows of the others stay."""
-import subprocess, time, os, socket, sys, re
+import subprocess, time, os, socket, sys, re, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SER = os.path.join(ROOT, "build", "termwin.ser")
 MON = os.path.join(ROOT, "build", "termwin.mon")
 SHOT = os.path.join(ROOT, "build", "shots", "termwin.ppm")
 TERM_XY = (358, 36)   # the Terminal's title bar: it always opens at (48, 24)
+
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
 
 import atexit
 # every machine this script starts is reaped at exit, on every path: a crash
@@ -60,22 +87,20 @@ def main():
     px, py = 512, 384
     fails = []
 
+    raw_ser, raw_mon = [], []
+    listen(ser, raw_ser)
+    listen(mon, raw_mon)
+
     def pump(s, t):
+        nonlocal raw_ser, raw_mon
         nonlocal out, sout
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                b = s.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                return
-            if not b:
-                return
-            if s is ser:
-                sout += b
-            else:
-                out += b
+        time.sleep(t)
+        if s is ser:
+            if raw_ser:
+                sout += b"".join(taken(raw_ser))
+        else:
+            if raw_mon:
+                out += b"".join(taken(raw_mon))
 
     def say(line, t=0.8):
         ser.sendall(line.encode() + b"\n")

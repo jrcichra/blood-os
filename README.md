@@ -83,9 +83,9 @@ Blood has no bare-metal target yet. The kernel is built as a Linux static librar
 - The TLS stack (`vendor/tls`, pre-alpha, with a TLS 1.2 client of our own beside it) is not audited:
   do not trust it with secrets. JavaScript, when turned on, works only in the subset above.
 - Without a disk the files live in memory only and are gone after a power off.
-- Memory is tight with 128 MiB, the size `make run` gives the machine: with all eleven windows open, one
-  or two programs run out of it and end. Even a small program takes about 4 MiB today.
-- The browser and the About window still run inside the desktop; the other windows are programs of their own.
+- Memory is tight with 128 MiB, the size `make run` gives the machine: about eight programs fit beside
+  each other, and the next one is refused with a line in the task bar. Even a small one takes about 4 MiB.
+- The browser window still runs inside the desktop; the other windows are programs of their own, About among them.
 - A Blood trap (overflow, bad index) in a program ends that program; the same in the kernel halts
   the machine with a message. A fault in the kernel itself stops the machine and says why.
 

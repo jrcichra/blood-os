@@ -500,9 +500,13 @@ pub fn desktop(mut sys: bloodos.shell.System) -> () needs { bloodos.hw.Hw, std.U
                 } else {
                     // A focused program window takes the keys of its own.
                     if bloodos.wm.WM.focused_id(wm) is .Some(fid) {
+                        // the shift the keyboard stands carries with it: a
+                        // chord a window takes with its shift, as the built-in
+                        // windows read it from the keyboard itself
+                        let mods = if sys.keys.shift_held() { 1 } else { 0 }
                         for s in mut slots {
                             if s.id == fid && s.kind == .Program {
-                                if s.pw_src == 1 { bloodos.winsys.post_key_wins(mut sys, s.pw_id, bloodos.progwin.key_code(k), bloodos.progwin.key_char(k), 0) } else { pw.post_key(s.pw_id, bloodos.progwin.key_code(k), bloodos.progwin.key_char(k), 0) }
+                                if s.pw_src == 1 { bloodos.winsys.post_key_wins(mut sys, s.pw_id, bloodos.progwin.key_code(k), bloodos.progwin.key_char(k), mods) } else { pw.post_key(s.pw_id, bloodos.progwin.key_code(k), bloodos.progwin.key_char(k), mods) }
                                 event = true
                             }
                         }
@@ -1291,10 +1295,13 @@ priv fn start_program(mut sys: bloodos.shell.System, name: str, path: str) -> ()
 }
 
 /// The program of the image that a launcher entry starts, when it has one: the
-/// entry's name is the window's, the program's is the image's. Empty for the
-/// entries that are the desktop's own (Files, About and the rest of the menu).
+/// entry's name is the window's, the program's is the image's. Every entry of
+/// the menu names one now, About among them; the Browser's image stands in no
+/// machine, so its entry stands the built-in window, and with `apps builtin`
+/// the desk stands every window in its own slot.
 priv fn program_of(name: str) -> str {
     match name {
+        "About" => "about",
         "Calculator" => "calc",
         "Mines" => "mines",
         "System monitor" => "sysmon",
@@ -1587,6 +1594,14 @@ priv fn route(mut sys: bloodos.shell.System, mut slots: Vec<Slot>, mut wm: blood
                         .Down => {
                             if shift { let _ = bloodos.term_app.term_sel_key(mut s.term, k) }
                             else { bloodos.term_app.term_hist_step(mut s.term, false) }
+                        }
+                        .PageUp | .PageDown => {
+                            // Shift walks the held lines back and forward, as
+                            // it stands in the Terminal program's window
+                            if shift {
+                                if k == .PageUp { bloodos.term_app.term_scroll(mut s.term, 4) }
+                                else { bloodos.term_app.term_scroll(mut s.term, -4) }
+                            }
                         }
                         .Left | .Right | .Home | .End => {
                             if shift { let _ = bloodos.term_app.term_sel_key(mut s.term, k) }
@@ -1969,7 +1984,19 @@ priv fn draw_window(mut sys: bloodos.shell.System, mut c: bloodos.gfx.Canvas, f:
     let shown_title: str = win.title
     for s in mut slots {
         if s.id == win.id && s.kind == .Program {
-            let nr = if s.pw_src == 1 { bloodos.winsys.not_resp_wins(sys, s.pw_id) } else { bloodos.progwin.Table.not_responding(pw, s.pw_id) }
+            let nr0 = if s.pw_src == 1 { bloodos.winsys.not_resp_wins(sys, s.pw_id) } else { bloodos.progwin.Table.not_responding(pw, s.pw_id) }
+            // A program waiting on its own — a sleep or a wait — fetches
+            // nothing by choice: silence there is not stuckness, and the title
+            // would lie about a program that is only listening
+            let owner = if s.pw_src == 1 {
+                match bloodos.winsys.win_info(sys, s.pw_id) { .Some(inf) => inf.owner, .None => 0 }
+            } else {
+                match bloodos.progwin.Table.info(pw, s.pw_id) { .Some(inf) => inf.owner, .None => 0 }
+            }
+            let nr = nr0 && match bloodos.proc.find(sys.procs, owner) {
+                .Some(idx) => !bloodos.proc.sleeping(bloodos.proc.get(sys.procs, idx), bloodos.hw.Hw.ticks()),
+                .None => false,
+            }
             if nr { shown_title = "${win.title} (Not Responding)" }
         }
     }
@@ -1991,7 +2018,7 @@ priv fn draw_window(mut sys: bloodos.shell.System, mut c: bloodos.gfx.Canvas, f:
         c.set_clip(body)
         match s.kind {
             .Terminal => bloodos.term_app.draw_term(mut c, mut tm, body, s.term),
-            .Files => bloodos.files_app.draw_files(mut c, f, mut tf, body, s.files),
+            .Files => bloodos.files_app.draw_files(mut c, mut tf, body, s.files),
             .Editor => bloodos.editor_app.draw_editor(mut c, mut tf, mut tm, win, body, s.editor),
             .Mines => bloodos.mines.draw(mut c, f, mut tf, win.rect, s.mines),
             .Calc => bloodos.calc.draw(mut c, f, mut tf, win.rect, s.calc),

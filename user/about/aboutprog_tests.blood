@@ -1,0 +1,108 @@
+namespace userabout
+
+/// The seven lines of the box: the same words as the desk's `about_lines`,
+/// with the cpu's name and the memory in them, and the uptime turned over by
+/// `shown_line` the way `draw_about` turns it.
+test "about program: the same words as the desk's about box" {
+    let lines = about_text("QEMU virtual CPU", 62914560, 134217728)
+    assert lines.len() == 7
+    assert lines[0] == "BloodOS desktop"
+    assert lines[1] == ""
+    assert lines[2] == "CPU     QEMU virtual CPU"
+    assert lines[3] == "Memory  61440 KiB free of 131072 KiB"
+    assert lines[4].starts_with("Uptime")
+    assert lines[5] == ""
+    assert lines[6] == "Written in Blood."
+    // the uptime as the desk's `uptime_str` stands it
+    assert uptime_of(0) == "0:00:00"
+    assert uptime_of(59) == "0:00:59"
+    assert uptime_of(3661) == "1:01:01"
+    assert uptime_of(36000) == "10:00:00"
+    // the live line stands over the placeholder, the rest stand as they are
+    assert shown_line(lines[4], "1:01:01") == "Uptime  1:01:01"
+    assert shown_line(lines[0], "1:01:01") == "BloodOS desktop"
+}
+
+/// The parse of the monitor door's text: the `mem` line stands the memory,
+/// and the answers that lie — the door refused, the line not there, no last
+/// newline — stand nothing.
+test "about program: the monitor door's text stands the memory line" {
+    let (free, total) = mem_of("mem 61536 131072\nup 3661\nnet no card\ndisk no disk\nself 1\n")
+    assert free == 61536
+    assert total == 131072
+    // the door refused, or the line is not there: nothing stands
+    let (e0, t0) = mem_of("")
+    assert e0 == 0 && t0 == 0
+    let (e1, t1) = mem_of("up 3661\n")
+    assert e1 == 0 && t1 == 0
+    // a text with no last newline: the mem line still stands
+    let (e2, t2) = mem_of("mem 1024 2048")
+    assert e2 == 1024 && t2 == 2048
+}
+
+/// The window on the stand-in: it stands the same size and title as the
+/// built-in one, walks random keys, presses and timers without a trap and
+/// keeps drawing, and the close ends it.
+test "about program: the window stands, walks events and answers its close" {
+    let h = bloodos.user.Host.new()
+    let h = h
+    let evs: Vec<bloodos.user.Event> = Vec.new()
+    let i = 0u64
+    while i < 64u64 {
+        let s = (i * 1103515245u64 + 12345u64) % 2147483648u64
+        let k = s % 3u64
+        let e = if k == 0u64 {
+            let code = (2u64 + s % 60u64).to_u8()
+            bloodos.user.Event { kind: bloodos.user.KEY, a: code.to_i64(), b: 0, c: 0, time: i }
+        } else if k == 1u64 {
+            bloodos.user.Event { kind: bloodos.user.PRESS, a: (s % 420u64).to_i64(), b: (s % 260u64).to_i64(), c: 1, time: i }
+        } else {
+            bloodos.user.Event { kind: bloodos.user.TIMER, a: 0, b: 0, c: 0, time: i }
+        }
+        evs.push(e)
+        i += 1
+    }
+    run(mut h, evs, "QEMU virtual CPU", 62914560, 134217728)
+    assert !h.exited
+    assert h.shown
+    assert h.title == "About"
+    assert h.w == 420 && h.h == 260
+    // and the close ends it, with the code every program's close ends it with
+    let h2 = bloodos.user.Host.new()
+    let h2 = h2
+    let closes: Vec<bloodos.user.Event> = Vec.new()
+    closes.push(bloodos.user.Event { kind: bloodos.user.KEY, a: 0, b: 0, c: 0, time: 0 })
+    closes.push(bloodos.user.Event { kind: bloodos.user.CLOSE, a: 0, b: 0, c: 0, time: 1 })
+    run(mut h2, closes, "QEMU virtual CPU", 62914560, 134217728)
+    assert h2.exited && h2.exit_code == 0
+}
+
+/// The program's window and the rows it draws, pixel for pixel: the loop's
+/// frame over the library's window and the same draw over a canvas of its own.
+test "about program: the window and the rows it draws, pixel for pixel" {
+    provide { std.sys.Host } {
+    let fb = try { std.sys.Fs.read("vendor/fonts/sans-regular.ttf")? } catch { _ => Vec.new() }
+    let h = bloodos.user.Host.new()
+    let h = h
+    h.files.push(("fonts/sans-regular.ttf".clone(), fb.clone()))
+    run(mut h, Vec.new(), "QEMU virtual CPU", 62914560, 134217728)
+    let tf = match bloodos.type.Face.load(fb.view_of()) { .Ok(v) => v, .Err(_) => bloodos.type.Face {} }
+    let cv = bloodos.gfx.Canvas.new(420, 260)
+    let cv = cv
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: 420, h: 260 }
+    cv.fill(r, BG)
+    draw_about(mut cv, mut tf, r, about_text("QEMU virtual CPU", 62914560, 134217728), "0:00:00")
+    let bad = 0u64
+    let bad = bad
+    let y = 0i64
+    while y < 260i64 {
+        let x = 0i64
+        while x < 420i64 {
+            if h.front.get(x, y) != cv.get(x, y) { bad += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    assert bad == 0
+    }
+}

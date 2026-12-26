@@ -9,9 +9,10 @@ excluded: js does it, and neither side's window is a program's concern here.
 when both hold: `sys.settings.apps_programs` (the `apps programs` setting, off
 by default) **and** `bloodos.shell.user_image(prog)` — the image stands in the
 machine. Otherwise the entry stands as **the built-in window** of the desk's
-own slot. `program_of` names a program for every entry but About, so About is
-always the built-in. The `Makefile`'s `USER_PROGS` builds every program named
-here, so with `apps programs` on, every entry but About stands a program.
+own slot. `program_of` names a program for every entry, About among them; the
+Browser is the entry whose image stands in no machine, so its entry stands the
+built-in window. The `Makefile`'s `USER_PROGS` builds every program named here,
+so with `apps programs` on, every entry but the Browser's stands a program.
 
 The programs of the merged tree share the built-ins' logic where the built-in
 keeps it in one file the program rides too: Files rides
@@ -63,10 +64,17 @@ close — so a note saved in the program stands in the machine's tree; the six
 rounds of `savesafe` check it. The only seeding from the program's own files
 is the `run` harness of its tests, which has no machine behind it.
 
-## About — built-in only
+## About — program `about`, built-in `about` logic
 
-`program_of` names no program for About; the desk draws it in its slot
-(`_ =>` arm of `open_app`). There is nothing to compare.
+The program (`user/about/main.blood`) stands the same window the desk's slot
+stands — the same size, the same title and the seven lines of `about_lines` —
+over the calls a program already has: the cpu's name through the cpu door, the
+memory through the monitor door's `mem` line and the uptime through the time
+door, turned over once a second by the window's timer. There is no call for the
+kernel's version or the build date and the built-in line carries neither, so
+nothing stands left out. The program rests between wakes: the wait in
+`win_event` sleeps it past any slice and only the wake redraws the uptime line.
+`apps builtin` still opens the built-in window in the desk's own slot.
 
 ## Mines — program `mines`, built-in `mines` logic
 

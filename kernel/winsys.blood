@@ -223,12 +223,16 @@ priv fn clip_put(mut sys: bloodos.shell.System, i: u64, ptr: u64, len: u64) -> (
 /// Where the fonts ride in a program: read-only and not executable, one copy
 /// in memory for all of them, the kernel's own blob.
 pub const FONT_VA: u64 = 0x0051_0000_0000
+/// The last index of the door: the machine's glyph plane on one page of its
+/// own, far above any count of pages the blob can take.
+pub const FONT_PAGE_VA: u64 = 0x0060_0000_0000
 
 /// `font_map(index)`: the address of one bundled font's bytes in the shared
 /// mapping, with its length in the top bits. The blob is a list of records
 /// (a little-endian length and the bytes), so the answer walks to the record.
 priv fn font_map(mut sys: bloodos.shell.System, i: u64, index: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
-    if index > 3 { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+    if index > 4 { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+    if index == 4 { font_plane_page(mut sys, i); return }
     let base = bloodos.hw.Hw.font_blob()
     let end = bloodos.hw.Hw.font_blob_end()
     if end <= base { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
@@ -255,6 +259,19 @@ priv fn font_map(mut sys: bloodos.shell.System, i: u64, index: u64) -> () needs 
     if !bloodos.proc.sync_tables(mut sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM); return }
     let at = pos - len
     bloodos.hw.Hw.sys_ret(FONT_VA + at | (len << 40))
+}
+
+/// The last index of the door: the machine's own 4096-byte glyph plane on one
+/// page of its own — page aligned, read-only, nothing else on the page and
+/// nothing else readable beside it. The kernel filled it at boot, before the
+/// first program; it is no program's, so no ending gives it back.
+priv fn font_plane_page(mut sys: bloodos.shell.System, i: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
+    if sys.font_frame == 0 { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOENT); return }
+    let store = bloodos.proc.store_of(bloodos.proc.get(sys.procs, i))
+    bloodos.pagemap.map(mut store, FONT_PAGE_VA, sys.font_frame, bloodos.pagemap.P | bloodos.pagemap.U | bloodos.pagemap.NX)
+    sys.procs.procs[i].store = store
+    if !bloodos.proc.sync_tables(mut sys.procs, i) { bloodos.hw.Hw.sys_ret(bloodos.abi.ENOMEM); return }
+    bloodos.hw.Hw.sys_ret(FONT_PAGE_VA | (4096 << 40))
 }
 
 /// Bytes into the scratch, as sys.blood does.

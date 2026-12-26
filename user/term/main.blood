@@ -27,7 +27,7 @@ const MEM_SIZE: u64 = 65536
 
 /// The commands the shared file answers; every other word is a binary of the
 /// image, run through the run door.
-const BUILT: [str; 15] = ["help", "ls", "cd", "pwd", "cat", "echo", "write", "rm", "mkdir", "basic", "date", "uptime", "mem", "cpu", "clear"]
+const BUILT: [str; 19] = ["help", "ls", "cd", "pwd", "cat", "echo", "write", "rm", "mkdir", "basic", "date", "uptime", "mem", "cpu", "clear", "beep", "edit", "windemo", "killall"]
 
 /// Whether the shared file answers the word: the run door stands for the rest.
 priv fn is_builtin(cmd: str) -> bool {
@@ -194,7 +194,9 @@ priv fn start_job(mut j: Job, mut t: bloodos.term_app.Term, words: Vec<str>) -> 
         let _ = U.u_close(ro_h)
         let s = "term: ran $name code $pid bytes 0\n"
         say(s)
-        bloodos.term_app.push_text(mut t, "could not run $name: errno $pid", bloodos.term_app.term_cols(W.to_i64()))
+        let said = "could not run $name: ${bloodos.mach.errno_word(pid)}"
+        say("${said}\n")
+        bloodos.term_app.push_text(mut t, said, bloodos.term_app.term_cols(W.to_i64()))
         return
     }
     j.on = true
@@ -219,13 +221,18 @@ priv fn start_words(mut j: Job, mut t: bloodos.term_app.Term, line: Vec<str>) ->
     let cols = bloodos.term_app.term_cols(W.to_i64())
     bloodos.term_app.push_text(mut t, "> ${join_words(line)}", cols)
     // the words of a running command stand in the same place: not over them
-    if j.on || !build_argv(mut j, words) {
-        bloodos.term_app.push_text(mut t, "term: a command is running, or the line is too long", cols)
+    if j.on {
+        bloodos.term_app.push_text(mut t, "term: a command is running; wait for it to end", cols)
+        return
+    }
+    if !build_argv(mut j, words) {
+        bloodos.term_app.push_text(mut t, "term: the command line is too long", cols)
         return
     }
     let name = words[0].clone()
     let pid = U.u_run_io(name, j.mem + MEM_ARGV, words.len(), 0, 0).to_i64()
-    let said = if pid < 0 { "could not run $name: errno $pid" } else { "started $name, pid $pid" }
+    let said = if pid < 0 { "could not run $name: ${bloodos.mach.errno_word(pid)}" } else { "started $name, pid $pid" }
+    if pid < 0 { say("${said}\n") }
     bloodos.term_app.push_text(mut t, said, cols)
 }
 
@@ -275,6 +282,70 @@ priv fn mem_line() -> str needs { bloodos.mach.M } {
     "mem: ${total / 1024} KiB total, ${(total - free) / 1024} KiB used, peak ${bloodos.mach.heap_peak() / 1024} KiB, ${bloodos.mach.heap_live()} live blocks"
 }
 
+/// beep [Hz]: one tone through the machine's sound card, as the console
+/// stands it: a number out of the bounds stands for 440 and no card or a
+/// refused number is said in the window, never left silent.
+priv fn beep_word(mut t: bloodos.term_app.Term, cols: i64, rest: str) -> () needs { bloodos.mach.M } {
+    let f: u64 = 440
+    if rest.trim().len() > 0 {
+        let n: Option<u64> = try { .Some(std.num.parse_u64(rest.trim())?) } catch { _ => .None }
+        if n is .Some(x) && x >= 20 && x <= 20000 { f = x }
+    }
+    let r = bloodos.mach.tone(f, 500)
+    if r == bloodos.abi.ENODEV.to_i64() { bloodos.term_app.push_text(mut t, "no sound card", cols) }
+    if r == bloodos.abi.EINVAL.to_i64() { bloodos.term_app.push_text(mut t, "the sound was refused", cols) }
+}
+
+/// The help of this window: exactly the words that stand here, and the run
+/// door for the rest of the image.
+pub fn help_text() -> str {
+    return "help  ls [DIR]  cd DIR  pwd  cat FILE  echo TEXT\nwrite FILE TEXT  rm PATH  mkdir DIR\nbasic [FILE]  date  uptime  mem  cpu  clear\nps  kill PID  killall NAME\nbeep [Hz]  edit FILE  windemo [words]\nrun NAME [words] starts a program of the image"
+}
+
+priv fn help_word(mut t: bloodos.term_app.Term, cols: i64) {
+    bloodos.term_app.push_text(mut t, help_text(), cols)
+}
+
+/// killall NAME: every program of that name ends, through the kill door, as
+/// the console stands it; the window's own program stands out, for a killall
+/// that ends the window answers nothing afterwards.
+priv fn killall_word(mut t: bloodos.term_app.Term, cols: i64, rest: str) -> () needs { U } {
+    let name = rest.trim().clone()
+    if name.len() == 0 {
+        bloodos.term_app.push_text(mut t, "killall: want a program name", cols)
+        return
+    }
+    let buf = U.sys_alloc_buf(8192)
+    if buf == 0 {
+        bloodos.term_app.push_text(mut t, "killall: no room for the lines", cols)
+        return
+    }
+    let n = U.u_proc_list(buf, 8192)
+    if n < 0 {
+        bloodos.term_app.push_text(mut t, "killall: ${bloodos.mach.errno_word(n)}", cols)
+        return
+    }
+    let killed: u64 = 0
+    let line = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < n.to_u64() {
+        let c = U.u_get8(buf + k)
+        if c == 10 {
+            let l = (line.to_str() ?? "").clone()
+            let w = split_words(l)
+            if w.len() > 2 && w[0] == "pid" && w[2] == name && w[2] != "term" {
+                let p: Option<u64> = try { .Some(std.num.parse_u64(w[1])?) } catch { _ => .None }
+                if p is .Some(pid) && U.u_kill(pid) == 0 { killed += 1 }
+            }
+            line = std.bytes.Bytes.new()
+        } else if c != 13 {
+            line.push_byte(c.to_u8())
+        }
+        k += 1
+    }
+    bloodos.term_app.push_text(mut t, "killed $killed programs", cols)
+}
+
 /// The ps lines: what the process table holds, one line each in the window,
 /// as the desk's ps prints them on the console.
 priv fn ps_lines(mut t: bloodos.term_app.Term, cols: i64) -> () needs { U } {
@@ -285,7 +356,7 @@ priv fn ps_lines(mut t: bloodos.term_app.Term, cols: i64) -> () needs { U } {
     }
     let n = U.u_proc_list(buf, 8192)
     if n < 0 {
-        bloodos.term_app.push_text(mut t, "ps: errno $n", cols)
+        bloodos.term_app.push_text(mut t, "ps: ${bloodos.mach.errno_word(n)}", cols)
         return
     }
     let line = std.bytes.Bytes.new()
@@ -327,7 +398,7 @@ priv fn kill_word(mut t: bloodos.term_app.Term, cols: i64, rest: str) -> () need
     } else if ru == bloodos.abi.EACCES {
         bloodos.term_app.push_text(mut t, "kill: 0 or the Terminal itself cannot be killed", cols)
     } else {
-        bloodos.term_app.push_text(mut t, "kill: errno $r", cols)
+        bloodos.term_app.push_text(mut t, "kill: ${bloodos.mach.errno_word(r)}", cols)
     }
 }
 
@@ -351,11 +422,29 @@ priv fn enter(mut h: bloodos.user.Host, mut fs: bloodos.fs.Fs, mut t: bloodos.te
             bloodos.term_app.push_text(mut t, "left BASIC", cols)
         }
     } else if !bloodos.basic.Basic.is_running(t.prog) {
-        let (cmd0, _) = bloodos.shell.split(line)
+        let (cmd0, rest0) = bloodos.shell.split(line)
         if cmd0 == "ps" || cmd0 == "kill" {
             let (_, rest0) = bloodos.shell.split(line)
             let w0 = t.written
             if cmd0 == "ps" { ps_lines(mut t, cols) } else { kill_word(mut t, cols, rest0.clone()) }
+            say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
+        } else if cmd0 == "beep" {
+            let w0 = t.written
+            beep_word(mut t, cols, rest0.clone())
+            say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
+        } else if cmd0 == "killall" {
+            let w0 = t.written
+            killall_word(mut t, cols, rest0.clone())
+            say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
+        } else if cmd0 == "edit" || cmd0 == "windemo" {
+            let words: Vec<str> = Vec.new()
+            // edit is the console's word for the editor program
+            words.push(if cmd0 == "edit" { "editor".clone() } else { cmd0.clone() })
+            for w in split_words(rest0) { words.push(w.clone()) }
+            start_words(mut j, mut t, words)
+        } else if cmd0 == "help" {
+            let w0 = t.written
+            help_word(mut t, cols)
             say("term: ran $cmd0 code 0 bytes ${t.written - w0}\n")
         } else if is_builtin(cmd0) {
                         // the machine's tree stands in the cache first, as the
@@ -402,6 +491,11 @@ priv fn key(mut h: bloodos.user.Host, mut fs: bloodos.fs.Fs, mut t: bloodos.term
         _ => ek,
     }
     let shift = ev.c != 0
+    if ev.kind == 5 {
+        // the wheel of the window walks the held lines: up stands back
+        bloodos.term_app.term_scroll(mut t, -ev.c)
+        return
+    }
     let cols = bloodos.term_app.term_cols(W.to_i64())
     match k {
         bloodos.keyboard.Key.Char(c) => t.input = "${t.input}${bloodos.utf8.byte_str(c)}",
@@ -415,6 +509,12 @@ priv fn key(mut h: bloodos.user.Host, mut fs: bloodos.fs.Fs, mut t: bloodos.term
         }
         bloodos.keyboard.Key.Left | bloodos.keyboard.Key.Right | bloodos.keyboard.Key.Home | bloodos.keyboard.Key.End => {
             if shift { let _ = bloodos.term_app.term_sel_key(mut t, k) }
+        }
+        bloodos.keyboard.Key.PageUp | bloodos.keyboard.Key.PageDown => {
+            // Shift walks the held lines back and forward through what they
+            // hold: the wheel stands on the same stands
+            if shift && k == bloodos.keyboard.Key.PageUp { bloodos.term_app.term_scroll(mut t, 4) }
+            if shift && k == bloodos.keyboard.Key.PageDown { bloodos.term_app.term_scroll(mut t, -4) }
         }
         bloodos.keyboard.Key.Escape => {
             if bloodos.basic.Basic.is_running(t.prog) {

@@ -14,8 +14,36 @@ ACTION empty cycles through every action until MINUTES are up; a name runs
 that one action only. Exit 0 when the run passed."""
 import os
 import re
+import threading
 import socket
 import sys
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
+
 import time
 
 MINUTES = float(sys.argv[1])
@@ -79,20 +107,15 @@ class Serial:
         self.s.settimeout(0.1)
         self.buf = b""
         self.mark = 0
+        self.raw = []
+        listen(self.s, self.raw)
 
     def pump(self, wait=0.1):
-        end = time.time() + wait
-        while time.time() < end:
-            try:
-                d = self.s.recv(65536)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            if not d:
-                break
-            self.buf += d
-            serial_log.extend(d)
+        time.sleep(wait)
+        if self.raw:
+            b = b"".join(taken(self.raw))
+            self.buf += b
+            serial_log.extend(b)
 
     def expect(self, rx, timeout):
         """Wait until `rx` matches in what has not been consumed yet."""

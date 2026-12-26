@@ -14,10 +14,21 @@ priv fn boot(heap: u64, info: u64) -> () needs { bloodos.hw.Hw, std.Unsafe } {
     // with a window each stand on it together, and the browser that still runs
     // in the kernel keeps room for a heavy page.
     bloodos.hw.Hw.pool_init(heap / 16 * 7)
+    let pool = if bloodos.hw.Hw.pool_size() < 4096 { 4096 } else { bloodos.hw.Hw.pool_size() }
     let sys = bloodos.shell.System {
         screen: bloodos.screen.Screen {}, keys: bloodos.keyboard.Keyboard {}, files: bloodos.shell.demo_files(), heap,
-        procs: bloodos.proc.table_new(bloodos.hw.Hw.pool_addr(), bloodos.hw.Hw.pool_size()),
+        // the pool's first page is the machine's own: the glyph plane stands on it
+        procs: bloodos.proc.table_new(bloodos.hw.Hw.pool_addr() + 4096, pool - 4096),
         disk: bloodos.disk.State { sectors: 0, seq: 0, slot: 1, status: .NoDisk },
+    }
+    // The glyph plane is read while it still is a plane: the desk's font and
+    // the font door's last index both stand on it, and the adapter will not
+    // give it back once it is on.
+    sys.font_plane = bloodos.display.font(info)
+    if sys.font_plane.len() == 4096 && bloodos.hw.Hw.pool_size() >= 4096 {
+        let page = std.ffi.MutPtr.from_raw<u8>(bloodos.hw.Hw.pool_addr())
+        for k in 0..4096u64 { page.write_at(k, sys.font_plane[k]) }
+        sys.font_frame = bloodos.hw.Hw.pool_addr()
     }
     // The loop below never ends, but the machine's state is linear: a deferred
     // end satisfies the one-consumption rule for however the loop might end.

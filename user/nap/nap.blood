@@ -1,0 +1,27 @@
+namespace bloodos.user.nap
+
+/// A window that stands still on purpose: it opens, says its one picture,
+/// sleeps six seconds and says it again. The checks that look for a window
+/// stuck without fetching events need a window that is still without being
+/// stuck: a sleep is the program's own choice, and the title must not lie.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("nap", 300, 200)
+    if id == 0 { return 1 }
+    let base = bloodos.mach.win_buffer(id)
+    if base >= bloodos.mach.ERR { return 1 }
+    let n: u64 = 0
+    while n < 300 * 200 {
+        bloodos.mach.put32(base, n, 0x211B26)
+        n += 1
+    }
+    bloodos.mach.win_present(id, 0, 0, 300, 200)
+    bloodos.mach.sleep(6000)
+    bloodos.mach.win_present(id, 0, 0, 300, 200)
+    let done = false
+    while !done {
+        let e = bloodos.mach.win_event(50)
+        if e is .Some(ev) && ev.kind == 8 { done = true }   // the close
+    }
+    0
+}

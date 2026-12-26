@@ -5,11 +5,38 @@ serial log stands whole. The program echoes a word per key it reads and floods
 a megabyte of its own at the start; the desktop adds its heartbeat every ten
 ticks the while. A line that carries a fragment of another would show here as
 a line whose words belong to two writers at once."""
-import subprocess, time, os, socket, sys
+import subprocess, time, os, socket, sys, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SER = os.path.join(ROOT, "build", "conline.ser")
 MON = os.path.join(ROOT, "build", "conline.mon")
+
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
 
 import atexit
 # every machine this script starts is reaped at exit, on every path: a crash
@@ -52,20 +79,15 @@ def main():
         return 1
     ser.settimeout(0.3)
     sout = b""
+    raw = []
+    listen(ser, raw)
 
     def pump(t):
+        nonlocal raw
         nonlocal sout
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                b = ser.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                return
-            if not b:
-                return
-            sout += b
+        time.sleep(t)
+        if raw:
+            sout += b"".join(taken(raw))
 
     pos = [512, 384]
     def click(x, y, t=0.3):
@@ -91,12 +113,24 @@ def main():
     ser.sendall(b"apps builtin\n")
     pump(0.4)
     ser.sendall(b"desktop\n")
-    pump(1.0)
+    # the desktop's own heartbeat stands for the desktop being up: its turns
+    # are what this check counts beside the program's lines
+    end = time.time() + 20
+    while time.time() < end and b"turn:" not in sout:
+        pump(0.2)
     key("esc", 0.4)
     key("ret", 1.0)                       # the Terminal from the menu
+    # the waits stand on the lines the machine says, not on the clock: a busy
+    # host only changes how long a line takes, never what it says
+    end = time.time() + 20
+    while time.time() < end and b"win Terminal" not in sout:
+        pump(0.2)
     click(358, 36, 0.3)                   # the Terminal keeps the keyboard
     type_word("run windemo keys")
     key("ret", 0.8)                       # the console program that echoes
+    end = time.time() + 20
+    while time.time() < end and b"started windemo" not in sout:
+        pump(0.2)
     click(358, 36, 0.3)                   # the Terminal keeps the keys: the
                                           # program's window would take them
     step("conline: the program writes and the desktop writes, for the yardstick")

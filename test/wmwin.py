@@ -4,7 +4,7 @@ the menu rows clicked at their drawn places, a window under another dragged by
 its title to a measured place, the front one dragged over another and the raise
 seen in the pixels, and a covered window's visible strip clicked and its raise
 seen. Driven from the QEMU monitor and the serial console, under a minute."""
-import subprocess, time, os, socket, sys
+import subprocess, time, os, socket, sys, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SER = os.path.join(ROOT, "build", "wmwin.ser")
@@ -14,6 +14,33 @@ SHOTS = [os.path.join(ROOT, "build", "shots", "wmwin%d.ppm" % i) for i in range(
 ACCENT = (0x8c, 0x23, 0x34)      # a focused window's title bar
 DARK = (0x5e, 0x23 - 1, 0x34 - 18)  # and an unfocused one's: 0x5e1620
 DARK = (0x5e, 0x16, 0x20)
+
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
 
 import atexit
 # every machine this script starts is reaped at exit, on every path: a crash
@@ -103,20 +130,15 @@ def main():
     mon.settimeout(0.5)
     pos = [512, 384]
     sout = b""
+    raw = []
+    listen(ser, raw)
 
     def pump(t):
+        nonlocal raw
         nonlocal sout
-        end = time.time() + t
-        while time.time() < end:
-            try:
-                b = ser.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                return
-            if not b:
-                return
-            sout += b
+        time.sleep(t)
+        if raw:
+            sout += b"".join(taken(raw))
 
     def key(k, t=0.08):
         mon.sendall(("sendkey %s\n" % k).encode())

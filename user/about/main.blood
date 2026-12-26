@@ -1,0 +1,194 @@
+namespace userabout
+
+// The About window as a program of its own: the same size, the same title and
+// the same words as the desk's built-in about box — the seven lines of
+// `about_lines` and the centred rows of `draw_about` in kernel/desktop.blood —
+// over the calls a program already has: the cpu's name through the cpu door,
+// the memory through the monitor door's `mem` line, and the uptime through the
+// time door. The program rests between: the window's timer wakes it once a
+// second to turn the uptime line over, the wait in `win_event` sleeps it past
+// any slice, and nothing else redraws the window.
+
+pub const W: u64 = 420
+pub const H: u64 = 260
+
+/// The interface text size and the colours, as the desk stands them.
+const UI: u64 = 15
+const BG: u32 = 0x2E2636
+const TEXT: u32 = 0xdcd6e2
+const DIM: u32 = 0x97909f
+
+/// The seven lines of the about box, with the cpu's name and the memory in
+/// them: the same words as the desk's `about_lines`. The uptime line stands
+/// as a placeholder; `draw_about` stands the live one over it.
+pub fn about_text(cpu: str, free: u64, total: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    lines.push("BloodOS desktop")
+    lines.push("")
+    lines.push("CPU     $cpu")
+    lines.push("Memory  ${free / 1024} KiB free of ${total / 1024} KiB")
+    lines.push("Uptime  0:00:00")
+    lines.push("")
+    lines.push("Written in Blood.")
+    lines
+}
+
+/// The machine's uptime as H:MM:SS, as the desk's `uptime_str` stands it.
+pub fn uptime_of(s: u64) -> str {
+    "${s / 3600}:${bloodos.hw.two(s / 60 % 60)}:${bloodos.hw.two(s % 60)}"
+}
+
+/// One row as the box stands it: the Uptime line carries the live one, the
+/// rest stand as they are, as the desk's `draw_about` stands them.
+pub fn shown_line(line: str, up: str) -> str {
+    if line.starts_with("Uptime") { "Uptime  $up" } else { line.clone() }
+}
+
+/// The line up to its newline, from `from`, and where the next line starts.
+priv fn next_line(text: str, from: u64) -> (str, u64) {
+    let i = from
+    while i < text.len() && text.byte(i) != 10 { i += 1 }
+    let out: Vec<u8> = Vec.new()
+    let k = from
+    while k < i { out.push(text.byte(k)); k += 1 }
+    let line = std.text.from_utf8_slice(out.view_of()) ?? ""
+    let next = if i < text.len() { i + 1 } else { i }
+    (line, next)
+}
+
+/// The number at the head of `t`, past its spaces.
+priv fn num_of(t: str) -> u64 {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == 32 { i += 1 }
+    let n: u64 = 0
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        n = n * 10 + (t.byte(i).to_u64() - 48)
+        i += 1
+    }
+    n
+}
+
+/// `t` with its first word taken off, spaces and all.
+priv fn rest_of(t: str) -> str {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) != 32 { i += 1 }
+    while i < t.len() && t.byte(i) == 32 { i += 1 }
+    t[i..].clone()
+}
+
+/// The memory the monitor door stands: free and total bytes, from its `mem`
+/// line; 0 and 0 when the door refused or the line is not there.
+pub fn mem_of(text: str) -> (u64, u64) {
+    let (line, _) = next_line(text, 0)
+    if !line.starts_with("mem ") { return (0, 0) }
+    let t = rest_of(line)
+    let free = num_of(t)
+    (free, num_of(rest_of(t)))
+}
+
+/// The about box's rows: each line centred in `body`, twenty pixels apart,
+/// the first in TEXT and the rest in DIM, as the desk's `draw_about` lays them
+/// out; the Uptime line carries the live one.
+pub fn draw_about(mut c: bloodos.gfx.Canvas, mut tf: bloodos.type.Face, body: bloodos.gfx.Rect, lines: Vec<str>, up: str) {
+    for i in 0..lines.len() {
+        let line = bloodos.type.fit(tf, shown_line(lines[i], up), UI, body.w - 24)
+        let room = body.w - 24
+        let x = body.x + 12 + (room - bloodos.type.width(tf, line, UI).to_i64()) / 2
+        let y = body.y + i.to_i64() * 20 + (20 - UI.to_i64()) / 2 + UI.to_i64() - 3
+        let _ = bloodos.type.draw(mut c, mut tf, x, y, line, UI, if i == 0 { TEXT } else { DIM }, body)
+    }
+}
+
+/// One frame: the rows over the buffer the program draws into, as the desk
+/// lays them out.
+pub fn frame(mut h: bloodos.user.Host, lines: Vec<str>, up: str) {
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
+    h.back.reset_clip()
+    h.back.fill(r, BG)
+    draw_about(mut h.back, mut tf, r, lines, up)
+    bloodos.user.present_win(mut h, 0, 0, W, H)
+}
+
+/// The program on the stand-in: open the window of the same size and title,
+/// stand the facts the machine would read from its doors, and walk the events
+/// until it is told to go.
+pub fn run(mut h: bloodos.user.Host, script: Vec<bloodos.user.Event>, cpu: str, free: u64, total: u64) {
+    let _w = bloodos.user.open_win(mut h, "About", W, H)
+    let lines = about_text(cpu, free, total)
+    let i = 0u64
+    while i < script.len() {
+        h.events.push(script[i].clone())
+        i += 1
+    }
+    let t = 0u64
+    while t < script.len() + 2u64 {
+        let e = bloodos.user.step(mut h)
+        if e is .Some(ev) {
+            if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
+        }
+        frame(mut h, lines, "0:00:00")
+        t += 1
+        if h.exited { return }
+    }
+}
+
+/// The machine's entry, `run about` in the kernel's shell: the window of the
+/// same size and title as the desk's, the facts from the calls a program has,
+/// and the frame into the shared pages in one pass. The program rests between
+/// wakes: the timer fires once a second, the wait sleeps the program past any
+/// slice, and only the wake redraws the uptime line.
+@export("umain")
+pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
+    let id = bloodos.mach.win_open("About", W, H)
+    if id == 0 { return 1 }
+    // The once-a-second wake: the uptime line turns over by it, and the
+    // program rests until then.
+    bloodos.mach.win_timer(1000)
+    // The fixed facts, read once as the built-in window reads them when it
+    // opens: the cpu's name through the cpu door and the memory through the
+    // monitor door. The uptime is live: the time door, at every wake.
+    let cpu = bloodos.mach.cpu_name()
+    let (free, total) = mem_of(bloodos.mach.mon_sample(4096))
+    let lines = about_text(cpu, free, total)
+    let cv = bloodos.gfx.Canvas.new(W, H)
+    let cv = cv
+    let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
+    let tf = bloodos.user.face(fb.view_of())
+    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let first = true
+    let first = first
+    while true {
+        let woke = false
+        let woke = woke
+        // The wait sleeps the program past any slice until an event, the
+        // timer or the end of the wait wakes it: an idle one takes no slice.
+        let e = bloodos.mach.win_event(1000)
+        if e is .Some(ev) {
+            // The close ends the program, as every program window's does.
+            if ev.kind == bloodos.user.CLOSE { return 0 }
+            woke = ev.kind == bloodos.user.TIMER
+        }
+        // The frame goes out on the first turn and on each wake of the timer
+        // — or of the wait's end with no event beside it — and on nothing
+        // else: a key or a move over the window stands as it is.
+        if first || woke || e.is_none() {
+            let up = uptime_of(bloodos.mach.ticks() / bloodos.hw.HZ)
+            cv.reset_clip()
+            cv.fill(r, BG)
+            draw_about(mut cv, mut tf, r, lines, up)
+            let base = bloodos.mach.win_buffer(id)
+            if base == 0 { return 2 }
+            bloodos.mach.blit(base, cv.px, W * H)   // one bulk copy, straight from the canvas
+            bloodos.mach.win_present(id, 0, 0, W, H)
+        }
+        first = false
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    let h = bloodos.user.Host.new()
+    run(mut h, Vec.new(), "", 0, 0)
+    0
+}

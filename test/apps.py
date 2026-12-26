@@ -6,7 +6,34 @@ pointer and the screen; the serial log carries the machine's own answer.
 
 Usage: test/apps.py [--keep]
 """
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
 from collections import Counter
+import threading
 import os
 import re
 import socket
@@ -38,22 +65,14 @@ class Mon:
                 time.sleep(0.05)
         self.s.settimeout(2.0)
         self.buf = b""
+        self.raw = []
+        listen(self.s, self.raw)
         self.pump(0.2)
 
     def pump(self, wait=0.0):
-        import select
-        t0 = time.time()
-        while True:
-            r, _, _ = select.select([self.s], [], [], 0.05)
-            if r:
-                try:
-                    b = self.s.recv(65536)
-                except socket.timeout:
-                    b = b""
-                if b:
-                    self.buf += b
-            if wait <= 0 or time.time() - t0 > wait:
-                return
+        time.sleep(wait)
+        if self.raw:
+            self.buf += b"".join(taken(self.raw))
 
     def cmd(self, line):
         self.pump(0.05)
@@ -260,9 +279,9 @@ def main():
             else:
                 print("%s in the machine: window up, click sent" % name)
             mon.cmd("mouse_move -200 -150")
-        # every other entry opens its window: as a program of its own, or, for
-        # the browser alone, the one built into the kernel
-        for name, idx in (("Files", 1), ("Editor", 2), ("Browser", 3),
+        # every other entry opens its window: as a program of its own — About
+        # among them — or, for the browser alone, the one built into the kernel
+        for name, idx in (("Files", 1), ("Editor", 2), ("Browser", 3), ("About", 4),
                           ("Pictures", 7), ("Paint", 8), ("Settings", 9)):
             mark = len(read_log(log))
             mon.cmd("sendkey esc")

@@ -8,8 +8,36 @@ to its own word about the memory. Usage: timeout 600 python3 test/memclean.py
 """
 import os
 import socket
+import threading
 import subprocess
 import sys
+def taken(buf):
+    """What has come in so far, out of the very list the listener fills: a new
+    list in its place would leave the listener writing where nobody reads."""
+    n = len(buf)
+    got = buf[:n]
+    del buf[:n]
+    return got
+
+
+def listen(sock, buf):
+    """Reads a socket all the time into buf: what nobody reads, QEMU throws
+    away, and a line with a piece missing is a line the test waits for in
+    vain. As test/progwin.py's listen stands."""
+    def run():
+        while True:
+            try:
+                b = sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not b:
+                return
+            buf.append(b)
+    threading.Thread(target=run, daemon=True).start()
+
+
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,21 +69,13 @@ def run(target):
     ser = conn(sock)
     ser.settimeout(0.5)
     buf = bytearray()
+    raw = []
+    listen(ser, raw)
 
     def pump(t):
-        end = time.time() + t
-        ser.settimeout(0.05)
-        while time.time() < end:
-            try:
-                b = ser.recv(65536)
-            except socket.timeout:
-                continue
-            except Exception:
-                break
-            if not b:
-                break
-            buf.extend(b)
-        ser.settimeout(0.5)
+        time.sleep(t)
+        if raw:
+            buf.extend(b"".join(taken(raw)))
 
     def cmd(s, w):
         ser.sendall((s + "\n").encode())

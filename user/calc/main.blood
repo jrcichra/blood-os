@@ -2,14 +2,14 @@ namespace usercalc
 
 // The calculator as a program: the same logic and the same draw as the window
 // it replaces, over the library's window instead of the desktop's slot.
-pub const W: u64 = 240
-pub const H: u64 = 300
+pub const W: u64 = 300
+pub const H: u64 = 410
 
 /// One turn of the loop: the event, if any, and the frame shown after it.
 fn turn(mut h: bloodos.user.Host, mut c: bloodos.calc.Calc) -> bloodos.calc.Calc {
     let e = bloodos.user.step(mut h)
     if e is .Some(ev) {
-        let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+        let r = bloodos.calc.canvas_rect(W, H)
         if ev.kind == bloodos.user.KEY { c.key(bloodos.user.key_of(ev)) }
         if ev.kind == bloodos.user.PRESS { c.click(r, ev.a, ev.b, 0) }
         if ev.kind == bloodos.user.CLOSE { bloodos.user.sys_exit(mut h, 0) }
@@ -20,25 +20,13 @@ fn turn(mut h: bloodos.user.Host, mut c: bloodos.calc.Calc) -> bloodos.calc.Calc
 
 /// One frame: the shared draw over the buffer the program draws into.
 pub fn frame(mut h: bloodos.user.Host, c: bloodos.calc.Calc) {
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
-    let f = bloodos.user.font(blank_plane())
+    let r = bloodos.calc.canvas_rect(W, H)
+    let f = bloodos.user.font(bloodos.user.font_bytes(mut h, bloodos.user.FONT_BITMAP))
     let tf = bloodos.user.face_of(mut h, bloodos.user.FONT_SANS)
     h.back.reset_clip()
     h.back.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
     bloodos.calc.draw(mut h.back, f, mut tf, r, c)
     bloodos.user.present_win(mut h, 0, 0, W, H)
-}
-
-/// The glyph plane the stand-in draws text with: today the programs draw with
-/// the blank plane of the kernel's own tests until fonts ride shared pages.
-pub fn blank_plane() -> Vec<u8> {
-    let v: Vec<u8> = Vec.new()
-    let i = 0u64
-    while i < 4096u64 {
-        v.push(0)
-        i += 1
-    }
-    v
 }
 
 /// The program: open the window and run until it is told to go.
@@ -75,8 +63,8 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
     let cv = cv
     let fb = bloodos.mach.font_bytes(bloodos.user.FONT_SANS)
     let tf = bloodos.user.face(fb.view_of())
-    let f = bloodos.user.font(fb)
-    let r = bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }
+    let f = bloodos.user.font(bloodos.mach.font_bytes(bloodos.user.FONT_BITMAP))
+    let r = bloodos.calc.canvas_rect(W, H)
     let first = true
     let first = first
     // Everything that waits is taken before one drawing: a drawing for each key
@@ -131,24 +119,11 @@ pub fn umain(argc: u64, argv: u64) -> u64 needs { bloodos.mach.M } {
         if drew || dirty {
             dirty = false
             cv.reset_clip()
-            cv.fill(r, bloodos.user.WIN_BG)
+            cv.fill(bloodos.gfx.Rect { x: 0, y: 0, w: W.to_i64(), h: H.to_i64() }, bloodos.user.WIN_BG)
             bloodos.calc.draw(mut cv, f, mut tf, r, c)
             let base = bloodos.mach.win_buffer(id)
             if base == 0 { return 2 }
-            // One bulk copy, not one syscall a pixel: a frame of forty thousand
-            // pixels a syscall at a time leaves the program standing too long
-            // to answer its close, and the desk asks whether to end it.
-            let px: Vec<u32> = Vec.with_capacity(W * H)
-            let y = 0i64
-            while y < H.to_i64() {
-                let x = 0i64
-                while x < W.to_i64() {
-                    px.push(cv.get(x, y))
-                    x += 1
-                }
-                y += 1
-            }
-            bloodos.mach.blit(base, px, px.len())
+            bloodos.mach.blit(base, cv.px, W * H)   // one bulk copy, straight from the canvas
             bloodos.mach.win_present(id, 0, 0, W, H)
         }
         if stop { return 0 }
